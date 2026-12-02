@@ -2545,4 +2545,43 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// 【跨任务口径修复 2026-12-02】原始行必须按**字节增量**累加，不能按速率列求和。
+    ///
+    /// 采集端把 net_*_bps 归一化成了 B/s（增量 / dt），若统计仍对它求和，实际间隔
+    /// 不等于 1 秒时会系统性低估真实字节量。这里用「间隔 2s、每次真实 2MB」的场景
+    /// 锁定修复：速率列是 1MB/s，但字节增量列是 2MB，累计必须得 6MB 而非 3MB。
+    #[test]
+    fn raw_rows_sum_byte_delta_not_rate_when_interval_ne_1s() {
+        let conn = daily_traffic_conn();
+        // 每行：速率 1MB/s（已归一化），本间隔真实字节增量 2MB（间隔 2s）
+        for i in 0..3 {
+            conn.execute(
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps, net_sent_bytes, net_recv_bytes) \
+                 VALUES (?1, 1000000, 0, 2000000, 0)",
+                params![format!("2026-10-30T05:0{i}:00.500000+00:00")],
+            )
+            .unwrap();
+        }
+        let (sent, _recv) =
+            sum_network_traffic(&conn, "2026-10-30T05:00:00", "2026-10-30T05:05:00").unwrap();
+        assert_eq!(sent, 3 * 2_000_000, "必须按字节增量求和（6MB），不能按速率求和（3MB）");
+    }
+
+    /// 老版本写下的原始行没有 net_*_bytes（NULL）：退化为 net_*_bps 兜底。
+    ///
+    /// 这些行落库时采集端尚未归一化，net_*_bps 恰为字节增量，故兜底是正确的。
+    #[test]
+    fn legacy_raw_rows_fall_back_to_bps() {
+        let conn = daily_traffic_conn();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) \
+             VALUES ('2026-10-30T05:00:00.500000+00:00', 700, 300)",
+            [],
+        )
+        .unwrap();
+        let (sent, recv) =
+            sum_network_traffic(&conn, "2026-10-30T05:00:00", "2026-10-30T05:05:00").unwrap();
+        assert_eq!((sent, recv), (700, 300), "旧原始行应退化为 bps 兜底");
+    }
 }

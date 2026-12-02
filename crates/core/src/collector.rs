@@ -1304,12 +1304,12 @@ mod tests {
         let mut b = NetRateBaseline::new();
         let t0 = Instant::now();
         // 首采：只建基线，无分母 → 0
-        let (sent, recv) = b.sample(t0, [("eth0", 1_000_000u64, 10_000u64)]);
+        let (sent, recv, ..) = b.sample(t0, [("eth0", 1_000_000u64, 10_000u64)]);
         assert_eq!((sent, recv), (0, 0), "首次采样无基线，速率应为 0");
 
         // 2 秒后：发送 +2MB、接收 +4MB → 1MB/s、2MB/s
         let t1 = t0 + Duration::from_secs(2);
-        let (sent, recv) = b.sample(t1, [("eth0", 3_000_000u64, 4_010_000u64)]);
+        let (sent, recv, ..) = b.sample(t1, [("eth0", 3_000_000u64, 4_010_000u64)]);
         assert_eq!(sent, 1_000_000, "2s/2MB 应归一化为 1MB/s");
         assert_eq!(recv, 2_000_000, "2s/4MB 应归一化为 2MB/s");
     }
@@ -1322,7 +1322,7 @@ mod tests {
         let mut b = NetRateBaseline::new();
         let t0 = Instant::now();
         b.sample(t0, [("eth0", 1_000u64, 1_000u64)]);
-        let (sent, recv) = b.sample(t0, [("eth0", 9_000u64, 9_000u64)]);
+        let (sent, recv, ..) = b.sample(t0, [("eth0", 9_000u64, 9_000u64)]);
         assert_eq!((sent, recv), (0, 0), "间隔为 0 时速率记 0，不除零");
     }
 
@@ -1337,7 +1337,7 @@ mod tests {
 
         // 1 秒后：eth0 只涨 500 B；新增 tap0 带着 100 MB 历史累计
         let t1 = t0 + Duration::from_secs(1);
-        let (sent, recv) = b.sample(
+        let (sent, recv, ..) = b.sample(
             t1,
             [
                 ("eth0", 1_500u64, 2_500u64),
@@ -1366,7 +1366,7 @@ mod tests {
         // 1 秒后 eth1（大累计）消失，eth0 涨了 500 B：消失的网卡不再参与差分，
         // eth0 的增量应完整保留，而不是被总和下降截成 0。
         let t1 = t0 + Duration::from_secs(1);
-        let (sent, recv) = b.sample(t1, [("eth0", 1_500u64, 2_500u64)]);
+        let (sent, recv, ..) = b.sample(t1, [("eth0", 1_500u64, 2_500u64)]);
         assert_eq!(sent, 500, "网卡消失不应截断其它网卡的增量");
         assert_eq!(recv, 1_500);
     }
@@ -1380,7 +1380,7 @@ mod tests {
         let t0 = Instant::now();
         b.sample(t0, [("eth0", 5_000_000u64, 5_000_000u64)]);
         let t1 = t0 + Duration::from_secs(1);
-        let (sent, recv) = b.sample(t1, [("eth0", 100u64, 100u64)]);
+        let (sent, recv, ..) = b.sample(t1, [("eth0", 100u64, 100u64)]);
         assert_eq!((sent, recv), (0, 0), "计数回退应钳为 0");
     }
 
