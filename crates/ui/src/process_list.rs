@@ -95,8 +95,12 @@ pub struct ProcessRow {
     pub net_bps: u64,
     /// 自 ETW 采集会话开始以来累计的网络字节（只算网络，不含其它 I/O）。
     pub net_total_bytes: u64,
-    /// 网络数据是否可用：service 未运行 / ETW 无权限 / 尚未落库时为 false，
-    /// 此时两列显示「—」而不是 0——不能把「采不到」伪装成「没流量」。
+    /// 网络数据是否可用：service 未运行 / ETW 无权限 / 会话中途断开 / 尚未落库
+    /// 时为 false，此时两列显示「—」而不是 0——不能把「采不到」伪装成「没流量」。
+    ///
+    /// **与「速率为 0」是两回事**：`net_known == true && net_bps == 0` 表示
+    /// 采集健康、该进程这一窗口确实没传输（可信的 0）；`net_known == false`
+    /// 表示不知道（显示「—」）。判定规则见 `ProcessNetReader::read`。
     pub net_known: bool,
     /// 监听 TCP 端口 + UDP 端口（去重 + 排序后的端口号列表）。
     /// 空 = 无端口。
@@ -234,6 +238,20 @@ impl ProcessNetReader {
     ///   该窗口 0 行时回退到最新一行的速率（旧几秒但仍是准确 B/s），绝不返回 0。
     /// - **累计**：一律取最新一行的 `sent_total+recv_total`（累计值单调，旧一点也不失真）。
     ///
+    /// **会话换代隔离**：`sent_total/recv_total` 是「自本 ETW 会话开始」的累计，
+    /// 服务重启 / 会话重建后从 0 重算，而库里旧会话的行还没删（保留 180s，本查询
+    /// 窗口 60s，必然重叠）。同一 pid 的累计值**回落**就是换代的信号（累计单调，
+    /// 回落只可能来自新会话从 0 开始；pid 复用也归入同类——新进程不该背旧账），
+    /// 一旦发现就丢掉该 pid 已聚合的旧会话数据，只保留新一代。
+    /// 之所以用累计值判代而不是给 `process_net` 加 `session_id` 列：列定义在
+    /// `logger.rs`，改 schema 会影响所有读写方，本任务不动；这个判据无需改表。
+    ///
+    /// **已知残留**：判代是按 pid 独立做的，所以服务重启后那些「只出现在旧会话、
+    /// 新会话一行都没有」的 pid，其旧行仍可能落进 5 秒速率窗口（最多 5 秒，
+    /// 之后退出窗口；15 秒后连陈旧判定也会兜住全局）。这种 pid 通常是在重启前
+    /// 5 秒内确实活跃过的进程，短暂沿用其上一代速率不算错误数据，故不做全局截断
+    /// ——按 pid 复用误报复用做全局截断，反而会把其它 pid 的正常历史一起丢掉。
+    ///
     /// 返回 `(pid → 读数, 采集器是否可用)`。可用 = status 表 enabled=1 且 5 分钟内更新过，
     /// **并且**全表最新一行不超过 [`NET_STALE_SECS`] 秒——采集停摆时返回 `(空, false)`，
     /// 让 UI 显示「—」，不拿十几秒前的旧数冒充实时。
@@ -265,8 +283,10 @@ impl ProcessNetReader {
         let since = now.timestamp() - TOTAL_WINDOW_SECS;
         let rate_since = now.timestamp() - NET_WINDOW_SECS;
         let mut stmt = match conn.prepare(
+            // ORDER BY ts 是必须的：下面要靠「按时间顺序看累计值是否回落」来识别
+            // ETW 会话换代（服务重启 / 会话重建后累计从 0 重算），顺序乱了判不出来。
             "SELECT pid, sent_bps, recv_bps, sent_total, recv_total, ts \
-             FROM process_net WHERE ts >= ?1",
+             FROM process_net WHERE ts >= ?1 ORDER BY ts",
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -293,11 +313,25 @@ impl ProcessNetReader {
         let Ok(rows) = rows else {
             return (HashMap::new(), false);
         };
+        // 上一行（同一 pid）的累计值：累计值单调递增，**回落**只能来自新会话从 0
+        // 重新累计（服务重启 / ETW 会话重建；pid 复用也算，效果相同——新进程本来
+        // 就不该背着旧进程的累计）。
+        let mut prev_total: HashMap<u32, u64> = HashMap::new();
         for row in rows.flatten() {
             let (pid, sent, recv, sent_total, recv_total, ts) = row;
             let bps = sent.saturating_add(recv);
             let total = sent_total.saturating_add(recv_total);
             max_ts = Some(max_ts.map_or(ts, |m: i64| m.max(ts)));
+            // 换代判定：同一个 pid 的累计值比上一行还小 → 落库的是新一代会话的数据。
+            // 旧会话的行（保留 180s，查询窗口 60s，必然重叠）必须整体丢弃，否则
+            // 旧速率会被算进 5 秒平均、旧累计也可能盖住新值。
+            if let Some(prev) = prev_total.get(&pid) {
+                if total < *prev {
+                    // 整代作废：清掉该 pid 已聚合的旧会话数据，从这一行重新开始
+                    acc.remove(&pid);
+                }
+            }
+            prev_total.insert(pid, total);
             let e = acc.entry(pid).or_insert((0, 0, 0, 0, i64::MIN));
             if ts >= rate_since {
                 e.0 = e.0.saturating_add(bps);
@@ -312,8 +346,17 @@ impl ProcessNetReader {
 
         // 陈旧判定：超过 NET_STALE_SECS 没有任何新行 = 采集停摆。宁可显示「—」，
         // 也不能把十几秒前的旧值当成实时速率（那正是「采集不到」被伪装成「没流量」）。
+        //
+        // 两个条件都必须满足，缺一不可：
+        // - `status_ok`（net_tracer_status.enabled=1 且 5 分钟内更新）：服务主动说
+        //   「我能采」，ETW 在初始化阶段就被拒（无权限）时只有它会为假；
+        // - `fresh`（60s 窗口内确有新行）：服务说能采、但会话中途断了的时候，
+        //   status 仍可能是 1（服务活着），只能靠「行不再更新」发现。
+        // 反过来讲：**只有 status_ok 而没有 fresh 的数据一定是过期数据**，
+        // 只有 fresh 而没有 status_ok 说明采集器自述不可用（旧服务的残留行），
+        // 两种都不该显示成实时数值。
         let fresh = max_ts.is_some_and(|m| now.timestamp() - m <= NET_STALE_SECS);
-        if !fresh {
+        if !fresh || !status_ok {
             return (HashMap::new(), false);
         }
 
@@ -325,7 +368,10 @@ impl ProcessNetReader {
                 (pid, ProcessNetStat { bps, total })
             })
             .collect();
-        (out, status_ok)
+        // 走到这里 fresh 与 status_ok 都为真，可用性可确定地报 true。
+        // 注意这里必须是 true 而不是回传 status_ok：两者语义已经在上面的分支里
+        // 合并完了，调用方只需要「能不能信这批读数」这一个结论。
+        (out, true)
     }
 }
 
@@ -2599,7 +2645,7 @@ pub fn format_net_short(row: &ProcessRow) -> String {
 
 pub fn format_net_full(row: &ProcessRow) -> String {
     if !row.net_known {
-        return "网络: —（服务未运行或 ETW 采集不可用）".to_string();
+        return "网络: —（服务未运行、ETW 采集不可用或已中断）".to_string();
     }
     format!(
         "网络: {}/s ({} B/s，上下行合计)\n口径: 服务侧 ETW Kernel-Network 采集，最近 {}s 平均",
@@ -2619,7 +2665,7 @@ pub fn format_net_total(row: &ProcessRow) -> String {
 
 pub fn format_net_total_full(row: &ProcessRow) -> String {
     if !row.net_known {
-        return "累计网络: —（服务未运行或 ETW 采集不可用）".to_string();
+        return "累计网络: —（服务未运行、ETW 采集不可用或已中断）".to_string();
     }
     format!(
         "累计网络: {} ({} 字节，上下行合计)\n口径: 自 ETW 采集会话开始累计（服务启动时刻），非进程启动以来",
@@ -4685,9 +4731,11 @@ mod tests {
         )
         .unwrap();
         let now = chrono::Utc::now().timestamp();
-        // pid 7 三行（ts = now, now-1, now-2）：每行上下行各 1000 B/s；
-        // 累计每行递增（单方向 20000/22000/24000），展示值取上下行合计。
-        for (i, total) in [(0i64, 20000i64), (1, 22000), (2, 24000)] {
+        // pid 7 三行（ts = now-2, now-1, now）：每行上下行各 1000 B/s；
+        // 累计**随时间递增**（单方向 20000/22000/24000，展示值取上下行合计）。
+        // 注意增量必须与 ts 同向：累计值在真实数据里单调不减，构造出「越大越早」
+        // 的数据会被读侧当成会话换代（见会话隔离那段逻辑），测不到本用例要测的东西。
+        for (i, total) in [(2i64, 20000i64), (1, 22000), (0, 24000)] {
             conn.execute(
                 "INSERT INTO process_net VALUES (?1, 7, 1000, 1000, ?2, ?2)",
                 rusqlite::params![now - i, total],
@@ -4711,7 +4759,7 @@ mod tests {
         assert!(known, "status 表 enabled=1 且新鲜 → 采集可用");
         let st = map.get(&7).expect("pid 7 应在窗口内");
         assert_eq!(st.bps, 2000, "每行上下行各 1000 → 合计 2000，三行平均仍是 2000");
-        assert_eq!(st.total, 40000, "累计 = 上下行合计，取 ts 最新那一行（20000+20000）");
+        assert_eq!(st.total, 48000, "累计 = 上下行合计，取 ts 最新那一行（24000+24000）");
         assert!(!map.contains_key(&9), "窗口外的旧行不计入");
     }
 
@@ -4788,6 +4836,9 @@ mod tests {
 
         let mut reader = ProcessNetReader::from_conn(conn);
         let (map, known) = reader.read();
+        // status 说「能采」，但行已经 30 秒不动 = 会话中途断了。这是本次修复的
+        // 主场景：服务若在断流后继续写 0 速率行，数据永远「新鲜」，采集断了却
+        // 显示成 0 B/s。只能靠陈旧判定拦下。
         assert!(!known, "最新行 30 秒前 → 采集已停摆，必须报不可用");
         assert!(map.is_empty(), "停摆时不返回任何读数（UI 显示「—」）");
     }
@@ -4811,6 +4862,113 @@ mod tests {
         let (map, known) = reader.read();
         assert!(!known);
         assert!(map.is_empty());
+    }
+
+    /// 读库测试的公共脚手架：建表 + 可选的 status 行。
+    ///
+    /// `enabled`：None = 不写 status 行；`Some(1)` = 采集器自述可用；
+    /// `Some(0)` = 自述不可用。用例只需关心「数据怎么造」。
+    fn net_test_conn(enabled: Option<i64>) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE process_net (
+                ts INTEGER NOT NULL, pid INTEGER NOT NULL,
+                sent_bps INTEGER NOT NULL, recv_bps INTEGER NOT NULL,
+                sent_total INTEGER NOT NULL, recv_total INTEGER NOT NULL,
+                PRIMARY KEY (ts, pid)) WITHOUT ROWID;
+             CREATE TABLE net_tracer_status (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        if let Some(en) = enabled {
+            conn.execute(
+                "INSERT INTO net_tracer_status VALUES (1, ?1, ?2)",
+                rusqlite::params![en, chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// 会话换代隔离：服务重启后累计值从 0 重算，而旧会话的行还在库里。
+    ///
+    /// 两代数据都落在 5 秒速率窗口内（这是真实情形：重启前的行保留 180s，
+    /// GUI 每 1 秒读一次，重启前后的行很容易同时出现在窗口里）：
+    /// - 旧会话：now-4s / now-3s，累计 10_000_000 / 10_001_000，每行 2000 B/s；
+    /// - 新会话：now-2s / now-1s，累计 200 → 400，每行 300 B/s。
+    /// 不做隔离时平均 = (2000+2000+300+300)/4 = 1150 B/s，累计也会停在旧值附近；
+    /// 做隔离后只剩新会话两行 → 300 B/s、累计 400。
+    #[test]
+    fn process_net_reader_ignores_rows_from_previous_session() {
+        let conn = net_test_conn(Some(1));
+        let now = chrono::Utc::now().timestamp();
+        // 上一代会话的行（累计值高得多）
+        for (ts, total) in [(now - 4, 10_000_000i64), (now - 3, 10_001_000)] {
+            conn.execute(
+                "INSERT INTO process_net VALUES (?1, 77, 1000, 1000, ?2, 0)",
+                rusqlite::params![ts, total],
+            )
+            .unwrap();
+        }
+        // 新一代会话：累计从 0 重新开始（回落即换代信号）
+        for (ts, total) in [(now - 2, 200i64), (now - 1, 400)] {
+            conn.execute(
+                "INSERT INTO process_net VALUES (?1, 77, 150, 150, ?2, 0)",
+                rusqlite::params![ts, total],
+            )
+            .unwrap();
+        }
+
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(known);
+        let st = map.get(&77).expect("pid 77 应在新会话的窗口内");
+        assert_eq!(
+            st.bps, 300,
+            "只算新会话的两行（各 300 B/s）；旧会话那两行 2000 B/s 若被算进来，"
+            "平均值会变成 1150"
+        );
+        assert_eq!(st.total, 400, "累计取新会话的最新行，不能是 10_001_000");
+    }
+
+    /// status 明确 enabled=0（服务自述采不到）：即使行很新鲜也必须「—」。
+    ///
+    /// 服务侧在会话断掉时会立刻把 enabled 写成 0（见 service 的状态翻转逻辑），
+    /// 界面上不能因为「行还新鲜」就把断流显示成 0 B/s。
+    #[test]
+    fn process_net_reader_reports_unknown_when_status_disabled() {
+        let conn = net_test_conn(Some(0));
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO process_net VALUES (?1, 5, 0, 0, 100, 100)",
+            rusqlite::params![now - 1],
+        )
+        .unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(!known, "enabled=0 时即使行新鲜也必须降级为「—」");
+        assert!(map.is_empty());
+    }
+
+    /// 真正的空闲（status=1、行在刷新、速率就是 0）必须给出**可信的 0 B/s**，
+    /// 而不是「—」。这是「采集中断」与「确实没流量」的分界。
+    #[test]
+    fn process_net_reader_trusts_zero_when_collector_healthy() {
+        let conn = net_test_conn(Some(1));
+        let now = chrono::Utc::now().timestamp();
+        // 每分钟都在写 0 速率行：采集健康、只是这个进程没有网络活动
+        conn.execute(
+            "INSERT INTO process_net VALUES (?1, 5, 0, 0, 4096, 4096)",
+            rusqlite::params![now - 1],
+        )
+        .unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(known, "采集健康 → 数据可信");
+        let st = map.get(&5).expect("空闲进程也要有读数（而不是缺席）");
+        assert_eq!(st.bps, 0, "可信的 0 B/s，不是「—」");
+        assert_eq!(st.total, 8192, "累计值照常展示");
     }
 
     #[test]
