@@ -334,6 +334,32 @@ fn assert_all(w: f32, h: f32, tag: &str) {
         "[{tag}] 点 CPU 数值不应触发 traffic-clicked"
     );
 
+    // 上下行使用同一个点击入口，但悬停必须分别给出各自的文案。
+    ui.set_net_up_tip("今日上行提示".into());
+    ui.set_net_down_tip("今日下行提示".into());
+    let hover_events = Rc::new(RefCell::new(Vec::new()));
+    let recorded = hover_events.clone();
+    ui.on_tooltip_hover(move |hit| recorded.borrow_mut().push(hit));
+    let (dx, dy) = pts.iter().copied().find(|&(_, y)| y > 26.0).unwrap();
+    win.dispatch_event(slint::platform::WindowEvent::PointerExited);
+    slint::platform::update_timers_and_animations();
+    hover_events.borrow_mut().clear();
+    for (x, y, expected, row_top) in [
+        (tx, ty, "今日上行提示", 4.0),
+        (dx, dy, "今日下行提示", 26.0),
+    ] {
+        win.dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_tooltip_text().as_str(), expected);
+        assert_eq!(ui.get_tooltip_anchor_y(), row_top);
+    }
+    win.dispatch_event(slint::platform::WindowEvent::PointerExited);
+    slint::platform::update_timers_and_animations();
+    assert!(ui.get_tooltip_text().is_empty());
+    assert_eq!(&*hover_events.borrow(), &[true, true, false]);
+
     drop(ui);
 }
 

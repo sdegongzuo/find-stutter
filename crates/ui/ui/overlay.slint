@@ -23,13 +23,7 @@
 //   - 每列的行都挂行级 Tooltip：主区只放短文案，明细（本周流量、修复命令、
 //     秒级心跳、精确卡顿时间）全部挂在悬浮提示上，避免主区被撑爆。
 //
-// ⚠️ 已知限制（未修，见 README「已知限制」）：本项目的 winit + software 后端
-//   把 Tooltip 当 popup 画在主窗口同一块 surface 内（i-slint-core/window.rs
-//   的 render_components(&item_trees)），不另开原生窗口。70px 高的悬浮窗里
-//   提示框无处可画 → 实际不可见（已实测：悬停高亮正常、提示文字零像素）。
-//   下面的 Tooltip {} 与 *.tooltip-text 保留是有意的：文本已由 Rust 生成、
-//   有单测覆盖，等换成独立小窗口 / 就地变高 / 点击触发任一种载体后即可复用，
-//   不要误以为它们现在生效。
+// 悬浮窗由 Rust 使用 Windows 原生提示框，可显示在窗口边界外。
 //
 // 皮肤：颜色/字号/尺寸均由 Rust 端按 skin.toml 注入。
 
@@ -78,7 +72,10 @@ component ClickableValue inherits Rectangle {
         background: root.text-color;
         opacity: root.hovered ? 0.9 : 0.25;
     }
-    Tooltip { text: @markdown("\{root.tooltip-text}"); }
+}
+
+enum TooltipTarget {
+    none, cpu, memory, network-send, network-receive, upload, download, event-count, summary, service, last-event
 }
 
 export component Overlay inherits Window {
@@ -111,6 +108,7 @@ export component Overlay inherits Window {
     // 非 0 时是琥珀，会让同一个「已暂停」状态随卡顿数变色。
     in property <color> paused-color: #5b6b7f;
     in property <length> text-size: 13px;
+    property <length> status-text-size: max(9px, root.text-size - 4px);
 
     // === P3: 服务健康状态（角标模式：● + 文字，融进主区）===
     in property <string> service-status: "● 检测中";
@@ -181,6 +179,31 @@ export component Overlay inherits Window {
     // 点列3 的今日累计上行 / 下行 → 打开历史流量统计窗口。
     callback traffic-clicked();
 
+    callback tooltip-hover(bool);
+    property <TooltipTarget> tooltip-target: ta.has-hover && !ta.pressed
+        ? root.tooltip-hit(ta.mouse-x, ta.mouse-y) : TooltipTarget.none;
+    out property <string> tooltip-text:
+        tooltip-target == TooltipTarget.cpu ? main-cpu-value.tooltip-text :
+        tooltip-target == TooltipTarget.memory ? main-mem-value.tooltip-text :
+        tooltip-target == TooltipTarget.network-send ? main-net-send-value.tooltip-text :
+        tooltip-target == TooltipTarget.network-receive ? main-net-recv-value.tooltip-text :
+        tooltip-target == TooltipTarget.upload ? main-net-up-value.tooltip-text :
+        tooltip-target == TooltipTarget.download ? main-net-down-value.tooltip-text :
+        tooltip-target == TooltipTarget.event-count ? main-event-text.tooltip-text :
+        tooltip-target == TooltipTarget.summary ? root.bubble-tip :
+        tooltip-target == TooltipTarget.service ? root.service-line-tip :
+        tooltip-target == TooltipTarget.last-event ? root.last-event-tip : "";
+    // 三列共用三行网格，用悬停项所在行的顶边定位提示框。
+    out property <length> tooltip-anchor-y:
+        tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.summary
+            || tooltip-target == TooltipTarget.network-send || tooltip-target == TooltipTarget.upload
+        ? main-cpu-value.absolute-position.y
+        : tooltip-target == TooltipTarget.memory || tooltip-target == TooltipTarget.network-receive
+            || tooltip-target == TooltipTarget.download
+        ? main-mem-value.absolute-position.y
+        : main-service.absolute-position.y;
+    changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
+
     // === 资源区命中判定（全窗口 TouchArea 用坐标判定，见 ta.clicked）===
     // card / bubble 共用同一网格，只有数字（ClickableValue）矩形可点；
     // 标签 / GPU / 空白都不触发，避免布局调整后两套坐标漂移。
@@ -210,9 +233,29 @@ export component Overlay inherits Window {
     // 「今日累计上行 / 下行」入口热区（列3 行1 + 行2）：先限定在所属列内，
     // 再分别匹配上行、下行两个数值矩形；窄窗口下文字溢出到相邻列时不会误判。
     function traffic-hit(x: length, y: length) -> bool {
-        return root.in-col(x, main-col3.absolute-position.x, main-col3.width)
-            && (root.in-elem(x, y, main-net-up-value.absolute-position.x, main-net-up-value.absolute-position.y, main-net-up-value.width, main-net-up-value.height)
-                || root.in-elem(x, y, main-net-down-value.absolute-position.x, main-net-down-value.absolute-position.y, main-net-down-value.width, main-net-down-value.height));
+        return root.traffic-target(x, y) != TooltipTarget.none;
+    }
+    function traffic-target(x: length, y: length) -> TooltipTarget {
+        if (!root.in-col(x, main-col3.absolute-position.x, main-col3.width)) { return TooltipTarget.none; }
+        if (root.in-elem(x, y, main-net-up-value.absolute-position.x, main-net-up-value.absolute-position.y, main-net-up-value.width, main-net-up-value.height)) { return TooltipTarget.upload; }
+        if (root.in-elem(x, y, main-net-down-value.absolute-position.x, main-net-down-value.absolute-position.y, main-net-down-value.width, main-net-down-value.height)) { return TooltipTarget.download; }
+        return TooltipTarget.none;
+    }
+    function tooltip-hit(x: length, y: length) -> TooltipTarget {
+        if (root.event-count-hit(x, y)) { return TooltipTarget.event-count; }
+        let traffic = root.traffic-target(x, y);
+        if (traffic != TooltipTarget.none) { return traffic; }
+        let resource = root.resource-kind(x, y);
+        if (resource == "cpu") { return TooltipTarget.cpu; }
+        if (resource == "mem") { return TooltipTarget.memory; }
+        if (resource == "net") {
+            return y < main-net-recv-value.absolute-position.y
+                ? TooltipTarget.network-send : TooltipTarget.network-receive;
+        }
+        if (root.in-elem(x, y, main-cpu-lbl.absolute-position.x, main-cpu-lbl.absolute-position.y, main-cpu-lbl.width, main-cpu-lbl.height)) { return TooltipTarget.summary; }
+        if (root.in-elem(x, y, main-service.absolute-position.x, main-service.absolute-position.y, main-service.width, main-service.height)) { return TooltipTarget.service; }
+        if (root.in-elem(x, y, main-last-event.absolute-position.x, main-last-event.absolute-position.y, main-last-event.width, main-last-event.height)) { return TooltipTarget.last-event; }
+        return TooltipTarget.none;
     }
     // 数字悬浮高亮：元素自身矩形内
     function hovering(el-x: length, el-y: length, el-w: length, el-h: length) -> bool {
@@ -225,6 +268,9 @@ export component Overlay inherits Window {
             root.drag-moved(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
         }
         pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.tooltip-hover(false);
+            }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
                 root.menu-requested(self.mouse-x, self.mouse-y);
             }
@@ -292,7 +338,6 @@ export component Overlay inherits Window {
                         text: root.cpu-label;
                         color: root.label-color;
                         font-size: max(10px, root.text-size - 3px);
-                        Tooltip { text: @markdown("\{root.bubble-tip}"); }
                     }
                     main-cpu-value := ClickableValue {
                         x: main-cpu-lbl.preferred-width + 3px;
@@ -327,7 +372,7 @@ export component Overlay inherits Window {
                 // 修复命令、秒级心跳等长文案都在 root.service-line-tip 里，整行可悬浮。
                 Rectangle {
                     height: 18px;
-                    Text {
+                    main-service := Text {
                         x: 0;
                         width: 100%;
                         height: 100%;
@@ -335,9 +380,8 @@ export component Overlay inherits Window {
                         text: root.service-status + " " + root.last-heartbeat;
                         // 暂停态沿用专属色，避免同一个「已暂停」随资源危险色漂移
                         color: root.paused ? root.paused-color : root.service-status-color;
-                        font-size: max(9px, root.text-size - 4px);
+                        font-size: root.status-text-size;
                         overflow: elide;
-                        Tooltip { text: @markdown("\{root.service-line-tip}"); }
                     }
                 }
                 // GPU 行：代码原样保留，默认隐藏（root.show-gpu 默认 false）。
@@ -422,14 +466,13 @@ export component Overlay inherits Window {
                 // 行3：最近卡顿的相对时间。纯展示行，不是入口：
                 // 不要下划线、不要 ClickableValue——否则和「实时速率」的命中区语义混淆，
                 // 而真正可点的入口是列3 行3 的「今日卡顿 N」。
-                Text {
+                main-last-event := Text {
                     height: 18px;
                     vertical-alignment: center;
                     text: root.last-event;
                     color: root.hb-color;
-                    font-size: max(9px, root.text-size - 4px);
+                    font-size: root.status-text-size;
                     overflow: elide;
-                    Tooltip { text: @markdown("\{root.last-event-tip}"); }
                 }
             }
 
@@ -465,8 +508,7 @@ export component Overlay inherits Window {
                 main-event-text := ClickableValue {
                     text: root.event-count;
                     text-color: root.event-color;
-                    // 与「内存」等标签同为 10px：它是次级入口，不应比资源标签更醒目。
-                    font-size: max(10px, root.text-size - 3px);
+                    font-size: root.status-text-size;
                     font-weight: 400;
                     tooltip-text: "今日新增卡顿次数（不含构建自伤）\n点击打开卡顿分析";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);

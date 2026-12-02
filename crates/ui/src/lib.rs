@@ -36,6 +36,8 @@ pub mod skin;
 pub mod taskbar;
 pub mod traffic;
 pub mod tray;
+#[cfg(windows)]
+mod tooltip;
 pub mod window;
 
 /// 趋势图渲染入口（chart.rs；M2 用 plotters 实现，M1 为桩）。
@@ -226,6 +228,8 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
     });
+    #[cfg(windows)]
+    tooltip::attach(&ui);
     ui.show()?;
     // 3a) 悬浮窗不显示在 Windows 系统任务栏（WS_EX_TOOLWINDOW 工具窗口样式）；
     //     注意：winit 在 show 后会重算扩展样式覆盖手动设置，所以这里先设一次，
@@ -487,7 +491,11 @@ pub fn run() -> anyhow::Result<()> {
     //      **必须记日志**：这条路径此前无声退出，13:44 那次「窗口突然消失」就查不出原因。
     let tray_ok_for_close = tray_ok.clone();
     // 注：Overlay 的 .slint 没有声明 close-requested 回调，这里用窗口级 API。
+    let weak_ui_for_close = ui.as_weak();
     ui.window().on_close_requested(move || {
+        if let Some(ui) = weak_ui_for_close.upgrade() {
+            ui.invoke_tooltip_hover(false);
+        }
         if tray_ok_for_close.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("悬浮窗收到关闭请求 → 隐藏（托盘可恢复），进程继续运行");
             slint::CloseRequestResponse::HideWindow
