@@ -676,12 +676,16 @@ impl NetRateBaseline {
         }
     }
 
-    /// 用一次网卡快照推进基线，返回本间隔的平均速率 `(发送 B/s, 接收 B/s)`。
+    /// 用一次网卡快照推进基线，返回 `(发送 B/s, 接收 B/s, 发送字节增量, 接收字节增量)`。
     ///
     /// `cur` 为当前网卡列表 `(网卡名, 累计发送字节, 累计接收字节)`，即
     /// `Networks::iter()` 的取值。首次采样、间隔为 0 都没有可用的分母，速率记 0
     /// （不 panic、不除零），基线照常建立。
-    fn sample<'a, I>(&mut self, now: std::time::Instant, cur: I) -> (u64, u64)
+    ///
+    /// **同时返回未归一化的字节增量**：速率用于展示与卡顿判定，字节增量用于
+    /// 累计流量统计。两者不可互相换算——只有字节增量求和才能还原真实传输量，
+    /// 而速率列求和只有在间隔恰好 1s 时才等于字节数。
+    fn sample<'a, I>(&mut self, now: std::time::Instant, cur: I) -> (u64, u64, u64, u64)
     where
         I: IntoIterator<Item = (&'a str, u64, u64)>,
     {
@@ -708,12 +712,15 @@ impl NetRateBaseline {
         };
         self.last_at = Some(now);
         if dt_secs <= 0.0 {
-            return (0, 0);
+            // 无分母：速率记 0，但字节增量照常上报（累计统计不依赖 dt）
+            return (0, 0, sent, recv);
         }
         let dt_secs = dt_secs.max(MIN_NET_SAMPLE_INTERVAL_SECS);
         (
             (sent as f64 / dt_secs) as u64,
             (recv as f64 / dt_secs) as u64,
+            sent,
+            recv,
         )
     }
 }
@@ -859,7 +866,8 @@ impl Collector {
         // 速率：按网卡身份差分累计计数，再除以**实际**采样间隔归一化为 B/s
         // （见 [`NetRateBaseline`]）。基线复制出本轮网卡列表作为下一帧的差分起点，
         // 网卡表通常不到 10 项，这点分配相对 sysinfo 刷新开销可忽略。
-        let (net_sent_bps, net_recv_bps) = self.net_baseline.sample(
+        let (net_sent_bps, net_recv_bps, net_sent_bytes_delta, net_recv_bytes_delta) =
+            self.net_baseline.sample(
             net_sampled_at,
             self.networks.iter().map(|(name, data)| {
                 (
@@ -943,6 +951,8 @@ impl Collector {
             context_switches_per_sec: sys.context_switches_per_sec,
             net_sent_bps,
             net_recv_bps,
+            net_sent_bytes: net_sent_bytes_delta,
+            net_recv_bytes: net_recv_bytes_delta,
             net_sent_total,
             net_recv_total,
             gpu_usage,

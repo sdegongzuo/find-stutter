@@ -316,11 +316,12 @@ impl Logger {
                     mem_usage_percent, mem_used_mb, mem_total_mb, mem_available_mb,
                     swap_usage_percent, disk_read_bps, disk_write_bps,
                     net_sent_bps, net_recv_bps, net_sent_total, net_recv_total,
+                    net_sent_bytes, net_recv_bytes,
                     gpu_usage, cpu_temp, gpu_temp, process_count, thread_count,
                     commit_bytes, commit_limit, page_reads_per_sec,
                     disk_busy_percent, disk_avg_io_ms, dpc_percent, interrupt_percent,
                     context_switches_per_sec
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
             )?;
             for s in &self.buffer {
                 let core_str: String = s
@@ -345,6 +346,8 @@ impl Logger {
                     s.net_recv_bps as i64,
                     s.net_sent_total as i64,
                     s.net_recv_total as i64,
+                    s.net_sent_bytes as i64,
+                    s.net_recv_bytes as i64,
                     s.gpu_usage,
                     s.cpu_temp,
                     s.gpu_temp,
@@ -638,8 +641,8 @@ impl Logger {
                 CAST(AVG(mem_total_mb) AS INTEGER), CAST(AVG(mem_available_mb) AS INTEGER),
                 AVG(swap_usage_percent), MAX(disk_read_bps), MAX(disk_write_bps),
                 MAX(net_sent_bps), MAX(net_recv_bps), MAX(net_sent_total), MAX(net_recv_total),
-                CAST(COALESCE(SUM(net_sent_bps), 0) AS INTEGER),
-                CAST(COALESCE(SUM(net_recv_bps), 0) AS INTEGER),
+                CAST(COALESCE(SUM(COALESCE(net_sent_bytes, net_sent_bps)), 0) AS INTEGER),
+                CAST(COALESCE(SUM(COALESCE(net_recv_bytes, net_recv_bps)), 0) AS INTEGER),
                 AVG(gpu_usage), AVG(cpu_temp), MAX(gpu_temp),
                 CAST(AVG(process_count) AS INTEGER), 0,
                 CAST(AVG(commit_bytes) AS INTEGER), CAST(MAX(commit_limit) AS INTEGER),
@@ -919,7 +922,10 @@ fn samples_has_column(conn: &Connection, column: &str) -> bool {
 /// 共用，保证「今日 / 本周」与「历史每日」的统计口径严格一致。
 fn row_sent_bytes(has_bytes_col: bool) -> String {
     if has_bytes_col {
-        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_sent_bps, 0) ELSE COALESCE(net_sent_bytes, COALESCE(net_sent_bps, 0) * 60) END".to_string()
+        // 原始行优先取 net_sent_bytes（本间隔字节增量，精确）；
+        // 老版本写下的原始行没有该列值（NULL），退化为 net_sent_bps 兜底——
+        // 那些行写库时采集端尚未归一化，net_sent_bps 恰为字节增量，兜底是正确的。
+        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_sent_bytes, net_sent_bps, 0) ELSE COALESCE(net_sent_bytes, COALESCE(net_sent_bps, 0) * 60) END".to_string()
     } else {
         // 列不存在：库里只可能是旧降采样行，一律按旧口径（峰值 ×60）估算
         "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_sent_bps, 0) ELSE COALESCE(net_sent_bps, 0) * 60 END".to_string()
@@ -929,7 +935,7 @@ fn row_sent_bytes(has_bytes_col: bool) -> String {
 /// 接收方向的同款表达式，口径与 [`row_sent_bytes`] 完全对称。
 fn row_recv_bytes(has_bytes_col: bool) -> String {
     if has_bytes_col {
-        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_recv_bps, 0) ELSE COALESCE(net_recv_bytes, COALESCE(net_recv_bps, 0) * 60) END".to_string()
+        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_recv_bytes, net_recv_bps, 0) ELSE COALESCE(net_recv_bytes, COALESCE(net_recv_bps, 0) * 60) END".to_string()
     } else {
         "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_recv_bps, 0) ELSE COALESCE(net_recv_bps, 0) * 60 END".to_string()
     }
