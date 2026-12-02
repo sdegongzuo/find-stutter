@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use find_stutter_core::logger::LatestSampleSummary;
+use find_stutter_core::logger::{read_latest_sample_summary, LatestSampleSummary};
 use find_stutter_core::{CauseKind, Config, ProcessBrief, StutterEvent};
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -204,40 +204,8 @@ impl DbReader {
             };
         };
 
-        // 2) 读 summary（最新 sample）
-        let summary = conn
-            .query_row(
-                "SELECT timestamp, cpu_usage, mem_usage_percent, mem_available_mb, \
-                        net_sent_bps, net_recv_bps, disk_read_bps, disk_write_bps, \
-                        gpu_usage, cpu_temp \
-                 FROM samples ORDER BY id DESC LIMIT 1",
-                [],
-                |row| {
-                    let ts: String = row.get(0)?;
-                    let cpu: f32 = row.get::<_, Option<f32>>(1)?.unwrap_or(0.0);
-                    let mem_pct: f32 = row.get::<_, Option<f32>>(2)?.unwrap_or(0.0);
-                    let mem: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
-                    let ns: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
-                    let nr: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
-                    let dr: i64 = row.get::<_, Option<i64>>(6)?.unwrap_or(0);
-                    let dw: i64 = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
-                    let gpu: Option<f32> = row.get(8)?;
-                    let temp: Option<f32> = row.get(9)?;
-                    Ok(LatestSampleSummary {
-                        timestamp: ts,
-                        cpu_usage: cpu,
-                        mem_usage_percent: mem_pct,
-                        mem_available_mb: mem as u64,
-                        net_sent_bps: ns as u64,
-                        net_recv_bps: nr as u64,
-                        disk_read_bps: dr as u64,
-                        disk_write_bps: dw as u64,
-                        gpu_usage: gpu,
-                        cpu_temp: temp,
-                    })
-                },
-            )
-            .ok();
+        // 2) 读取最新原始采样，同完整轮询共用查询。
+        let summary = read_latest_sample_summary(conn).ok().flatten();
 
         // 3) 读心跳（service_heartbeat 单行）
         let heartbeat: Option<(String, i64)> = conn
@@ -514,6 +482,53 @@ mod tests {
         assert!(r.last_heartbeat.is_some());
 
         std::fs::remove_file(&db).ok();
+    }
+
+    #[test]
+    fn live_poll_keeps_latest_raw_sample_after_downsampling() {
+        let db = unique_db("downsample_latest");
+        let mut logger = Logger::new(&StorageConfig {
+            db_path: db.clone(),
+            retention_days: 30,
+            event_retention_days: 30,
+            hot_retention_days: 1,
+        })
+        .unwrap();
+        let now = chrono::Utc::now();
+        let latest = Sample {
+            timestamp: now,
+            cpu_usage: 91.0,
+            mem_usage_percent: 88.0,
+            ..Default::default()
+        };
+        logger
+            .write_sample(&Sample {
+                timestamp: now - chrono::Duration::days(3),
+                cpu_usage: 13.0,
+                mem_usage_percent: 42.0,
+                ..Default::default()
+            })
+            .unwrap();
+        logger.write_sample(&latest).unwrap();
+        logger.flush().unwrap();
+
+        let reader = DbReader::new(&db);
+        let timestamp = reader.poll_light().summary.unwrap().timestamp;
+        assert_eq!(timestamp, now.to_rfc3339());
+
+        assert_eq!(logger.downsample_cold_samples_all(1).unwrap(), 1);
+        let conn = Connection::open(&db).unwrap();
+        let last_inserted: String = conn
+            .query_row("SELECT timestamp FROM samples ORDER BY id DESC LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(last_inserted.len(), 19, "最后写入的是历史聚合行");
+
+        let summary = reader.poll_light().summary.unwrap();
+        assert_eq!(summary.timestamp, timestamp);
+        assert_eq!(summary.cpu_usage, 91.0);
+        assert_eq!(summary.mem_usage_percent, 88.0);
+        assert_eq!(reader.poll().summary.unwrap().timestamp, timestamp);
+        assert_eq!(logger.latest_sample_timestamp().unwrap(), Some(timestamp));
     }
 
     /// 验证：心跳缺失时返回 Stopped

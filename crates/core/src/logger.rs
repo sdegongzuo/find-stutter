@@ -4,7 +4,7 @@ use crate::types::{
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use log::warn;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -826,34 +826,34 @@ impl Logger {
         }
     }
 
-    /// 读最新一条 sample 的时间戳（GUI 健康检测的辅助信号）。
-    /// 如果连 samples 表都空，说明服务从未启动过。
+    /// 读取最新原始采样的时间戳（RFC3339）。
     pub fn latest_sample_timestamp(&self) -> anyhow::Result<Option<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT timestamp FROM samples ORDER BY id DESC LIMIT 1")?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
-        } else {
-            Ok(None)
-        }
+        Ok(self.conn.query_row(
+            "SELECT timestamp FROM samples WHERE length(timestamp) > 19 \
+             ORDER BY timestamp DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        ).optional()?)
     }
 
-    /// 读最新一条 sample（GUI 启动时立刻有数据可显示）。
-    /// 返回 (timestamp_rfc3339, cpu_usage, mem_usage_percent, mem_available_mb,
-    ///       net_sent_bps, net_recv_bps, disk_read_bps, disk_write_bps, gpu_usage, cpu_temp)
-    /// 行不存在返回 None。
+    /// 读取最新原始采样的实时指标。
     pub fn latest_sample_summary(&self) -> anyhow::Result<Option<LatestSampleSummary>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT timestamp, cpu_usage, mem_usage_percent, mem_available_mb, \
-                    net_sent_bps, net_recv_bps, disk_read_bps, disk_write_bps, \
-                    gpu_usage, cpu_temp \
-             FROM samples ORDER BY id DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(LatestSampleSummary {
+        Ok(read_latest_sample_summary(&self.conn)?)
+    }
+}
+
+/// 按 UTC 采样时间读取最新原始帧。降采样分钟行会分配新 ID，且时间戳的长度为 19。
+pub fn read_latest_sample_summary(
+    conn: &Connection,
+) -> rusqlite::Result<Option<LatestSampleSummary>> {
+    conn.query_row(
+        "SELECT timestamp, cpu_usage, mem_usage_percent, mem_available_mb, \
+                net_sent_bps, net_recv_bps, disk_read_bps, disk_write_bps, \
+                gpu_usage, cpu_temp \
+         FROM samples WHERE length(timestamp) > 19 ORDER BY timestamp DESC, id DESC LIMIT 1",
+        [],
+        |row| {
+            Ok(LatestSampleSummary {
                 timestamp: row.get(0)?,
                 cpu_usage: row.get::<_, Option<f32>>(1)?.unwrap_or(0.0),
                 mem_usage_percent: row.get::<_, Option<f32>>(2)?.unwrap_or(0.0),
@@ -864,12 +864,12 @@ impl Logger {
                 disk_write_bps: row.get::<_, Option<i64>>(7)?.unwrap_or(0) as u64,
                 gpu_usage: row.get::<_, Option<f32>>(8)?,
                 cpu_temp: row.get::<_, Option<f32>>(9)?,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
+            })
+        },
+    )
+    .optional()
 }
+
 
 /// P3：GUI 只读模式读到的最新一条 sample 的精简视图。
 /// 完整 `Sample` 含 `cpu_per_core` 数组（序列化到 TEXT）反序列化成本高，
