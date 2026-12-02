@@ -27,9 +27,18 @@ pub struct Logger {
 pub const PROCESS_NET_RETENTION_SECS: i64 = 180;
 
 /// 进程网络行（写库用）。速率已归一化为 B/s，与采样间隔/降频无关。
+///
+/// 字段顺序是跨任务契约的一部分，不得调换（见
+/// `.workbuddy/parallel/SPEC-process-net-instance.md`）：
+/// - `session_id`：ETW 会话代号，服务每次启动/会话重建递增，进程内单调；0 = 未知（旧库行）。
+/// - `pid_start`：进程启动时间（Unix 秒），与 `pid` 共同标识进程实例；0 = 取不到。
+///
+/// 判定进程是否换代由**读取侧**比较这两个字段，本层只负责原样存储，不做任何筛选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessNetRow {
     pub pid: u32,
+    pub session_id: u64,
+    pub pid_start: u64,
     pub sent_bps: u64,
     pub recv_bps: u64,
     pub sent_total: u64,
@@ -193,6 +202,10 @@ impl Logger {
             CREATE TABLE IF NOT EXISTS process_net (
                 ts INTEGER NOT NULL,
                 pid INTEGER NOT NULL,
+                -- 实例标识（2026-12-02）：key 由 (ts, pid) 之外再带两列语义，
+                -- 用于跨服务重启 / PID 复用识别换代。0 = 未知（旧库行，读取侧视为不可信）。
+                session_id INTEGER NOT NULL DEFAULT 0,
+                pid_start INTEGER NOT NULL DEFAULT 0,
                 sent_bps INTEGER NOT NULL,
                 recv_bps INTEGER NOT NULL,
                 sent_total INTEGER NOT NULL,
@@ -258,6 +271,18 @@ impl Logger {
         let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN net_sent_bytes INTEGER;");
         let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN net_recv_bytes INTEGER;");
 
+        // 迁移（2026-12-02）：process_net 补进程实例标识两列。
+        // SQLite 不支持 `ADD COLUMN IF NOT EXISTS`，故逐条执行、各自吞错——
+        // 合并成一条 execute_batch 会让「列已存在」的前一条错误中止后续 ALTER。
+        // DEFAULT 0 让旧库既有行自动归入「会话 0 / 未知实例」，读取侧据此判为不可信
+        // （不参与实时速率计算），而不是把旧数据误当本轮数据。
+        let _ = conn.execute_batch(
+            "ALTER TABLE process_net ADD COLUMN session_id INTEGER NOT NULL DEFAULT 0;",
+        );
+        let _ = conn.execute_batch(
+            "ALTER TABLE process_net ADD COLUMN pid_start INTEGER NOT NULL DEFAULT 0;",
+        );
+
         // M6：时间戳索引真正落地（PRD §3.3）。
         // 分析页严格只读 stutter.db，无法在只读连接上 CREATE INDEX，故索引必须在
         // service 端（本建表逻辑）创建——service 有写权限，重启/重装即生效。
@@ -288,6 +313,9 @@ impl Logger {
     /// 进程级网络流量写入（缓冲，随下一次 flush 批量落库）。
     ///
     /// `ts` 为 Unix 秒；`rows` 为本窗口速率（B/s）与累计值，调用方负责只传存活 pid。
+    ///
+    /// `session_id` / `pid_start` 由采集侧（服务）填好，本层**原样落库**：
+    /// 是否属于当前进程实例、是否参与速率计算，全部由读取侧判定，logger 不做筛选。
     pub fn write_process_net(&mut self, ts: i64, rows: &[ProcessNetRow]) {
         for r in rows {
             self.net_buffer.push((ts, *r));
@@ -367,13 +395,15 @@ impl Logger {
         if !self.net_buffer.is_empty() {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO process_net
-                    (ts, pid, sent_bps, recv_bps, sent_total, recv_total)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for (ts, d) in &self.net_buffer {
                 stmt.execute(params![
                     ts,
                     d.pid as i64,
+                    d.session_id as i64,
+                    d.pid_start as i64,
                     d.sent_bps as i64,
                     d.recv_bps as i64,
                     d.sent_total as i64,
@@ -1281,7 +1311,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 进程网络：写入 → 回读一致，且过期行在 flush 时被裁掉。
+    /// 进程网络：写入 → 回读一致（含实例标识两列），且过期行在 flush 时被裁掉。
     #[test]
     fn process_net_roundtrip_and_retention() {
         let dir = temp_dir();
@@ -1296,21 +1326,50 @@ mod tests {
         let mut logger = Logger::new(&cfg).unwrap();
         let now = Utc::now().timestamp();
         let rows = vec![
-            ProcessNetRow { pid: 42, sent_bps: 1000, recv_bps: 2000, sent_total: 5000, recv_total: 9000 },
-            ProcessNetRow { pid: 43, sent_bps: 0, recv_bps: 0, sent_total: 0, recv_total: 0 },
+            ProcessNetRow {
+                pid: 42,
+                session_id: 7,
+                pid_start: 1_700_000_123,
+                sent_bps: 1000,
+                recv_bps: 2000,
+                sent_total: 5000,
+                recv_total: 9000,
+            },
+            ProcessNetRow {
+                pid: 43,
+                session_id: 7,
+                pid_start: 0,
+                sent_bps: 0,
+                recv_bps: 0,
+                sent_total: 0,
+                recv_total: 0,
+            },
         ];
         logger.write_process_net(now, &rows);
         logger.flush().unwrap();
 
         let conn = Connection::open(&db).unwrap();
-        let (sb, rb, st, rt): (i64, i64, i64, i64) = conn
+        let (sb, rb, st, rt, sid, pstart): (i64, i64, i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT sent_bps, recv_bps, sent_total, recv_total FROM process_net WHERE pid = 42 AND ts = ?1",
+                "SELECT sent_bps, recv_bps, sent_total, recv_total, session_id, pid_start \
+                 FROM process_net WHERE pid = 42 AND ts = ?1",
                 params![now],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .unwrap();
         assert_eq!((sb, rb, st, rt), (1000, 2000, 5000, 9000));
+        // 实例标识两列必须原样落库（读取侧靠它判换代，本层不做任何解释）
+        assert_eq!(sid, 7, "session_id 应原样写回");
+        assert_eq!(pstart, 1_700_000_123, "pid_start 应原样写回");
+        // pid_start = 0 表示「取不到启动时间」，是合法值而非 NULL，同样要写回
+        let pstart43: i64 = conn
+            .query_row(
+                "SELECT pid_start FROM process_net WHERE pid = 43 AND ts = ?1",
+                params![now],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pstart43, 0, "pid_start 取不到时写 0，不应被写成 NULL 或省略");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM process_net", [], |r| r.get(0))
             .unwrap();
@@ -1325,6 +1384,118 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM process_net", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2, "超过保留期的行应被 flush 清掉，只留未过期的两条");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 旧库兼容：库里已存在**没有实例标识两列**的 process_net（旧版服务建的）。
+    ///
+    /// 覆盖三件事：
+    /// 1. `Logger::new` 的幂等迁移不报错（两条 ALTER 各自吞错）；
+    /// 2. 迁移后旧行原样保留，两列取 DEFAULT 0 —— 读取侧据此判为「未知实例」而
+    ///    不参与实时速率计算，语义上必须是 0 而不是 NULL（NOT NULL 列）；
+    /// 3. 迁移后新写入的行照常带上真实实例标识，与旧行共存，既有列不受影响。
+    #[test]
+    fn process_net_migrates_legacy_table_without_instance_columns() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("net_legacy.db");
+        let now = Utc::now().timestamp();
+
+        // 1) 手工造一个旧版 schema（无 session_id / pid_start），并塞入一条历史行
+        {
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch(
+                "CREATE TABLE process_net (
+                    ts INTEGER NOT NULL,
+                    pid INTEGER NOT NULL,
+                    sent_bps INTEGER NOT NULL,
+                    recv_bps INTEGER NOT NULL,
+                    sent_total INTEGER NOT NULL,
+                    recv_total INTEGER NOT NULL,
+                    PRIMARY KEY (ts, pid)
+                ) WITHOUT ROWID;",
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO process_net (ts, pid, sent_bps, recv_bps, sent_total, recv_total)
+                 VALUES (?1, 7, 111, 222, 333, 444)",
+                params![now],
+            )
+            .unwrap();
+        } // 连接必须关闭，否则 WAL 下另一连接可能读到旧快照
+
+        // 2) 用新版 Logger 打开旧库：迁移必须静默成功，既有数据不得丢
+        let cfg = StorageConfig {
+            db_path: db.to_string_lossy().into_owned(),
+            retention_days: 30,
+            event_retention_days: 7,
+            hot_retention_days: 0,
+        };
+        let mut logger = Logger::new(&cfg).expect("旧库迁移不应报错");
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            let (sb, rb, st, rt, sid, pstart): (i64, i64, i64, i64, i64, i64) = conn
+                .query_row(
+                    "SELECT sent_bps, recv_bps, sent_total, recv_total, session_id, pid_start \
+                     FROM process_net WHERE pid = 7 AND ts = ?1",
+                    params![now],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .expect("迁移后旧行应仍可读，且新列存在");
+            // 既有列行为不变
+            assert_eq!((sb, rb, st, rt), (111, 222, 333, 444), "迁移不得改动既有列的值");
+            // 新列对旧行取 DEFAULT 0 = 「会话 0 / 未知实例」
+            assert_eq!(sid, 0, "旧行 session_id 应为 DEFAULT 0");
+            assert_eq!(pstart, 0, "旧行 pid_start 应为 DEFAULT 0");
+        }
+
+        // 3) 迁移后再写入新行：两列按真实值落库，与旧行共存
+        let rows = vec![ProcessNetRow {
+            pid: 8,
+            session_id: 3,
+            pid_start: 1_700_000_456,
+            sent_bps: 10,
+            recv_bps: 20,
+            sent_total: 30,
+            recv_total: 40,
+        }];
+        logger.write_process_net(now + 1, &rows);
+        logger.flush().unwrap();
+
+        let conn = Connection::open(&db).unwrap();
+        let (sid, pstart): (i64, i64) = conn
+            .query_row(
+                "SELECT session_id, pid_start FROM process_net WHERE pid = 8 AND ts = ?1",
+                params![now + 1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sid, pstart), (3, 1_700_000_456), "迁移后的新行应写入真实实例标识");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM process_net", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "旧行与新行应共存（flush 只清超过保留期的行）");
+        drop(conn);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 幂等：同一个库上用新版 Logger 反复打开，迁移必须每次都静默通过
+    /// （第二次起 ALTER 必然报「列已存在」，不能中断初始化）。
+    #[test]
+    fn process_net_migration_is_idempotent() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = StorageConfig {
+            db_path: dir.join("net_idem.db").to_string_lossy().into_owned(),
+            retention_days: 30,
+            event_retention_days: 7,
+            hot_retention_days: 0,
+        };
+        let _first = Logger::new(&cfg).expect("首次建库");
+        drop(_first);
+        let _second = Logger::new(&cfg).expect("二次打开时重复 ALTER 应被吞错");
+        drop(_second);
         std::fs::remove_dir_all(&dir).ok();
     }
 
