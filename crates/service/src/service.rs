@@ -61,6 +61,30 @@ fn net_status_change(prev: bool, now: bool) -> Option<bool> {
     (prev != now).then_some(now)
 }
 
+/// 把采集侧读数映射成落库行。
+///
+/// 单独抽出来的两个理由：
+/// 1. `session_id` / `pid_start` 必须**逐行**带下去——读取侧靠这两个字段判定
+///    会话换代与进程实例替换，漏填就等于退回「用累计值回落猜换代」；
+/// 2. 映射是纯函数，可以直接断言字段没被漏填/填错，不必拉起整个服务循环。
+fn net_rows(
+    rates: &[find_stutter_core::NetRate],
+) -> Vec<find_stutter_core::logger::ProcessNetRow> {
+    rates
+        .iter()
+        .map(|r| find_stutter_core::logger::ProcessNetRow {
+            pid: r.pid,
+            // 实例标识随行落库：读取侧靠它判定换代，不再靠「累计值回落」猜
+            session_id: r.session_id,
+            pid_start: r.pid_start,
+            sent_bps: r.sent_bps,
+            recv_bps: r.recv_bps,
+            sent_total: r.sent_total,
+            recv_total: r.recv_total,
+        })
+        .collect()
+}
+
 /// 追加一行到 binary 同目录的 `find-stutter-service.diag.log`（用于 SCM 启动调试）
 pub fn diag_log(msg: &str) {
     use std::io::Write;
@@ -314,33 +338,36 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             }
         }
         if net_enabled {
-            let rates = net_tracer.take_rates();
-            if !rates.is_empty() {
-                let rows: Vec<find_stutter_core::logger::ProcessNetRow> = rates
-                    .iter()
-                    .map(|r| find_stutter_core::logger::ProcessNetRow {
-                        pid: r.pid,
-                        sent_bps: r.sent_bps,
-                        recv_bps: r.recv_bps,
-                        sent_total: r.sent_total,
-                        recv_total: r.recv_total,
-                    })
-                    .collect();
+            // 进程实例快照只在同步节拍上取（全表 sysinfo 枚举是几十毫秒级）：
+            // 一份快照同时喂给「换代判定」「落库的 pid_start」和「存活清理」，
+            // 不再像旧实现那样每次枚举一遍。
+            let instance_snapshot = if count % net_instance_every == 0 {
+                Some(find_stutter_core::net_tracer::alive_instances())
+            } else {
+                None
+            };
+            // **顺序硬约束**（SPEC-process-net-instance §语义约定 4）：先 sync_instances
+            // 识别换代、再 take_rates 取数落库。
+            //
+            // 反过来（先取数、后同步）的后果：识别出 pid 复用的那一拍，已经先用上一代
+            // 的 diff 基线把「新进程 + 旧进程累计」算成一行写进库；新进程的首笔数据就此
+            // 继承旧累计。`take_rates` 内部已经把「先 sync 再取快照」固化下来（快照由
+            // 闭包提供），这里只需把实例快照按时喂进去。
+            let net_tick = net_tracer.take_rates(instance_snapshot.as_ref());
+            if !net_tick.reused_pids.is_empty() {
+                diag_log(&format!(
+                    "run_foreground: tick={} 检测到 pid 复用（{} 个），已重置累计基线",
+                    count,
+                    net_tick.reused_pids.len()
+                ));
+            }
+            if !net_tick.rates.is_empty() {
+                let rows = net_rows(&net_tick.rates);
                 logger.write_process_net(sample.timestamp.timestamp(), &rows);
             }
-            if count % net_instance_every == 0 {
-                // 存活 + 实例标识一次取全：pid 会被系统复用，只有「pid + 启动时间」
-                // 才唯一标识一个进程实例。sync_instances 先识别换代、丢掉上一代
-                // 实例的累计基线，retain_alive 再剔掉已退出的 pid（含其 ETW 累计值）。
-                let alive = find_stutter_core::net_tracer::alive_instances();
-                let reused = net_tracer.sync_instances(&alive);
-                if !reused.is_empty() {
-                    diag_log(&format!(
-                        "run_foreground: tick={} 检测到 pid 复用（{} 个），已重置累计基线",
-                        count,
-                        reused.len()
-                    ));
-                }
+            if let Some(alive) = instance_snapshot.as_ref() {
+                // 存活清理放在取数之后：先 sync 已经处理了「换了实例」的 pid，这里再剔掉
+                // 彻底退出的 pid（含其 ETW 侧累计值），避免表随运行时长无限增长。
                 net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
             }
             if count % net_status_every == 0 {
@@ -600,6 +627,56 @@ mod tests {
         // 状态没变：不重复写（避免每拍都打库）
         assert_eq!(net_status_change(true, true), None);
         assert_eq!(net_status_change(false, false), None);
+    }
+
+    /// 落库映射必须逐行带上 session_id / pid_start。
+    ///
+    /// 这两个字段是读取侧判定「会话换代」「进程实例替换」的唯一依据：漏填
+    /// （或填成默认值）会让 UI 退回「累计值回落」那套猜测——新一代首笔累计 ≥ 旧值
+    /// 时识别失败，正是本轮要修的 bug。
+    #[test]
+    fn net_rows_carry_instance_identity() {
+        let rates = vec![
+            find_stutter_core::NetRate {
+                pid: 1_234,
+                session_id: 7,
+                pid_start: 1_650_000_000,
+                sent_bps: 100,
+                recv_bps: 200,
+                sent_total: 300,
+                recv_total: 400,
+            },
+            find_stutter_core::NetRate {
+                pid: 5_678,
+                session_id: 7,
+                // 未知实例：按契约写 0，读取侧据此判为不可信
+                pid_start: 0,
+                sent_bps: 0,
+                recv_bps: 0,
+                sent_total: 0,
+                recv_total: 0,
+            },
+        ];
+        let rows = net_rows(&rates);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].pid, 1_234);
+        assert_eq!(rows[0].session_id, 7, "session_id 必须逐行带下去");
+        assert_eq!(
+            rows[0].pid_start, 1_650_000_000,
+            "pid_start 必须逐行带下去"
+        );
+        assert_eq!(
+            (
+                rows[0].sent_bps,
+                rows[0].recv_bps,
+                rows[0].sent_total,
+                rows[0].recv_total
+            ),
+            (100, 200, 300, 400)
+        );
+        assert_eq!(rows[1].pid, 5_678);
+        assert_eq!(rows[1].pid_start, 0, "未知实例写 0，不能填成看似可信的值");
+        assert_eq!(rows[1].sent_total, 0, "静默 pid 也要落库（0 速率行）");
     }
 
     /// 验证：request_stop 能让循环退出
