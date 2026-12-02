@@ -118,3 +118,61 @@ fn render_overlay_snapshot() {
     assert!(out.exists(), "快照未写出: {}", out.display());
     println!("快照已生成: {}", out.display());
 }
+
+#[test]
+fn compact_bubble_preserves_wide_readings() {
+    slint::platform::set_platform(Box::new(TestPlatform)).ok();
+    let window = WINDOW.with(|window| window.clone());
+    let ui = find_stutter_ui::Overlay::new().unwrap();
+    ui.set_cpu_value("100%".into());
+    ui.set_mem_value("100%".into());
+    ui.set_service_status("● 运行中".into());
+    ui.set_last_heartbeat("23:59".into());
+    ui.set_net_today_up("↑1024.0G".into());
+    ui.set_net_today_down("↓999.9G".into());
+    ui.set_event_count("今日卡顿 9999".into());
+    ui.set_net_send_value("1024.0 MB/s".into());
+    ui.set_net_recv_value("1023.9 KB/s".into());
+    ui.set_last_event("卡顿 59分钟前".into());
+    ui.set_text_size(13.0);
+    ui.set_skin_height(70.0);
+
+    let render = |width| {
+        ui.set_skin_width(width as f32);
+        window.set_size(PhysicalSize::new(width, 70));
+        ui.show().unwrap();
+        window.request_redraw();
+        window.draw_if_needed(|_| {});
+        ui.window().take_snapshot().expect("读取悬浮窗快照")
+    };
+    let wide = render(300);
+    let skin = find_stutter_ui::skin::SkinConfig::load("bubble");
+    let compact = render(skin.width as u32);
+    let width_delta = (wide.width() - compact.width()) as usize;
+    let padding = 12;
+    let column_width = (compact.width() as usize - 2 * padding) / 3;
+    let wide_center = wide.width() as usize / 2;
+    let wide_right = wide.width() as usize - padding;
+
+    // 左列保持原位，中列随窗口中心左移，右列随右边缘左移。
+    // 只比较各列在新尺寸下的范围，避免相邻列移动后进入比较区域。
+    for (range, offset) in [
+        (padding..padding + column_width, 0),
+        (
+            wide_center - column_width / 2..wide_center + column_width / 2,
+            width_delta / 2,
+        ),
+        (wide_right - column_width..wide_right, width_delta),
+    ] {
+        for y in 5..66 {
+            let wide_row = y * wide.width() as usize;
+            let compact_row = y * compact.width() as usize;
+            assert_eq!(
+                &wide.as_slice()[wide_row + range.start..wide_row + range.end],
+                &compact.as_slice()
+                    [compact_row + range.start - offset..compact_row + range.end - offset],
+                "收窄后第 {y} 行的文字发生变化，区域 {range:?}"
+            );
+        }
+    }
+}

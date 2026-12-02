@@ -238,12 +238,12 @@ pub fn format_last_event_tip(state: &OverlayState) -> String {
         Some(ts) => {
             let seconds = (chrono::Utc::now().signed_duration_since(ts)).num_seconds();
             format!(
-                "最近一次卡顿：{}（{}）\n点击查看卡顿明细",
+                "最近一次卡顿：{}（{}）\n点击「今日卡顿」查看明细",
                 format_last_event_elapsed(seconds),
                 ts.with_timezone(&chrono::Local).format("%H:%M:%S")
             )
         }
-        None => "暂无卡顿记录\n点击查看卡顿明细".to_string(),
+        None => "暂无卡顿记录\n点击「今日卡顿」查看明细".to_string(),
     }
 }
 
@@ -260,7 +260,7 @@ pub fn format_today_down_traffic(recv: u64) -> String {
 /// 「当周累计网络流量」tooltip 明细（鼠标悬浮任一当日流量文本时显示；多行）。
 pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
     format!(
-        "**本周累计流量**（周一起）：{}\n上传 {} · 下载 {}",
+        "本周累计流量（周一起）：{}\n上传 {} · 下载 {}",
         crate::process_list::format_bytes(sent.saturating_add(recv)),
         crate::process_list::format_bytes(sent),
         crate::process_list::format_bytes(recv)
@@ -361,8 +361,7 @@ pub fn parse_color(s: &str) -> Option<Color> {
 /// 悬浮窗 tooltip（多行）：服务状态 / 今日卡顿 / 最近心跳 / 当日流量。
 /// 主区空间有限，完整状态（含服务未注册时的修复命令）收敛到这里。
 ///
-/// 暂停时整体换成暂停说明：slint 端 `Tooltip` 没有 `visible` 属性、
-/// `@markdown()` 又只接受字符串字面量，分支文案只能在 Rust 侧做。
+/// 暂停时整体换成暂停说明。
 pub fn format_bubble_tip(state: &OverlayState) -> String {
     if state.paused {
         return "界面已暂停刷新；后台服务仍持续采集，可在右键菜单恢复".to_string();
@@ -768,7 +767,7 @@ mod tests {
             .ok()
             .map(|t| t.with_timezone(&chrono::Utc));
         let tip = format_last_event_tip(&s);
-        assert!(tip.contains("点击查看卡顿明细"), "{tip}");
+        assert!(tip.contains("点击「今日卡顿」查看明细"), "{tip}");
         assert!(tip.contains("最近一次卡顿："), "{tip}");
         // 秒级时间必须是本地时区，不能直接出现 UTC 的 ISO 串
         assert!(!tip.contains(raw), "不应直接显示 UTC ISO 串: {tip}");
@@ -781,7 +780,7 @@ mod tests {
         let s = OverlayState::new(SkinConfig::load("default"));
         let tip = format_last_event_tip(&s);
         assert!(tip.contains("暂无卡顿记录"), "{tip}");
-        assert!(tip.contains("点击查看卡顿明细"), "{tip}");
+        assert!(tip.contains("点击「今日卡顿」查看明细"), "{tip}");
     }
 
     /// 分钟级心跳：%H:%M 本地时区，无值/非法值回落 "--"。

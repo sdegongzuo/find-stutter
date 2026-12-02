@@ -165,9 +165,7 @@ mod tests {
         let skin = SkinConfig::load("bubble");
         assert_eq!(skin.layout, "bubble");
         assert_eq!(skin.background_color, "#EAF6E8");
-        // bubble 现展示与 card 相同的完整指标集（三列三行），因此宽度与 card 相近，
-        // 不再是最初的窄条迷你气泡
-        assert!(skin.width >= 300.0, "bubble 完整指标集应需要更大宽度: {}", skin.width);
+        assert_eq!(skin.width, 276.0);
         // 未配置 mascot 时不解析图片路径
         assert!(skin.mascot_file.is_none());
     }

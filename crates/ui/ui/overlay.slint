@@ -1,15 +1,15 @@
 // find-stutter overlay（沉浸式三列网格）
 //
 //   ┌──────────────────────────────────────────────────┐
-//   │ CPU 23%     ↑ 1023.9 KB/s   ↑439.2M              │
-//   │ 内存 94%    ↓ 2.4 KB/s      ↓2.7G                │
-//   │ ● 运行中 11:23  卡顿 5分钟前  今日卡顿 1          │
+//   │ CPU 23%     ↑439.2M       ↑ 1023.9 KB/s              │
+//   │ 内存 94%    ↓2.7G         ↓ 2.4 KB/s                │
+//   │ ● 运行中 11:23  今日卡顿 1    卡顿 5分钟前          │
 //   └──────────────────────────────────────────────────┘
 //
 // 布局口径（三列三行，按「同类信息一列」划分）：
-//   列1 行1 CPU   列2 行1 ↑速率   列3 行1 ↑今日累计上行
-//   列1 行2 内存  列2 行2 ↓速率   列3 行2 ↓今日累计下行
-//   列1 行3 服务  列2 行3 最近卡顿  列3 行3 今日卡顿 N
+//   列1 行1 CPU   列2 行1 ↑今日累计上行   列3 行1 ↑速率
+//   列1 行2 内存  列2 行2 ↓今日累计下行   列3 行2 ↓速率
+//   列1 行3 服务  列2 行3 今日卡顿 N      列3 行3 最近卡顿
 //
 // 设计要点：
 //   - card / bubble 共用同一三列三行网格，仅由皮肤改变配色、尺寸和吉祥物；
@@ -23,13 +23,7 @@
 //   - 每列的行都挂行级 Tooltip：主区只放短文案，明细（本周流量、修复命令、
 //     秒级心跳、精确卡顿时间）全部挂在悬浮提示上，避免主区被撑爆。
 //
-// ⚠️ 已知限制（未修，见 README「已知限制」）：本项目的 winit + software 后端
-//   把 Tooltip 当 popup 画在主窗口同一块 surface 内（i-slint-core/window.rs
-//   的 render_components(&item_trees)），不另开原生窗口。70px 高的悬浮窗里
-//   提示框无处可画 → 实际不可见（已实测：悬停高亮正常、提示文字零像素）。
-//   下面的 Tooltip {} 与 *.tooltip-text 保留是有意的：文本已由 Rust 生成、
-//   有单测覆盖，等换成独立小窗口 / 就地变高 / 点击触发任一种载体后即可复用，
-//   不要误以为它们现在生效。
+// 悬浮窗由 Rust 使用 Windows 原生提示框，可显示在窗口边界外。
 //
 // 皮肤：颜色/字号/尺寸均由 Rust 端按 skin.toml 注入。
 
@@ -53,7 +47,8 @@ component ClickableValue inherits Rectangle {
     in property <string> tooltip-text: "点击查看进程详情";
     property <length> pad-x: 3px;
     height: 18px;
-    width: value-text.preferred-width + 2 * self.pad-x;
+    out property <length> content-width: value-text.preferred-width + 2 * self.pad-x;
+    width: self.content-width;
     background: root.hovered ? root.text-color.with-alpha(0.12) : transparent;
     border-radius: 3px;
 
@@ -78,7 +73,10 @@ component ClickableValue inherits Rectangle {
         background: root.text-color;
         opacity: root.hovered ? 0.9 : 0.25;
     }
-    Tooltip { text: @markdown("\{root.tooltip-text}"); }
+}
+
+enum TooltipTarget {
+    none, cpu, memory, network-send, network-receive, upload, download, event-count, summary, service, last-event
 }
 
 export component Overlay inherits Window {
@@ -111,6 +109,7 @@ export component Overlay inherits Window {
     // 非 0 时是琥珀，会让同一个「已暂停」状态随卡顿数变色。
     in property <color> paused-color: #5b6b7f;
     in property <length> text-size: 13px;
+    property <length> status-text-size: max(9px, root.text-size - 4px);
 
     // === P3: 服务健康状态（角标模式：● + 文字，融进主区）===
     in property <string> service-status: "● 检测中";
@@ -178,8 +177,33 @@ export component Overlay inherits Window {
     callback resource-clicked(string);
     // 点「今日卡顿」→ 打开卡顿分析窗口（默认今日范围）。
     callback event-count-clicked();
-    // 点列3 的今日累计上行 / 下行 → 打开历史流量统计窗口。
+    // 点中列的今日累计上行 / 下行 → 打开历史流量统计窗口。
     callback traffic-clicked();
+
+    callback tooltip-hover(bool);
+    property <TooltipTarget> tooltip-target: ta.has-hover && !ta.pressed
+        ? root.tooltip-hit(ta.mouse-x, ta.mouse-y) : TooltipTarget.none;
+    out property <string> tooltip-text:
+        tooltip-target == TooltipTarget.cpu ? main-cpu-value.tooltip-text :
+        tooltip-target == TooltipTarget.memory ? main-mem-value.tooltip-text :
+        tooltip-target == TooltipTarget.network-send ? main-net-send-value.tooltip-text :
+        tooltip-target == TooltipTarget.network-receive ? main-net-recv-value.tooltip-text :
+        tooltip-target == TooltipTarget.upload ? main-net-up-value.tooltip-text :
+        tooltip-target == TooltipTarget.download ? main-net-down-value.tooltip-text :
+        tooltip-target == TooltipTarget.event-count ? main-event-text.tooltip-text :
+        tooltip-target == TooltipTarget.summary ? root.bubble-tip :
+        tooltip-target == TooltipTarget.service ? root.service-line-tip :
+        tooltip-target == TooltipTarget.last-event ? root.last-event-tip : "";
+    // 三列共用三行网格，用悬停项所在行的顶边定位提示框。
+    out property <length> tooltip-anchor-y:
+        tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.summary
+            || tooltip-target == TooltipTarget.network-send || tooltip-target == TooltipTarget.upload
+        ? main-cpu-value.absolute-position.y
+        : tooltip-target == TooltipTarget.memory || tooltip-target == TooltipTarget.network-receive
+            || tooltip-target == TooltipTarget.download
+        ? main-mem-value.absolute-position.y
+        : main-service.absolute-position.y;
+    changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
 
     // === 资源区命中判定（全窗口 TouchArea 用坐标判定，见 ta.clicked）===
     // card / bubble 共用同一网格，只有数字（ClickableValue）矩形可点；
@@ -197,22 +221,42 @@ export component Overlay inherits Window {
             if (root.in-elem(x, y, main-cpu-value.absolute-position.x, main-cpu-value.absolute-position.y, main-cpu-value.width, main-cpu-value.height)) { return "cpu"; }
             if (root.in-elem(x, y, main-mem-value.absolute-position.x, main-mem-value.absolute-position.y, main-mem-value.width, main-mem-value.height)) { return "mem"; }
         }
-        if (root.in-col(x, main-col2.absolute-position.x, main-col2.width)) {
+        if (root.in-col(x, live-column.absolute-position.x, live-column.width)) {
             if (root.in-elem(x, y, main-net-send-value.absolute-position.x, main-net-send-value.absolute-position.y, main-net-send-value.width, main-net-send-value.height)
                 || root.in-elem(x, y, main-net-recv-value.absolute-position.x, main-net-recv-value.absolute-position.y, main-net-recv-value.width, main-net-recv-value.height)) { return "net"; }
         }
         return "";
     }
     function event-count-hit(x: length, y: length) -> bool {
-        return root.in-col(x, main-col3.absolute-position.x, main-col3.width)
+        return root.in-col(x, today-column.absolute-position.x, today-column.width)
             && root.in-elem(x, y, main-event-text.absolute-position.x, main-event-text.absolute-position.y, main-event-text.width, main-event-text.height);
     }
-    // 「今日累计上行 / 下行」入口热区（列3 行1 + 行2）：先限定在所属列内，
+    // 「今日累计上行 / 下行」入口热区（中列前两行）：先限定在所属列内，
     // 再分别匹配上行、下行两个数值矩形；窄窗口下文字溢出到相邻列时不会误判。
     function traffic-hit(x: length, y: length) -> bool {
-        return root.in-col(x, main-col3.absolute-position.x, main-col3.width)
-            && (root.in-elem(x, y, main-net-up-value.absolute-position.x, main-net-up-value.absolute-position.y, main-net-up-value.width, main-net-up-value.height)
-                || root.in-elem(x, y, main-net-down-value.absolute-position.x, main-net-down-value.absolute-position.y, main-net-down-value.width, main-net-down-value.height));
+        return root.traffic-target(x, y) != TooltipTarget.none;
+    }
+    function traffic-target(x: length, y: length) -> TooltipTarget {
+        if (!root.in-col(x, today-column.absolute-position.x, today-column.width)) { return TooltipTarget.none; }
+        if (root.in-elem(x, y, main-net-up-value.absolute-position.x, main-net-up-value.absolute-position.y, main-net-up-value.width, main-net-up-value.height)) { return TooltipTarget.upload; }
+        if (root.in-elem(x, y, main-net-down-value.absolute-position.x, main-net-down-value.absolute-position.y, main-net-down-value.width, main-net-down-value.height)) { return TooltipTarget.download; }
+        return TooltipTarget.none;
+    }
+    function tooltip-hit(x: length, y: length) -> TooltipTarget {
+        if (root.event-count-hit(x, y)) { return TooltipTarget.event-count; }
+        let traffic = root.traffic-target(x, y);
+        if (traffic != TooltipTarget.none) { return traffic; }
+        let resource = root.resource-kind(x, y);
+        if (resource == "cpu") { return TooltipTarget.cpu; }
+        if (resource == "mem") { return TooltipTarget.memory; }
+        if (resource == "net") {
+            return y < main-net-recv-value.absolute-position.y
+                ? TooltipTarget.network-send : TooltipTarget.network-receive;
+        }
+        if (root.in-elem(x, y, main-cpu-lbl.absolute-position.x, main-cpu-lbl.absolute-position.y, main-cpu-lbl.width, main-cpu-lbl.height)) { return TooltipTarget.summary; }
+        if (root.in-elem(x, y, main-service.absolute-position.x, main-service.absolute-position.y, main-service.width, main-service.height)) { return TooltipTarget.service; }
+        if (root.in-elem(x, y, main-last-event.absolute-position.x, main-last-event.absolute-position.y, main-last-event.width, main-last-event.height)) { return TooltipTarget.last-event; }
+        return TooltipTarget.none;
     }
     // 数字悬浮高亮：元素自身矩形内
     function hovering(el-x: length, el-y: length, el-w: length, el-h: length) -> bool {
@@ -225,6 +269,9 @@ export component Overlay inherits Window {
             root.drag-moved(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
         }
         pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.tooltip-hover(false);
+            }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
                 root.menu-requested(self.mouse-x, self.mouse-y);
             }
@@ -262,25 +309,19 @@ export component Overlay inherits Window {
         // 统一三列三行网格：card / bubble 共用，仅皮肤配色与尺寸不同。
         // 行高 18px×3 + 行距 4px×2 = 62px；70px 总高下上下各留 4px。
         // 暂停入口在右键菜单 / 托盘，窗口内不预留任何按钮区域。
-        HorizontalLayout {
+        columns := Rectangle {
             y: (parent.height - 62px) / 2;
             height: 62px;
             width: 100%;
-            padding-left: 12px;
-            // 右边距比左边小：状态行本身不铺满右列，留 12px 会形成明显空白带。
-            padding-right: 8px;
-            spacing: 8px;
+            property <length> side-padding: 12px;
+            property <length> mascot-space: root.mascot-visible ? 40px : 0px;
+            property <length> column-width: max(0px, (self.width - 2 * self.side-padding - self.mascot-space) / 3);
 
-            // 列宽按「内容 + 等量留白」反推，不是拍脑袋的百分比。
-            // 实测内容宽约 53 / 63 / 47px（314px 皮肤），要三处间隙相等，
-            // 解出 w1 + w2 + w3 = 278（294 内容区 − 2×8 间距）：
-            //   列1 ≈ 31%、列2 ≈ 35%（stretch 吃余量）、列3 ≈ 29%。
-            // 早先写成 28% / stretch / 24%，余量全被列2 吃掉，列2→列3 之间
-            // 空出约 81px 而列1→列2 只有 33px，视觉上就是「中间凭空空一段」。
-            // 改列宽必须重新按内容反推，别再手写百分比。
-            // 列1：CPU / 内存 / 服务状态（GPU 行代码保留，默认隐藏）
+            // 左列：CPU、内存与服务状态。
             main-col1 := VerticalLayout {
-                width: 31%;
+                x: columns.side-padding;
+                width: columns.column-width;
+                height: 100%;
                 spacing: 4px;
                 Rectangle {
                     height: 18px;
@@ -292,7 +333,6 @@ export component Overlay inherits Window {
                         text: root.cpu-label;
                         color: root.label-color;
                         font-size: max(10px, root.text-size - 3px);
-                        Tooltip { text: @markdown("\{root.bubble-tip}"); }
                     }
                     main-cpu-value := ClickableValue {
                         x: main-cpu-lbl.preferred-width + 3px;
@@ -327,7 +367,7 @@ export component Overlay inherits Window {
                 // 修复命令、秒级心跳等长文案都在 root.service-line-tip 里，整行可悬浮。
                 Rectangle {
                     height: 18px;
-                    Text {
+                    main-service := Text {
                         x: 0;
                         width: 100%;
                         height: 100%;
@@ -335,9 +375,8 @@ export component Overlay inherits Window {
                         text: root.service-status + " " + root.last-heartbeat;
                         // 暂停态沿用专属色，避免同一个「已暂停」随资源危险色漂移
                         color: root.paused ? root.paused-color : root.service-status-color;
-                        font-size: max(9px, root.text-size - 4px);
+                        font-size: root.status-text-size;
                         overflow: elide;
-                        Tooltip { text: @markdown("\{root.service-line-tip}"); }
                     }
                 }
                 // GPU 行：代码原样保留，默认隐藏（root.show-gpu 默认 false）。
@@ -370,81 +409,15 @@ export component Overlay inherits Window {
                 }
             }
 
-            // 列2：↑ 实时速率 / ↓ 实时速率 / 最近卡顿（纯文本，不可点）
-            // 不再用 horizontal-stretch 吃余量：余量集中到一列会让那一侧空隙
-            // 特别大（正是「列2 与列3 之间空一段」的成因）。改成按内容固定宽 35%，
-            // min-width 仍保证「↑1023.9 KB/s」放得下——三列宽窄由上面的
-            // 内容反推得出，任何一列都不该独吞剩余空间。
-            main-col2 := VerticalLayout {
-                width: 35%;
-                min-width: 104px;
+            // 中列：今日累计上下行与今日卡顿。每个入口按自身宽度居中。
+            today-column := VerticalLayout {
+                x: columns.side-padding + columns.column-width;
+                width: columns.column-width;
+                height: 100%;
                 spacing: 4px;
-                Rectangle {
-                    height: 18px;
-                    main-net-send-lbl := Text {
-                        x: 0;
-                        width: self.preferred-width;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.net-send-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    main-net-send-value := ClickableValue {
-                        x: main-net-send-lbl.preferred-width + 3px;
-                        text: root.net-send-value;
-                        text-color: root.net-color;
-                        font-size: max(12px, root.text-size - 1px);
-                        tooltip-text: "点击查看网络占用最高的进程";
-                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    }
-                }
-                Rectangle {
-                    height: 18px;
-                    main-net-recv-lbl := Text {
-                        x: 0;
-                        width: self.preferred-width;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.net-recv-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    main-net-recv-value := ClickableValue {
-                        x: main-net-recv-lbl.preferred-width + 3px;
-                        text: root.net-recv-value;
-                        text-color: root.net-color;
-                        font-size: max(12px, root.text-size - 1px);
-                        tooltip-text: "点击查看网络占用最高的进程";
-                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    }
-                }
-                // 行3：最近卡顿的相对时间。纯展示行，不是入口：
-                // 不要下划线、不要 ClickableValue——否则和「实时速率」的命中区语义混淆，
-                // 而真正可点的入口是列3 行3 的「今日卡顿 N」。
-                Text {
-                    height: 18px;
-                    vertical-alignment: center;
-                    text: root.last-event;
-                    color: root.hb-color;
-                    font-size: max(9px, root.text-size - 4px);
-                    overflow: elide;
-                    Tooltip { text: @markdown("\{root.last-event-tip}"); }
-                }
-            }
-
-            // 列3：↑ 今日累计上行 / ↓ 今日累计下行 / 今日卡顿 N（两个流量入口 + 一个卡顿入口）
-            // 28%：内容宽约 47px（「今日卡顿 12」）+ 36px 等量留白。
-            // 吉祥物可见时（32px + 8px 间距）从本列扣到 22%。
-            main-col3 := VerticalLayout {
-                width: root.mascot-visible ? 22% : 29%;
-                spacing: 4px;
-                // 行1 / 行2：今日累计流量。字号与字重**必须与列2 的实时速率一致**
-                // （max(12px, text-size - 1) / 600）——它们现在是同一行的并列指标，
-                // 早先用 9px / 400 是把它当「次要合并行」的旧口径，搬到独立行后
-                // 字明显比网速小一号，用户一眼就看出「字体对不上」。
-                // 仍是「历史流量统计」入口，故保留 ClickableValue 的下划线与 hover 底色。
                 main-net-up-value := ClickableValue {
+                    x: (parent.width - self.width) / 2;
+                    width: min(self.content-width, parent.width);
                     text: root.net-today-up;
                     text-color: root.net-color;
                     font-size: max(12px, root.text-size - 1px);
@@ -453,6 +426,8 @@ export component Overlay inherits Window {
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
                 main-net-down-value := ClickableValue {
+                    x: (parent.width - self.width) / 2;
+                    width: min(self.content-width, parent.width);
                     text: root.net-today-down;
                     text-color: root.net-color;
                     font-size: max(12px, root.text-size - 1px);
@@ -463,20 +438,86 @@ export component Overlay inherits Window {
                 // 「今日卡顿 N」也是入口（点开卡顿分析），必须和资源数值一样有
                 // 下划线与 hover 底色。字重 400：它是入口不是指标。
                 main-event-text := ClickableValue {
+                    x: (parent.width - self.width) / 2;
+                    width: min(self.content-width, parent.width);
                     text: root.event-count;
                     text-color: root.event-color;
-                    // 与「内存」等标签同为 10px：它是次级入口，不应比资源标签更醒目。
-                    font-size: max(10px, root.text-size - 3px);
+                    font-size: root.status-text-size;
                     font-weight: 400;
                     tooltip-text: "今日新增卡顿次数（不含构建自伤）\n点击打开卡顿分析";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
             }
 
-            // 可选吉祥物（皮肤 mascot）。必须用条件元素而不是 visible: false：
-            // 后者虽然宽 0，仍会参与布局并吃掉一个 spacing（默认 8px），
-            // 在右列后面形成一条看不见的空白带。
+            // 右列：实时上下行与最近卡顿。两行共用箭头位置，数值各自靠右。
+            live-column := VerticalLayout {
+                x: columns.side-padding + 2 * columns.column-width;
+                width: columns.column-width;
+                height: 100%;
+                spacing: 4px;
+                property <length> arrow-width: max(main-net-send-lbl.preferred-width, main-net-recv-lbl.preferred-width);
+                property <length> arrow-gap: 3px;
+                property <length> value-width-limit: max(0px, self.width - self.arrow-width - self.arrow-gap);
+                property <length> arrow-x: max(0px, self.value-width-limit - max(main-net-send-value.width, main-net-recv-value.width));
+                Rectangle {
+                    height: 18px;
+                    main-net-send-lbl := Text {
+                        x: live-column.arrow-x;
+                        width: live-column.arrow-width;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: root.net-send-label;
+                        color: root.label-color;
+                        font-size: max(10px, root.text-size - 3px);
+                    }
+                    main-net-send-value := ClickableValue {
+                        x: parent.width - self.width;
+                        width: min(self.content-width, live-column.value-width-limit);
+                        text: root.net-send-value;
+                        text-color: root.net-color;
+                        font-size: max(12px, root.text-size - 1px);
+                        tooltip-text: "点击查看网络占用最高的进程";
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    }
+                }
+                Rectangle {
+                    height: 18px;
+                    main-net-recv-lbl := Text {
+                        x: live-column.arrow-x;
+                        width: live-column.arrow-width;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: root.net-recv-label;
+                        color: root.label-color;
+                        font-size: max(10px, root.text-size - 3px);
+                    }
+                    main-net-recv-value := ClickableValue {
+                        x: parent.width - self.width;
+                        width: min(self.content-width, live-column.value-width-limit);
+                        text: root.net-recv-value;
+                        text-color: root.net-color;
+                        font-size: max(12px, root.text-size - 1px);
+                        tooltip-text: "点击查看网络占用最高的进程";
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    }
+                }
+                // 最近卡顿仅展示相对时间，详细时间由悬浮提示给出。
+                main-last-event := Text {
+                    height: 18px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    text: root.last-event;
+                    color: root.hb-color;
+                    font-size: root.status-text-size;
+                    overflow: elide;
+                }
+            }
+
+            // 吉祥物仅在显示时占用右侧空间。
             if root.mascot-visible : Image {
+                x: columns.width - columns.side-padding - self.width;
                 source: root.mascot-image;
                 width: 32px;
                 height: 100%;

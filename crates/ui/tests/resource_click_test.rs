@@ -1,6 +1,6 @@
 //! Overlay 资源区左键点击（真实组件）：card / bubble 两种布局下，
 //! 只有「数字」（ClickableValue）区域命中并触发 resource-clicked("cpu"/"mem"/"net")；
-//! 点标签、列2 行3（最近卡顿）都不触发——暂停已收敛到右键菜单/托盘，窗口内无热区。
+//! 点标签、右列第 3 行（最近卡顿）都不触发——暂停已收敛到右键菜单/托盘，窗口内无热区。
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use slint::ComponentHandle;
@@ -111,31 +111,8 @@ impl Bounds {
     }
 }
 
-// 布局常量，必须与 crates/ui/ui/overlay.slint 的 HorizontalLayout 一致：
-// padding-left 12 / padding-right 8，列1 31%、列2 35%、列3 29%
-// （按三列内容宽反推，让三处列间隙相等——别再手写 stretch，否则空白会堆到一列）。
-// 314 宽下：content = 314-12-8 = 294
-//   列1 = 31%×294 ≈ 91.1 → x ∈ [12.0, 103.1]
-//   列2 = 35%×294 ≈ 102.9 → x ∈ [111.1, 214.0]
-//   列3 = 29%×294 ≈ 85.3 → x ∈ [222.0, 307.3]
-// 改了 slint 的列宽就要同步这里，否则下面的越界断言会给出错误的通过/失败。
-const PAD_LEFT: f32 = 12.0;
-const PAD_RIGHT: f32 = 8.0;
-const LEFT_COL_PCT: f32 = 0.31;
-const RIGHT_COL_PCT: f32 = 0.29;
-
-fn content_width(w: f32) -> f32 {
-    w - PAD_LEFT - PAD_RIGHT
-}
-/// 左列右边界（左列以右的 x 都不该命中 cpu/mem）
-fn left_col_end(w: f32) -> f32 {
-    PAD_LEFT + LEFT_COL_PCT * content_width(w)
-}
-/// 列3 左边界（该 x 以左的命中都不得越过，否则会压住列3 的今日累计流量文字）。
-/// 列2 的 net 命中区必须落在它左边，才能保证不跨列。
-fn right_col_start(w: f32) -> f32 {
-    w - PAD_RIGHT - RIGHT_COL_PCT * content_width(w)
-}
+// 三列等宽，左右各留 12px。
+const SIDE_PADDING: f32 = 12.0;
 
 /// 全窗扫描（步进 3px），返回每类命中的包围盒。
 ///
@@ -176,13 +153,14 @@ fn assert_hits_stay_in_columns(map: &std::collections::BTreeMap<String, Bounds>,
         "命中类型集合不符：{:?}",
         map
     );
-    let left_end = left_col_end(w);
-    let right_start = right_col_start(w);
+    let column_width = (w - 2.0 * SIDE_PADDING) / 3.0;
+    let left_end = SIDE_PADDING + column_width;
+    let right_start = SIDE_PADDING + 2.0 * column_width;
     for kind in ["cpu", "mem"] {
         let b = map[kind];
         assert!(
             b.max_x <= left_end + 1.0,
-            "{} 命中区越出列1：max_x={} 列1 止于 {}（列宽回退到 30%？）",
+            "{} 命中区越出列1：max_x={} 列1 止于 {}",
             kind,
             b.max_x,
             left_end
@@ -190,10 +168,8 @@ fn assert_hits_stay_in_columns(map: &std::collections::BTreeMap<String, Bounds>,
     }
     let net = map["net"];
     assert!(
-        net.max_x < right_start - 4.0,
-        "net 命中区压到列3：max_x={} 列3 起点={}（列2 宽度不足，数值溢出到列外）",
-        net.max_x,
-        right_start
+        net.min_x >= right_start && net.max_x <= w - SIDE_PADDING,
+        "实时网速命中区应落在右列：{net:?}"
     );
 }
 
@@ -213,16 +189,15 @@ fn overlay_card_only_number_clickable() {
     eprintln!("card 命中包围盒: {:?}", got);
     assert_hits_stay_in_columns(&got, 314.0);
 
-    // 列2 行3（最近卡顿）是纯展示行：既不是暂停热区，也不是任何资源入口。
-    // 坐标 (160, 57)：x 落在列2 [102.3, 227.4]、y 落在行3 [48, 66]。
+    // 右列第 3 行（最近卡顿）是纯展示行：既不是暂停热区，也不是任何资源入口。
     // 点击这里不应触发 resource-clicked，也不应翻转 paused（防止“整行命中”的回归）。
     let before_hits = hits.borrow().len();
     let before_paused = ui.get_paused();
-    click(&window, 160.0, 57.0);
+    click(&window, 280.0, 57.0);
     assert_eq!(
         hits.borrow().len(),
         before_hits,
-        "列2 行3（最近卡顿）点击不应触发 resource-clicked"
+        "右列第 3 行（最近卡顿）点击不应触发 resource-clicked"
     );
     assert_eq!(
         ui.get_paused(),
@@ -236,7 +211,8 @@ fn overlay_card_only_number_clickable() {
 #[test]
 fn overlay_bubble_only_number_clickable() {
     let window = setup();
-    let (ui, hits) = make_overlay(314.0, 70.0);
+    let skin = find_stutter_ui::skin::SkinConfig::load("bubble");
+    let (ui, hits) = make_overlay(skin.width, skin.height);
     let event_clicks = Rc::new(RefCell::new(0u32));
     let event_clicks_cb = event_clicks.clone();
     ui.on_event_count_clicked(move || {
@@ -254,68 +230,66 @@ fn overlay_bubble_only_number_clickable() {
     click(&window, 16.0, 39.0);
     assert_eq!(hits.borrow().len(), n0, "标签区不应触发 resource-clicked");
 
-    let got = sweep(&window, 314, 70, &hits);
+    let got = sweep(&window, skin.width as i32, skin.height as i32, &hits);
     eprintln!("bubble 命中包围盒: {:?}", got);
-    assert_hits_stay_in_columns(&got, 314.0);
+    assert_hits_stay_in_columns(&got, skin.width);
 
-    // bubble 下列2 行3（最近卡顿）同样无热区：点击不触发资源弹窗、不改变 paused。
-    // 坐标同上：(160, 57) 落在列2 行3。
+    // bubble 下右列第 3 行（最近卡顿）同样无热区：点击不触发资源弹窗、不改变 paused。
     let before_hits = hits.borrow().len();
     let before_paused = ui.get_paused();
-    click(&window, 160.0, 57.0);
+    click(&window, skin.width - 30.0, 57.0);
     assert_eq!(
         hits.borrow().len(),
         before_hits,
-        "bubble 列2 行3（最近卡顿）点击不应触发 resource-clicked"
+        "bubble 右列第 3 行（最近卡顿）点击不应触发 resource-clicked"
     );
     assert_eq!(
         ui.get_paused(),
         before_paused,
-        "bubble 列2 行3（最近卡顿）点击不应改变暂停状态"
+        "bubble 右列第 3 行（最近卡顿）点击不应改变暂停状态"
     );
 
-    // 新布局：列3 行1/行2 是今日累计流量入口，列3 行3 是今日卡顿入口。
-    // 314×70 下列3 x ∈ [235.4, 306.0]、行1 y ∈ [4,22]、行2 y ∈ [26,44]、行3 y ∈ [48,66]。
-    // 今日累计上行（列3 行1）→ traffic-clicked，不误触资源弹窗 / 卡顿分析。
+    // 新布局：中列 行1/行2 是今日累计流量入口，中列 行3 是今日卡顿入口。
+    // 今日累计上行（中列 行1）→ traffic-clicked，不误触资源弹窗 / 卡顿分析。
     let before_traffic = *traffic_clicks.borrow();
     let before_events = *event_clicks.borrow();
     let before_hits = hits.borrow().len();
-    click(&window, 238.0, 13.0);
+    click(&window, skin.width / 2.0, 13.0);
     assert_eq!(
         *traffic_clicks.borrow(),
         before_traffic + 1,
-        "列3 行1 今日累计上行应触发一次 traffic-clicked"
+        "中列 行1 今日累计上行应触发一次 traffic-clicked"
     );
     assert_eq!(
         *event_clicks.borrow(),
         before_events,
-        "列3 行1 不应触发 event-count-clicked"
+        "中列 行1 不应触发 event-count-clicked"
     );
     assert_eq!(
         hits.borrow().len(),
         before_hits,
-        "列3 行1 点击不应触发 resource-clicked"
+        "中列 行1 点击不应触发 resource-clicked"
     );
 
-    // 今日卡顿（列3 行3）→ event-count-clicked，不误触资源弹窗 / 流量统计。
+    // 今日卡顿（中列 行3）→ event-count-clicked，不误触资源弹窗 / 流量统计。
     let before_traffic = *traffic_clicks.borrow();
     let before_events = *event_clicks.borrow();
     let before_hits = hits.borrow().len();
-    click(&window, 241.0, 57.0);
+    click(&window, skin.width / 2.0, 57.0);
     assert_eq!(
         *event_clicks.borrow(),
         before_events + 1,
-        "列3 行3 今日卡顿应触发一次 event-count-clicked"
+        "中列 行3 今日卡顿应触发一次 event-count-clicked"
     );
     assert_eq!(
         *traffic_clicks.borrow(),
         before_traffic,
-        "列3 行3 今日卡顿不应触发 traffic-clicked"
+        "中列 行3 今日卡顿不应触发 traffic-clicked"
     );
     assert_eq!(
         hits.borrow().len(),
         before_hits,
-        "列3 行3 今日卡顿点击不应触发 resource-clicked"
+        "中列 行3 今日卡顿点击不应触发 resource-clicked"
     );
 
     drop(ui);
