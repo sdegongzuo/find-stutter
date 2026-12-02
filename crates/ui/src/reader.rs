@@ -63,10 +63,15 @@ pub struct PollResult {
     pub today_event_count: u32,
     /// 最近一次心跳时间戳（RFC3339），None 表示从未启动
     pub last_heartbeat: Option<String>,
-    /// 当日累计网络流量 `(发送字节, 接收字节)`——samples 每秒速率求和的近似值
-    /// （口径见 `find_stutter_core::logger::sum_network_traffic`）
+    /// 当日累计网络流量 `(发送字节, 接收字节)`。
+    ///
+    /// 口径见 `find_stutter_core::logger::sum_network_traffic_detail`：原始 1Hz 行取
+    /// 字节总量，被降采样过的旧分钟行只能按「峰值 ×60」估算。**是否含估算值不在
+    /// 本结构里**——用 [`DbReader::today_traffic_estimated`] 查询，避免给
+    /// `PollResult` 加字段破坏既有的逐字段字面量构造。
     pub today_net_bytes: (u64, u64),
-    /// 当周（本地周一零点起）累计网络流量 `(发送字节, 接收字节)`
+    /// 当周（本地周一零点起）累计网络流量 `(发送字节, 接收字节)`，
+    /// 估算标记见 [`DbReader::week_traffic_estimated`]。
     pub week_net_bytes: (u64, u64),
 }
 
@@ -93,6 +98,15 @@ pub struct DbReader {
     /// 最近一次流量统计缓存：`(今日 (sent, recv), 本周 (sent, recv))`。
     /// db 打不开时也返回缓存而非清零，避免界面数字闪烁。
     traffic_cache: Mutex<((u64, u64), (u64, u64))>,
+    /// 今日累计流量是否含**估算值**（历史库被旧版本降采样过的分钟行只能按
+    /// 峰值 ×60 反推，真实字节量已不可恢复）。
+    ///
+    /// 单独用原子量而不是塞进 `PollResult`：`PollResult` 有逐字段字面量构造点
+    /// （见 overlay.rs 测试），加字段会破坏那些构造；这里只是可信度标记，
+    /// 走独立访问器即可，不必扩大结构体。
+    today_estimated: std::sync::atomic::AtomicBool,
+    /// 本周累计流量是否含估算值（口径同 `today_estimated`）。
+    week_estimated: std::sync::atomic::AtomicBool,
 }
 
 /// 累计流量查询节流周期（次）：每 N 次 poll 刷一次今日/本周 SUM。
@@ -114,7 +128,19 @@ impl DbReader {
             traffic_refresh_every: TRAFFIC_REFRESH_EVERY,
             traffic_tick: std::sync::atomic::AtomicU32::new(0),
             traffic_cache: Mutex::new(((0, 0), (0, 0))),
+            today_estimated: std::sync::atomic::AtomicBool::new(false),
+            week_estimated: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// 今日累计流量是否含估算值（真 = 数字不精确，界面应提示）。
+    pub fn today_traffic_estimated(&self) -> bool {
+        self.today_estimated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 本周累计流量是否含估算值（口径同 [`Self::today_traffic_estimated`]）。
+    pub fn week_traffic_estimated(&self) -> bool {
+        self.week_estimated.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 读缓存的流量统计（db 打不开 / 未刷新时返回最近一次结果）。
@@ -253,14 +279,21 @@ impl DbReader {
             let refresh = tick % self.traffic_refresh_every == 0;
             let mut cache = self.traffic_cache.lock();
             if refresh {
+                // 用 *_detail 而不是 sum_network_traffic：后者把「是否含估算值」丢掉，
+                // 而历史库里被旧版本降采样过的分钟行只能按峰值 ×60 估算，必须让上层
+                // 能告诉用户这个数字不精确。旧签名保留是为了不破坏既有调用方。
                 let (t0, t1) = find_stutter_core::logger::local_today_bounds();
-                if let Some(v) = find_stutter_core::logger::sum_network_traffic(conn, &t0, &t1).ok() {
-                    cache.0 = v;
+                if let Ok(v) = find_stutter_core::logger::sum_network_traffic_detail(conn, &t0, &t1) {
+                    cache.0 = (v.sent, v.recv);
+                    self.today_estimated.store(v.estimated, std::sync::atomic::Ordering::Relaxed);
                 }
                 let (w0, w1) = find_stutter_core::logger::local_this_week_bounds();
-                if let Some(v) = find_stutter_core::logger::sum_network_traffic(conn, &w0, &w1).ok() {
-                    cache.1 = v;
+                if let Ok(v) = find_stutter_core::logger::sum_network_traffic_detail(conn, &w0, &w1) {
+                    cache.1 = (v.sent, v.recv);
+                    self.week_estimated.store(v.estimated, std::sync::atomic::Ordering::Relaxed);
                 }
+                // 查询失败时数字与 estimated 都必须保留：界面继续显示上次缓存，
+                // 标记也必须描述该缓存，不能把旧估算值误标成精确值。
             }
             *cache
         };
@@ -616,6 +649,40 @@ mod tests {
         let r = reader.poll();
         assert_eq!(r.today_net_bytes, (1000, 2000), "今日只应计入当前样本");
         assert_eq!(r.week_net_bytes, (1000, 2000), "10 天前样本不应计入本周");
+        assert!(!reader.today_traffic_estimated(), "原始 1Hz 行无需估算");
+        assert!(!reader.week_traffic_estimated(), "原始 1Hz 行无需估算");
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    /// detail 返回的估算标记必须随今日/本周缓存一起暴露给显示层。
+    #[test]
+    fn poll_exposes_estimated_traffic_from_legacy_minute_rows() {
+        let db = unique_db("net_estimated");
+        let cfg = StorageConfig {
+            db_path: db.clone(),
+            retention_days: 30,
+            event_retention_days: 30,
+            hot_retention_days: 0,
+        };
+        let _logger = Logger::new(&cfg).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let minute = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, 100, 200)",
+            rusqlite::params![minute],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = DbReader::new(&db);
+        let r = reader.poll();
+        assert_eq!(r.today_net_bytes, (6000, 12_000), "旧分钟行按峰值 ×60");
+        assert_eq!(r.week_net_bytes, (6000, 12_000));
+        assert!(reader.today_traffic_estimated(), "今日含旧分钟行估算");
+        assert!(reader.week_traffic_estimated(), "本周含旧分钟行估算");
 
         std::fs::remove_file(&db).ok();
     }
