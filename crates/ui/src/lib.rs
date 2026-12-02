@@ -261,7 +261,7 @@ pub fn run() -> anyhow::Result<()> {
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
     let analysis_win_for_menu = analysis_win.clone();
     let analysis_win_for_event = analysis_win.clone();
-    // 历史流量统计窗口：同款「首次创建 + 复用 + refresh」模式（悬浮窗「今日 ↑x ↓y」入口）
+    // 历史流量统计窗口：同款「首次创建 + 复用 + refresh」模式（悬浮窗列3 的今日累计流量入口）
     let traffic_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -351,7 +351,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     });
 
-    // 3a2d) 点悬浮窗「今日 ↑x ↓y」→ 打开历史流量统计窗口（与「今日卡顿」同构：
+    // 3a2d) 点悬浮窗列3 行1 / 行2 的「↑今日累计上行 / ↓今日累计下行」→ 打开历史流量统计窗口（与「今日卡顿」同构：
     // 首次创窗，之后只 refresh + 前置，不重复建窗）。查库全在窗口内部的后台线程，
     // 这里只做窗口编排。
     ui.on_traffic_clicked(move || {

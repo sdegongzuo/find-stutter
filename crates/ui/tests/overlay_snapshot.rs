@@ -77,17 +77,21 @@ fn render_overlay_snapshot() {
     let window = WINDOW.with(|x| x.clone());
 
     let ui = find_stutter_ui::Overlay::new().unwrap();
-    // 造一组接近真实的数据，方便看清列宽与对齐是否正常
+    // 造一组接近真实的数据，方便看清列宽与对齐是否正常。
+    // 文案对齐真实产出：累计流量由 format_bytes 输出（箭头后不带空格），
+    // 心跳是分钟级，最近卡顿行首是「卡顿」而不是「最近卡顿」。
     ui.set_cpu_value("23%".into());
     ui.set_mem_value("68%".into());
+    // GPU 行默认隐藏（overlay.slint 的 show-gpu = false），设置值只为保住接口，
+    // 快照里不会出现 GPU 行，行1/行2/行3 就是 CPU / 内存 / 服务状态。
     ui.set_gpu_value("41%".into());
     ui.set_net_send_value("1.2 MB/s".into());
     ui.set_net_recv_value("386 KB/s".into());
-    ui.set_net_today_up("↑ 4.1 GB".into());
-    ui.set_net_today_down("↓ 12.6 GB".into());
+    ui.set_net_today_up("↑4.1G".into());
+    ui.set_net_today_down("↓12.6G".into());
     ui.set_event_count("今日卡顿 2".into());
-    ui.set_last_heartbeat("14:52:31".into());
-    ui.set_last_event("最近卡顿 3分钟前".into());
+    ui.set_last_heartbeat("14:52".into());
+    ui.set_last_event("卡顿 3分钟前".into());
     ui.set_service_status("● 运行中".into());
     ui.set_skin_width(314.0);
     ui.set_skin_height(70.0);

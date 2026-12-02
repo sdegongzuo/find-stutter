@@ -170,14 +170,31 @@ pub fn format_event_count(count: u32) -> String {
 /// 心跳时间显示为用户本地时间，避免把数据库里的 UTC 直接截成 HH:MM:SS
 /// （东八区会凭空慢 8 小时，截图中的 03:54:29 即此问题）。
 pub fn format_heartbeat_time(raw: Option<&str>) -> String {
+    format_local_time(raw, "%H:%M:%S")
+}
+
+/// 主区「列1 行3」用的分钟级心跳时间 `HH:MM`。
+///
+/// 与 `format_heartbeat_time` 同源，只去掉秒：这一行还要和服务状态挤在一起，
+/// 秒级精度对“服务是否还活着”没有额外信息量；完整时间交给悬浮提示。
+pub fn format_heartbeat_short(raw: Option<&str>) -> String {
+    format_local_time(raw, "%H:%M")
+}
+
+/// 悬浮提示用的完整心跳时间：本地时区 `YYYY-MM-DD HH:MM:SS`。
+fn format_heartbeat_datetime(raw: Option<&str>) -> String {
+    format_local_time(raw, "%Y-%m-%d %H:%M:%S")
+}
+
+/// 把 RFC3339 时间串转成本地时区，再按 `pattern` 格式化。
+///
+/// 缺失或解析失败统一返回 `--`：宁可显示占位符，也不把 UTC ISO 串直接甩给用户。
+fn format_local_time(raw: Option<&str>, pattern: &str) -> String {
     let Some(raw) = raw else {
         return "--".to_string();
     };
     match chrono::DateTime::parse_from_rfc3339(raw) {
-        Ok(ts) => ts
-            .with_timezone(&chrono::Local)
-            .format("%H:%M:%S")
-            .to_string(),
+        Ok(ts) => ts.with_timezone(&chrono::Local).format(pattern).to_string(),
         Err(_) => "--".to_string(),
     }
 }
@@ -201,13 +218,33 @@ pub fn format_last_event_elapsed(seconds: i64) -> String {
     }
 }
 
-/// 悬浮窗右列「最近卡顿」行：相对时间比固定 HH:MM:SS 更一眼可读。
+/// 「列2 行3 最近卡顿」行的短文本：`卡顿 N分钟前`。
+///
+/// 前面的「最近」与后面的「卡顿」语义重复，这一格空间又最紧，
+/// 因此只保留一个“卡顿”词头；无记录时显示 `卡顿 --`。
 pub fn format_last_event_text(raw: Option<chrono::DateTime<chrono::Utc>>) -> String {
     let Some(ts) = raw else {
-        return "最近卡顿 --".to_string();
+        return "卡顿 --".to_string();
     };
     let seconds = (chrono::Utc::now().signed_duration_since(ts)).num_seconds();
-    format!("最近卡顿 {}", format_last_event_elapsed(seconds))
+    format!("卡顿 {}", format_last_event_elapsed(seconds))
+}
+
+/// 「列2 行3 最近卡顿」的悬浮提示：相对时间 + 本地完整时间 + 点击入口。
+///
+/// 主区只放得下相对时间，精确到秒的时间戳与“点进去看明细”的引导放这里。
+pub fn format_last_event_tip(state: &OverlayState) -> String {
+    match state.last_event_at {
+        Some(ts) => {
+            let seconds = (chrono::Utc::now().signed_duration_since(ts)).num_seconds();
+            format!(
+                "最近一次卡顿：{}（{}）\n点击查看卡顿明细",
+                format_last_event_elapsed(seconds),
+                ts.with_timezone(&chrono::Local).format("%H:%M:%S")
+            )
+        }
+        None => "暂无卡顿记录\n点击查看卡顿明细".to_string(),
+    }
 }
 
 /// 「当日上行累计流量」短文本（紧凑单位，无额外空格）。
@@ -227,6 +264,58 @@ pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
         crate::process_list::format_bytes(sent.saturating_add(recv)),
         crate::process_list::format_bytes(sent),
         crate::process_list::format_bytes(recv)
+    )
+}
+
+/// 流量悬浮提示的公共骨架：今日累计 / 本周累计（含上传下载拆分）/ 点击入口。
+///
+/// `today_label` 只区分上行、下行两种口径，其余结构完全一致；
+/// 本周总量沿用 `format_week_traffic_tip` 的口径（上传 + 下载，周一起算）。
+fn format_traffic_tip(
+    today_label: &str,
+    today_bytes: u64,
+    week_sent: u64,
+    week_recv: u64,
+) -> String {
+    format!(
+        "今日累计{}（本地零点起）{}\n{}\n点击查看历史流量统计",
+        today_label,
+        crate::process_list::format_bytes(today_bytes),
+        format_week_traffic_tip(week_sent, week_recv)
+    )
+}
+
+/// 「列3 行1 / 行2」的流量悬浮提示，返回 `(上行提示, 下行提示)`。
+///
+/// 两个格子各自展示今日累计，悬浮时补上本周明细与历史入口，
+/// 这样主区就不用再为周数据单独占一行。
+pub fn format_traffic_tips(state: &OverlayState) -> (String, String) {
+    let (sent, recv) = state.today_net_bytes;
+    let (week_sent, week_recv) = state.week_net_bytes;
+    (
+        format_traffic_tip("上行流量", sent, week_sent, week_recv),
+        format_traffic_tip("下行流量", recv, week_sent, week_recv),
+    )
+}
+
+/// 「列1 行3 服务状态」的悬浮提示：状态文字 + 最近心跳完整时间。
+///
+/// 主区该行只显示 `● 运行中 HH:MM`，状态里的修复命令与秒级心跳在这里补齐；
+/// 暂停时整条换成暂停说明（与 `format_bubble_tip` 保持同一口径）。
+pub fn format_service_line_tip(state: &OverlayState) -> String {
+    if state.paused {
+        return "界面已暂停刷新；后台服务仍持续采集，可在右键菜单恢复".to_string();
+    }
+    let (status, _) = format_service_status(state.service_health);
+    // 主区文案自带项目符号（如「● 运行中」），句首再接「服务」会显得多余，去掉它。
+    let status_text = status.as_str().trim_start_matches('●').trim();
+    // 部分状态文字本身就以「服务」开头（「服务已停止」「服务未注册」），
+    // 再前置一次会拼出「服务服务已停止」，这里做个去重。
+    let status_text = status_text.strip_prefix("服务").unwrap_or(status_text);
+    format!(
+        "服务{}\n最近心跳 {}",
+        status_text,
+        format_heartbeat_datetime(state.last_heartbeat.as_deref())
     )
 }
 
@@ -359,10 +448,11 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
         None => ui.set_mascot_visible(false),
     }
 
-    // 1) 服务状态（右列首行）
+    // 1) 服务状态（列1 行3）：主区只放短文本，完整说明进悬浮提示。
     let (text, color) = format_service_status(state.service_health);
     ui.set_service_status(text);
     ui.set_service_status_color(color);
+    ui.set_service_line_tip(SharedString::from(format_service_line_tip(state)));
 
     // 暂停入口在右键菜单/托盘；窗口内不再有 pause-enabled 属性。
 
@@ -400,7 +490,7 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
         }
     }
 
-    // 3b) 当日累计网络流量 + 当周明细 tooltip。
+    // 3b) 当日累计网络流量（列3 行1 / 行2）+ 各自悬浮提示。
     // 不依赖 summary 存在，db 暂时打不开时仍显示 reader 缓存的最近值。
     ui.set_net_today_up(SharedString::from(format_today_up_traffic(
         state.today_net_bytes.0,
@@ -408,25 +498,31 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     ui.set_net_today_down(SharedString::from(format_today_down_traffic(
         state.today_net_bytes.1,
     )));
-    ui.set_net_week_tip(SharedString::from(format_week_traffic_tip(
-        state.week_net_bytes.0,
-        state.week_net_bytes.1,
-    )));
+    // 周明细并入上下行各自的悬浮提示（原 net-week-tip 已删除）。
+    let (net_up_tip, net_down_tip) = format_traffic_tips(state);
+    ui.set_net_up_tip(SharedString::from(net_up_tip));
+    ui.set_net_down_tip(SharedString::from(net_down_tip));
 
-    // 4) 今日事件数与完整 tooltip
+    // 4) 今日卡顿数（列3 行3）与整窗完整 tooltip
     ui.set_event_count(SharedString::from(format_event_count(state.today_event_count)));
     ui.set_event_color(event_count_color(state.today_event_count, event_neutral));
     ui.set_bubble_tip(SharedString::from(format_bubble_tip(state)));
 
-    // 5) 最近心跳：主区只显示本地时间，与服务状态合并；完整说明见 tooltip。
-    ui.set_last_heartbeat(SharedString::from(format_heartbeat_time(
+    // 5) 最近心跳：主区只显示分钟级本地时间，与服务状态合并成一行；
+    // 秒级时间在服务行悬浮提示里（format_service_line_tip）。
+    ui.set_last_heartbeat(SharedString::from(format_heartbeat_short(
         state.last_heartbeat.as_deref(),
     )));
 
-    // 5b) 最近卡顿：占原暂停按钮位；相对时间一眼可读，数据本就在 poll 里。
+    // 5b) 最近卡顿（列2 行3）：相对时间一眼可读，数据本就在 poll 里；
+    // 精确时间戳与点击入口进悬浮提示。
     ui.set_last_event(SharedString::from(format_last_event_text(
         state.last_event_at,
     )));
+    ui.set_last_event_tip(SharedString::from(format_last_event_tip(state)));
+
+    // 5c) GPU 行暂时隐藏：属性值照常赋值，恢复显示只需在 Slint 侧打开开关。
+    ui.set_show_gpu(false);
 
     // 6) 暂停状态以 Rust 侧为唯一真相（托盘/右键菜单也会改它）。
     ui.set_paused(state.paused);
@@ -558,7 +654,7 @@ mod tests {
         assert!(s.last_heartbeat.is_some());
     }
 
-    /// 当日流量短文本：↑ 上行 / ↓ 下行紧密排版（右列空间有限）。
+    /// 当日流量短文本：↑ 上行 / ↓ 下行紧密排版（列3 空间有限）。
     #[test]
     fn format_today_traffic_directional() {
         assert_eq!(format_today_up_traffic(0), "↑0B");
@@ -651,7 +747,119 @@ mod tests {
 
     #[test]
     fn last_event_text_handles_none() {
-        assert_eq!(format_last_event_text(None), "最近卡顿 --");
+        assert_eq!(format_last_event_text(None), "卡顿 --");
+    }
+
+    /// 「最近卡顿」行不再重复「最近」二字，只剩「卡顿 + 相对时间」。
+    #[test]
+    fn last_event_text_drops_recent_prefix() {
+        let just_now = chrono::Utc::now();
+        let text = format_last_event_text(Some(just_now));
+        assert_eq!(text, "卡顿 刚刚");
+        assert!(!text.contains("最近"), "主区文案不应再含「最近」: {text}");
+    }
+
+    /// 最近卡顿悬浮提示：有记录时给出相对时间 + 精确时间 + 点击入口。
+    #[test]
+    fn last_event_tip_contains_detail_and_click_hint() {
+        let mut s = OverlayState::new(SkinConfig::load("default"));
+        let raw = "2026-10-01T03:54:44Z";
+        s.last_event_at = chrono::DateTime::parse_from_rfc3339(raw)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let tip = format_last_event_tip(&s);
+        assert!(tip.contains("点击查看卡顿明细"), "{tip}");
+        assert!(tip.contains("最近一次卡顿："), "{tip}");
+        // 秒级时间必须是本地时区，不能直接出现 UTC 的 ISO 串
+        assert!(!tip.contains(raw), "不应直接显示 UTC ISO 串: {tip}");
+        assert_eq!(tip.lines().count(), 2, "应为两行: {tip}");
+    }
+
+    /// 无记录时提示同样保留点击入口，不出现空白行。
+    #[test]
+    fn last_event_tip_handles_none() {
+        let s = OverlayState::new(SkinConfig::load("default"));
+        let tip = format_last_event_tip(&s);
+        assert!(tip.contains("暂无卡顿记录"), "{tip}");
+        assert!(tip.contains("点击查看卡顿明细"), "{tip}");
+    }
+
+    /// 分钟级心跳：%H:%M 本地时区，无值/非法值回落 "--"。
+    #[test]
+    fn heartbeat_short_is_minute_precision() {
+        let raw = "2026-10-01T03:54:44Z";
+        let local = chrono::DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+        let short = format_heartbeat_short(Some(raw));
+        assert_eq!(short, local);
+        assert_eq!(short.len(), 5, "分钟级只保留 HH:MM: {short}");
+        assert_eq!(short.matches(':').count(), 1, "不应出现秒: {short}");
+        assert_eq!(format_heartbeat_short(None), "--");
+        assert_eq!(format_heartbeat_short(Some("not-a-timestamp")), "--");
+    }
+
+    /// 服务行悬浮提示：含「服务+状态」与本地完整心跳时间。
+    #[test]
+    fn service_line_tip_contains_status_and_heartbeat_date() {
+        let mut s = OverlayState::new(SkinConfig::load("default"));
+        s.service_health = ServiceHealth::Running;
+        s.last_heartbeat = Some("2026-10-01T03:54:44Z".to_string());
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-10-01T03:54:44Z")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let tip = format_service_line_tip(&s);
+        assert!(tip.contains("服务运行中"), "{tip}");
+        assert!(tip.contains(&expected), "应含本地完整心跳时间: {tip}");
+        assert_eq!(tip.lines().count(), 2, "应为两行: {tip}");
+
+        // 数据延迟状态同样成立
+        s.service_health = ServiceHealth::Stale;
+        assert!(format_service_line_tip(&s).contains("服务数据延迟"));
+
+        // 无心跳时数值回落 "--"
+        s.last_heartbeat = None;
+        assert!(format_service_line_tip(&s).contains("最近心跳 --"));
+    }
+
+    /// 暂停时服务行提示换成暂停说明（与整窗 tooltip 同口径）。
+    #[test]
+    fn service_line_tip_switches_when_paused() {
+        let mut s = OverlayState::new(SkinConfig::load("default"));
+        s.service_health = ServiceHealth::Running;
+        s.paused = true;
+        let tip = format_service_line_tip(&s);
+        assert!(tip.contains("暂停"), "{tip}");
+        assert!(tip.contains("右键菜单恢复"), "{tip}");
+    }
+
+    /// 流量悬浮提示：上行 / 下行都以「今日累计」开头，并含周明细与历史入口。
+    #[test]
+    fn format_traffic_tips_contains_parts() {
+        let mut s = OverlayState::new(SkinConfig::load("default"));
+        s.today_net_bytes = (7 * 1024 * 1024, 4 * 1024 * 1024 * 1024_u64);
+        // 周数据刻意为 1M + 1M：总量 2.0M 与今日 7.0M / 4.0G 都不重叠，
+        // 任何串味都会让断言失败。
+        s.week_net_bytes = (1024 * 1024, 1024 * 1024);
+        let (up, down) = format_traffic_tips(&s);
+
+        assert!(up.starts_with("今日累计上行流量"), "{up}");
+        assert!(down.starts_with("今日累计下行流量"), "{down}");
+        for tip in [&up, &down] {
+            assert!(tip.contains("本周累计"), "应含本周累计: {tip}");
+            assert!(tip.contains("点击查看历史流量统计"), "应含历史入口: {tip}");
+            assert!(tip.contains("2.0M"), "周累计总量应为 1M+1M=2.0M: {tip}");
+            assert!(tip.contains("1.0M"), "应含本周上传/下载拆分: {tip}");
+            // 今日一行 + 本周两行 + 点击入口一行
+            assert_eq!(tip.lines().count(), 4, "应为四行: {tip}");
+        }
+        // 今日数值按各自方向取，不串味
+        assert!(up.contains("7.0M"), "上行今日应为 7.0M: {up}");
+        assert!(down.contains("4.0G"), "下行今日应为 4.0G: {down}");
     }
 
     /// 当周 tooltip：含总量、上传、下载三段，且换行分两行。

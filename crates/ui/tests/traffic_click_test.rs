@@ -15,10 +15,13 @@
 //!
 //! ## 覆盖的四个入口（互不串台）
 //!
-//! 1. 中列第三行「今日 ↑x ↓y」→ `traffic-clicked`
-//! 2. 右列第三行「今日卡顿 N」→ `event-count-clicked`，不触发 traffic
-//! 3. 右列第二行「最近卡顿」无热区，不触发 traffic / pause
-//! 4. 左列 CPU 数值 → `resource-clicked("cpu")`，不触发 traffic
+//! 三列三行布局（314×70 实测）：列1 x ∈ [12.0, 94.3]、列2 x ∈ [102.3, 227.4]、
+//! 列3 x ∈ [235.4, 306.0]；行1 y ∈ [4,22]、行2 y ∈ [26,44]、行3 y ∈ [48,66]。
+//!
+//! 1. 列3 行1 + 行2「↑今日累计上行 / ↓今日累计下行」→ `traffic-clicked`
+//! 2. 列3 行3「今日卡顿 N」→ `event-count-clicked`，不触发 traffic
+//! 3. 列2 行3「卡顿 N分钟前」是纯展示行，无任何热区，不触发 traffic / event
+//! 4. 列1 行1 CPU 数值 → `resource-clicked("cpu")`，不触发 traffic
 //!
 //! card / bubble 皮肤现在同为 314×70；仍按两种皮肤各跑一遍，锁住配色/吉祥物差异
 //! 不会改变布局命中区。
@@ -81,11 +84,11 @@ fn make_overlay(w: f32, h: f32) -> (find_stutter_ui::Overlay, Counters) {
     ui.set_gpu_value(SharedString::from("41%"));
     ui.set_net_send_value(SharedString::from("1.2 MB/s"));
     ui.set_net_recv_value(SharedString::from("386 KB/s"));
-    ui.set_net_today_up(SharedString::from("↑ 439M"));
-    ui.set_net_today_down(SharedString::from("↓ 2.7G"));
+    ui.set_net_today_up(SharedString::from("↑439.2M"));
+    ui.set_net_today_down(SharedString::from("↓2.7G"));
     ui.set_service_status(SharedString::from("● 运行中"));
-    ui.set_last_heartbeat(SharedString::from("12:49:57"));
-    ui.set_last_event(SharedString::from("最近卡顿 3分钟前"));
+    ui.set_last_heartbeat(SharedString::from("12:49"));
+    ui.set_last_event(SharedString::from("卡顿 3分钟前"));
     ui.set_event_count(SharedString::from("今日卡顿 1"));
     ui.show().unwrap();
 
@@ -189,54 +192,63 @@ fn assert_all(w: f32, h: f32, tag: &str) {
     let win = setup();
     let (ui, c) = make_overlay(w, h);
 
-    // 三行网格在 62px 内垂直居中：row1 = [top, top+18]、row2 = +22、row3 = +44
-    // （spacing 4px）。这里只做粗校验，真正的落点由扫描得出。
-    let row3_y = (h - 62.0) / 2.0 + 44.0;
+    // 三行网格在 62px 内垂直居中（y = (70-62)/2 = 4），行高 18、spacing 4：
+    // 行1 [4,22]、行2 [26,44]、行3 [48,66]。下面只做粗校验，真正的落点由扫描得出。
+    // 列3 是 traffic / event 两个入口所在列：24% × (w-20) ≈ 70.6，
+    // 314 宽下 x ∈ [235.4, 306.0]，即 w 的 0.72~0.97。
 
-    // ==== 断言 1：中列第三行「今日 ↑x ↓y」→ traffic-clicked ====
-    // 扫描范围：中列大致区间 x ∈ [22%, 55%) × 整高，步长 3px。
-    // traffic-hit 自身限定中列第三行，扫整高也只会命中该入口。
-    let pts = scan_points(&win, (w * 0.22, w * 0.55, 0.0, h), 3.0, &c.traffic);
+    // ==== 断言 1：列3 行1 + 行2「↑今日累计上行 / ↓今日累计下行」→ traffic-clicked ====
+    // 扫描范围：列3 的 x ∈ [72%, w) × 行1+行2 的 y ∈ [0, 46)，步长 3px。
+    // traffic-hit 限定在列3 且只匹配两个累计值矩形，行3 的卡顿入口不会混进来。
+    let pts = scan_points(&win, (w * 0.72, w, 0.0, 46.0), 3.0, &c.traffic);
     let tb = bbox(&pts).unwrap_or_else(|| {
-        panic!("[{tag}] 中列第三行未扫到任何 traffic 命中点：入口热区缺失或不可点")
+        panic!("[{tag}] 列3 行1+行2 未扫到任何 traffic 命中点：入口热区缺失或不可点")
     });
     eprintln!(
-        "[{tag}] traffic 命中 {} 点，bbox x=[{:.1},{:.1}] y=[{:.1},{:.1}]（中列第三行 y≈{:.1}）",
+        "[{tag}] traffic 命中 {} 点，bbox x=[{:.1},{:.1}] y=[{:.1},{:.1}]（列3 行1[4,22] / 行2[26,44]）",
         pts.len(),
         tb.0,
         tb.1,
         tb.2,
-        tb.3,
-        row3_y
+        tb.3
     );
     assert!(
-        tb.2 >= row3_y - 8.0 && tb.3 <= row3_y + 20.0,
-        "[{tag}] traffic 热区应落在中列第三行，实测 y=[{:.1},{:.1}]，期望起点≈{:.1}",
+        tb.2 >= 2.0 && tb.3 <= 46.0,
+        "[{tag}] traffic 热区应落在列3 行1+行2：实测 y=[{:.1},{:.1}]，期望 ⊆ [4,44]",
         tb.2,
-        tb.3,
-        row3_y
+        tb.3
     );
+    // 热区不得跑回列2（列2 是实时速率，不在 traffic 命中范围内）。
     assert!(
-        tb.1 < w * 0.55,
-        "[{tag}] traffic 热区跑出中列：max_x={:.1}，中列止于≈{:.1}",
-        tb.1,
-        w * 0.55
+        tb.0 >= w * 0.70,
+        "[{tag}] traffic 热区跑出列3 左侧：min_x={:.1}，列3 起于≈{:.1}",
+        tb.0,
+        w * 0.70
+    );
+    // 行1（今日累计上行）与行2（今日累计下行）必须是两个都能点的热区：
+    // 只有一行有命中点，说明另一个入口漏掉了。
+    assert!(
+        pts.iter().any(|(_, y)| *y < 22.0) && pts.iter().any(|(_, y)| *y > 26.0),
+        "[{tag}] 列3 行1 与行2 都应命中 traffic，实测点集：{pts:?}"
     );
 
-    let (tx, ty) = center(tb);
+    // 两行之间隔着 4px 行距，包围盒中心正好落在行1/行2 的空隙里，
+    // 所以这里点扫描记录到的第一个命中点，确保落在真实热区内部。
+    let (tx, ty) = pts[0];
     let before = *c.traffic.borrow();
     click(&win, tx, ty);
     assert_eq!(
         *c.traffic.borrow(),
         before + 1,
-        "[{tag}] 点击 ({tx}, {ty})（traffic 热区中心）应触发一次 traffic-clicked"
+        "[{tag}] 点击 ({tx}, {ty})（列3 行1 命中点）应触发一次 traffic-clicked"
     );
 
-    // ==== 断言 2：右列第三行「今日卡顿 N」→ event-count-clicked，不串台 ====
-    // 扫描范围：右半窗 x ∈ [55%, w) × 整高，步长 3px。
-    let ev_pts = scan_points(&win, (w * 0.55, w, 0.0, h), 3.0, &c.events);
+    // ==== 断言 2：列3 行3「今日卡顿 N」→ event-count-clicked，不串台 ====
+    // 扫描范围：列3 的 x ∈ [70%, w) × 行3 的 y ∈ [44, h)，步长 3px。
+    // 行3 在 314×70 下是 y ∈ [48,66]，下界取 44 留出半行余量但不跨进行2。
+    let ev_pts = scan_points(&win, (w * 0.70, w, 44.0, h), 3.0, &c.events);
     let eb = bbox(&ev_pts)
-        .unwrap_or_else(|| panic!("[{tag}] 右列第三行未扫到任何 event-count 命中点"));
+        .unwrap_or_else(|| panic!("[{tag}] 列3 行3 未扫到任何 event-count 命中点"));
     eprintln!(
         "[{tag}] event 命中 {} 点，bbox x=[{:.1},{:.1}] y=[{:.1},{:.1}]",
         ev_pts.len(),
@@ -263,16 +275,25 @@ fn assert_all(w: f32, h: f32, tag: &str) {
         "[{tag}] 点「今日卡顿」不应触发 traffic-clicked"
     );
 
-    // ==== 断言 3：右列第二行「最近卡顿」无热区，不触发 traffic ====
-    // 暂停已收敛到右键菜单/托盘；这里扫描整个第二行，任何 traffic 触发都算串台。
-    let last_event_pts = scan_points(&win, (w * 0.55, w, 24.0, 46.0), 3.0, &c.traffic);
+    // ==== 断言 3：列2 行3「卡顿 N分钟前」是纯展示行，无任何热区 ====
+    // 暂停已收敛到右键菜单/托盘；该行只是文案，既不是 traffic 入口也不是卡顿入口。
+    // 扫描范围：列2 的 x ∈ [32%, 66%) × 行3 的 y ∈ [48, 68)，步长 3px。
+    // 列3 左边界实测约 212px（0.675w，含列2 的 min-width 撑开量），
+    // 上界取 0.66w 才不会越进列3 的「今日卡顿」热区——早先写 0.70w 会误报。
+    let last_event_traffic = scan_points(&win, (w * 0.32, w * 0.66, 48.0, 68.0), 3.0, &c.traffic);
+    let last_event_events = scan_points(&win, (w * 0.32, w * 0.66, 48.0, 68.0), 3.0, &c.events);
     assert!(
-        last_event_pts.is_empty(),
-        "[{tag}] 右列第二行不应触发 traffic-clicked，实测命中：{last_event_pts:?}"
+        last_event_traffic.is_empty(),
+        "[{tag}] 列2 行3（最近卡顿）不应触发 traffic-clicked，实测命中：{last_event_traffic:?}"
+    );
+    assert!(
+        last_event_events.is_empty(),
+        "[{tag}] 列2 行3（最近卡顿）不应触发 event-count-clicked，实测命中：{last_event_events:?}"
     );
 
-    // ==== 断言 4：左列 CPU 数值 → resource-clicked("cpu")，不触发 traffic ====
-    // 扫描范围：左列 x ∈ [0, 30% w) × 第一行 y ∈ [0, 22)，步长 3px。
+    // ==== 断言 4：列1 行1 CPU 数值 → resource-clicked("cpu")，不触发 traffic ====
+    // 扫描范围：列1 x ∈ [0, 30%) × 行1 y ∈ [0, 22)，步长 3px。
+    // 列1 现在是 28%，x 上界 0.30w 仍在列1~列2 空隙内，不会扫到列2 的速率数值。
     let res_pts = scan_resources(&win, (0.0, w * 0.3, 0.0, 22.0), 3.0, &c.resources);
     let cpu_pts: Vec<(f32, f32)> = res_pts
         .iter()
@@ -280,7 +301,7 @@ fn assert_all(w: f32, h: f32, tag: &str) {
         .map(|(x, y, _)| (*x, *y))
         .collect();
     let cb = bbox(&cpu_pts)
-        .unwrap_or_else(|| panic!("[{tag}] 左列第一行未扫到任何 cpu 命中点：{res_pts:?}"));
+        .unwrap_or_else(|| panic!("[{tag}] 列1 行1 未扫到任何 cpu 命中点：{res_pts:?}"));
     eprintln!(
         "[{tag}] cpu 命中 {} 点，bbox x=[{:.1},{:.1}] y=[{:.1},{:.1}]",
         cpu_pts.len(),
@@ -305,7 +326,7 @@ fn assert_all(w: f32, h: f32, tag: &str) {
     assert_eq!(
         c.resources.borrow().last().map(|s| s.as_str()),
         Some("cpu"),
-        "[{tag}] 左列第一行应命中 cpu 而非其它维度"
+        "[{tag}] 列1 行1 应命中 cpu 而非其它维度"
     );
     assert_eq!(
         *c.traffic.borrow(),
@@ -327,4 +348,3 @@ fn traffic_entry_hit_default_card() {
 fn traffic_entry_hit_bubble() {
     assert_all(314.0, 70.0, "bubble 314x70");
 }
-
