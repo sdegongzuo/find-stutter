@@ -639,11 +639,90 @@ pub(crate) fn probe_foreground_window_frozen(timeout_ms: u32) -> bool {
     }
 }
 
+/// 网络速率归一化的最小分母（秒）。
+///
+/// 两次采集紧邻（间隔远小于 1 ms：刚建好 `Collector` 立刻补采、测试里连续调用等）时，
+/// 极小的分母会把正常增量放大成离谱速率；取 1 ms 下限即可，正常 1s~5s 的采样周期
+/// 完全不受影响。
+const MIN_NET_SAMPLE_INTERVAL_SECS: f64 = 0.001;
+
+/// 网络速率基线：按网卡身份差分累计计数，并按**实际采样间隔**归一化为 B/s。
+///
+/// 三件事各自修掉一个已知缺陷：
+///
+/// 1. **按实际间隔归一化**。服务 tick 周期 = `sampling.interval_ms` + 本轮采集耗时，
+///    恒大于标称值（`config.toml` 里声明的空闲降频 `slow_interval_factor` 一旦
+///    启用，间隔还会成倍放大）。把「本间隔字节增量」直接当 B/s 落库，
+///    会把速率、网络突增判定与累计流量统计一起高估数倍（2 秒收到 2 MB 显示成 2 MB/s，
+///    实际 1 MB/s）。间隔用 `Instant` 单调时钟测量，不受 NTP 校时 / 用户改表影响。
+/// 2. **按网卡身份差分**，而不是「所有网卡加总后再做差」。新出现的网卡（VPN 拨号、
+///    USB / 虚拟适配器上线）带着自开机以来的整块累计值，加总口径下会整段计入本次
+///    增量，凭空产生一次与真实流量无关的跳涨。
+/// 3. **网卡消失不影响其它网卡**。断线 / 适配器禁用会让加总口径的累计值突然下降，
+///    `saturating_sub` 只能把增量截成 0——其它网卡这一秒真实发生的流量被丢掉。
+///    按身份差分时消失的网卡只是不再出现，其基线随之丢弃，不影响仍在线的网卡。
+struct NetRateBaseline {
+    /// 上一次采样时刻；首采为 `None`（没有基线，速率记 0，不做除法）
+    last_at: Option<std::time::Instant>,
+    /// 网卡名 -> (上次累计发送字节, 上次累计接收字节)
+    prev: HashMap<String, (u64, u64)>,
+}
+
+impl NetRateBaseline {
+    fn new() -> Self {
+        Self {
+            last_at: None,
+            prev: HashMap::new(),
+        }
+    }
+
+    /// 用一次网卡快照推进基线，返回本间隔的平均速率 `(发送 B/s, 接收 B/s)`。
+    ///
+    /// `cur` 为当前网卡列表 `(网卡名, 累计发送字节, 累计接收字节)`，即
+    /// `Networks::iter()` 的取值。首次采样、间隔为 0 都没有可用的分母，速率记 0
+    /// （不 panic、不除零），基线照常建立。
+    fn sample<'a, I>(&mut self, now: std::time::Instant, cur: I) -> (u64, u64)
+    where
+        I: IntoIterator<Item = (&'a str, u64, u64)>,
+    {
+        let mut sent = 0u64;
+        let mut recv = 0u64;
+        // 基线整体重建：当前列表即新基线，`refresh(true)` 移除的网卡自然被丢弃；
+        // 新出现的网卡查不到旧值 → 本次不计增量，只建立基线。
+        // 每次采样重建一张网卡表（通常不到 10 项），这点分配相对本函数每秒一次的
+        // 调用频率可忽略，换来的是「基线始终等于上一帧网卡列表」这个不变量。
+        let mut next: HashMap<String, (u64, u64)> = HashMap::new();
+        for (name, cur_sent, cur_recv) in cur {
+            if let Some(&(prev_sent, prev_recv)) = self.prev.get(name) {
+                // 计数器回退（驱动重载 / 适配器重置）按 0 计，不产生反向或巨大增量。
+                sent = sent.saturating_add(cur_sent.saturating_sub(prev_sent));
+                recv = recv.saturating_add(cur_recv.saturating_sub(prev_recv));
+            }
+            next.insert(name.to_owned(), (cur_sent, cur_recv));
+        }
+        self.prev = next;
+
+        let dt_secs = match self.last_at {
+            Some(last) => now.saturating_duration_since(last).as_secs_f64(),
+            None => 0.0,
+        };
+        self.last_at = Some(now);
+        if dt_secs <= 0.0 {
+            return (0, 0);
+        }
+        let dt_secs = dt_secs.max(MIN_NET_SAMPLE_INTERVAL_SECS);
+        (
+            (sent as f64 / dt_secs) as u64,
+            (recv as f64 / dt_secs) as u64,
+        )
+    }
+}
+
 pub struct Collector {
     sys: System,
     networks: Networks,
-    prev_net_sent: u64,
-    prev_net_recv: u64,
+    /// 网络速率基线（按网卡身份差分 + 实际间隔归一化，见 [`NetRateBaseline`]）
+    net_baseline: NetRateBaseline,
     tick: u32,
     disk_pdh: Option<DiskPdh>,
     commit_pdh: Option<CommitPdh>,
@@ -661,14 +740,27 @@ impl Collector {
     pub fn new() -> Self {
         let mut sys = System::new_all();
         sys.refresh_all();
+        // 基线计时点取在网卡计数读取**之前**：分母略大于真实窗口（差异只是一次
+        // 网卡刷新的耗时，毫秒级），宁可轻微低估速率，也不高估。
+        let net_baseline_at = std::time::Instant::now();
         let networks = Networks::new_with_refreshed_list();
-
-        let mut prev_net_sent = 0u64;
-        let mut prev_net_recv = 0u64;
-        for (_name, data) in networks.iter() {
-            prev_net_sent += data.total_transmitted();
-            prev_net_recv += data.total_received();
-        }
+        // 预置网络速率基线：取刚刷新到的累计计数 + 此刻的 `Instant` 作起点，使首帧
+        // collect 也有**可计时**的基线，按真实间隔归一化（`process` 子命令正是
+        // new() 后睡 250ms 再采一帧；不预置的话这一帧只能报 0，白丢一次读数）。
+        // 时间戳与计数在同一时刻取，故构造期后续初始化（WMI/COM 可能要几百毫秒到
+        // 几秒）会正确地算进首帧的速率窗口，而不是被漏掉或放大。
+        let mut net_baseline = NetRateBaseline::new();
+        // 只建基线、不取速率（构造点没有"上一帧"可比较）
+        let _ = net_baseline.sample(
+            net_baseline_at,
+            networks.iter().map(|(name, data)| {
+                (
+                    name.as_str(),
+                    data.total_transmitted(),
+                    data.total_received(),
+                )
+            }),
+        );
 
         let disk_pdh = DiskPdh::new();
         let commit_pdh = CommitPdh::new();
@@ -687,8 +779,7 @@ impl Collector {
         Self {
             sys,
             networks,
-            prev_net_sent,
-            prev_net_recv,
+            net_baseline,
             tick: 0,
             disk_pdh,
             commit_pdh,
@@ -721,6 +812,10 @@ impl Collector {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.networks.refresh(true);
+        // 网速归一化的计时点：紧跟 refresh(true) 之后取，使「两次采集的实际间隔」
+        // 与「两次网卡计数读取之间的窗口」对齐（放到 tick 末尾取会让分母少算本帧
+        // 前面几项刷新耗时，速率被轻微高估）。
+        let net_sampled_at = std::time::Instant::now();
 
         let tick = self.tick;
         self.tick = self.tick.wrapping_add(1);
@@ -753,16 +848,27 @@ impl Collector {
             0.0
         };
 
+        // 累计总量：所有网卡的「OS 自开机累计」加总，语义保持不变
+        // （refresh(true) 已移除消失的网卡，故这里只统计当前在线网卡）。
         let mut net_sent_total = 0u64;
         let mut net_recv_total = 0u64;
         for (_name, data) in self.networks.iter() {
             net_sent_total += data.total_transmitted();
             net_recv_total += data.total_received();
         }
-        let net_sent_bps = net_sent_total.saturating_sub(self.prev_net_sent);
-        let net_recv_bps = net_recv_total.saturating_sub(self.prev_net_recv);
-        self.prev_net_sent = net_sent_total;
-        self.prev_net_recv = net_recv_total;
+        // 速率：按网卡身份差分累计计数，再除以**实际**采样间隔归一化为 B/s
+        // （见 [`NetRateBaseline`]）。基线复制出本轮网卡列表作为下一帧的差分起点，
+        // 网卡表通常不到 10 项，这点分配相对 sysinfo 刷新开销可忽略。
+        let (net_sent_bps, net_recv_bps) = self.net_baseline.sample(
+            net_sampled_at,
+            self.networks.iter().map(|(name, data)| {
+                (
+                    name.as_str(),
+                    data.total_transmitted(),
+                    data.total_received(),
+                )
+            }),
+        );
 
         // 进程计数：读上次进程表刷新的缓存长度（≤ PROCESS_REFRESH_EVERY_TICKS 陈旧）。
         // 该字段只落库展示 / 快照输出，不参与检测判定，陈旧无害。
@@ -1176,5 +1282,119 @@ mod tests {
             aggregate_gpu_utilization(&[Some(u64::MAX), Some(u64::MAX)]),
             Some(100.0)
         );
+    }
+
+    // ===== NetRateBaseline：按身份差分 + 实际间隔归一化 =====
+
+    /// 间隔归一化：2 秒内收到 2 MB 应为 1 MB/s，而不是把 2 MB 当 B/s 落库。
+    #[test]
+    fn net_rate_normalized_by_actual_interval() {
+        use std::time::{Duration, Instant};
+
+        let mut b = NetRateBaseline::new();
+        let t0 = Instant::now();
+        // 首采：只建基线，无分母 → 0
+        let (sent, recv) = b.sample(t0, [("eth0", 1_000_000u64, 10_000u64)]);
+        assert_eq!((sent, recv), (0, 0), "首次采样无基线，速率应为 0");
+
+        // 2 秒后：发送 +2MB、接收 +4MB → 1MB/s、2MB/s
+        let t1 = t0 + Duration::from_secs(2);
+        let (sent, recv) = b.sample(t1, [("eth0", 3_000_000u64, 4_010_000u64)]);
+        assert_eq!(sent, 1_000_000, "2s/2MB 应归一化为 1MB/s");
+        assert_eq!(recv, 2_000_000, "2s/4MB 应归一化为 2MB/s");
+    }
+
+    /// 间隔为 0（同一时刻连采两次）不得除零 panic，速率记 0。
+    #[test]
+    fn net_rate_zero_interval_is_safe() {
+        use std::time::Instant;
+
+        let mut b = NetRateBaseline::new();
+        let t0 = Instant::now();
+        b.sample(t0, [("eth0", 1_000u64, 1_000u64)]);
+        let (sent, recv) = b.sample(t0, [("eth0", 9_000u64, 9_000u64)]);
+        assert_eq!((sent, recv), (0, 0), "间隔为 0 时速率记 0，不除零");
+    }
+
+    /// 网卡新增：新网卡自开机累计的历史字节不得计入本次增量（旧加总口径会跳涨）。
+    #[test]
+    fn net_rate_new_interface_does_not_spike() {
+        use std::time::{Duration, Instant};
+
+        let mut b = NetRateBaseline::new();
+        let t0 = Instant::now();
+        b.sample(t0, [("eth0", 1_000u64, 1_000u64)]);
+
+        // 1 秒后：eth0 只涨 500 B；新增 tap0 带着 100 MB 历史累计
+        let t1 = t0 + Duration::from_secs(1);
+        let (sent, recv) = b.sample(
+            t1,
+            [
+                ("eth0", 1_500u64, 2_500u64),
+                ("tap0", 100_000_000u64, 100_000_000u64),
+            ],
+        );
+        assert_eq!(sent, 500, "新网卡的历史累计不应计入增量");
+        assert_eq!(recv, 1_500, "既有网卡的真实增量必须保留");
+    }
+
+    /// 网卡消失：不得因为总和下降把其余网卡的真实增量截成 0（旧 saturating_sub 行为）。
+    #[test]
+    fn net_rate_interface_disappear_does_not_truncate() {
+        use std::time::{Duration, Instant};
+
+        let mut b = NetRateBaseline::new();
+        let t0 = Instant::now();
+        b.sample(
+            t0,
+            [
+                ("eth0", 1_000u64, 1_000u64),
+                ("eth1", 1_000_000u64, 1_000_000u64),
+            ],
+        );
+
+        // 1 秒后 eth1（大累计）消失，eth0 涨了 500 B：消失的网卡不再参与差分，
+        // eth0 的增量应完整保留，而不是被总和下降截成 0。
+        let t1 = t0 + Duration::from_secs(1);
+        let (sent, recv) = b.sample(t1, [("eth0", 1_500u64, 2_500u64)]);
+        assert_eq!(sent, 500, "网卡消失不应截断其它网卡的增量");
+        assert_eq!(recv, 1_500);
+    }
+
+    /// 计数器回退（驱动重载 / 适配器重置）：按 0 计，不产生反向或巨额增量。
+    #[test]
+    fn net_rate_counter_reset_clamped() {
+        use std::time::{Duration, Instant};
+
+        let mut b = NetRateBaseline::new();
+        let t0 = Instant::now();
+        b.sample(t0, [("eth0", 5_000_000u64, 5_000_000u64)]);
+        let t1 = t0 + Duration::from_secs(1);
+        let (sent, recv) = b.sample(t1, [("eth0", 100u64, 100u64)]);
+        assert_eq!((sent, recv), (0, 0), "计数回退应钳为 0");
+    }
+
+    /// 真实采集路径：`new()` 预置基线后连续采集不得 panic（分母是真实间隔，
+    /// 不是标称周期），且归一化后的速率不会出现荒谬量级。
+    ///
+    /// 这里刻意不断言累计总量的单调性：总量语义是「当前在线网卡的 OS 自开机累计
+    /// 加总」，测试期间若有虚拟适配器上下线，总量可以合法下降，断言单调会变成
+    /// 偶发失败。
+    #[test]
+    fn collector_net_rate_sampling_is_stable() {
+        let mut collector = Collector::new();
+        let _first = collector.collect_with(false);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let second = collector.collect_with(false);
+
+        // 50ms 窗口就算跑满万兆也只有约 1.25 GB/s，10 GB/s 是宽松的荒诞上限。
+        for (name, v) in [("sent", second.net_sent_bps), ("recv", second.net_recv_bps)] {
+            assert!(
+                v < 10_000_000_000,
+                "{} 速率不应出现荒谬量级，got: {} B/s",
+                name,
+                v
+            );
+        }
     }
 }

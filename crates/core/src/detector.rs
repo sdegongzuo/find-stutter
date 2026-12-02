@@ -924,6 +924,12 @@ impl Detector {
         // 吞吐高不代表磁盘饱和，繁忙度才是真信号。`disk_rate_spike_ratio` 配置项保留
         // 供 F-RC12 what-if 复用，但检测器不再据此产出磁盘 spike。
 
+        // 口径说明：`net_sent_bps` / `net_recv_bps` 由采集器按**实际采样间隔**
+        // 归一化为 B/s（见 collector.rs 的 `NetRateBaseline`），与
+        // `spike_min_bps` 的单位（B/s）一致，故这里的求和与阈值比较无需换算。
+        // 历史口径下这两个字段其实是「本间隔的字节增量」，而实际间隔恒大于标称
+        // 采样周期，故同一股流量按旧口径会系统性偏高。修正后阈值语义才真正成立：
+        // 「总吞吐 ≥ spike_min_bps（B/s）且比基线高 spike_ratio 倍」。
         let net_r: Vec<f32> = recent
             .iter()
             .map(|s| (s.net_sent_bps + s.net_recv_bps) as f32)
@@ -939,6 +945,7 @@ impl Detector {
             &net_r,
             &net_b,
             self.config.spike_ratio,
+            // 绝对下限（B/s）：单样本吞吐低于该值不判定 spike，防空闲零头误报
             self.config.spike_min_bps as f32,
             &mut self.net_spike_active,
         );
