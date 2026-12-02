@@ -4937,7 +4937,7 @@ mod tests {
     fn process_net_reader_ignores_rows_from_previous_session() {
         let conn = net_test_conn(Some(1));
         let now = chrono::Utc::now().timestamp();
-        // 上一代会话的行（累计值高得多）
+        // 上一代会话的行（session_id=1，累计值高得多）
         for (ts, total) in [(now - 4, 10_000_000i64), (now - 3, 10_001_000)] {
             conn.execute(
                 "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) VALUES (?1, 77, 1, 1700000000, 1000, 1000, ?2, 0)",
@@ -4945,10 +4945,12 @@ mod tests {
             )
             .unwrap();
         }
-        // 新一代会话：累计从 0 重新开始（回落即换代信号）
+        // 新一代会话（session_id=2，累计从 0 重新开始）
+        // session_id 是判代依据：不能再靠「累计回落」推断，否则新会话首笔累计
+        // 一旦追平旧值就识别不出换代。
         for (ts, total) in [(now - 2, 200i64), (now - 1, 400)] {
             conn.execute(
-                "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) VALUES (?1, 77, 1, 1700000000, 150, 150, ?2, 0)",
+                "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) VALUES (?1, 77, 2, 1700000000, 150, 150, ?2, 0)",
                 rusqlite::params![ts, total],
             )
             .unwrap();
@@ -5934,7 +5936,9 @@ mod tests {
         conn.execute(
             "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) \
              VALUES (?1, 5, 1, 1700000000, 100, 100, 5000, 5000)",
-            rusqlite::params![now - 120],
+            // 20 秒前：仍在 TOTAL_WINDOW_SECS(60) 的查询范围内，但已超出
+            // NET_STALE_SECS(15) —— 这正是「采集曾经在跑、现在停了」的特征。
+            rusqlite::params![now - 20],
         )
         .unwrap();
         let mut reader = ProcessNetReader::from_conn(conn);
