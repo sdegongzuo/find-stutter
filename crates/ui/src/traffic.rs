@@ -6,31 +6,49 @@
 //!
 //! ## 线程模型（硬约束：UI 线程绝不碰 sqlite）
 //!
-//! - `refresh()`：克隆 db 路径 + `Weak` 句柄 → 后台线程查
-//!   [`daily_network_traffic`] → `slint::invoke_from_event_loop` 把结果推回 UI 线程。
-//!   用 [`AtomicU64`] generation 防抖：每次 `refresh()` 自增，回到 UI 线程时比对，
+//! - 查库统一走 [`load`]：后台线程查 [`daily_network_traffic_detail`]
+//!   → `slint::invoke_from_event_loop` 把结果推回 UI 线程。
+//!   用 [`AtomicU64`] generation 防抖：每次发起查询自增，回到 UI 线程时比对，
 //!   过期结果直接丢弃（连点两次不会出现旧数据覆盖新数据）。
 //! - 视图内一切切换（日/周/月、对数/线性、翻月）**只读内存缓存重算**，
 //!   不重新查库：聚合与日历生成都是几十行的纯函数，UI 线程做无感知。
 //!
+//! ## 刷新时机（三条入口全走同一个门控）
+//!
+//! 1. 点悬浮窗入口 → `refresh()`。首次创窗也只走这条路径：`show()` **自己不再查库**，
+//!    否则建窗后调用方紧接着的 `refresh()` 会让开窗瞬间连打两次库；
+//! 2. 窗口可见时每 [`REFRESH_INTERVAL`] 低频刷新一次；隐藏（关闭按钮）立即停表，
+//!    隐藏期间就算表还活着也不查库（定时器回调里先卡一道 `is_visible`）；
+//! 3. [`LoadGate`] 保证「同一时刻只有一个查询在飞行中」，且两次查询至少间隔
+//!    [`MIN_LOAD_INTERVAL`]——双击入口、刷新与定时器撞车都只会查一次。
+//!
 //! ## 口径
 //!
-//! 数据层 [`daily_network_traffic`] 已经按「字节总量」口径算好每日流量：原始行取
+//! 数据层 [`daily_network_traffic_detail`] 已经按「字节总量」口径算好每日流量：原始行取
 //! 本采样间隔的字节增量，降采样分钟行取该分钟聚合出的 SUM（不再按峰值 ×60 反推）。
 //! 本模块**不做任何补偿/换算**，只做按日 → 按周/月的纯加法聚合。
 //!
-//! 历史库里被旧版本降采样过的分钟行没有字节总量，数据层按峰值 ×60 估算并标记为
-//! 估算值（见 `DailyTrafficDetail::estimated`）；若要在这类日期上提示「估算」，
-//! 需改用 `daily_network_traffic_detail`，本模块目前直接消费 `DailyTraffic`。
+//! ## 三种「数据不是看上去那样」的状态（都必须让用户看见）
+//!
+//! - **查询失败**：打开库 / 查询出错时**保留上次成功结果**（见 [`merge_outcome`]），
+//!   只把原因写进 [`CacheState::last_error`] 并在汇总行提示。旧实现在失败时返回空表
+//!   并无条件覆盖缓存，用户看到「暂无流量数据」会误判成「真的没流量」。
+//! - **估算值**：历史库里被旧版本降采样过的分钟行没有字节总量，数据层按峰值 ×60 估算
+//!   并给出 `DailyTrafficDetail::estimated`。这类日期在列表「总流量」列与日历格流量前
+//!   加 [`EST_MARK`]（`≈`），汇总行再加「含估算值」说明。
+//! - **覆盖范围 / 不完整周期**：汇总行给出实际数据日期区间、最后更新时间，以及
+//!   今天 / 进行中的 ISO 周 / 当月这类「还没走完」的周期提示。
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
-use find_stutter_core::logger::{daily_network_traffic, DailyTraffic};
-use slint::{Brush, Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
+use find_stutter_core::logger::{daily_network_traffic_detail, DailyTraffic, DailyTrafficDetail};
+use slint::{Brush, Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 /// 窗口初始尺寸（逻辑像素，与 `overlay.slint` 的 `TrafficStats` 声明同源）。
 ///
@@ -42,8 +60,145 @@ const TRAFFIC_LOGICAL_H: f32 = 620.0;
 /// 查库回溯天数：日历可翻到前两个月，多取一点冗余无害（服务只保留有限天数）。
 const LOOKBACK_DAYS: i64 = 60;
 
+/// 窗口可见时的低频刷新间隔。
+///
+/// 历史窗口的数据一小时才长一截，而查库是「按天遍历 + 每天一条聚合 SQL」；
+/// 15 秒足够跟上「今天」那一格的增长，又不会让共享只读连接频繁占住 WAL 读视图。
+/// 窗口隐藏时定时器直接 stop，不留后台轮询。
+const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 两次查询的最小间隔：双击入口、定时器与手动刷新撞车时，只真正查一次库。
+const MIN_LOAD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 估算值的可见标记：列表「总流量」列、日历格流量、汇总行共用同一个符号。
+const EST_MARK: &str = "≈";
+
 const GIB: u64 = 1024 * 1024 * 1024;
 const TIB: u64 = GIB * 1024;
+
+/// 一次查询的结果：要么整批新数据，要么「失败 + 原因」。
+///
+/// 失败**不携带空表**：空表与「查询成功但库里确实没数据」在语义上不同，
+/// 前者必须保留旧缓存，后者才该把缓存换成空（见 [`merge_outcome`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrafficOutcome {
+    /// 查询成功（空表也是成功：库里确实没有这个区间的数据）
+    Ok(Vec<DailyTrafficDetail>),
+    /// 查询失败，附带给用户看的原因
+    Failed(String),
+}
+
+/// 日聚合缓存 + 「这份缓存是怎么来的」的全部元信息。
+///
+/// 整体替换而不是逐字段加锁：UI 线程克隆一次快照即可重算，
+/// 不必在读的同时担心中间态（例如已换数据但还没换加载时间）。
+#[derive(Debug, Clone, Default)]
+struct CacheState {
+    /// 上次**成功**查询的每日数据；查询失败时保持不变
+    rows: Vec<DailyTrafficDetail>,
+    /// 至少成功查过一次（用来区分「首帧占位」与「查到了但库里没有」）
+    loaded: bool,
+    /// 上次成功查询的本地时间
+    loaded_at: Option<DateTime<Local>>,
+    /// 最近一次查询失败的原因（成功后清空）
+    last_error: Option<String>,
+}
+
+impl CacheState {
+    /// 只把行数据交给聚合函数（本模块的纯函数都只关心日期与字节量）。
+    fn traffic_rows(&self) -> Vec<DailyTraffic> {
+        self.rows.iter().map(|d| d.traffic).collect()
+    }
+
+    /// 含估算值的日期集合（列表「总流量」列与日历格据此加 [`EST_MARK`]）。
+    fn estimated_dates(&self) -> HashSet<NaiveDate> {
+        self.rows
+            .iter()
+            .filter(|d| d.estimated)
+            .map(|d| d.traffic.date)
+            .collect()
+    }
+}
+
+/// 查询闸门：保证同一时刻只有一个查询在飞，且两次查询不贴在一起。
+///
+/// 「刷新不重复查询」只靠 UI 侧的可见性判断不够——入口点击、定时器、
+/// 建窗后的首次加载可能在毫秒内连着来三次。闸门放在共享状态里，
+/// 由 [`LoadGate::admit`] 一处裁决，[`LoadDecision`] 记录裁决结果便于测试断言。
+#[derive(Debug, Default)]
+struct LoadGate {
+    /// 最近一次真正发起查询的时刻（UI 线程写，UI 线程读）
+    last_started: Option<Instant>,
+    /// 在飞查询的发起时刻；`None` = 当前没有查询在执行
+    in_flight_since: Option<Instant>,
+}
+
+/// 在飞超时：正常查询是几十毫秒级的本地 SQL，超过这个时长说明回调丢了
+/// （事件循环销毁、`invoke_from_event_loop` 失败）。超时后允许重新发起，
+/// 否则一次丢回调就会让窗口永久停止刷新——比「可能重复查一次」坏得多。
+const STALE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 闸门裁决：允许发起 / 跳过（附跳过原因，用于日志与测试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadDecision {
+    Start,
+    /// 上一次查询的回调丢了，按失效处理并重新发起
+    StartAfterStale,
+    /// 已有查询在飞
+    SkipInFlight,
+    /// 距上次查询不足 [`MIN_LOAD_INTERVAL`]
+    SkipTooSoon,
+}
+
+impl LoadDecision {
+    /// 这次裁决是否允许真正发起查询。
+    fn starts(self) -> bool {
+        matches!(self, LoadDecision::Start | LoadDecision::StartAfterStale)
+    }
+}
+
+impl LoadGate {
+    /// 当前是否有查询在飞（不含超时失效的）。
+    ///
+    /// 生产路径只在 `admit` 内部判断，这个公开查询接口供测试与诊断使用；
+    /// 非测试构建没有调用点，故显式允许 dead_code 而不是把逻辑塞进判断里重复一遍。
+    #[allow(dead_code)]
+    fn is_in_flight(&self, now: Instant) -> bool {
+        self.in_flight_since
+            .is_some_and(|since| now.saturating_duration_since(since) < STALE_LOAD_TIMEOUT)
+    }
+
+    /// 在 `now` 这一刻请求发起一次查询。
+    ///
+    /// 两个条件都满足才放行，并就地记账（`last_started = now`、`in_flight_since = now`）；
+    /// 否则原样返回跳过原因，**不改任何状态**——被挡的调用若推后 `last_started`，
+    /// 每次被挡都会把下一次放行时间往后推，形成自我延长的死循环。
+    fn admit(&mut self, now: Instant) -> LoadDecision {
+        if let Some(since) = self.in_flight_since {
+            if now.saturating_duration_since(since) < STALE_LOAD_TIMEOUT {
+                return LoadDecision::SkipInFlight;
+            }
+            // 超时：上一次的回调丢了，直接接管
+            self.last_started = Some(now);
+            self.in_flight_since = Some(now);
+            return LoadDecision::StartAfterStale;
+        }
+        if let Some(last) = self.last_started {
+            // 时钟不会倒退，但仍用 saturating 相减，避免任何 panic 分支
+            if now.saturating_duration_since(last) < MIN_LOAD_INTERVAL {
+                return LoadDecision::SkipTooSoon;
+            }
+        }
+        self.last_started = Some(now);
+        self.in_flight_since = Some(now);
+        LoadDecision::Start
+    }
+
+    /// 后台查询结束（无论成败）后清掉在飞标记。
+    fn finish(&mut self) {
+        self.in_flight_since = None;
+    }
+}
 
 /// 历史流量统计窗口句柄。
 pub struct TrafficStatsWindow {
@@ -51,32 +206,60 @@ pub struct TrafficStatsWindow {
     /// 数据库路径（来自 config.toml）
     db_path: PathBuf,
     /// 日聚合缓存（后台线程写入，UI 线程只读重算；切换视图/翻月不重查库）
-    daily: Arc<Mutex<Vec<DailyTraffic>>>,
+    daily: Arc<Mutex<CacheState>>,
     /// 刷新代号：后台结果回到 UI 线程时比对，过期即丢弃
     generation: Arc<AtomicU64>,
+    /// 查询闸门（防重复查询）
+    gate: Arc<Mutex<LoadGate>>,
     /// 统计方式（0=日 / 1=周 / 2=月）
     stats_mode: Arc<Mutex<i32>>,
     /// 图表比例（0=对数 / 1=线性）
     scale_mode: Arc<Mutex<i32>>,
     /// 日历当前显示的年月（本地时区当月为初值）
     month: Arc<Mutex<(i32, u32)>>,
+    /// 低频刷新定时器（窗口可见时运行，关闭窗口即 stop）
+    refresh_timer: Arc<Mutex<Timer>>,
+}
+
+/// UI 线程上的重算入口：从共享缓存取快照 + 三个视图状态，直接写属性。
+///
+/// 抽成函数是因为「切换视图 / 翻月 / 刷新回写」四条路径必须走同一套参数顺序，
+/// 早先每条路径都手抄一遍 `recompute(...)` 的五参数调用，加一个参数就要改五处。
+fn recompute_from_cache(
+    ui: &crate::TrafficStats,
+    daily: &Arc<Mutex<CacheState>>,
+    stats_mode: &Arc<Mutex<i32>>,
+    scale_mode: &Arc<Mutex<i32>>,
+    month: &Arc<Mutex<(i32, u32)>>,
+) {
+    let state = daily.lock().unwrap().clone();
+    let stats = *stats_mode.lock().unwrap();
+    let scale = *scale_mode.lock().unwrap();
+    let month = *month.lock().unwrap();
+    recompute(ui, &state, stats, scale, month);
 }
 
 impl TrafficStatsWindow {
     /// 创建并显示窗口（首次调用；之后复用 `refresh()`）。
+    ///
+    /// **不在这里查库**：建窗之后 lib.rs 必定紧接着调一次 `refresh()`，
+    /// 若这里再查一次，开窗瞬间就会连打两次库（旧实现正是如此）。
+    /// 首帧由下面的占位重算铺满，数据由那一次 `refresh()` 填。
     pub fn show(db_path: PathBuf) -> anyhow::Result<Self> {
         let ui = crate::TrafficStats::new()?;
-        let daily: Arc<Mutex<Vec<DailyTraffic>>> = Arc::new(Mutex::new(Vec::new()));
+        let daily: Arc<Mutex<CacheState>> = Arc::new(Mutex::new(CacheState::default()));
         let generation = Arc::new(AtomicU64::new(0));
+        let gate: Arc<Mutex<LoadGate>> = Arc::new(Mutex::new(LoadGate::default()));
         let stats_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
         let scale_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
         let month: Arc<Mutex<(i32, u32)>> = Arc::new(Mutex::new(current_month()));
+        let refresh_timer: Arc<Mutex<Timer>> = Arc::new(Mutex::new(Timer::default()));
 
         // 皮肤注入：让窗口外框跟随 skin.toml（与 Analysis / ProcessList 一致）
         apply_skin(&ui);
 
         // 首帧先铺一份「本月 + 空数据」的日历占位（42 格），避免刷新回来前空白
-        recompute(&ui, &[], 0, 0, *month.lock().unwrap());
+        recompute(&ui, &CacheState::default(), 0, 0, *month.lock().unwrap());
 
         // 拖动：标题栏 TouchArea 传 dx/dy → window.set_position()
         let weak_drag = ui.as_weak();
@@ -93,9 +276,14 @@ impl TrafficStatsWindow {
             }
         });
 
-        // 关闭：只隐藏，保留实例复用（下次点击入口直接 refresh）
+        // 关闭：只隐藏，保留实例复用（下次点击入口直接 refresh）。
+        // 隐藏与「停低频刷新」必须绑在一起：窗口不可见时继续 15 秒查一次库
+        // 是纯粹的浪费，用户也看不到任何变化。
         let weak_close = ui.as_weak();
+        let timer_for_close = refresh_timer.clone();
         ui.on_close_requested(move || {
+            timer_for_close.lock().unwrap().stop();
+            log::info!("历史流量统计：窗口隐藏，停止低频刷新");
             if let Some(ui) = weak_close.upgrade() {
                 let _ = ui.hide();
             }
@@ -123,13 +311,13 @@ impl TrafficStatsWindow {
                 }
             );
             if let Some(ui) = weak_mode.upgrade() {
-                let data = daily_for_mode.lock().unwrap().clone();
-                recompute(
+                // 统计方式已存进 stats_mode，这里统一从缓存重算（不再手抄参数）
+                recompute_from_cache(
                     &ui,
-                    &data,
-                    idx,
-                    *scale_for_mode.lock().unwrap(),
-                    *month_for_mode.lock().unwrap(),
+                    &daily_for_mode,
+                    &mode_for_stats,
+                    &scale_for_mode,
+                    &month_for_mode,
                 );
             }
         });
@@ -146,13 +334,12 @@ impl TrafficStatsWindow {
                 // 回写属性：ComboBox 的 current-index 绑在 root.scale-mode 上，
                 // slint 端选中后只改了它自己的索引，这里把根属性同步过来。
                 ui.set_scale_mode(idx);
-                let data = daily_for_scale.lock().unwrap().clone();
-                recompute(
+                recompute_from_cache(
                     &ui,
-                    &data,
-                    *mode_for_scale.lock().unwrap(),
-                    idx,
-                    *month_for_scale.lock().unwrap(),
+                    &daily_for_scale,
+                    &mode_for_scale,
+                    &scale_for_scale,
+                    &month_for_scale,
                 );
             }
         });
@@ -169,13 +356,12 @@ impl TrafficStatsWindow {
                 *m = shift_month(*m, delta);
             }
             if let Some(ui) = weak_step.upgrade() {
-                let data = daily_for_step.lock().unwrap().clone();
-                recompute(
+                recompute_from_cache(
                     &ui,
-                    &data,
-                    *mode_for_step.lock().unwrap(),
-                    *scale_for_step.lock().unwrap(),
-                    *month_for_step.lock().unwrap(),
+                    &daily_for_step,
+                    &mode_for_step,
+                    &scale_for_step,
+                    &month_for_step,
                 );
             }
         });
@@ -189,13 +375,12 @@ impl TrafficStatsWindow {
         ui.on_month_reset(move || {
             *month_for_reset.lock().unwrap() = current_month();
             if let Some(ui) = weak_reset.upgrade() {
-                let data = daily_for_reset.lock().unwrap().clone();
-                recompute(
+                recompute_from_cache(
                     &ui,
-                    &data,
-                    *mode_for_reset.lock().unwrap(),
-                    *scale_for_reset.lock().unwrap(),
-                    *month_for_reset.lock().unwrap(),
+                    &daily_for_reset,
+                    &mode_for_reset,
+                    &scale_for_reset,
+                    &month_for_reset,
                 );
             }
         });
@@ -228,88 +413,208 @@ impl TrafficStatsWindow {
             db_path,
             daily,
             generation,
+            gate,
             stats_mode,
             scale_mode,
             month,
+            refresh_timer,
         };
-        // 首次打开查一次库（异步，不阻塞首帧）
-        win.refresh();
+        // 低频刷新：只在窗口可见时跑（隐藏时在 close 回调里 stop，这里也自检一次）
+        win.start_auto_refresh();
         Ok(win)
+    }
+
+    /// 启动/重启低频刷新定时器（幂等：重复调用只是覆盖同一个 `Timer` 的设置）。
+    ///
+    /// 定时器持有的是 `Weak<crate::TrafficStats>`，窗口销毁后自动空转退出，不会泄漏。
+    fn start_auto_refresh(&self) {
+        let weak = self.ui.as_weak();
+        let daily = self.daily.clone();
+        let gate = self.gate.clone();
+        let generation = self.generation.clone();
+        let db_path = self.db_path.clone();
+        let stats_mode = self.stats_mode.clone();
+        let scale_mode = self.scale_mode.clone();
+        let month = self.month.clone();
+        self.refresh_timer.lock().unwrap().start(
+            TimerMode::Repeated,
+            REFRESH_INTERVAL,
+            move || {
+                // 窗口已隐藏却还没 stop（例如被系统最小化后再恢复的竞态）：不查库
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if !ui.window().is_visible() {
+                    return;
+                }
+                load(
+                    &weak,
+                    &db_path,
+                    &daily,
+                    &gate,
+                    &generation,
+                    &stats_mode,
+                    &scale_mode,
+                    &month,
+                    false,
+                );
+            },
+        );
     }
 
     /// 重新查库并刷新视图（窗口已关闭则先 show）。
     ///
     /// 查库在后台线程：UI 线程只做属性写入 + 几十行纯函数重算。
+    /// 是否真的发起查询由 [`LoadGate`] 裁决；被闸门挡下时静默返回（视图保持现状）。
     pub fn refresh(&self) {
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
             crate::window::ensure_app_window_for(self.ui.window());
+            // 打开即恢复低频刷新（隐藏时已 stop）
+            self.start_auto_refresh();
         }
         // 复用已有窗口时前置（窗口不置顶，可能已被别的 APP 压到后面）
         crate::window::bring_to_front(self.ui.window());
 
-        // 代号自增：本线程的结果若比当前代号旧，回到 UI 线程时丢弃
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let gen_arc = self.generation.clone();
-        let weak = self.ui.as_weak();
-        let db_path = self.db_path.clone();
-        let daily = self.daily.clone();
-        let stats_mode = self.stats_mode.clone();
-        let scale_mode = self.scale_mode.clone();
-        let month = self.month.clone();
-
-        std::thread::Builder::new()
-            .name("traffic-daily".into())
-            .spawn(move || {
-                // 多取 60 天：日历可以往前翻两个月
-                let since = (Utc::now() - ChronoDuration::days(LOOKBACK_DAYS))
-                    .format("%Y-%m-%dT%H:%M:%S")
-                    .to_string();
-                let mut rows = match crate::analytics::open_readonly(&db_path) {
-                    Ok(conn) => match daily_network_traffic(&conn, &since) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            log::warn!("历史流量统计：每日流量查询失败 ({})", e);
-                            Vec::new()
-                        }
-                    },
-                    Err(e) => {
-                        log::warn!("历史流量统计：打开数据库失败 ({})", e);
-                        Vec::new()
-                    }
-                };
-                // 过滤未来日期（时钟回拨 / 服务写入了异常时间戳时不该出现在图表里）
-                let today = Local::now().date_naive();
-                rows.retain(|d| d.date <= today);
-
-                let _ = slint::invoke_from_event_loop(move || {
-                    // 过期结果直接丢弃（防抖）
-                    if gen_arc.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    let Some(ui) = weak.upgrade() else {
-                        return;
-                    };
-                    let data = {
-                        let mut cache = daily.lock().unwrap();
-                        *cache = rows;
-                        cache.clone()
-                    };
-                    recompute(
-                        &ui,
-                        &data,
-                        *stats_mode.lock().unwrap(),
-                        *scale_mode.lock().unwrap(),
-                        *month.lock().unwrap(),
-                    );
-                });
-            })
-            .ok();
+        load(
+            &self.ui.as_weak(),
+            &self.db_path,
+            &self.daily,
+            &self.gate,
+            &self.generation,
+            &self.stats_mode,
+            &self.scale_mode,
+            &self.month,
+            true,
+        );
     }
 
     /// 底层 Slint 窗口（供 lib.rs 1Hz tick 守护窗口样式）。
     pub fn window(&self) -> &slint::Window {
         self.ui.window()
+    }
+}
+
+/// 发起一次（受闸门约束的）后台查库，并在结果回到 UI 线程时写缓存 + 重算视图。
+///
+/// `log_skip` 只影响「被闸门挡下」时的日志：用户点入口（force 语义）时值得记一笔，
+/// 定时器每 15 秒都会被挡一次（例如上一次还没回来）则不必刷屏。
+#[allow(clippy::too_many_arguments)]
+fn load(
+    weak: &slint::Weak<crate::TrafficStats>,
+    db_path: &Path,
+    daily: &Arc<Mutex<CacheState>>,
+    gate: &Arc<Mutex<LoadGate>>,
+    generation: &Arc<AtomicU64>,
+    stats_mode: &Arc<Mutex<i32>>,
+    scale_mode: &Arc<Mutex<i32>>,
+    month: &Arc<Mutex<(i32, u32)>>,
+    log_skip: bool,
+) {
+    // 闸门裁决：同一时刻只允许一个查询在飞，且两次查询不贴在一起
+    let decision = gate.lock().unwrap().admit(Instant::now());
+    if !decision.starts() {
+        if log_skip {
+            log::debug!("历史流量统计：跳过本次查询（{decision:?}）");
+        }
+        return;
+    }
+    if decision == LoadDecision::StartAfterStale {
+        log::warn!("历史流量统计：上次查询的回调超时未归，重新发起");
+    }
+
+    // 代号自增：本线程的结果若比当前代号旧，回到 UI 线程时丢弃
+    let my_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen_arc = Arc::clone(generation);
+    let gate_arc = Arc::clone(gate);
+    let weak = weak.clone();
+    let db_path = db_path.to_path_buf();
+    let daily = Arc::clone(daily);
+    let stats_mode = Arc::clone(stats_mode);
+    let scale_mode = Arc::clone(scale_mode);
+    let month = Arc::clone(month);
+
+    let spawned = std::thread::Builder::new()
+        .name("traffic-daily".into())
+        .spawn(move || {
+            let outcome = query_daily(&db_path);
+            let _ = slint::invoke_from_event_loop(move || {
+                // 无论结果是否过期，都要先释放闸门，否则后续刷新永久卡住
+                gate_arc.lock().unwrap().finish();
+                if gen_arc.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let state = {
+                    let mut cache = daily.lock().unwrap();
+                    merge_outcome(&mut cache, outcome, Local::now());
+                    cache.clone()
+                };
+                recompute(
+                    &ui,
+                    &state,
+                    *stats_mode.lock().unwrap(),
+                    *scale_mode.lock().unwrap(),
+                    *month.lock().unwrap(),
+                );
+            });
+        });
+
+    // 线程起不来（极少见：系统线程耗尽）也必须放闸，否则本窗口再也不刷新
+    if spawned.is_err() {
+        gate.lock().unwrap().finish();
+        log::warn!("历史流量统计：查询线程启动失败，保留当前缓存");
+    }
+}
+
+/// 后台线程里真正执行的那次查询（**不**改任何共享状态，便于单测）。
+///
+/// 失败一律返回 [`TrafficOutcome::Failed`]，绝不返回空表——空表在语义上是
+/// 「查到了，库里没有数据」，会让 UI 把「查询失败」显示成「暂无流量数据」。
+fn query_daily(db_path: &Path) -> TrafficOutcome {
+    // 多取 60 天：日历可以往前翻两个月
+    let since = (Utc::now() - ChronoDuration::days(LOOKBACK_DAYS))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let conn = match crate::analytics::open_readonly(db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("历史流量统计：打开数据库失败 ({})", e);
+            return TrafficOutcome::Failed(format!("打开数据库失败：{e}"));
+        }
+    };
+    let mut rows = match daily_network_traffic_detail(&conn, &since) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("历史流量统计：每日流量查询失败 ({})", e);
+            return TrafficOutcome::Failed(format!("查询失败：{e}"));
+        }
+    };
+    // 过滤未来日期（时钟回拨 / 服务写入了异常时间戳时不该出现在图表里）
+    let today = Local::now().date_naive();
+    rows.retain(|d| d.traffic.date <= today);
+    TrafficOutcome::Ok(rows)
+}
+
+/// 把一次查询结果并入缓存。
+///
+/// 关键规则：**失败绝不覆盖缓存**。打开库失败、查询报错、库被删/锁住……
+/// 这些都不代表「没有流量」，此时保留上次成功结果并把原因写进 `last_error`，
+/// UI 侧在汇总行显示「数据可能不是最新」。只有查询**成功**时才替换行数据。
+fn merge_outcome(cache: &mut CacheState, outcome: TrafficOutcome, now: DateTime<Local>) {
+    match outcome {
+        TrafficOutcome::Ok(rows) => {
+            cache.rows = rows;
+            cache.loaded = true;
+            cache.loaded_at = Some(now);
+            cache.last_error = None;
+        }
+        TrafficOutcome::Failed(reason) => {
+            // 缓存原样保留：rows / loaded / loaded_at 都不动，只记下失败原因
+            cache.last_error = Some(reason);
+        }
     }
 }
 
@@ -343,6 +648,8 @@ struct AggRow {
     label: String,
     up: u64,
     down: u64,
+    /// 该桶里是否混有估算值（旧降采样行按峰值 ×60 推算的近似值）
+    estimated: bool,
 }
 
 impl AggRow {
@@ -354,7 +661,9 @@ impl AggRow {
 /// 按 `mode`（0=日 / 1=周 / 2=月）聚合，结果按日期**降序**（最新在上）。
 ///
 /// 周用 ISO 周（周一起算）：跨月同属一个 ISO 周的两天会合并到同一行。
-fn aggregate(daily: &[DailyTraffic], mode: i32) -> Vec<AggRow> {
+/// 估算标记按「桶内任一天是估算」向上汇总：周/月里混进一天估算值，整桶都不能
+/// 当成精确值展示。第二个参数是含估算值的日期集合（见 [`CacheState::estimated_dates`]）。
+fn aggregate(daily: &[DailyTraffic], mode: i32, estimated_dates: &HashSet<NaiveDate>) -> Vec<AggRow> {
     use std::collections::BTreeMap;
 
     // 键用代表日期（升序），最后整体 reverse 得到降序；同周/同月天然合并。
@@ -373,14 +682,17 @@ fn aggregate(daily: &[DailyTraffic], mode: i32) -> Vec<AggRow> {
             }
             _ => (d.date, d.date.format("%Y-%m-%d").to_string()),
         };
+        let est = estimated_dates.contains(&d.date);
         let slot = by_key.entry(key).or_insert_with(|| AggRow {
             sort_date: key,
             label,
             up: 0,
             down: 0,
+            estimated: false,
         });
         slot.up = slot.up.saturating_add(d.sent);
         slot.down = slot.down.saturating_add(d.recv);
+        slot.estimated |= est;
     }
 
     let mut rows: Vec<AggRow> = by_key.into_values().collect();
@@ -484,6 +796,19 @@ fn format_cal_bytes(bytes: u64) -> String {
     }
 }
 
+/// 日历格流量文本 + 估算标记。
+///
+/// 估算日加 `≈` 前缀（`"≈3.2G"`）。无数据时仍返回空串——`"≈"` 单独出现没有意义，
+/// 会让「今天还没采到数」的格子看起来像有数据。
+fn format_cal_bytes_marked(bytes: u64, estimated: bool) -> String {
+    let base = format_cal_bytes(bytes);
+    if estimated && !base.is_empty() {
+        format!("{EST_MARK}{base}")
+    } else {
+        base
+    }
+}
+
 /// 流量档位（0..4；`total == 0` 视为无数据 → -1）。
 fn traffic_level(total: u64) -> i32 {
     if total == 0 {
@@ -505,7 +830,15 @@ fn traffic_level(total: u64) -> i32 {
 /// 生成 42 个日历格子（周日为每行第一列；首个格子是当月 1 号所在周的周日）。
 ///
 /// 同一天若有多条（正常不会发生）取和；非本月格子不着色（`level = -1`）。
-fn build_calendar(year: i32, month: u32, daily: &[DailyTraffic]) -> Vec<crate::CalCell> {
+/// `estimated_dates` 里的日期，其格内流量文本加 [`EST_MARK`] 前缀——slint 侧
+/// 的 `CalCell` 没有独立的「估算」布尔字段（`overlay.slint` 不在本任务所有权内），
+/// 因此标记拼在 `total_text` 里，改动只落在 Rust 侧。
+fn build_calendar(
+    year: i32,
+    month: u32,
+    daily: &[DailyTraffic],
+    estimated_dates: &HashSet<NaiveDate>,
+) -> Vec<crate::CalCell> {
     use std::collections::HashMap;
 
     let mut by_day: HashMap<NaiveDate, u64> = HashMap::new();
@@ -542,7 +875,10 @@ fn build_calendar(year: i32, month: u32, daily: &[DailyTraffic]) -> Vec<crate::C
             // 今天只在当前月份里出现，跨月格子不必描边
             is_today: in_month && date == today,
             total_text: if in_month {
-                SharedString::from(format_cal_bytes(total))
+                SharedString::from(format_cal_bytes_marked(
+                    total,
+                    estimated_dates.contains(&date),
+                ))
             } else {
                 SharedString::new()
             },
@@ -551,31 +887,44 @@ fn build_calendar(year: i32, month: u32, daily: &[DailyTraffic]) -> Vec<crate::C
     cells
 }
 
-/// 某月（本地日期）的累计流量：(上传, 下载, 是否有数据)。
-fn month_totals(year: i32, month: u32, daily: &[DailyTraffic]) -> (u64, u64, bool) {
+/// 某月（本地日期）的累计流量：(上传, 下载, 是否有数据, 是否含估算值)。
+fn month_totals(
+    year: i32,
+    month: u32,
+    daily: &[DailyTraffic],
+    estimated_dates: &HashSet<NaiveDate>,
+) -> (u64, u64, bool, bool) {
     let mut up = 0u64;
     let mut down = 0u64;
     let mut has = false;
+    let mut estimated = false;
     for d in daily {
         if d.date.year() == year && d.date.month() == month {
             has = true;
             up = up.saturating_add(d.sent);
             down = down.saturating_add(d.recv);
+            estimated |= estimated_dates.contains(&d.date);
         }
     }
-    (up, down, has)
+    (up, down, has, estimated)
 }
 
 /// 重算并写入两个视图的全部属性（纯内存，UI 线程可放心调用）。
+///
+/// 入参是整份 [`CacheState`]（而不只是行数据）：估算标记、失败原因、最后更新时间
+/// 都要参与文案，只传行数据的话这些状态就得再从别处捞一遍。
 fn recompute(
     ui: &crate::TrafficStats,
-    daily: &[DailyTraffic],
+    state: &CacheState,
     stats_mode: i32,
     scale_mode: i32,
     month: (i32, u32),
 ) {
+    let daily = state.traffic_rows();
+    let estimated_dates = state.estimated_dates();
+
     // === 列表视图 ===
-    let agg = aggregate(daily, stats_mode);
+    let agg = aggregate(&daily, stats_mode, &estimated_dates);
     let max = agg.iter().map(|r| r.total()).max().unwrap_or(0);
     // 对数比例的下界：数据中最小的非零总量（0 值条恒为 0，不参与参照）
     let min_nz = agg
@@ -588,6 +937,7 @@ fn recompute(
     let total_up: u64 = agg.iter().fold(0u64, |a, r| a.saturating_add(r.up));
     let total_down: u64 = agg.iter().fold(0u64, |a, r| a.saturating_add(r.down));
     let total = total_up.saturating_add(total_down);
+    let any_estimated = agg.iter().any(|r| r.estimated);
 
     let rows: Vec<crate::TrafficRow> = agg
         .iter()
@@ -595,44 +945,214 @@ fn recompute(
             label: SharedString::from(r.label.clone()),
             up: SharedString::from(format_traffic_bytes(r.up)),
             down: SharedString::from(format_traffic_bytes(r.down)),
-            total: SharedString::from(format_traffic_bytes(r.total())),
+            // 估算行的总量加前缀，避免用户把近似值当精确值（上传/下载分列不动：
+            // 列宽有限，且总量已是估算，再逐列加标记只是噪声）
+            total: SharedString::from(if r.estimated {
+                format!("{EST_MARK}{}", format_traffic_bytes(r.total()))
+            } else {
+                format_traffic_bytes(r.total())
+            }),
             ratio: bar_ratio(r.total(), min_nz, max, log_scale),
         })
         .collect();
 
-    ui.set_has_data(!rows.is_empty());
+    // 空状态面板（`overlay.slint` 里硬编码的「暂无流量数据 / 服务未采集或数据库为空」）
+    // 只在**真的确认没数据**时才允许出现：查询成功过、无失败、且确实零行。
+    //
+    // 那两行文案是 .slint 里的字面量，本任务无权改（overlay-tooltip 所有权）；
+    // 而「查询失败」「首帧还没查到」都会命中 `!has-data` 从而把它显示出来，
+    // 恰好就是「把失败伪装成没流量」的原始 bug。这里的做法是压掉面板，
+    // 改由下面的汇总行说明真实状态。
+    let show_empty_panel = state.loaded && state.last_error.is_none() && rows.is_empty();
+    ui.set_has_data(!show_empty_panel);
     ui.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
-    // 汇总拆两段：主行（条数 + 累计）加粗，明细（上传 / 下载）弱化
-    ui.set_summary_main(SharedString::from(format!(
-        "共 {} 条 · 累计 {}",
-        agg.len(),
-        format_traffic_bytes(total)
-    )));
-    ui.set_summary_sub(SharedString::from(format!(
-        "上传 {} · 下载 {}",
-        format_traffic_bytes(total_up),
-        format_traffic_bytes(total_down)
+    // 汇总拆两段：主行（条数 + 累计）加粗，明细（上传 / 下载）弱化。
+    // 首帧必须说「正在加载」，不能说「共 0 条」——把「还没查」显示成
+    // 「查到 0 条」正是本任务要修的误导。
+    let summary_main = if !state.loaded && agg.is_empty() {
+        if state.last_error.is_some() {
+            "流量数据暂不可用".to_string()
+        } else {
+            "正在加载…".to_string()
+        }
+    } else {
+        format!(
+            "共 {} 条 · 累计 {}",
+            agg.len(),
+            format_traffic_bytes(total)
+        )
+    };
+    ui.set_summary_main(SharedString::from(summary_main));
+    ui.set_summary_sub(SharedString::from(summary_sub_text(
+        state,
+        total_up,
+        total_down,
+        any_estimated,
+        stats_mode,
     )));
 
     // === 日历视图 ===
     ui.set_cells(ModelRc::from(Rc::new(VecModel::from(build_calendar(
-        month.0, month.1, daily,
+        month.0,
+        month.1,
+        &daily,
+        &estimated_dates,
     )))));
     ui.set_month_text(SharedString::from(format!("{} 年 {} 月", month.0, month.1)));
-    let (m_up, m_down, has_month) = month_totals(month.0, month.1, daily);
+    let (m_up, m_down, has_month, m_est) =
+        month_totals(month.0, month.1, &daily, &estimated_dates);
     if has_month {
+        let month_is_current = is_current_month(month, Local::now().date_naive());
         ui.set_cal_summary_main(SharedString::from(format!(
-            "本月总流量 {}",
+            "{}本月总流量 {}{}",
+            if month_is_current { "截至今日 · " } else { "" },
+            if m_est { EST_MARK } else { "" },
             format_traffic_bytes(m_up.saturating_add(m_down))
         )));
         ui.set_cal_summary_sub(SharedString::from(format!(
-            "上传 {} · 下载 {}",
+            "上传 {} · 下载 {}{}",
             format_traffic_bytes(m_up),
-            format_traffic_bytes(m_down)
+            format_traffic_bytes(m_down),
+            if m_est { "（含估算值）" } else { "" }
         )));
     } else {
-        ui.set_cal_summary_main(SharedString::from("本月暂无数据"));
+        // 三种「没有可信数字」的原因要分开说：还没查到 / 查失败 / 真的没数据。
+        // 首帧占位（loaded = false）绝不能说成「暂无数据」——那正是本任务要修的坑。
+        ui.set_cal_summary_main(SharedString::from(if !state.loaded {
+            "正在加载…"
+        } else if state.last_error.is_some() {
+            "本月数据暂不可用"
+        } else {
+            "本月暂无数据"
+        }));
         ui.set_cal_summary_sub(SharedString::new());
+    }
+}
+
+/// 某个月是否就是「今天所在的月」（当年当月）。
+fn is_current_month(month: (i32, u32), today: NaiveDate) -> bool {
+    month.0 == today.year() && month.1 == today.month()
+}
+
+/// 时间范围（数据实际覆盖的日期区间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Coverage {
+    first: NaiveDate,
+    last: NaiveDate,
+}
+
+impl Coverage {
+    /// 从行数据推出覆盖范围；没有数据返回 None。
+    fn of(daily: &[DailyTraffic]) -> Option<Self> {
+        let first = daily.iter().map(|d| d.date).min()?;
+        let last = daily.iter().map(|d| d.date).max()?;
+        Some(Self { first, last })
+    }
+
+    /// 覆盖范围的短文案：`"10-03 ~ 2026-12-02"`（同年只给后端点年份，跨年两端都带）。
+    fn range_text(&self) -> String {
+        if self.first == self.last {
+            return self.first.format("%Y-%m-%d").to_string();
+        }
+        if self.first.year() == self.last.year() {
+            format!(
+                "{} ~ {}",
+                self.first.format("%m-%d"),
+                self.last.format("%Y-%m-%d")
+            )
+        } else {
+            format!(
+                "{} ~ {}",
+                self.first.format("%Y-%m-%d"),
+                self.last.format("%Y-%m-%d")
+            )
+        }
+    }
+}
+
+/// 列表视图汇总次要行：上传/下载明细 + 估算说明 + 覆盖范围 + 最后更新时间。
+///
+/// 这一行是「数据可信度」的唯一出口：查询失败、含估算值、周期没走完
+/// 这三件事都塞在这里，避免为提示单独加 slint 属性（`overlay.slint` 不在本任务
+/// 所有权内）。优先级：失败 > 估算（都与数字准不准直接相关），覆盖范围与
+/// 不完整周期提示次之。
+fn summary_sub_text(
+    state: &CacheState,
+    total_up: u64,
+    total_down: u64,
+    any_estimated: bool,
+    stats_mode: i32,
+) -> String {
+    // 首帧（还没成功查过一次、也没失败）：说「正在读取」而不是「上传 0 B」，
+    // 后者跟「查到了但真没有流量」长得一模一样。
+    if !state.loaded && state.last_error.is_none() {
+        return "正在读取历史数据…".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format!(
+        "上传 {} · 下载 {}",
+        format_traffic_bytes(total_up),
+        format_traffic_bytes(total_down)
+    ));
+    if let Some(err) = &state.last_error {
+        // 失败时明确说「显示的还是上次的数据」，否则用户会把旧数字当实时值
+        parts.push(if state.loaded {
+            format!("数据可能不是最新（{err}），显示上次结果")
+        } else {
+            format!("数据暂不可用（{err}）")
+        });
+    }
+    if any_estimated {
+        parts.push(format!("含估算值（{EST_MARK} 标记）"));
+    }
+    let coverage = Coverage::of(&state.traffic_rows());
+    if let Some(c) = coverage {
+        parts.push(format!("数据范围 {}", c.range_text()));
+    }
+    if let Some(at) = state.loaded_at {
+        parts.push(format!("更新于 {}", at.format("%m-%d %H:%M")));
+    }
+    if let Some(note) = incomplete_period_note(stats_mode, Local::now().date_naive(), coverage) {
+        parts.push(note.to_string());
+    }
+    parts.join(" · ")
+}
+
+/// 「这个桶还没走完」的提示（今天 / 进行中的 ISO 周 / 当月）。
+///
+/// 只在数据覆盖到了今天时才提示：服务停了、最后一次采集是几天前，
+/// 这时说「当周尚未结束」是噪声——用户看到的数字本来就不是当下的。
+/// 覆盖范围由 [`Coverage`] 给出（行数据的最早/最晚日期）。
+fn incomplete_period_note(
+    stats_mode: i32,
+    today: NaiveDate,
+    coverage: Option<Coverage>,
+) -> Option<&'static str> {
+    let covers_today = coverage.is_some_and(|c| c.first <= today && today <= c.last);
+    if !covers_today {
+        return None;
+    }
+    match stats_mode {
+        // 周视图：今天所在 ISO 周一 < 今天，说明这周还没过完
+        1 => {
+            let monday = today - ChronoDuration::days(today.weekday().num_days_from_monday() as i64);
+            if monday < today {
+                Some("当周尚未结束")
+            } else {
+                None
+            }
+        }
+        // 月视图：当月 1 号 < 今天，说明这月还没过完
+        2 => {
+            let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?;
+            if first < today {
+                Some("当月尚未结束")
+            } else {
+                None
+            }
+        }
+        // 日视图：今天这一格随着采集还在长
+        _ => Some("今天数据仍在累计"),
     }
 }
 
@@ -679,6 +1199,29 @@ mod tests {
         }
     }
 
+    /// 一条带估算标记的日数据（`DailyTrafficDetail` 是数据层的对外类型）。
+    fn detail(y: i32, m: u32, d: u32, sent: u64, recv: u64, estimated: bool) -> DailyTrafficDetail {
+        DailyTrafficDetail {
+            traffic: day(y, m, d, sent, recv),
+            estimated,
+        }
+    }
+
+    /// 只有行数据、没有额外状态的缓存（大多数纯函数测试用不到元信息）。
+    fn cache_of(rows: Vec<DailyTrafficDetail>) -> CacheState {
+        CacheState {
+            rows,
+            loaded: true,
+            loaded_at: None,
+            last_error: None,
+        }
+    }
+
+    /// 空估算集合的简写（未加标记的路径）。
+    fn none_est() -> HashSet<NaiveDate> {
+        HashSet::new()
+    }
+
     // === 字节格式化 ===
 
     #[test]
@@ -723,7 +1266,7 @@ mod tests {
             day(2026, 11, 1, 1, 2),       // 周日，仍是第 44 周
             day(2026, 11, 2, 10, 20),     // 周一，第 45 周（周一起算）
         ];
-        let rows = aggregate(&data, 1);
+        let rows = aggregate(&data, 1, &none_est());
         assert_eq!(rows.len(), 2, "跨月的同一 ISO 周必须合并成一个桶");
         // 降序：最新一周在上
         assert_eq!(rows[0].label, "2026/第 45 周");
@@ -744,7 +1287,7 @@ mod tests {
             day(2026, 10, 1, 1, 1),
             day(2026, 11, 1, 7, 8),
         ];
-        let rows = aggregate(&data, 2);
+        let rows = aggregate(&data, 2, &none_est());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].label, "2026/11");
         assert_eq!(rows[0].up, 7);
@@ -759,7 +1302,7 @@ mod tests {
     #[test]
     fn daily_aggregates_per_date_desc() {
         let data = vec![day(2026, 11, 1, 1, 1), day(2026, 11, 3, 3, 4), day(2026, 11, 2, 2, 2)];
-        let rows = aggregate(&data, 0);
+        let rows = aggregate(&data, 0, &none_est());
         assert_eq!(rows.len(), 3);
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, vec!["2026-11-03", "2026-11-02", "2026-11-01"]);
@@ -820,7 +1363,7 @@ mod tests {
     /// 固定用例：2026-11-01 是周日 → 格子 0 必须是 1 号本身。
     #[test]
     fn calendar_nov_2026_starts_on_first() {
-        let cells = build_calendar(2026, 11, &[]);
+        let cells = build_calendar(2026, 11, &[], &none_est());
         assert_eq!(cells.len(), 42);
         assert_eq!(cells[0].day, 1);
         assert!(cells[0].in_month, "1 号所在格必须属于本月");
@@ -841,7 +1384,7 @@ mod tests {
     /// 偏移正确：2026-10-01 是周四 → 前 4 格是 9 月的周日..周三，格子 4 才是 1 号。
     #[test]
     fn calendar_offset_for_month_starting_thursday() {
-        let cells = build_calendar(2026, 10, &[]);
+        let cells = build_calendar(2026, 10, &[], &none_est());
         assert_eq!(cells.len(), 42);
         assert!(!cells[0].in_month);
         assert_eq!(cells[0].day, 27, "首格是 9 月 27 日（周日）");
@@ -861,7 +1404,7 @@ mod tests {
             day(2026, 11, 7, 150 * gb, 0),        // 150GB → level 3
             day(2026, 11, 8, 2048 * gb, 0),       // 2TB → level 4
         ];
-        let cells = build_calendar(2026, 11, &data);
+        let cells = build_calendar(2026, 11, &data, &none_est());
         let find = |d: i32| {
             cells
                 .iter()
@@ -881,13 +1424,15 @@ mod tests {
     #[test]
     fn month_summary_totals() {
         let data = vec![day(2026, 11, 1, 10, 20), day(2026, 11, 2, 1, 2), day(2026, 10, 5, 9, 9)];
-        let (up, down, has) = month_totals(2026, 11, &data);
+        let (up, down, has, est) = month_totals(2026, 11, &data, &none_est());
         assert!(has);
         assert_eq!(up, 11);
         assert_eq!(down, 22);
+        assert!(!est, "没有估算值时不应标记");
         // 没有数据的月份
-        let (_, _, has_empty) = month_totals(2026, 9, &data);
+        let (_, _, has_empty, est_empty) = month_totals(2026, 9, &data, &none_est());
         assert!(!has_empty);
+        assert!(!est_empty);
     }
 
     #[test]
@@ -896,5 +1441,354 @@ mod tests {
         assert_eq!(shift_month((2026, 12), 1), (2027, 1));
         assert_eq!(shift_month((2026, 1), -1), (2025, 12));
         assert_eq!(shift_month((2026, 11), 0), (2026, 11));
+    }
+
+    // === 查询失败保留旧值 ===(本任务的核心回归)
+
+    /// 失败必须保留上次成功结果：行数据、加载时间都不动，只记失败原因。
+    #[test]
+    fn failed_query_keeps_previous_rows() {
+        let mut cache = CacheState::default();
+        let t1 = Local::now();
+        merge_outcome(
+            &mut cache,
+            TrafficOutcome::Ok(vec![detail(2026, 11, 1, 100, 200, false)]),
+            t1,
+        );
+        assert_eq!(cache.rows.len(), 1);
+        assert!(cache.loaded);
+        assert_eq!(cache.loaded_at, Some(t1));
+        assert!(cache.last_error.is_none());
+
+        // 第二次查询失败（例如库被删 / 被锁 / 表结构异常）
+        merge_outcome(
+            &mut cache,
+            TrafficOutcome::Failed("查询失败：disk I/O error".into()),
+            t1 + ChronoDuration::seconds(30),
+        );
+        assert_eq!(
+            cache.rows.len(),
+            1,
+            "查询失败不得清空缓存（旧实现会覆盖成空表，用户误以为真没流量）"
+        );
+        assert_eq!(cache.rows[0].traffic.sent, 100, "旧值必须原样保留");
+        assert_eq!(
+            cache.loaded_at,
+            Some(t1),
+            "失败不应刷新「最后更新时间」，否则提示的「更新于」会变成假时间"
+        );
+        assert!(
+            cache.last_error.as_deref().is_some_and(|e| e.contains("disk I/O error")),
+            "失败原因要传给 UI：{:?}",
+            cache.last_error
+        );
+    }
+
+    /// 失败之后再次成功：新数据替换旧数据，失败原因清空。
+    #[test]
+    fn success_after_failure_replaces_rows_and_clears_error() {
+        let mut cache = cache_of(vec![detail(2026, 11, 1, 1, 2, false)]);
+        merge_outcome(
+            &mut cache,
+            TrafficOutcome::Failed("打开数据库失败".into()),
+            Local::now(),
+        );
+        merge_outcome(
+            &mut cache,
+            TrafficOutcome::Ok(vec![detail(2026, 11, 2, 3, 4, false)]),
+            Local::now(),
+        );
+        assert_eq!(cache.rows.len(), 1);
+        assert_eq!(cache.rows[0].traffic.date, NaiveDate::from_ymd_opt(2026, 11, 2).unwrap());
+        assert!(cache.last_error.is_none(), "成功后必须清掉旧的失败提示");
+    }
+
+    /// 成功但空表（库里确实没数据）**允许**清空缓存 —— 与失败语义相反。
+    #[test]
+    fn successful_empty_result_does_clear_rows() {
+        let mut cache = cache_of(vec![detail(2026, 11, 1, 1, 2, false)]);
+        merge_outcome(&mut cache, TrafficOutcome::Ok(Vec::new()), Local::now());
+        assert!(cache.rows.is_empty(), "查询成功且无数据时应如实显示为空");
+        assert!(cache.loaded, "仍然算「成功加载过一次」");
+        assert!(cache.last_error.is_none());
+    }
+
+    /// 用户可见文案：失败 + 有旧数据 → 明确说「数据可能不是最新」。
+    #[test]
+    fn summary_mentions_stale_data_on_failure() {
+        let mut cache = cache_of(vec![detail(2026, 11, 1, 10, 20, false)]);
+        cache.loaded_at = Some(Local::now());
+        merge_outcome(&mut cache, TrafficOutcome::Failed("查询失败：locked".into()), Local::now());
+        let text = summary_sub_text(&cache, 10, 20, false, 0);
+        assert!(text.contains("数据可能不是最新"), "失败提示缺失：{text}");
+        assert!(text.contains("locked"), "失败原因缺失：{text}");
+        assert!(text.contains("显示上次结果"), "要说清显示的是旧值：{text}");
+    }
+
+    /// 首帧（还没查、也没失败）必须说「正在读取」，不能说「上传 0 B」——
+    /// 后者跟「查到了但确实没有流量」在界面上完全无法区分。
+    #[test]
+    fn summary_says_loading_before_first_result() {
+        let text = summary_sub_text(&CacheState::default(), 0, 0, false, 0);
+        assert!(text.contains("正在读取"), "首帧文案不符：{text}");
+        assert!(!text.contains("上传"), "首帧不能给出伪数字：{text}");
+        assert!(!text.contains("暂无"), "首帧不等于没数据：{text}");
+    }
+
+    /// 首次查询就失败（没有任何旧数据）→ 文案是「暂不可用」而非「上次结果」。
+    #[test]
+    fn summary_says_unavailable_when_never_loaded() {
+        let mut cache = CacheState::default();
+        merge_outcome(
+            &mut cache,
+            TrafficOutcome::Failed("打开数据库失败：no such file".into()),
+            Local::now(),
+        );
+        let text = summary_sub_text(&cache, 0, 0, false, 0);
+        assert!(text.contains("数据暂不可用"), "文案不符：{text}");
+        assert!(!text.contains("上次结果"), "从没成功过，不该提「上次结果」：{text}");
+    }
+
+    // === 估算标记 ===
+
+    /// 日视图：估算日的主行总量带 `≈`，非估算日不带。
+    #[test]
+    fn daily_aggregate_marks_estimated_only_where_flagged() {
+        let rows = vec![
+            detail(2026, 11, 1, 1, 1, false),
+            detail(2026, 11, 2, 2, 2, true),
+        ];
+        let est: HashSet<NaiveDate> = rows
+            .iter()
+            .filter(|d| d.estimated)
+            .map(|d| d.traffic.date)
+            .collect();
+        let data: Vec<DailyTraffic> = rows.iter().map(|d| d.traffic).collect();
+        let agg = aggregate(&data, 0, &est);
+        // 降序：11-02 在前（估算），11-01 在后（精确）
+        assert!(agg[0].estimated, "11-02 是估算日，必须标记");
+        assert!(!agg[1].estimated, "11-01 是精确日，不得标记");
+    }
+
+    /// 周 / 月视图：桶内只要有一天是估算，整桶都要标记（近似值会污染整桶）。
+    #[test]
+    fn weekly_and_monthly_mark_bucket_if_any_day_estimated() {
+        // 2026-11-02(周一) / 11-03 同属第 45 周，其中 11-03 是估算
+        let data = vec![
+            day(2026, 11, 2, 10, 0),
+            day(2026, 11, 3, 20, 0),
+            day(2026, 11, 4, 30, 0),
+        ];
+        let mixed: HashSet<NaiveDate> =
+            [NaiveDate::from_ymd_opt(2026, 11, 3).unwrap()].into_iter().collect();
+        let weekly = aggregate(&data, 1, &mixed);
+        assert_eq!(weekly.len(), 1, "三天同属第 45 周");
+        assert!(weekly[0].estimated, "同一周内有一天估算，整周必须标估算");
+
+        let monthly = aggregate(&data, 2, &mixed);
+        assert_eq!(monthly.len(), 1);
+        assert!(monthly[0].estimated, "同一月内有一天估算，整月必须标估算");
+
+        // 完全不估算：估算集合为空，任何桶都不得标记
+        let none: HashSet<NaiveDate> = HashSet::new();
+        let w_none = aggregate(&data, 1, &none);
+        assert_eq!(w_none.len(), 1);
+        assert!(!w_none[0].estimated, "没有估算日时不得标记");
+        let m_none = aggregate(&data, 2, &none);
+        assert!(!m_none[0].estimated);
+
+        // 估算日落在别的月：本月桶不受影响（不能因为「别处有估算」就全标）
+        let other_month: HashSet<NaiveDate> =
+            [NaiveDate::from_ymd_opt(2026, 10, 3).unwrap()].into_iter().collect();
+        let m_other = aggregate(&data, 2, &other_month);
+        assert_eq!(m_other.len(), 1);
+        assert!(
+            !m_other[0].estimated,
+            "集合里只有不相干的 10 月日期，11 月的桶不该被标记"
+        );
+    }
+
+    /// 日历格：估算日文本前加 `≈`，精确日不加；无数据格保持空串（不出现裸 `≈`）。
+    #[test]
+    fn calendar_cell_text_marks_estimated() {
+        let gb = 1024 * 1024 * 1024u64;
+        let data = vec![day(2026, 11, 5, gb, 0), day(2026, 11, 6, 2 * gb, 0)];
+        let est: HashSet<NaiveDate> =
+            [NaiveDate::from_ymd_opt(2026, 11, 6).unwrap()].into_iter().collect();
+        let cells = build_calendar(2026, 11, &data, &est);
+        let find = |d: i32| {
+            cells
+                .iter()
+                .find(|c| c.in_month && c.day == d)
+                .cloned()
+                .unwrap()
+        };
+        // SharedString 对 &str 有 PartialEq，直接比字符串更好读
+        assert_eq!(find(5).total_text, "1.0G", "精确日不带标记");
+        assert_eq!(find(6).total_text, "≈2.0G", "估算日必须带 ≈");
+        // 无样本的日子：level -1 且文本为空（不能只剩一个 ≈）
+        assert_eq!(find(7).level, -1);
+        assert_eq!(find(7).total_text, "", "无数据格不得出现裸 ≈");
+    }
+
+    #[test]
+    fn format_cal_bytes_marked_only_when_nonzero() {
+        assert_eq!(format_cal_bytes_marked(0, true), "");
+        assert_eq!(format_cal_bytes_marked(0, false), "");
+        assert_eq!(format_cal_bytes_marked(1024, false), "1K");
+        assert_eq!(format_cal_bytes_marked(1024, true), "≈1K");
+    }
+
+    // === 覆盖范围 / 不完整周期 ===
+
+    #[test]
+    fn coverage_text_collapses_same_year() {
+        let c = Coverage {
+            first: NaiveDate::from_ymd_opt(2026, 10, 3).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+        };
+        assert_eq!(c.range_text(), "10-03 ~ 2026-12-02", "同年首个日期省掉年份");
+        let cross = Coverage {
+            first: NaiveDate::from_ymd_opt(2025, 12, 30).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+        };
+        assert_eq!(cross.range_text(), "2025-12-30 ~ 2026-01-02", "跨年两端都要带年份");
+        let one = Coverage {
+            first: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+        };
+        assert_eq!(one.range_text(), "2026-11-05", "只有一天时不画区间");
+        assert_eq!(Coverage::of(&[]), None, "无数据没有覆盖范围");
+    }
+
+    #[test]
+    fn summary_includes_range_and_last_update() {
+        let mut cache = cache_of(vec![
+            detail(2026, 11, 1, 1, 1, false),
+            detail(2026, 11, 30, 2, 2, false),
+        ]);
+        cache.loaded_at = Some(Local::now());
+        let text = summary_sub_text(&cache, 3, 3, false, 0);
+        assert!(text.contains("数据范围 11-01 ~ 2026-11-30"), "覆盖范围缺失：{text}");
+        assert!(text.contains("更新于"), "最后更新时间缺失：{text}");
+    }
+
+    /// 不完整周期提示：只有桶里确实有今天的数据时才提示。
+    #[test]
+    fn incomplete_period_note_cases() {
+        // 周三：所在周一 2026-11-02 早于今天 → 当周未结束
+        let wed = NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
+        let cov = Coverage {
+            first: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            last: wed,
+        };
+        assert_eq!(incomplete_period_note(1, wed, Some(cov)), Some("当周尚未结束"));
+        assert_eq!(incomplete_period_note(2, wed, Some(cov)), Some("当月尚未结束"));
+        assert_eq!(incomplete_period_note(0, wed, Some(cov)), Some("今天数据仍在累计"));
+
+        // 数据里根本没有今天（服务没采数）：不提「不完整」，避免噪声
+        let old = Coverage {
+            first: NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 10, 20).unwrap(),
+        };
+        assert_eq!(incomplete_period_note(1, wed, Some(old)), None);
+        assert_eq!(incomplete_period_note(2, wed, Some(old)), None);
+        assert_eq!(incomplete_period_note(0, wed, Some(old)), None);
+        assert_eq!(incomplete_period_note(0, wed, None), None, "没有数据时不提示");
+
+        // 今天是周一 / 1 号：所在周 / 月刚开头，同样算「未结束」
+        let mon = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let cov_mon = Coverage {
+            first: mon,
+            last: mon,
+        };
+        assert_eq!(incomplete_period_note(1, mon, Some(cov_mon)), None, "周一没有「已过几天」可言");
+        let first_of_month = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let cov_first = Coverage {
+            first: first_of_month,
+            last: first_of_month,
+        };
+        assert_eq!(incomplete_period_note(2, first_of_month, Some(cov_first)), None);
+    }
+
+    // === 刷新不重复查询 ===
+
+    /// 闸门基本语义：第一次放行、在飞时挡住、结束后间隔内仍挡住、间隔过了再放行。
+    #[test]
+    fn load_gate_blocks_duplicate_queries() {
+        let mut gate = LoadGate::default();
+        let t0 = Instant::now();
+
+        assert_eq!(gate.admit(t0), LoadDecision::Start, "首次应放行");
+        assert!(gate.is_in_flight(t0));
+        // 同一毫秒内再来一次（双击入口 / 定时器撞车）：在飞，挡住
+        assert_eq!(gate.admit(t0), LoadDecision::SkipInFlight);
+
+        // 查询回来，但距上次发起还不到 MIN_LOAD_INTERVAL
+        gate.finish();
+        assert_eq!(gate.admit(t0 + Duration::from_millis(500)), LoadDecision::SkipTooSoon);
+        // 恰好等于最小间隔：放行（边界取下界闭合）
+        assert_eq!(gate.admit(t0 + MIN_LOAD_INTERVAL), LoadDecision::Start);
+    }
+
+    /// 闸门放行会记账：被挡下时不得改动 `last_started` / 在飞标记，
+    /// 否则一次被挡的调用会把「上次查询时间」推后，形成自我延长的死循环。
+    #[test]
+    fn load_gate_skip_does_not_mutate_state() {
+        let mut gate = LoadGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.admit(t0), LoadDecision::Start);
+        // 在飞时再来三次，全部挡下
+        for _ in 0..3 {
+            assert_eq!(gate.admit(t0 + Duration::from_secs(1)), LoadDecision::SkipInFlight);
+        }
+        assert_eq!(gate.last_started, Some(t0), "被挡的调用不得推后 last_started");
+        assert_eq!(gate.in_flight_since, Some(t0), "被挡的调用不得改动在飞时刻");
+    }
+
+    /// 查询线程起不来 / 结果过期时也要放闸，否则窗口永久不再刷新。
+    #[test]
+    fn load_gate_finish_allows_next_query_eventually() {
+        let mut gate = LoadGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.admit(t0), LoadDecision::Start);
+        // 模拟后台结果回到 UI 线程：先 finish，再等间隔
+        gate.finish();
+        assert!(!gate.is_in_flight(t0));
+        assert_eq!(gate.admit(t0 + MIN_LOAD_INTERVAL), LoadDecision::Start);
+        // 连续 N 轮「放行 → 结束」都正常，说明不会锁死
+        for i in 1..=3u64 {
+            gate.finish();
+            assert_eq!(
+                gate.admit(t0 + MIN_LOAD_INTERVAL * (i as u32 + 1)),
+                LoadDecision::Start,
+                "第 {i} 轮应放行"
+            );
+        }
+    }
+
+    /// 在飞标记卡死（回调丢失）时，超时后必须能重新发起——
+    /// 否则一次异常就让历史窗口再也不更新，用户完全无感。
+    #[test]
+    fn load_gate_recovers_when_in_flight_is_stale() {
+        let mut gate = LoadGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.admit(t0), LoadDecision::Start);
+        // 回调没回来：一直在飞
+        assert_eq!(
+            gate.admit(t0 + STALE_LOAD_TIMEOUT - Duration::from_secs(1)),
+            LoadDecision::SkipInFlight,
+            "未到超时仍应视为在飞"
+        );
+        // 超过超时：接管
+        assert_eq!(
+            gate.admit(t0 + STALE_LOAD_TIMEOUT),
+            LoadDecision::StartAfterStale,
+            "超时后必须允许重新发起"
+        );
+        assert!(LoadDecision::StartAfterStale.starts());
+        assert!(LoadDecision::Start.starts());
+        assert!(!LoadDecision::SkipInFlight.starts());
+        assert!(!LoadDecision::SkipTooSoon.starts());
     }
 }
