@@ -295,8 +295,8 @@ impl ProcessNetReader {
                 return (HashMap::new(), false);
             }
         };
-        // pid → (速率窗口内合计, 速率窗口行数, 最新行速率, 最新行累计, 该 pid 最新 ts)
-        let mut acc: HashMap<u32, (u64, u32, u64, u64, i64)> = HashMap::new();
+        // pid → (速率窗口内合计, 速率窗口行数, 最新行速率, 最新行累计, 该 pid 最新 ts, 该 pid 的 pid_start)
+        let mut acc: HashMap<u32, (u64, u32, u64, u64, i64, u64)> = HashMap::new();
         // 全表最新 ts（只看 60s 窗口内即可：窗口外的行早已超过陈旧阈值）
         let mut max_ts: Option<i64> = None;
         let rows = stmt.query_map(rusqlite::params![since], |r| {
