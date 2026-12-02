@@ -185,6 +185,11 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     // 运行，才有权限开这个会话。前台 `Run` 调试时通常降级（enabled=false），
     // 此时 GUI 的网络列显示「—」而不是 0——不把「采不到」伪装成「没流量」。
     let next_net_session = find_stutter_core::net_tracer::NetSession::with_id(logger.next_net_session_id());
+    // 先持久化分配结果，再尝试启动 ETW。启动失败也必须保留这个高水位，
+    // 否则下次服务重启会重新分配到旧行仍在保留期内的 session_id。
+    if let Err(e) = logger.write_net_tracer_status_with_session(false, Some(next_net_session.id)) {
+        warn!("persist net session before start failed: {}", e);
+    }
     let mut net_tracer = find_stutter_core::NetTracer::start_with_session(next_net_session);
     // 采集可用性是运行期可变的（消费线程退出会把 enabled 翻成 false，见
     // `NetTracer` 注释），所以 `net_enabled` 只是「上一拍看到的值」，用来在

@@ -208,7 +208,9 @@ impl NetTracer {
                     warn!("进程网络采集初始化失败，该能力静默关闭: {e}");
                     Self {
                         enabled: Arc::new(AtomicBool::new(false)),
-                        session: NetSession::default(),
+                        // 保留已分配会话号：它已作为持久化高水位写入状态表，
+                        // 失败时归零会让下次重启重复使用旧行所属的会话号。
+                        session,
                         last: HashMap::new(),
                         instances: HashMap::new(),
                         last_at: None,
@@ -224,7 +226,7 @@ impl NetTracer {
             warn!("进程网络采集仅支持 Windows，已关闭");
             Self {
                 enabled: Arc::new(AtomicBool::new(false)),
-                session: NetSession::default(),
+                session,
                 last: HashMap::new(),
                 instances: HashMap::new(),
                 last_at: None,
