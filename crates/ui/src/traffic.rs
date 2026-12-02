@@ -15,8 +15,13 @@
 //!
 //! ## 口径
 //!
-//! 数据层 [`daily_network_traffic`] 已经处理了「>3 天的分钟级降采样行 ×60 补偿」，
+//! 数据层 [`daily_network_traffic`] 已经按「字节总量」口径算好每日流量：原始行取
+//! 本采样间隔的字节增量，降采样分钟行取该分钟聚合出的 SUM（不再按峰值 ×60 反推）。
 //! 本模块**不做任何补偿/换算**，只做按日 → 按周/月的纯加法聚合。
+//!
+//! 历史库里被旧版本降采样过的分钟行没有字节总量，数据层按峰值 ×60 估算并标记为
+//! 估算值（见 `DailyTrafficDetail::estimated`）；若要在这类日期上提示「估算」，
+//! 需改用 `daily_network_traffic_detail`，本模块目前直接消费 `DailyTraffic`。
 
 use std::path::PathBuf;
 use std::rc::Rc;

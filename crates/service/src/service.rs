@@ -51,6 +51,16 @@ pub const SERVICE_DISPLAY_NAME: &str = "Find Stutter Monitor";
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
+/// 采集状态翻转检测：返回需要**立即落库**的新状态，未翻转返回 `None`。
+///
+/// 为什么单独抽出来：`net_tracer_status` 只在启动和每 `net_status_every`
+/// （1 分钟）各写一次，而 ETW 会话可能在任意一拍断掉。翻转必须立刻落库，
+/// 否则 GUI 在最坏情况下要多显示 1 分钟的「0 B/s」才改成「—」——正是这次要修的
+/// 「采不到被伪装成没流量」。逻辑足够纯，抽出来可以直接断言。
+fn net_status_change(prev: bool, now: bool) -> Option<bool> {
+    (prev != now).then_some(now)
+}
+
 /// 追加一行到 binary 同目录的 `find-stutter-service.diag.log`（用于 SCM 启动调试）
 pub fn diag_log(msg: &str) {
     use std::io::Write;
@@ -151,19 +161,29 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     // 运行，才有权限开这个会话。前台 `Run` 调试时通常降级（enabled=false），
     // 此时 GUI 的网络列显示「—」而不是 0——不把「采不到」伪装成「没流量」。
     let mut net_tracer = find_stutter_core::NetTracer::start();
-    if let Err(e) = logger.write_net_tracer_status(net_tracer.enabled()) {
+    // 采集可用性是运行期可变的（消费线程退出会把 enabled 翻成 false，见
+    // `NetTracer` 注释），所以 `net_enabled` 只是「上一拍看到的值」，用来在
+    // **状态翻转的那一刻**补写一次 status，让 GUI 立刻从「有数」切到「—」，
+    // 而不是干等 `net_status_every`（1 分钟）那一拍。
+    let mut net_enabled = net_tracer.enabled();
+    if let Err(e) = logger.write_net_tracer_status(net_enabled) {
         warn!("write_net_tracer_status failed: {}", e);
     }
+    let net_session = net_tracer.session();
     diag_log(&format!(
-        "run_foreground: NetTracer enabled={}",
-        net_tracer.enabled()
+        "run_foreground: NetTracer enabled={} session={} started_at={}",
+        net_enabled, net_session.id, net_session.started_at
     ));
 
-    // 存活进程清理 / 采集状态心跳间隔：按 interval_ms 换算成 tick 数。
+    // 存活进程清理 / 实例同步 / 采集状态心跳间隔：按 interval_ms 换算成 tick 数。
     // 实际单 tick 周期 = interval_ms + 本轮采集耗时，故真实间隔略大于标称值，
-    // 对「5 分钟清理一次」「1 分钟刷一次状态」这类粗粒度节拍无影响。
+    // 对「1 分钟一次」这类粗粒度节拍无影响。
     let tick_ms = config.sampling.interval_ms.max(1) as u64;
-    let net_prune_every = (300_000 / tick_ms).max(1);
+    // 实例同步与存活清理合并成同一拍、间隔从 5 分钟收紧到 1 分钟：
+    // pid 复用窗口直接等于这个间隔（期间新进程会继承旧进程的累计值），5 分钟
+    // 太长——机器上每分钟都有进程起落，撞 pid 的概率不低。成本是一次全进程
+    // 枚举（几十毫秒 / 分钟），且这份快照同时供实例判别和存活判定复用。
+    let net_instance_every = (60_000 / tick_ms).max(1);
     // 采集状态必须定期刷新：GUI 用「enabled=1 且 updated_at 在 5 分钟内」判定可用，
     // 只在启动写一次的话 5 分钟后网络列会集体变成「—」。
     let net_status_every = (60_000 / tick_ms).max(1);
@@ -272,7 +292,28 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         // 进程级网络：每 tick 写**全部**有累计记录的 pid（含 0 速率的静默行）。
         // 必须写 0 行，否则 UI 用「窗口内行数」求平均时，缺行会让静默 pid 的
         // 累计值过期、速率窗口失真。
-        if net_tracer.enabled() {
+        //
+        // 注意 `enabled()` 每拍都要重新取：消费线程中途退出时它会翻成 false，
+        // 此时**一条行都不能写**——写 0 速率行会让 GUI 端「最新行是否还在更新」
+        // 的陈旧判定永远命中，把「采不到」显示成「没流量」。
+        let net_now_enabled = net_tracer.enabled();
+        if let Some(now_enabled) = net_status_change(net_enabled, net_now_enabled) {
+            // 状态翻转（尤其是可用 → 不可用）必须立刻落库，不等 1 分钟的节拍
+            net_enabled = now_enabled;
+            if let Err(e) = logger.write_net_tracer_status(net_enabled) {
+                warn!("write_net_tracer_status failed: {}", e);
+            }
+            if net_enabled {
+                diag_log(&format!("run_foreground: tick={} NetTracer 恢复可用", count));
+            } else {
+                warn!("ETW 网络采集已中断（消费线程退出），网络列改为「—」");
+                diag_log(&format!(
+                    "run_foreground: tick={} NetTracer 不可用（会话中断或初始化失败）",
+                    count
+                ));
+            }
+        }
+        if net_enabled {
             let rates = net_tracer.take_rates();
             if !rates.is_empty() {
                 let rows: Vec<find_stutter_core::logger::ProcessNetRow> = rates
@@ -287,15 +328,30 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                     .collect();
                 logger.write_process_net(sample.timestamp.timestamp(), &rows);
             }
-            if count % net_prune_every == 0 {
-                let alive = find_stutter_core::net_tracer::alive_pids();
-                net_tracer.retain_alive(&|pid| alive.contains(&pid));
+            if count % net_instance_every == 0 {
+                // 存活 + 实例标识一次取全：pid 会被系统复用，只有「pid + 启动时间」
+                // 才唯一标识一个进程实例。sync_instances 先识别换代、丢掉上一代
+                // 实例的累计基线，retain_alive 再剔掉已退出的 pid（含其 ETW 累计值）。
+                let alive = find_stutter_core::net_tracer::alive_instances();
+                let reused = net_tracer.sync_instances(&alive);
+                if !reused.is_empty() {
+                    diag_log(&format!(
+                        "run_foreground: tick={} 检测到 pid 复用（{} 个），已重置累计基线",
+                        count,
+                        reused.len()
+                    ));
+                }
+                net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
             }
             if count % net_status_every == 0 {
-                if let Err(e) = logger.write_net_tracer_status(net_tracer.enabled()) {
+                if let Err(e) = logger.write_net_tracer_status(net_enabled) {
                     warn!("write_net_tracer_status failed: {}", e);
                 }
             }
+        } else if count % net_instance_every == 0 {
+            // 采集不可用期间也要清理本地表：否则断流期间旧基线一直占内存。
+            let alive = find_stutter_core::net_tracer::alive_instances();
+            net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
         }
 
         if count % 10 == 0 {
@@ -531,6 +587,19 @@ mod tests {
         // GUI 端可能依赖此名做日志提示，必须稳定
         assert_eq!(SERVICE_NAME, "FindStutter");
         assert!(!SERVICE_DISPLAY_NAME.is_empty());
+    }
+
+    /// 采集状态翻转必须被识别：可用 → 不可用要在**当拍**落库，
+    /// 不能等 1 分钟的状态刷新节拍（否则 GUI 会多显示一分钟的「0 B/s」）。
+    #[test]
+    fn net_status_change_detects_flip() {
+        // 可用 → 不可用：断开，必须立即写 enabled=0
+        assert_eq!(net_status_change(true, false), Some(false));
+        // 不可用 → 可用：恢复，同样立即写
+        assert_eq!(net_status_change(false, true), Some(true));
+        // 状态没变：不重复写（避免每拍都打库）
+        assert_eq!(net_status_change(true, true), None);
+        assert_eq!(net_status_change(false, false), None);
     }
 
     /// 验证：request_stop 能让循环退出

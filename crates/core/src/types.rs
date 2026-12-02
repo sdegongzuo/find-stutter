@@ -58,8 +58,22 @@ pub struct Sample {
     pub context_switches_per_sec: f32,
 
     // 网络 I/O (bytes/sec)
+    /// 发送速率（**B/s**）：采集器已按实际采样间隔归一化（字节增量 / dt）。
+    /// 展示与卡顿阈值判定用这一列，不能当字节增量求和。
     pub net_sent_bps: u64,
+    /// 接收速率（**B/s**）：口径同上。
     pub net_recv_bps: u64,
+    /// 本采样间隔的发送**字节增量**（未归一化）。
+    ///
+    /// 与 `net_sent_bps` 是两种量纲，用途严格分离：
+    /// - `net_sent_bps` = 增量 / dt，是速率，用于实时显示与 spike 判定；
+    /// - `net_sent_bytes` = 增量原值，是字节数，用于累计流量统计。
+    ///
+    /// 累计流量必须用这一列：把速率列按「每行 1 秒」求和，在实际间隔 ≠ 1s 时
+    /// （采集耗时拉长、空闲降频）会系统性低估真实字节量。
+    pub net_sent_bytes: u64,
+    /// 本采样间隔的接收字节增量（口径同 [`Sample::net_sent_bytes`]）。
+    pub net_recv_bytes: u64,
     pub net_sent_total: u64,
     pub net_recv_total: u64,
 
@@ -104,6 +118,8 @@ impl Default for Sample {
             context_switches_per_sec: 0.0,
             net_sent_bps: 0,
             net_recv_bps: 0,
+            net_sent_bytes: 0,
+            net_recv_bytes: 0,
             net_sent_total: 0,
             net_recv_total: 0,
             gpu_usage: None,
