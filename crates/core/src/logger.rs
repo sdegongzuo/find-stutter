@@ -5,7 +5,6 @@ use crate::types::{
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use log::warn;
 use rusqlite::{params, Connection};
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -107,6 +106,10 @@ impl Logger {
                 net_recv_bps INTEGER,
                 net_sent_total INTEGER,
                 net_recv_total INTEGER,
+                -- 降采样分钟行的「该分钟字节总量」（SUM 口径）。原始 1Hz 行不写这两列：
+                -- net_*_bps 本身就是该采样间隔内网卡计数的差分，即真实字节数。
+                net_sent_bytes INTEGER,
+                net_recv_bytes INTEGER,
                 gpu_usage REAL,
                 cpu_temp REAL,
                 gpu_temp REAL,
@@ -247,6 +250,13 @@ impl Logger {
         let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN dpc_percent REAL;");
         let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN interrupt_percent REAL;");
         let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN context_switches_per_sec INTEGER;");
+
+        // 迁移（2026-12-02）：降采样分钟行的「该分钟字节总量」列。
+        // 旧降采样行只有 MAX(net_*_bps) 峰值，没有字节总量，故这两列对旧行恒为
+        // NULL——读取侧据此把该分钟标记为「估算值」，不静默当成精确值。
+        // 旧库补列后读路径不受影响（缺失即 NULL），新库在建表语句里已含该列。
+        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN net_sent_bytes INTEGER;");
+        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN net_recv_bytes INTEGER;");
 
         // M6：时间戳索引真正落地（PRD §3.3）。
         // 分析页严格只读 stutter.db，无法在只读连接上 CREATE INDEX，故索引必须在
@@ -577,6 +587,12 @@ impl Logger {
     /// cpu_per_core 置 NULL（当前无任何读取方消费该列）。整数列一律 CAST 回
     /// INTEGER，保持列亲和性（读取方按 Option<i64> 取值，混入 REAL 会解析失败）。
     ///
+    /// 网络流量是**双口径**落库：`net_sent_bps` / `net_recv_bps` 取 MAX 保留
+    /// 「该分钟内峰值那一秒」的证据（速率展示用），`net_sent_bytes` /
+    /// `net_recv_bytes` 取 SUM 记录该分钟的**字节总量**（流量统计用）。
+    /// 只留峰值会让累计流量无法还原（一分钟内两笔各 100 B 只剩 100 B），
+    /// 靠峰值 ×60 反推又会把突发时段高估成「整分钟都跑峰值速率」。
+    ///
     /// 幂等性：原始行的 timestamp 恒为 to_rfc3339()（带小数秒/时区后缀，长度 > 19），
     /// 降采样行是分钟对齐的 YYYY-MM-DDTHH:MM:SS（长度恰 19）；谓词
     /// length(timestamp) > 19 保证已聚合行不会被重复选中。
@@ -610,6 +626,7 @@ impl Logger {
                 mem_usage_percent, mem_used_mb, mem_total_mb, mem_available_mb,
                 swap_usage_percent, disk_read_bps, disk_write_bps,
                 net_sent_bps, net_recv_bps, net_sent_total, net_recv_total,
+                net_sent_bytes, net_recv_bytes,
                 gpu_usage, cpu_temp, gpu_temp, process_count, thread_count,
                 commit_bytes, commit_limit, page_reads_per_sec,
                 disk_busy_percent, disk_avg_io_ms, dpc_percent, interrupt_percent,
@@ -621,6 +638,8 @@ impl Logger {
                 CAST(AVG(mem_total_mb) AS INTEGER), CAST(AVG(mem_available_mb) AS INTEGER),
                 AVG(swap_usage_percent), MAX(disk_read_bps), MAX(disk_write_bps),
                 MAX(net_sent_bps), MAX(net_recv_bps), MAX(net_sent_total), MAX(net_recv_total),
+                CAST(COALESCE(SUM(net_sent_bps), 0) AS INTEGER),
+                CAST(COALESCE(SUM(net_recv_bps), 0) AS INTEGER),
                 AVG(gpu_usage), AVG(cpu_temp), MAX(gpu_temp),
                 CAST(AVG(process_count) AS INTEGER), 0,
                 CAST(AVG(commit_bytes) AS INTEGER), CAST(MAX(commit_limit) AS INTEGER),
@@ -869,25 +888,172 @@ pub fn local_this_week_bounds() -> (String, String) {
     (start.to_rfc3339(), end.to_rfc3339())
 }
 
+/// 探测 `samples` 是否含某列（旧库兼容）。
+///
+/// `net_sent_bytes` / `net_recv_bytes` 是 2026-12-02 新增列：老库（或还没被新版
+/// 服务迁移过的库）缺这两列时不能直接引用，否则 SQL 报「no such column」，
+/// 整个流量统计会退化成空值。故查询前先探测，缺失即退化为旧口径。
+fn samples_has_column(conn: &Connection, column: &str) -> bool {
+    conn.prepare("PRAGMA table_info(samples)")
+        .and_then(|mut stmt| {
+            let names: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(names.iter().any(|n| n == column))
+        })
+        .unwrap_or(false)
+}
+
+/// samples 单行「网络字节总量」的 SQL 表达式——累计流量口径的**单一来源**。
+///
+/// 三种行形态各取所需，不能混用：
+/// - 原始 1Hz 行（`length(timestamp) > 19`）：`net_*_bps` 本身就是该采样间隔内
+///   网卡计数的差分，即真实字节数，直接取值；
+/// - 新降采样分钟行（`length == 19` 且 `net_*_bytes` 非 NULL）：取降采样时算好的
+///   分钟 SUM，是**精确值**；
+/// - 旧降采样分钟行（`net_*_bytes` 为 NULL，只剩 `MAX(net_*_bps)`）：字节总量
+///   已不可恢复，只能按「峰值 × 60」估算，并由 [`row_estimated`] 标记为估算值——
+///   不能把估算值静默当成精确值。
+///
+/// 三个表达式供 [`sum_network_traffic_detail`] 与 [`daily_network_traffic_detail`]
+/// 共用，保证「今日 / 本周」与「历史每日」的统计口径严格一致。
+fn row_sent_bytes(has_bytes_col: bool) -> String {
+    if has_bytes_col {
+        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_sent_bps, 0) ELSE COALESCE(net_sent_bytes, COALESCE(net_sent_bps, 0) * 60) END".to_string()
+    } else {
+        // 列不存在：库里只可能是旧降采样行，一律按旧口径（峰值 ×60）估算
+        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_sent_bps, 0) ELSE COALESCE(net_sent_bps, 0) * 60 END".to_string()
+    }
+}
+
+/// 接收方向的同款表达式，口径与 [`row_sent_bytes`] 完全对称。
+fn row_recv_bytes(has_bytes_col: bool) -> String {
+    if has_bytes_col {
+        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_recv_bps, 0) ELSE COALESCE(net_recv_bytes, COALESCE(net_recv_bps, 0) * 60) END".to_string()
+    } else {
+        "CASE WHEN length(timestamp) > 19 THEN COALESCE(net_recv_bps, 0) ELSE COALESCE(net_recv_bps, 0) * 60 END".to_string()
+    }
+}
+
+/// 该行是否「只剩峰值、字节总量只能估算」。
+///
+/// 有字节总量列时：分钟行的 `net_sent_bytes` 为 NULL 即旧行；
+/// 无该列时：分钟行**必然**都是旧行，全部标记为估算。
+fn row_estimated(has_bytes_col: bool) -> String {
+    if has_bytes_col {
+        "CASE WHEN length(timestamp) <= 19 AND net_sent_bytes IS NULL THEN 1 ELSE 0 END".to_string()
+    } else {
+        "CASE WHEN length(timestamp) <= 19 THEN 1 ELSE 0 END".to_string()
+    }
+}
+
+/// 累计流量与其精度标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrafficEstimate {
+    /// 上传字节
+    pub sent: u64,
+    /// 下载字节
+    pub recv: u64,
+    /// 是否含估算部分：窗口内存在「只剩峰值」的旧降采样行（按 MAX×60 估算）
+    pub estimated: bool,
+}
+
+/// 把时间戳边界归一成 `YYYY-MM-DDTHH:MM:SS`（UTC，秒精度）。
+///
+/// samples 里的 timestamp 有两族写法：原始行是带小数秒与时区后缀的 RFC3339
+/// （`to_rfc3339()`，长度 > 19），降采样行是不带后缀的 19 字符分钟串。两族在
+/// 字典序上的相对位置只在秒精度上稳定：19 字符串恒为带后缀串的前缀、字典序更小。
+/// 故统一用 19 字符边界比较——本地日边界落在整分钟（如 UTC+5:30 的当地零点 =
+/// 18:30:00 UTC）时，边界上那个降采样分钟行不会被漏掉。
+///
+/// 解析失败（脏数据）时原样返回，保持旧行为而不是拒绝查询。
+fn normalize_bound(ts: &str) -> String {
+    match parse_sample_timestamp(ts) {
+        Some(dt) => format_bound(dt),
+        None => ts.to_string(),
+    }
+}
+
+/// `DateTime<Utc>` → 19 字符 `YYYY-MM-DDTHH:MM:SS`（秒精度）串。
+fn format_bound(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+/// 闭区间上界 `end` 对应的**开区间**上界：`end` 所在整秒结束后那一刻。
+///
+/// 归一成秒精度会把上界截断，若仍用 `timestamp <= end` 比较，`end` 这一秒内带小数秒
+/// 的原始行（`to_rfc3339()` 恒带小数秒）就会被漏掉——「今日流量」每次刷新少算最近
+/// 一秒。改成 `< end+1s` 后，`end` 所在整秒被完整包含，且仍是索引友好的范围扫描。
+fn bound_exclusive_end(ts: &str) -> String {
+    match parse_sample_timestamp(ts) {
+        Some(dt) => format_bound(dt + ChronoDuration::seconds(1)),
+        None => ts.to_string(),
+    }
+}
+
+/// samples 里的一条 timestamp 字符串 → `DateTime<Utc>`（两族写法都认）。
+///
+/// `DateTime::parse_from_rfc3339` 可以解析不带时区后缀的 19 字符串（按本地时区
+/// 解释），故必须**先**按 19 字符分钟串（UTC）解析，再退到 RFC3339：降采样行
+/// 的时间语义本来就是 UTC 整分钟，按本地时区解释会整体偏移。
+fn parse_sample_timestamp(ts: &str) -> Option<DateTime<Utc>> {
+    chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .map(|n| Utc.from_utc_datetime(&n))
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(ts)
+                .map(|d| d.with_timezone(&Utc))
+                .ok()
+        })
+}
+
 /// 统计 `[start, end]` 时间窗内 samples 的累计网络流量 `(发送字节, 接收字节)`。
 ///
-/// 口径说明：samples 以约 1 秒间隔落库，`net_sent_bps` / `net_recv_bps` 是该秒
-/// 的传输字节数（相邻两次网卡计数的差分），对窗口内样本求和即为该窗口累计流量
-/// 的近似值。相比 `net_sent_total` / `net_recv_total`（操作系统自开机累计、重启
-/// 清零，跨天/跨周无法直接取差），速率求和跨重启依然成立，故以它作为
-/// 「今日 / 本周累计流量」的统一口径。
+/// 口径见 [`TrafficEstimate`]：原始 1Hz 行取 `net_*_bps`（该采样间隔内网卡计数
+/// 差分，即真实字节数），降采样分钟行取降采样时算好的分钟 SUM（`net_*_bytes`），
+/// 因此**降采样前后窗口总量一致**。相比 `net_sent_total` / `net_recv_total`
+/// （操作系统自开机累计、重启清零，跨天/跨周无法直接取差），逐行字节量求和跨重启
+/// 依然成立，故以它作为「今日 / 本周累计流量」的统一口径。
+///
+/// 需要知道结果里是否混了估算值时用 [`sum_network_traffic_detail`]。
 pub fn sum_network_traffic(
     conn: &Connection,
     start: &str,
     end: &str,
 ) -> anyhow::Result<(u64, u64)> {
-    let (sent, recv): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(SUM(net_sent_bps), 0), COALESCE(SUM(net_recv_bps), 0) \
-         FROM samples WHERE timestamp BETWEEN ?1 AND ?2",
-        params![start, end],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    )?;
-    Ok((sent.max(0) as u64, recv.max(0) as u64))
+    let t = sum_network_traffic_detail(conn, start, end)?;
+    Ok((t.sent, t.recv))
+}
+
+/// 与 [`sum_network_traffic`] 同口径，额外返回「是否含估算值」。
+///
+/// 边界归一为秒精度 UTC 串后按左闭右开比较：上界用 [`bound_exclusive_end`] 扩到
+/// `end` 所在整秒结束，避免带小数秒的原始行在边界上因字典序错位被漏掉。
+pub fn sum_network_traffic_detail(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+) -> anyhow::Result<TrafficEstimate> {
+    let start = normalize_bound(start);
+    let end_excl = bound_exclusive_end(end);
+    let has_bytes = samples_has_column(conn, "net_sent_bytes");
+    let sql = format!(
+        "SELECT COALESCE(SUM({}), 0), COALESCE(SUM({}), 0), COALESCE(SUM({}), 0) \
+         FROM samples WHERE timestamp >= ?1 AND timestamp < ?2",
+        row_sent_bytes(has_bytes),
+        row_recv_bytes(has_bytes),
+        row_estimated(has_bytes),
+    );
+    let (sent, recv, estimated): (i64, i64, i64) =
+        conn.query_row(&sql, params![start, end_excl], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    Ok(TrafficEstimate {
+        // 负值（网卡计数回绕等异常）clamp 到 0，避免 u64 溢出
+        sent: sent.max(0) as u64,
+        recv: recv.max(0) as u64,
+        estimated: estimated > 0,
+    })
 }
 
 /// 某一天（本地时区）的累计网络流量。
@@ -895,86 +1061,193 @@ pub fn sum_network_traffic(
 pub struct DailyTraffic {
     /// 本地日期
     pub date: NaiveDate,
-    /// 上传字节（已做降采样补偿）
+    /// 上传字节
     pub sent: u64,
-    /// 下载字节（已做降采样补偿）
+    /// 下载字节
     pub recv: u64,
+}
+
+/// 与 [`DailyTraffic`] 同数据，额外带「该日是否含估算值」。
+///
+/// 单独成一个类型而不是给 [`DailyTraffic`] 加字段：后者是 UI / CLI 已在用的
+/// 公开结构（`crates/ui/src/traffic.rs` 直接按字面量构造），加字段会波及本模块
+/// 之外的代码。UI 需要「估算」标记时改用 [`daily_network_traffic_detail`] 即可。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyTrafficDetail {
+    /// 本地日期与当日字节量
+    pub traffic: DailyTraffic,
+    /// 该日是否含估算值：包含「只剩峰值」的旧降采样行（详见 [`TrafficEstimate`]）。
+    /// true 表示该日总量是估算值，不能当成精确值展示。
+    pub estimated: bool,
 }
 
 /// 按**本地时区日期**聚合 `samples` 中 `timestamp >= since` 的累计网络流量，
 /// 结果按日期升序。
 ///
-/// 与 [`sum_network_traffic`] 同一口径（速率列求和即累计字节），区别只在两点：
-/// **降采样补偿**与**归本地日**。
+/// 与 [`sum_network_traffic`] **同一口径**（共用 [`row_sent_bytes`] 等表达式），
+/// 区别只在归本地日与回溯范围。因此「今日悬浮窗」的数字与「历史统计里今天那格」
+/// 必然一致，且降采样前后总量一致。
 ///
-/// ## 为什么分钟行要 ×60
+/// ## 为什么按当地日边界切 UTC 区间
 ///
-/// 超过 `hot_retention_days` 的原始 1Hz 行会被 [`Logger::downsample_cold_samples`]
-/// 聚合为每分钟一行，速率列取 `MAX(net_sent_bps)`——即「该分钟内峰值那一秒的字节数」，
-/// 是降采样后唯一可得的分钟代表值。因此求和时必须把分钟行的值乘 60 还原成
-/// 「一分钟累计」量级，否则超过热保留期的历史流量会只有真实值的约 1/60。
-/// 注意这是**估算**：`MAX` 在平稳时段会高估（把峰值当成整分钟的平均速率），
-/// 在突发时段会低估（一分钟内多次突发只取最大值）。原始行不做补偿。
+/// 库里 `timestamp` 一律是 UTC。此前的做法是 SQL 先按 `substr(timestamp,1,13)`
+/// 聚成 UTC 小时桶、Rust 侧再把整点换算成本地日期——整点偏移时区（UTC+8、UTC-5）
+/// 尚可，但**半小时时区**（UTC+5:30、UTC+5:45）的本地日边界落在某个小时桶中间，
+/// 该桶被整体归到桶起点所属的本地日，于是两个相邻本地日的流量会并进一天。
 ///
-/// ## 为什么先按 UTC 小时桶再归本地日
+/// 现在改为：先用一条 `MIN/MAX` 查出数据跨越的时间范围，Rust 侧据此按 `Local` 时区
+/// 逐天算出「当地零点对应的 UTC 时刻」（见 [`local_day_bounds`]），再对每天发一条
+/// 左闭右开的区间聚合 SQL。过滤全程留在 SQLite 内、命中 `timestamp` 索引，
+/// **不把逐行数据拉回 Rust**，查询量级是 O(天数) 而非 O(行数)。
 ///
-/// 全表可到数十万行，逐行拉到 Rust 侧解析时区代价过高，故 SQL 先按
-/// `substr(timestamp, 1, 13)`（"YYYY-MM-DDTHH"）聚成 UTC 小时桶，Rust 侧再把
-/// 每个整点换算成本地日期。整点偏移的时区（如东八区 UTC+8、UTC-5）下，
-/// 一小时桶完整落在同一本地日内，**零误差**；非整点偏移时区（如 UTC+5:30、
-/// UTC+5:45）的本地日边界会切在某小时桶中间，该桶被整体归到桶起点对应的
-/// 本地日，跨边界的当天最多偏差一小时的流量（这是本实现已知的限制，
-/// 换取的是 O(天数×24) 而非 O(行数) 的解析开销）。
+/// 与旧的「UTC 小时桶 + 整点归日」相比：半小时时区（UTC+5:30）的当地零点落在
+/// `18:30 UTC`，旧实现会把 18:00~19:00 这个桶整块算给其中一天，导致相邻两天串账；
+/// 按区间的实现在这里是精确的。
 ///
 /// ## `length(timestamp) > 19` 的判别依据
 ///
 /// 原始行 timestamp 为 `to_rfc3339()`，带小数秒与时区后缀，长度恒 > 19；
 /// 降采样行是分钟对齐的 `YYYY-MM-DDTHH:MM:SS`，长度恰为 19。该谓词与
-/// `downsample_cold_samples` 的幂等谓词完全一致，因此补偿口径与清洗口径不会错位。
+/// `downsample_cold_samples` 的幂等谓词完全一致，因此统计口径与清洗口径不会错位。
 pub fn daily_network_traffic(conn: &Connection, since: &str) -> anyhow::Result<Vec<DailyTraffic>> {
-    // 按 UTC 小时预聚合降维：分钟行（length == 19）×60 补偿，原始行原样累加；
-    // 两列都可能为 NULL（采样缺失），用 COALESCE 兜底为 0。
-    let mut stmt = conn.prepare(
-        "SELECT substr(timestamp, 1, 13) AS utc_hour, \
-                COALESCE(SUM(CASE WHEN length(timestamp) > 19 THEN net_sent_bps ELSE net_sent_bps * 60 END), 0), \
-                COALESCE(SUM(CASE WHEN length(timestamp) > 19 THEN net_recv_bps ELSE net_recv_bps * 60 END), 0) \
-         FROM samples \
-         WHERE timestamp >= ?1 \
-         GROUP BY utc_hour",
-    )?;
-    let rows = stmt.query_map(params![since], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
+    Ok(daily_network_traffic_detail(conn, since)?
+        .into_iter()
+        .map(|d| d.traffic)
+        .collect())
+}
 
-    let mut by_date: BTreeMap<NaiveDate, (u64, u64)> = BTreeMap::new();
-    for row in rows {
-        let (utc_hour, sent, recv) = row?;
-        // "2026-11-03T14" → 整点 DateTime<Utc> → 本地日期
-        let naive = match chrono::NaiveDateTime::parse_from_str(
-            &format!("{utc_hour}:00:00"),
-            "%Y-%m-%dT%H:%M:%S",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("每日流量聚合跳过无法解析的小时桶 {utc_hour:?}: {e}");
-                continue;
-            }
+/// 与 [`daily_network_traffic`] 同口径，额外返回每日的「是否含估算值」。
+///
+/// 逐日精度标记：某天只要混入一条「只剩峰值」的旧降采样行，该日 `estimated`
+/// 即为 true——旧行按 `MAX(net_*_bps) × 60` 估算，是近似值而非真实字节量。
+pub fn daily_network_traffic_detail(
+    conn: &Connection,
+    since: &str,
+) -> anyhow::Result<Vec<DailyTrafficDetail>> {
+    let since_utc = normalize_bound(since);
+    // 旧库可能还没有字节总量列：缺失即退化为「峰值 ×60」的旧口径（全部标为估算）
+    let has_bytes = samples_has_column(conn, "net_sent_bytes");
+    let sent_expr = row_sent_bytes(has_bytes);
+    let recv_expr = row_recv_bytes(has_bytes);
+    let est_expr = row_estimated(has_bytes);
+
+    // 第一段：只取样本时间范围的极小值/极大值，确定要遍历哪些本地日。
+    // 直接对 `timestamp` 取 MIN/MAX（不套 substr）：SQLite 对索引列上的 MIN/MAX
+    // 可以走 `idx_samples_ts` 直接定位，套函数则退化为扫描整个窗口——30 天 retention
+    // 下这是数百万行 vs 两次索引寻址的差别。
+    // 两族写法的字典序差异只体现在同一秒内的小数秒上（带小数秒的 RFC3339 串更大），
+    // 取到的边界解析成 UTC 后最多差不到 1 秒，不影响「要遍历哪些本地日」。
+    let (lo, hi): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT MIN(timestamp), MAX(timestamp) \
+         FROM samples WHERE timestamp >= ?1",
+        params![since_utc],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        // 空表：无任何数据，返回空（不报错）
+        return Ok(Vec::new());
+    };
+    // 两端各放宽 1 秒：两族 timestamp 写法混存时，字典序与时间序在小数秒上有
+    // 不到 1 秒的偏差（".05" 字典序大于 ".1" 却更早），索引 MIN/MAX 因此可能比
+    // 真实极值内缩不到 1 秒。放宽后只会让区间多覆盖最多一天（该天无行即不出格子），
+    // 不会漏掉边界那天。
+    let (Some(from), Some(to)) = (
+        parse_sample_timestamp(&lo).map(|dt| dt - ChronoDuration::seconds(1)),
+        parse_sample_timestamp(&hi).map(|dt| dt + ChronoDuration::seconds(1)),
+    ) else {
+        // 脏数据（timestamp 无法解析）：宁可返回空也不 panic，交给上层提示
+        warn!("每日流量聚合：无法解析样本时间范围 {lo:?} ~ {hi:?}，跳过");
+        return Ok(Vec::new());
+    };
+
+    // 第二段：按本地日逐天累计。
+    // 天数上限 10 年：正常数据受 retention（默认 30 天）约束，远达不到；上限只用于
+    // 挡住「timestamp 被写成年份异常值」时的天文数字循环（每天一条 SQL）。
+    const MAX_DAYS: i64 = 3_700;
+    let mut by_date: Vec<DailyTrafficDetail> = Vec::new();
+    let mut day = from.with_timezone(&Local).date_naive();
+    let last_day = to.with_timezone(&Local).date_naive();
+    let mut guard: i64 = 0;
+    while day <= last_day && guard < MAX_DAYS {
+        guard += 1;
+        let Some((day_start, day_end)) = local_day_bounds(day) else {
+            warn!("每日流量聚合：本地日期 {day} 无法换算 UTC 区间，跳过");
+            day += ChronoDuration::days(1);
+            continue;
         };
-        let date = Utc.from_utc_datetime(&naive).with_timezone(&Local).date_naive();
-        let slot = by_date.entry(date).or_insert((0, 0));
-        // 负值（网卡计数回绕等异常）clamp 到 0，避免 u64 溢出
-        slot.0 = slot.0.saturating_add(sent.max(0) as u64);
-        slot.1 = slot.1.saturating_add(recv.max(0) as u64);
+        let start = day_start.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let end = day_end.format("%Y-%m-%dT%H:%M:%S").to_string();
+        // 与 since 取交集（左闭右开），避免把回溯窗口之外的数据算进来
+        let start = start.max(since_utc.clone());
+        if start < end {
+            let sql = format!(
+                "SELECT COALESCE(SUM({sent}), 0), COALESCE(SUM({recv}), 0), \
+                        COALESCE(SUM({est}), 0), COUNT(*) \
+                 FROM samples WHERE timestamp >= ?1 AND timestamp < ?2",
+                sent = sent_expr,
+                recv = recv_expr,
+                est = est_expr,
+            );
+            let (sent, recv, est, rows): (i64, i64, i64, i64) =
+                conn.query_row(&sql, params![start, end], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+            // 当天没有任何样本就不出这一格（等价于旧行为「只含有数据的日子」）；
+            // 注意判据是「有无行」而非「字节量是否为 0」——全天零流量但确有采集的日子
+            // 仍应出现在列表里。
+            if rows > 0 {
+                by_date.push(DailyTrafficDetail {
+                    traffic: DailyTraffic {
+                        date: day,
+                        sent: sent.max(0) as u64,
+                        recv: recv.max(0) as u64,
+                    },
+                    estimated: est > 0,
+                });
+            }
+        }
+        day += ChronoDuration::days(1);
+    }
+    if day <= last_day {
+        warn!(
+            "每日流量聚合：样本跨度超过 {max} 天（{day} 仍早于 {last_day}），结果被截断",
+            max = MAX_DAYS
+        );
     }
 
-    Ok(by_date
-        .into_iter()
-        .map(|(date, (sent, recv))| DailyTraffic { date, sent, recv })
-        .collect())
+    Ok(by_date)
+}
+
+/// 本地日期 `day` 的起点（当地 00:00）对应的 UTC 时刻。
+///
+/// 用 `Local.from_local_datetime` 而不是「按 UTC 偏移手算」：夏令时会让偏移随日期变化。
+/// 当地零点被夏令时跳过（不存在）时，取当地正午（几乎必然有效）反推 12 小时——
+/// 这种情况下当天实际从 01:00 开始，用正午反推得到的时刻正是这个跳变点。
+fn local_day_start_utc(day: NaiveDate) -> Option<DateTime<Utc>> {
+    let midnight = day.and_hms_opt(0, 0, 0)?;
+    if let Some(dt) = Local.from_local_datetime(&midnight).earliest() {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let noon = day.and_hms_opt(12, 0, 0)?;
+    let noon_utc = Local
+        .from_local_datetime(&noon)
+        .earliest()?
+        .with_timezone(&Utc);
+    Some(noon_utc - ChronoDuration::hours(12))
+}
+
+/// 本地日期 `day` 对应的 UTC 半开区间 `[当地 00:00, 次日当地 00:00)`。
+///
+/// 两端各自换算而不是「起点 + 24h」：夏令时切换日实际只有 23 或 25 小时，
+/// 按天数加会把次日边界算错一小时，进而让相邻两天的流量互相串账。
+fn local_day_bounds(day: NaiveDate) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = local_day_start_utc(day)?;
+    let mut end = local_day_start_utc(day + ChronoDuration::days(1))?;
+    if end <= start {
+        // 脏时钟/异常时区的防御：保证区间非空，避免该日被整体跳过
+        end = start + ChronoDuration::hours(1);
+    }
+    Some((start, end))
 }
 
 #[cfg(test)]
@@ -1250,8 +1523,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 每日流量专用的裸库 + 最小 samples 表（只含本功能需要的三列）。
+    /// 每日流量专用的裸库 + 最小 samples 表（含降采样字节总量列）。
     fn daily_traffic_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE samples (
+                timestamp TEXT NOT NULL,
+                net_sent_bps INTEGER,
+                net_recv_bps INTEGER,
+                net_sent_bytes INTEGER,
+                net_recv_bytes INTEGER
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// 旧库形态：`samples` 尚无 net_*_bytes 列（迁移前）。
+    fn daily_traffic_conn_legacy() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE samples (
@@ -1264,13 +1553,47 @@ mod tests {
         conn
     }
 
-    /// 降采样补偿：整日都是分钟行（长度 19）时，每行贡献 = 值 × 60。
-    /// 用「全天分钟行」而非「单行」，断言的是总量口径而与本地时区无关
-    /// （任意时区偏移下 24 个 UTC 小时桶都会落在 1~2 个本地日，但总和不变）。
+    /// 【口径变更 2026-12-02】分钟行改取「降采样时算好的字节总量」，不再 ×60。
+    ///
+    /// 旧断言（`24 * 100 * 60`）成立的前提是「分钟行的 net_*_bps 代表整分钟速率」，
+    /// 但降采样存进去的是 `MAX(net_*_bps)`——该分钟内**峰值那一秒**的字节数。
+    /// 拿它 ×60 等于假设整分钟都在跑峰值：平稳时段高估、突发时段低估，而且与
+    /// 「今日」的原始行求和口径不是一回事（同一分钟两笔 100 B，原始总量 200 B，
+    /// 旧口径给 6000 B）。现在降采样同时写入 SUM 字节总量，累计流量直接取该列，
+    /// 与原始行求和严格一致，故断言改成「分钟数 × 每行字节总量」。
     #[test]
-    fn daily_traffic_compensates_downsampled_minutes() {
+    fn daily_traffic_uses_minute_byte_totals() {
         let conn = daily_traffic_conn();
         for h in 0..24 {
+            conn.execute(
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps, net_sent_bytes, net_recv_bytes) \
+                 VALUES (?1, 100, 10, 6000, 600)",
+                params![format!("2026-10-30T{h:02}:00:00")],
+            )
+            .unwrap();
+        }
+
+        let days = daily_network_traffic_detail(&conn, "2026-10-29T00:00:00").unwrap();
+        let (sent, recv) = days
+            .iter()
+            .fold((0_u64, 0_u64), |acc, d| (acc.0 + d.traffic.sent, acc.1 + d.traffic.recv));
+        // 24 分钟行 × 6000 B = 144000：直接取字节总量，不做 ×60
+        assert_eq!(sent, 24 * 6000, "分钟行应直接取字节总量，不再 ×60");
+        assert_eq!(recv, 24 * 600);
+        // 字节总量是精确值，不应被标记为估算
+        assert!(days.iter().all(|d| !d.estimated), "有字节总量的分钟行不应标为估算");
+    }
+
+    /// 【口径变更 2026-12-02】只剩峰值的旧降采样行：按峰值 ×60 估算，并标为估算值。
+    ///
+    /// 历史库在本次改动前已降采样过的行没有字节总量（列为 NULL），其真实字节量
+    /// 已不可恢复。这里断言两件事：① 仍有兜底数值（不至于显示 0）；
+    /// ② 明确标记为估算，不静默当成精确值。
+    #[test]
+    fn daily_traffic_marks_legacy_minute_rows_estimated() {
+        let conn = daily_traffic_conn();
+        for h in 0..24 {
+            // 只写速率列（net_*_bytes 留 NULL）= 旧降采样行的形态
             conn.execute(
                 "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, 100, 10)",
                 params![format!("2026-10-30T{h:02}:00:00")],
@@ -1278,12 +1601,34 @@ mod tests {
             .unwrap();
         }
 
-        let days = daily_network_traffic(&conn, "2026-10-29T00:00:00").unwrap();
-        let (sent, recv) = days
-            .iter()
-            .fold((0_u64, 0_u64), |acc, d| (acc.0 + d.sent, acc.1 + d.recv));
-        assert_eq!(sent, 24 * 100 * 60, "分钟行需 ×60 补偿");
+        let days = daily_network_traffic_detail(&conn, "2026-10-29T00:00:00").unwrap();
+        let (sent, recv, any_est) = days.iter().fold((0_u64, 0_u64, false), |acc, d| {
+            (
+                acc.0 + d.traffic.sent,
+                acc.1 + d.traffic.recv,
+                acc.2 || d.estimated,
+            )
+        });
+        assert_eq!(sent, 24 * 100 * 60, "旧分钟行退回峰值 ×60 兜底");
         assert_eq!(recv, 24 * 10 * 60);
+        assert!(any_est, "旧分钟行必须标记为估算值");
+    }
+
+    /// 旧库根本没有 net_*_bytes 列时，查询不能报错，且全部按估算处理。
+    #[test]
+    fn daily_traffic_tolerates_legacy_schema_without_bytes_columns() {
+        let conn = daily_traffic_conn_legacy();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, 100, 10)",
+            params!["2026-10-30T03:10:00"],
+        )
+        .unwrap();
+
+        let days = daily_network_traffic_detail(&conn, "2026-10-29T00:00:00").unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].traffic.sent, 6000);
+        assert_eq!(days[0].traffic.recv, 600);
+        assert!(days[0].estimated, "缺列时无法区分新旧行，一律标为估算");
     }
 
     /// 空表：返回空 Vec，不报错。
@@ -1294,25 +1639,30 @@ mod tests {
         assert!(days.is_empty());
     }
 
-    /// 混合数据（原始行 + 分钟行 + NULL 列 + 负值）：各日 sent/recv 之和必须等于
-    /// 「逐行补偿值之和」。与时区无关，用于防止分桶丢数据。
+    /// 混合数据（原始行 + 带字节总量的分钟行 + NULL 列 + 负值）：各日 sent/recv
+    /// 之和必须等于「逐行字节量之和」。与时区无关，用于防止分桶丢数据。
+    ///
+    /// 【口径变更 2026-12-02】分钟行不再 ×60：带 net_*_bytes 的取该列，
+    /// 只有峰值（旧行）的才退回 ×60 兜底。
     #[test]
     fn daily_traffic_sums_conserved() {
         let conn = daily_traffic_conn();
-        for (ts, sent, recv) in [
-            // 分钟行（19 字符）：×60
-            ("2026-10-28T03:10:00", Some(5_i64), Some(7_i64)), // 300 / 420
-            ("2026-10-28T03:11:00", Some(2), None),            // 120 / 0
-            ("2026-10-28T03:12:00", Some(-3), Some(4)),        // -180 / 240
+        for (ts, sent, recv, sent_bytes, recv_bytes) in [
+            // 分钟行（19 字符）带字节总量：直接取该列
+            ("2026-10-28T03:10:00", Some(5_i64), Some(7_i64), Some(300_i64), Some(420_i64)),
+            ("2026-10-28T03:11:00", Some(2), Some(4), Some(120), Some(240)),
+            // 分钟行只剩峰值（旧行）：退回峰值 ×60
+            ("2026-10-28T03:12:00", Some(-3), Some(4), None, None), // -180 / 240
             // 原始行（带小数秒与时区后缀）：原样
-            ("2026-10-29T05:10:30.123456+00:00", Some(9), Some(11)),
-            ("2026-10-29T05:10:31.123456+00:00", None, Some(13)),
-            ("2026-10-30T05:10:30.123456+00:00", Some(20), Some(1)),
-            ("2026-10-30T05:10:31.123456+00:00", Some(-5), Some(2)),
+            ("2026-10-29T05:10:30.123456+00:00", Some(9), Some(11), None, None),
+            ("2026-10-29T05:10:31.123456+00:00", None, Some(13), None, None),
+            ("2026-10-30T05:10:30.123456+00:00", Some(20), Some(1), None, None),
+            ("2026-10-30T05:10:31.123456+00:00", Some(-5), Some(2), None, None),
         ] {
             conn.execute(
-                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
-                params![ts, sent, recv],
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps, net_sent_bytes, net_recv_bytes) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![ts, sent, recv, sent_bytes, recv_bytes],
             )
             .unwrap();
         }
@@ -1321,10 +1671,173 @@ mod tests {
         let (sent, recv) = days
             .iter()
             .fold((0_u64, 0_u64), |acc, d| (acc.0 + d.sent, acc.1 + d.recv));
-        // 逐行补偿值：分钟行 (5+2-3)*60=240, 原始行 9+20-5=24 → 264
+        // 字节总量：300+120+(-180)=240，原始行 9+20-5=24 → 264
         assert_eq!(sent, 264, "分桶不得丢数据（含 NULL 记 0、负值抵消）");
-        // 分钟行 (7+0+4)*60=660, 原始行 11+13+1+2=27 → 687
-        assert_eq!(recv, 687);
+        // 字节总量：420+240+240=900，原始行 11+13+1+2=27 → 927
+        assert_eq!(recv, 927);
+    }
+
+    /// 降采样前后总量一致（本次验收的核心）：同一批原始 1Hz 行，直接求和与
+    /// 「先降采样成分钟行、再求和」必须得到完全相同的字节总量与日分布。
+    #[test]
+    fn downsample_preserves_traffic_total() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("net_conserve.db");
+        let cfg = StorageConfig {
+            db_path: db.to_string_lossy().into_owned(),
+            retention_days: 30,
+            event_retention_days: 7,
+            hot_retention_days: 1,
+        };
+        // 先建库：Logger::new 负责建表（原始行随后直连插入，模拟既有历史数据）
+        let _ = Logger::new(&cfg).unwrap();
+
+        // 冷区（2 天前）两分钟：每分钟 2 笔，值刻意不等，验证 SUM 而非 MAX
+        // 第 1 分钟：100 + 300 = 400 B；第 2 分钟：7 + 900 = 907 B
+        use chrono::Timelike as _;
+        let base = (Utc::now() - ChronoDuration::days(2))
+            .with_minute(0)
+            .unwrap()
+            .with_second(0)
+            .unwrap();
+        let seed_ts = |m: i64, s: u32| {
+            (base + ChronoDuration::minutes(m))
+                .with_second(s)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%S%.9f+00:00")
+                .to_string()
+        };
+        let rows: Vec<(String, i64, i64)> = vec![
+            (seed_ts(0, 0), 100, 10),
+            (seed_ts(0, 30), 300, 20),
+            (seed_ts(1, 0), 7, 1),
+            (seed_ts(1, 30), 900, 2),
+        ];
+        let seed = Connection::open(&db).unwrap();
+        for (ts, sent, recv) in &rows {
+            seed.execute(
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+                params![ts, sent, recv],
+            )
+            .unwrap();
+        }
+        drop(seed);
+
+        // 降采样前的总量（原始 1Hz 行求和）
+        let before = {
+            let conn = Connection::open(&db).unwrap();
+            sum_network_traffic_detail(&conn, "1970-01-01T00:00:00", "2100-01-01T00:00:00").unwrap()
+        };
+        assert_eq!((before.sent, before.recv), (1307, 33), "原始行求和");
+        assert!(!before.estimated, "原始行是精确值");
+
+        // 降采样 → 分钟行
+        let logger = Logger::new(&cfg).unwrap();
+        assert_eq!(logger.downsample_cold_samples_all(1).unwrap(), 2, "应聚出 2 个分钟行");
+
+        // 降采样后的总量：必须与降采样前一致（SUM 口径，不是 MAX）
+        let after = {
+            let conn = Connection::open(&db).unwrap();
+            let (peak_max, _): (i64, i64) = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(net_sent_bps), 0), COALESCE(MAX(net_recv_bps), 0) FROM samples",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(peak_max, 900, "峰值列仍保留 MAX 语义（速率展示用）");
+            sum_network_traffic_detail(&conn, "1970-01-01T00:00:00", "2100-01-01T00:00:00").unwrap()
+        };
+        assert_eq!(
+            (after.sent, after.recv),
+            (before.sent, before.recv),
+            "降采样前后字节总量必须一致"
+        );
+        assert!(!after.estimated, "新降采样行有字节总量，是精确值而非估算");
+
+        // 历史每日口径也必须收敛到同一总量
+        let conn = Connection::open(&db).unwrap();
+        let days = daily_network_traffic(&conn, "1970-01-01T00:00:00").unwrap();
+        let sent: u64 = days.iter().map(|d| d.sent).sum();
+        let recv: u64 = days.iter().map(|d| d.recv).sum();
+        assert_eq!((sent, recv), (1307, 33), "每日口径与窗口口径必须一致");
+        drop(conn);
+        drop(logger);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 跨本地日边界分桶：当地日边界两侧的行必须落进**不同**本地日。
+    ///
+    /// 本测试不写死时区——边界由 [`local_day_bounds`] 现算，因此 UTC+5:30 / UTC+5:45
+    /// 这类半小时时区同样适用；旧的 `substr(timestamp,1,13)` UTC 小时桶在这一场景会把
+    /// 相邻两个本地日的流量并成一天（本次要修的实测缺陷）。
+    #[test]
+    fn daily_traffic_splits_at_local_midnight() {
+        let conn = daily_traffic_conn();
+        let day = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
+        let (start, end) = local_day_bounds(day).unwrap();
+        // 夏令时切换日可能是 23 或 25 小时，故只断言区间而非定值
+        assert!(
+            (23..=25).contains(&(end - start).num_hours()),
+            "本地日区间应为 23~25 小时，实际 {} 小时",
+            (end - start).num_hours()
+        );
+
+        // 边界前一秒 → 前一天；边界当秒 → 当天
+        let prev = start - ChronoDuration::seconds(1);
+        for (ts, sent) in [((prev).to_rfc3339(), 100_i64), (start.to_rfc3339(), 200)] {
+            conn.execute(
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, 0)",
+                params![ts, sent],
+            )
+            .unwrap();
+        }
+
+        let since = (prev - ChronoDuration::days(1)).to_rfc3339();
+        let days = daily_network_traffic(&conn, &since).unwrap();
+        assert_eq!(days.len(), 2, "边界两侧必须分进两个本地日，不能并成一天");
+        let by_day: std::collections::HashMap<NaiveDate, u64> =
+            days.iter().map(|d| (d.date, d.sent)).collect();
+        assert_eq!(by_day.get(&day).copied(), Some(200), "边界当秒属于当天");
+        assert_eq!(
+            by_day.get(&(day - ChronoDuration::days(1))).copied(),
+            Some(100),
+            "边界前一秒属于前一天（按 UTC 小时桶会错归到当天）"
+        );
+    }
+
+    /// 分桶等价性：逐行按本地时区映射出的日期分组，必须与 [`daily_network_traffic`]
+    /// 的结果逐日逐字节一致。
+    ///
+    /// 用 15 分钟粒度铺满连续两天（跨 UTC 零点），在半小时时区里能覆盖到
+    /// 「本地日边界落在 UTC 小时中间」的场景——旧小时桶实现在那里会偏高偏低。
+    #[test]
+    fn daily_traffic_matches_per_row_local_date() {
+        let conn = daily_traffic_conn();
+        let base = Utc.with_ymd_and_hms(2026, 10, 29, 0, 0, 0).unwrap();
+        let mut expected: std::collections::HashMap<NaiveDate, u64> = std::collections::HashMap::new();
+        for i in 0..192_i64 {
+            let ts = base + ChronoDuration::minutes(15 * i);
+            // 每行流量刻意各不相同，避免「总量碰巧相等」掩盖分桶错误
+            let bytes = (i + 1) as i64;
+            conn.execute(
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, 0)",
+                params![ts.to_rfc3339(), bytes],
+            )
+            .unwrap();
+            *expected
+                .entry(ts.with_timezone(&Local).date_naive())
+                .or_insert(0) += bytes as u64;
+        }
+
+        let days = daily_network_traffic(&conn, "2026-10-29T00:00:00").unwrap();
+        let got: std::collections::HashMap<NaiveDate, u64> =
+            days.iter().map(|d| (d.date, d.sent)).collect();
+        assert_eq!(got, expected, "每日分桶必须与逐行本地日期映射完全一致");
+        let total: u64 = days.iter().map(|d| d.sent).sum();
+        assert_eq!(total, (1..=192u64).sum::<u64>(), "分桶不得丢数据");
     }
 
     /// 多天数据：返回按日期升序，且各日 bucket 唯一。
