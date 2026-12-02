@@ -244,8 +244,9 @@ impl ProcessNetReader {
     ///
     /// **会话换代隔离**：`process_net` 每行带 `session_id`（ETW 会话代号，服务
     /// 重启 / 会话重建后递增）与 `pid_start`（进程启动时间，标识 pid 复用后的新实例）。
-    /// 服务重启后旧会话的行在 180s 保留期内仍与 60s 查询窗口重叠，这里取窗口内
-    /// **最大 session_id** 作为当前会话，只接受属于它的行。
+    /// 服务重启后旧会话的行在 180s 保留期内仍与 60s 查询窗口重叠。当前会话号
+    /// 由 `net_tracer_status.session_id` 持久化并提供，只接受属于它的行；只有旧服务
+    /// 未写该字段（0）时才回退到窗口最大值。
     ///
     /// 之所以用这两个字段而不是「累计值回落」判代：后者要求新一代的累计**严格小于**
     /// 旧一代，一旦新进程首笔累计已经追平或超过旧值（如旧进程只跑了几秒、新进程
@@ -279,20 +280,22 @@ impl ProcessNetReader {
             return (HashMap::new(), false);
         };
         let now = chrono::Utc::now();
-        let status_ok = conn
+        let status = conn
             .query_row(
                 // 不直接比整串 RFC3339：`to_rfc3339()` 的小数位是 0/3/6/9 位自适应，
                 // "…:12.5Z" 与 "…:12Z" 的字典序与时间顺序相反，会误判新鲜度。
                 // 截到秒（前 19 字符）再比。
-                "SELECT enabled FROM net_tracer_status \
+                "SELECT enabled, session_id FROM net_tracer_status \
                  WHERE id = 1 AND substr(updated_at, 1, 19) >= ?1",
                 rusqlite::params![(now - chrono::Duration::minutes(5))
                     .format("%Y-%m-%dT%H:%M:%S")
                     .to_string()],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, i64>(0)? == 1, r.get::<_, i64>(1)?.max(0) as u64)),
             )
-            .map(|v| v == 1)
-            .unwrap_or(false);
+            .ok();
+        let Some((status_ok, current_session)) = status else {
+            return (HashMap::new(), false);
+        };
 
         let since = now.timestamp() - TOTAL_WINDOW_SECS;
         let rate_since = now.timestamp() - NET_WINDOW_SECS;
@@ -359,13 +362,11 @@ impl ProcessNetReader {
                 }
                 continue;
             }
-            // 只接受当前会话的行。旧会话的行保留 180s，查询窗口 60s，必然重叠。
-            //
-            // **已知局限**：`max_session` 取的是窗口内出现过的最大会话号。若服务刚重启、
-            // 新会话的第一拍还没落库，而旧会话的行仍在窗口内，这里会把旧会话号当成
-            // 「当前」，旧速率被当实时值显示。持续时间 = 新会话首个 tick 的间隔（≤1 秒），
-            // 量级可接受。根治需把 session_id 也写进 net_tracer_status 作交叉校验。
-            if session_id != max_session {
+            // 当前会话号以状态表为准：服务启动时先持久化再开始采集，即使新会话
+            // 首行尚未落库，也不会把旧会话误当当前。仅旧服务状态为 0 时回退窗口
+            // 最大值，保持升级兼容。
+            let accepted_session = if current_session == 0 { max_session } else { current_session };
+            if session_id != accepted_session {
                 continue;
             }
             let e = acc.entry(pid).or_insert((0, 0, 0, 0, i64::MIN, 0));
@@ -4806,7 +4807,8 @@ mod tests {
                 PRIMARY KEY (ts, pid)) WITHOUT ROWID;
              CREATE TABLE net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                session_id INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
         let now = chrono::Utc::now().timestamp();
@@ -4828,7 +4830,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO net_tracer_status VALUES (1, 1, ?1)",
+            "INSERT INTO net_tracer_status VALUES (1, 1, ?1, 1)",
             rusqlite::params![chrono::Utc::now().to_rfc3339()],
         )
         .unwrap();
@@ -4859,7 +4861,8 @@ mod tests {
                 PRIMARY KEY (ts, pid)) WITHOUT ROWID;
              CREATE TABLE net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                session_id INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
         let now = chrono::Utc::now().timestamp();
@@ -4873,7 +4876,7 @@ mod tests {
             .unwrap();
         }
         conn.execute(
-            "INSERT INTO net_tracer_status VALUES (1, 1, ?1)",
+            "INSERT INTO net_tracer_status VALUES (1, 1, ?1, 1)",
             rusqlite::params![chrono::Utc::now().to_rfc3339()],
         )
         .unwrap();
@@ -4901,7 +4904,8 @@ mod tests {
                 PRIMARY KEY (ts, pid)) WITHOUT ROWID;
              CREATE TABLE net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                session_id INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
         let now = chrono::Utc::now().timestamp();
@@ -4912,7 +4916,7 @@ mod tests {
         .unwrap();
         // status 仍新鲜（服务活着但 ETW 断了 / 采集线程卡住）→ 靠 ts 陈旧判定拦下
         conn.execute(
-            "INSERT INTO net_tracer_status VALUES (1, 1, ?1)",
+            "INSERT INTO net_tracer_status VALUES (1, 1, ?1, 1)",
             rusqlite::params![chrono::Utc::now().to_rfc3339()],
         )
         .unwrap();
@@ -4939,7 +4943,8 @@ mod tests {
                 PRIMARY KEY (ts, pid)) WITHOUT ROWID;
              CREATE TABLE net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                session_id INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
         // 无 status 行（旧服务 / 未采集）→ 不可用，UI 应显示「—」
@@ -4965,7 +4970,8 @@ mod tests {
                 PRIMARY KEY (ts, pid)) WITHOUT ROWID;
              CREATE TABLE net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                session_id INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE service_heartbeat (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 timestamp TEXT NOT NULL, pid INTEGER NOT NULL);",
@@ -4978,7 +4984,7 @@ mod tests {
         .unwrap();
         if let Some(en) = enabled {
             conn.execute(
-                "INSERT INTO net_tracer_status VALUES (1, ?1, ?2)",
+                "INSERT INTO net_tracer_status VALUES (1, ?1, ?2, 1)",
                 rusqlite::params![en, chrono::Utc::now().to_rfc3339()],
             )
             .unwrap();
@@ -4997,6 +5003,7 @@ mod tests {
     #[test]
     fn process_net_reader_ignores_rows_from_previous_session() {
         let conn = net_test_conn(Some(1));
+        conn.execute("UPDATE net_tracer_status SET session_id = 2 WHERE id = 1", []).unwrap();
         let now = chrono::Utc::now().timestamp();
         // 上一代会话的行（session_id=1，累计值高得多）
         for (ts, total) in [(now - 4, 10_000_000i64), (now - 3, 10_001_000)] {
@@ -6043,6 +6050,7 @@ mod tests {
     #[test]
     fn process_net_reader_drops_old_session_even_when_new_total_is_larger() {
         let conn = net_test_conn(Some(1));
+        conn.execute("UPDATE net_tracer_status SET session_id = 2 WHERE id = 1", []).unwrap();
         let now = chrono::Utc::now().timestamp();
         // 旧会话（session 1）：两行 2000 B/s，累计 10_000
         for i in [2i64, 1] {
@@ -6132,5 +6140,21 @@ mod tests {
         let st = map.get(&66).unwrap();
         assert_eq!(st.bps, 200);
         assert_eq!(st.total, 500, "当前会话累计优先，旧库值只能兜底");
+    }
+
+    /// 服务重启后新会话首行尚未落库：状态表 current_session=2 必须立即屏蔽旧会话 1。
+    #[test]
+    fn process_net_reader_uses_persisted_current_session_before_first_row() {
+        let conn = net_test_conn(Some(1));
+        conn.execute("UPDATE net_tracer_status SET session_id = 2 WHERE id = 1", []).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) VALUES (?1, 88, 1, 1700000000, 5000, 5000, 900000, 900000)",
+            rusqlite::params![now - 1],
+        ).unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(known, "服务与采集器健康，仅新会话尚无流量行");
+        assert!(!map.contains_key(&88), "旧会话 1 的行不能冒充当前会话 2 的实时速率");
     }
 }

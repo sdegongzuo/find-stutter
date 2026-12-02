@@ -217,9 +217,15 @@ impl Logger {
             CREATE TABLE IF NOT EXISTS net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 enabled INTEGER NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                session_id INTEGER NOT NULL DEFAULT 0
             );",
         )?;
+
+        // 进程内计数会在服务重启时归零，当前会话号必须落库。
+        let _ = conn.execute_batch(
+            "ALTER TABLE net_tracer_status ADD COLUMN session_id INTEGER NOT NULL DEFAULT 0;",
+        );
 
         // 迁移：给历史库里的 stutter_events 补 culprits 列（旧库无此列）。
         // SQLite 不支持 `ADD COLUMN IF NOT EXISTS`，这里忽略「列已存在」错误。
@@ -324,12 +330,30 @@ impl Logger {
 
     /// 记录采集器可用状态（每次服务启动写一次，供 GUI 区分「没流量」与「采不到」）。
     pub fn write_net_tracer_status(&self, enabled: bool) -> anyhow::Result<()> {
+        self.write_net_tracer_status_with_session(enabled, None)
+    }
+
+    /// 记录采集状态及当前会话号；`None` 时保留已有会话号，兼容状态翻转调用。
+    pub fn write_net_tracer_status_with_session(
+        &self,
+        enabled: bool,
+        session_id: Option<u64>,
+    ) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO net_tracer_status (id, enabled, updated_at) VALUES (1, ?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
-            params![enabled as i64, Utc::now().to_rfc3339()],
+            "INSERT INTO net_tracer_status (id, enabled, updated_at, session_id) VALUES (1, ?1, ?2, COALESCE(?3, 0))
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at,
+             session_id = COALESCE(?3, net_tracer_status.session_id)",
+            params![enabled as i64, Utc::now().to_rfc3339(), session_id.map(|v| v as i64)],
         )?;
         Ok(())
+    }
+
+    /// 服务启动时分配会话号：必须大于状态表中的历史值，避免重启后重复使用 1。
+    pub fn next_net_session_id(&self) -> u64 {
+        let previous: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(session_id), 0) FROM net_tracer_status", [], |r| r.get(0),
+        ).unwrap_or(0);
+        crate::net_tracer::NetSession::start_after(previous.max(0) as u64).id
     }
 
     pub fn flush(&mut self) -> anyhow::Result<()> {
@@ -1519,6 +1543,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!((n, enabled), (1, 1), "单行表，后写覆盖先写");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn next_net_session_id_exceeds_persisted_value() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = StorageConfig {
+            db_path: dir.join("session-id.db").to_string_lossy().into_owned(),
+            retention_days: 30, event_retention_days: 7, hot_retention_days: 0,
+        };
+        let logger = Logger::new(&cfg).unwrap();
+        logger.write_net_tracer_status_with_session(true, Some(41)).unwrap();
+        let first = logger.next_net_session_id();
+        let second = logger.next_net_session_id();
+        assert!(first > 41, "重启后的会话号必须大于状态表历史值");
+        assert!(second > first, "连续分配会话号必须严格递增");
+        logger.write_net_tracer_status_with_session(false, None).unwrap();
+        let id: i64 = logger.conn.query_row("SELECT session_id FROM net_tracer_status WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(id, 41, "状态翻转不能把当前会话号覆盖成 0");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -103,6 +103,32 @@ pub struct NetSession {
 }
 
 impl NetSession {
+    /// 在进程内计数与持久化旧值之上分配下一代会话号。
+    /// 只创建一次服务实例时，`start()` 仍可独立使用。
+    pub fn start_after(previous: u64) -> Self {
+        let candidate = previous.saturating_add(1);
+        let id = loop {
+            let current = NEXT_SESSION_ID.load(Ordering::SeqCst);
+            // 返回 next，同时把计数器推进到 next+1：连续分配也必须严格递增。
+            let next = current.max(candidate);
+            match NEXT_SESSION_ID.compare_exchange(
+                current,
+                next.saturating_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break next,
+                Err(_) => continue,
+            }
+        };
+        Self { id, started_at: chrono::Utc::now().timestamp() }
+    }
+
+    /// 使用服务从数据库分配的会话号（0 留给从未成功启动的采集器）。
+    pub fn with_id(id: u64) -> Self {
+        Self { id, started_at: chrono::Utc::now().timestamp() }
+    }
+
     /// 分配新会话号并记录开始时刻。
     ///
     /// 非 Windows 平台不会启动采集（只有测试会调用），故放行死代码告警。
@@ -151,13 +177,17 @@ pub struct NetTracer {
 impl NetTracer {
     /// 启动常驻采集。失败静默降级（不 panic、不阻塞调用方）。
     pub fn start() -> Self {
+        Self::start_with_session(NetSession::start_new())
+    }
+
+    /// 使用指定会话号启动；服务在启动前从状态表读取旧值，保证跨进程不重复。
+    pub fn start_with_session(session: NetSession) -> Self {
         #[cfg(windows)]
         {
             // 标志从 false 起：真实可用性由 `backtrace_impl::start` 在会话就绪后
             // 置 true、在消费线程退出时置 false。`Err` 分支丢弃这个 Arc。
             match backtrace_impl::start(Arc::new(AtomicBool::new(false))) {
                 Ok((control, consumer, done, enabled)) => {
-                    let session = NetSession::start_new();
                     info!(
                         "进程网络采集已启动（Kernel-Network ETW 实时会话, session={}, started_at={}）",
                         session.id,

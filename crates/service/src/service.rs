@@ -184,13 +184,14 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     // （实测 EnableTraceEx2 返回 ERROR_ACCESS_DENIED=0x5）。服务以 LocalSystem
     // 运行，才有权限开这个会话。前台 `Run` 调试时通常降级（enabled=false），
     // 此时 GUI 的网络列显示「—」而不是 0——不把「采不到」伪装成「没流量」。
-    let mut net_tracer = find_stutter_core::NetTracer::start();
+    let next_net_session = find_stutter_core::net_tracer::NetSession::with_id(logger.next_net_session_id());
+    let mut net_tracer = find_stutter_core::NetTracer::start_with_session(next_net_session);
     // 采集可用性是运行期可变的（消费线程退出会把 enabled 翻成 false，见
     // `NetTracer` 注释），所以 `net_enabled` 只是「上一拍看到的值」，用来在
     // **状态翻转的那一刻**补写一次 status，让 GUI 立刻从「有数」切到「—」，
     // 而不是干等 `net_status_every`（1 分钟）那一拍。
     let mut net_enabled = net_tracer.enabled();
-    if let Err(e) = logger.write_net_tracer_status(net_enabled) {
+    if let Err(e) = logger.write_net_tracer_status_with_session(net_enabled, Some(net_tracer.session().id)) {
         warn!("write_net_tracer_status failed: {}", e);
     }
     let net_session = net_tracer.session();
