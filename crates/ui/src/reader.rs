@@ -93,6 +93,15 @@ pub struct DbReader {
     /// 最近一次流量统计缓存：`(今日 (sent, recv), 本周 (sent, recv))`。
     /// db 打不开时也返回缓存而非清零，避免界面数字闪烁。
     traffic_cache: Mutex<((u64, u64), (u64, u64))>,
+    /// 今日累计流量是否含**估算值**（历史库被旧版本降采样过的分钟行只能按
+    /// 峰值 ×60 反推，真实字节量已不可恢复）。
+    ///
+    /// 单独用原子量而不是塞进 `PollResult`：`PollResult` 有逐字段字面量构造点
+    /// （见 overlay.rs 测试），加字段会破坏那些构造；这里只是可信度标记，
+    /// 走独立访问器即可，不必扩大结构体。
+    today_estimated: std::sync::atomic::AtomicBool,
+    /// 本周累计流量是否含估算值（口径同 `today_estimated`）。
+    week_estimated: std::sync::atomic::AtomicBool,
 }
 
 /// 累计流量查询节流周期（次）：每 N 次 poll 刷一次今日/本周 SUM。
@@ -114,7 +123,19 @@ impl DbReader {
             traffic_refresh_every: TRAFFIC_REFRESH_EVERY,
             traffic_tick: std::sync::atomic::AtomicU32::new(0),
             traffic_cache: Mutex::new(((0, 0), (0, 0))),
+            today_estimated: std::sync::atomic::AtomicBool::new(false),
+            week_estimated: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// 今日累计流量是否含估算值（真 = 数字不精确，界面应提示）。
+    pub fn today_traffic_estimated(&self) -> bool {
+        self.today_estimated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 本周累计流量是否含估算值（口径同 [`Self::today_traffic_estimated`]）。
+    pub fn week_traffic_estimated(&self) -> bool {
+        self.week_estimated.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 读缓存的流量统计（db 打不开 / 未刷新时返回最近一次结果）。
@@ -253,13 +274,18 @@ impl DbReader {
             let refresh = tick % self.traffic_refresh_every == 0;
             let mut cache = self.traffic_cache.lock();
             if refresh {
+                // 用 *_detail 而不是 sum_network_traffic：后者把「是否含估算值」丢掉，
+                // 而历史库里被旧版本降采样过的分钟行只能按峰值 ×60 估算，必须让上层
+                // 能告诉用户这个数字不精确。旧签名保留是为了不破坏既有调用方。
                 let (t0, t1) = find_stutter_core::logger::local_today_bounds();
-                if let Some(v) = find_stutter_core::logger::sum_network_traffic(conn, &t0, &t1).ok() {
-                    cache.0 = v;
+                if let Ok(v) = find_stutter_core::logger::sum_network_traffic_detail(conn, &t0, &t1) {
+                    cache.0 = (v.sent, v.recv);
+                    self.today_estimated.store(v.estimated, std::sync::atomic::Ordering::Relaxed);
                 }
                 let (w0, w1) = find_stutter_core::logger::local_this_week_bounds();
-                if let Some(v) = find_stutter_core::logger::sum_network_traffic(conn, &w0, &w1).ok() {
-                    cache.1 = v;
+                if let Ok(v) = find_stutter_core::logger::sum_network_traffic_detail(conn, &w0, &w1) {
+                    cache.1 = (v.sent, v.recv);
+                    self.week_estimated.store(v.estimated, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             *cache
