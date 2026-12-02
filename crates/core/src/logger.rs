@@ -1191,15 +1191,13 @@ pub fn daily_network_traffic_detail(
     let recv_expr = row_recv_bytes(has_bytes);
     let est_expr = row_estimated(has_bytes);
 
-    // 第一段：只取样本时间范围的极小值/极大值，确定要遍历哪些本地日。
-    // 直接对 `timestamp` 取 MIN/MAX（不套 substr）：SQLite 对索引列上的 MIN/MAX
-    // 可以走 `idx_samples_ts` 直接定位，套函数则退化为扫描整个窗口——30 天 retention
-    // 下这是数百万行 vs 两次索引寻址的差别。
+    // 第一段：确定要遍历的本地日期。MIN 和 MAX 各用一次索引定位，
+    // 放在同一条语句中共享读视图；单个 SELECT 同时聚合两者会扫描整个时间范围。
     // 两族写法的字典序差异只体现在同一秒内的小数秒上（带小数秒的 RFC3339 串更大），
     // 取到的边界解析成 UTC 后最多差不到 1 秒，不影响「要遍历哪些本地日」。
     let (lo, hi): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT MIN(timestamp), MAX(timestamp) \
-         FROM samples WHERE timestamp >= ?1",
+        "SELECT (SELECT MIN(timestamp) FROM samples WHERE timestamp >= ?1), \
+                (SELECT MAX(timestamp) FROM samples WHERE timestamp >= ?1)",
         params![since_utc],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

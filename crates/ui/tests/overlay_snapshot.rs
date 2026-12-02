@@ -106,8 +106,10 @@ fn render_overlay_snapshot() {
     assert_eq!(snap.width(), w, "快照宽度应与窗口一致");
     assert_eq!(snap.height(), h, "快照高度应与窗口一致");
 
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/overlay-snapshot.bmp");
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| workspace.join("target"), |dir| workspace.join(dir));
+    let out = target_dir.join("overlay-snapshot.bmp");
     write_bmp(
         out.to_str().unwrap(),
         snap.width(),

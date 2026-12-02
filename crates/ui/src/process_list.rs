@@ -50,6 +50,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -212,11 +213,11 @@ fn open_read_only(path: Option<&std::path::Path>) -> Option<rusqlite::Connection
 }
 
 impl ProcessNetReader {
-    /// 只读打开数据库。文件不存在 / 无权限 → 连接为空（首次 read 会再试一次）。
+    /// 延迟到读取网络明细时再打开数据库，基础快照无需等待数据库。
     fn new(db_path: Option<&std::path::Path>) -> Self {
         let db_path = db_path.map(|p| p.to_path_buf());
         Self {
-            conn: open_read_only(db_path.as_deref()),
+            conn: None,
             db_path,
         }
     }
@@ -672,15 +673,17 @@ fn push_webview2_groups(
 impl ProcessSampler {
     /// 创建采样器并预热（第一次 refresh 建立 CPU 基线）。
     ///
-    /// 只刷新本页所需（进程 + CPU + 内存）：`new_all`/`refresh_all` 还会枚举
-    /// 磁盘 / 网络接口 / 硬件组件，而 new() 在 UI 线程（右键菜单回调）执行，
-    /// 全量枚举会让窗口打开瞬间冻结数百毫秒。
+    /// 后台只初始化首屏需要的进程、CPU 与内存。命令行和友好名等明细由全量采样补齐。
     ///
     /// `db_path`：service 写入的 stutter.db（网络列从这里读）。传 None 时网络列
     /// 显示「—」，其余列照常——进程详情页不因网络数据缺失而不可用。
     pub fn new(db_path: Option<&std::path::Path>) -> Self {
         let mut sys = sysinfo::System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
         sys.refresh_cpu_all();
         sys.refresh_memory();
         Self {
@@ -694,6 +697,42 @@ impl ProcessSampler {
             name_cache: HashMap::new(),
             net: ProcessNetReader::new(db_path),
         }
+    }
+
+    /// 从初始化快照发布可用字段，同时建立磁盘 I/O 的首轮差分基线。
+    fn initial_rows(&mut self) -> Vec<ProcessRow> {
+        self.prev_time = Some(Instant::now());
+        let mut mem_fallback = None;
+        self.sys
+            .processes()
+            .iter()
+            .map(|(pid, process)| {
+                let pid = pid.as_u32();
+                let name = process.name().to_string_lossy().into_owned();
+                let (io, detail) = process_io_and_memory(pid);
+                self.prev_io.insert(pid, io);
+                let (memory_bytes, physical_mem_bytes) =
+                    sample_memory(pid, process.memory(), detail, &mut mem_fallback);
+                ProcessRow {
+                    pid,
+                    parent_pid: process.parent().map(|pid| pid.as_u32()).unwrap_or(0),
+                    display_name: name.clone(),
+                    name,
+                    cpu_usage: 0.0,
+                    memory_bytes,
+                    physical_mem_bytes,
+                    memory_pct: mem_pct(memory_bytes, self.total_mem),
+                    physical_mem_pct: mem_pct(physical_mem_bytes, self.total_mem),
+                    disk_read_bps: 0,
+                    disk_write_bps: 0,
+                    net_bps: 0,
+                    net_total_bytes: 0,
+                    net_known: false,
+                    ports: Vec::new(),
+                    status: format_status(process.status()),
+                }
+            })
+            .collect()
     }
 
     /// CPU 专用轻量刷新：只取 per-process CPU 时间，不碰内存 / 命令行 / IO 计数器。
@@ -791,29 +830,7 @@ impl ProcessSampler {
                 roles.insert(pid_u32, chromium_role_from_args(p.cmd()));
             }
 
-            // 内存双口径（任务管理器对齐，一次 GetProcessMemoryInfo 取全）：
-            // - 提交大小（Commit Size = PagefileUsage）→「详细信息」页「内存」列
-            // - 专用工作集（Private Working Set = PrivateWorkingSetSize）→「进程」页「内存」列
-            // 取不到（DACL 拒绝的受保护/SYSTEM 进程）时回退免句柄内核快照：
-            // 提交大小同义；「专用工作集」用 `PrivatePageCount` 近似——它只数
-            // 私有页（含被换出的，故略大于专用工作集），但**不含共享页**，
-            // 远比全工作集 `WorkingSetSize` 接近「专用」口径。若用全工作集，
-            // Hn*/SYSTEM 这类共享页大户会数值虚高，按「内存」排序时被错误
-            // 抬高、`physical_mem_pct` 高亮也会误标红。
-            // 快照也没有（已退出等）再回退 sysinfo 工作集，避免错误显示 0。
-            let ws = p.memory();
-            let (mem, pws) = match detail {
-                Some(d) => (d.0, d.1),
-                None => {
-                    if mem_fallback.is_none() {
-                        mem_fallback = Some(system_process_memory_snapshot());
-                    }
-                    match mem_fallback.as_ref().and_then(|m| m.get(&pid_u32)) {
-                        Some(&(commit, _working_set, private_pages)) => (commit, private_pages),
-                        None => (ws, ws),
-                    }
-                }
-            };
+            let (mem, pws) = sample_memory(pid_u32, p.memory(), detail, &mut mem_fallback);
             // 监听/UDP 端口：port_map 里有就取，没有就是空（绝大多数进程无端口）
             let ports = self.port_cache.get(&pid_u32).cloned().unwrap_or_default();
             let net_stat = net_map.get(&pid_u32).copied().unwrap_or_default();
@@ -892,6 +909,26 @@ impl ProcessSampler {
     pub fn total_memory(&self) -> u64 {
         self.total_mem
     }
+}
+
+/// 保持首屏和全量采样采用同一提交大小与专用工作集口径。
+fn sample_memory(
+    pid: u32,
+    working_set: u64,
+    detail: Option<(u64, u64, u64)>,
+    fallback: &mut Option<HashMap<u32, (u64, u64, u64)>>,
+) -> (u64, u64) {
+    if let Some((commit, private_working_set, _)) = detail {
+        return (commit, private_working_set);
+    }
+    // 句柄受限时，用免句柄内核快照取提交大小和私有页。私有页含被换出的页，
+    // 但不会误把共享页计作专用物理内存；同轮采样只枚举一次内核快照。
+    fallback
+        .get_or_insert_with(system_process_memory_snapshot)
+        .get(&pid)
+        .map_or((working_set, working_set), |&(commit, _, private_pages)| {
+            (commit, private_pages)
+        })
 }
 
 /// 速率：差值 ÷ 时间（B/s）
@@ -1659,15 +1696,27 @@ fn set_clipboard_text(_text: &str) {}
 
 /// 按需查询进程详情（双击行时调用，中等成本）：返回多行文本。
 /// `row`：当前快照行（CPU/内存/磁盘/网络显示用；None 时跳过这些）。
-#[cfg(windows)]
 pub fn process_detail(pid: u32, name: &str, row: Option<&ProcessRow>, nb_cpus: usize) -> String {
+    process_detail_with_readiness(pid, name, row, nb_cpus, true)
+}
+
+#[cfg(windows)]
+fn process_detail_with_readiness(
+    pid: u32,
+    name: &str,
+    row: Option<&ProcessRow>,
+    nb_cpus: usize,
+    rates_ready: bool,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("名称: {}", name));
     lines.push(format!("PID: {}", pid));
     if let Some(r) = row {
         let cpu_pct = (r.cpu_usage / nb_cpus.max(1) as f32).clamp(0.0, 100.0);
-        lines.push(format!("CPU: {:.1}%    内存: {}", cpu_pct, format_mem(r.memory_bytes)));
-        lines.push(format!("磁盘: {}    网络: {}", format_disk_short(r), format_net_short(r)));
+        let cpu = if rates_ready { format!("{cpu_pct:.1}%") } else { "—".into() };
+        let disk = if rates_ready { format_disk_short(r) } else { "—".into() };
+        lines.push(format!("CPU: {}    内存: {}", cpu, format_mem(r.memory_bytes)));
+        lines.push(format!("磁盘: {}    网络: {}", disk, format_net_short(r)));
         lines.push(format!("累计网络: {}", format_net_total(r)));
     }
     if let Some(p) = process_exe_path(pid) {
@@ -1698,14 +1747,18 @@ pub fn process_detail(pid: u32, name: &str, row: Option<&ProcessRow>, nb_cpus: u
 }
 
 #[cfg(not(windows))]
-pub fn process_detail(pid: u32, name: &str, row: Option<&ProcessRow>, nb_cpus: usize) -> String {
+fn process_detail_with_readiness(
+    pid: u32,
+    name: &str,
+    row: Option<&ProcessRow>,
+    nb_cpus: usize,
+    rates_ready: bool,
+) -> String {
     let mut lines = vec![format!("名称: {}\nPID: {}", name, pid)];
     if let Some(r) = row {
-        lines.push(format!(
-            "CPU: {:.1}% 内存: {}",
-            r.cpu_usage / nb_cpus.max(1) as f32,
-            format_mem(r.memory_bytes)
-        ));
+        let cpu_pct = r.cpu_usage / nb_cpus.max(1) as f32;
+        let cpu = if rates_ready { format!("{cpu_pct:.1}%") } else { "—".into() };
+        lines.push(format!("CPU: {} 内存: {}", cpu, format_mem(r.memory_bytes)));
     }
     lines.join("\n")
 }
@@ -1720,16 +1773,17 @@ pub fn process_detail(pid: u32, name: &str, row: Option<&ProcessRow>, nb_cpus: u
 fn open_process_detail(
     ui: &crate::ProcessList,
     pid: u32,
-    cache: &Mutex<Vec<ProcessRow>>,
-    nb_cpus: &Mutex<usize>,
+    cache: &ProcessSnapshotCache,
     detail_text: &Mutex<String>,
 ) {
-    let row = cache.lock().unwrap().iter().find(|r| r.pid == pid).cloned();
+    let snapshot = cache.lock().unwrap().clone();
+    let row = snapshot.rows.iter().find(|r| r.pid == pid);
     let name = row
-        .as_ref()
         .map(|r| r.name.clone())
         .unwrap_or_else(|| format!("PID {}", pid));
-    let detail = process_detail(pid, &name, row.as_ref(), *nb_cpus.lock().unwrap());
+    let detail = process_detail_with_readiness(
+        pid, &name, row, snapshot.nb_cpus, snapshot.full_at.is_some(),
+    );
     *detail_text.lock().unwrap() = detail.clone(); // 供「复制」按钮使用
     ui.set_detail_title(SharedString::from(format!("{} (PID {})", name, pid)));
     ui.set_detail_text(SharedString::from(detail));
@@ -2821,6 +2875,7 @@ fn row_display(
     nb_cpus: usize,
     highlight_pct: f32,
     indent: bool,
+    rates_ready: bool,
 ) -> crate::ProcessRowData {
     // 展示名优先用友好名；原始 exe 名作为悬浮/备用（差异时在 full_name 标明）
     let display = &r.display_name;
@@ -2830,7 +2885,7 @@ fn row_display(
         format!("PID {}  {}", r.pid, r.name)
     };
     let cpu_pct = (r.cpu_usage / nb_cpus as f32).clamp(0.0, 100.0);
-    let cpu_high = cpu_pct > highlight_pct;
+    let cpu_high = rates_ready && cpu_pct > highlight_pct;
     let mem_high = r.memory_pct > highlight_pct;
     let physical_mem_high = r.physical_mem_pct > highlight_pct;
     let mut name = display.clone();
@@ -2842,14 +2897,14 @@ fn row_display(
         name,
         name_full: full_name,
         group_key: String::new(), // 普通行无 group-key
-        cpu: format!("{:.1}%", cpu_pct),
+        cpu: if rates_ready { format!("{cpu_pct:.1}%") } else { "—".into() },
         cpu_high,
         mem: format_mem(r.memory_bytes),
         physical_mem: format_mem(r.physical_mem_bytes),
         mem_high,
         physical_mem_high,
-        disk: format_disk_short(r),
-        disk_full: format_disk_full(r),
+        disk: if rates_ready { format_disk_short(r) } else { "—".into() },
+        disk_full: if rates_ready { format_disk_full(r) } else { "—".into() },
         net: format_net_short(r),
         net_full: format_net_full(r),
         net_total: format_net_total(r),
@@ -2870,11 +2925,12 @@ fn group_display(
     nb_cpus: usize,
     highlight_pct: f32,
     total_mem: u64,
+    rates_ready: bool,
 ) -> crate::ProcessRowData {
     let cpu_pct = (agg.cpu_usage / nb_cpus as f32).clamp(0.0, 100.0);
     let mem_share = mem_pct(agg.memory_bytes, total_mem);
     let physical_mem_share = mem_pct(agg.physical_mem_bytes, total_mem);
-    let cpu_high = cpu_pct > highlight_pct;
+    let cpu_high = rates_ready && cpu_pct > highlight_pct;
     let mem_high = mem_share > highlight_pct;
     let physical_mem_high = physical_mem_share > highlight_pct;
     let count = g.total_count() as i32;
@@ -2938,14 +2994,14 @@ fn group_display(
         name: title,
         name_full: full_name,
         group_key,
-        cpu: format!("{:.1}%", cpu_pct),
+        cpu: if rates_ready { format!("{cpu_pct:.1}%") } else { "—".into() },
         cpu_high,
         mem: format_mem(agg.memory_bytes),
         physical_mem: format_mem(agg.physical_mem_bytes),
         mem_high,
         physical_mem_high,
-        disk: format_disk_short(agg),
-        disk_full: format_disk_full(agg),
+        disk: if rates_ready { format_disk_short(agg) } else { "—".into() },
+        disk_full: if rates_ready { format_disk_full(agg) } else { "—".into() },
         net: format_net_short(agg),
         net_full: format_net_full(agg),
         net_total: format_net_total(agg),
@@ -2960,17 +3016,68 @@ fn group_display(
 /// 资源区弹窗唯一 id 分配器（lib.rs 跟踪表用）
 static NEXT_WINDOW_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// 一帧进程数据及生成该帧时的聚合参数。
+#[derive(Clone, Default)]
+struct ProcessSnapshot {
+    rows: Vec<ProcessRow>,
+    nb_cpus: usize,
+    total_mem: u64,
+    services: Arc<HashMap<u32, Vec<String>>>,
+    /// 基础快照还没有从两次采样算出的 CPU、磁盘速率。
+    full_at: Option<Instant>,
+}
+
+type ProcessSnapshotCache = Mutex<Arc<ProcessSnapshot>>;
+
+/// 首屏只复用同一数据源的近期快照，旧采样不会长期留在新弹窗里。
+const SNAPSHOT_REUSE_AGE: Duration = Duration::from_secs(5);
+static RECENT_PROCESS_SNAPSHOT: Mutex<Option<(Option<PathBuf>, Arc<ProcessSnapshot>)>> =
+    Mutex::new(None);
+
+fn can_reuse_snapshot(
+    source: Option<&std::path::Path>,
+    requested_source: Option<&std::path::Path>,
+    full_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    source == requested_source
+        && full_at.is_some_and(|at| now.saturating_duration_since(at) <= SNAPSHOT_REUSE_AGE)
+}
+
+fn recent_process_snapshot(db_path: Option<&std::path::Path>) -> Arc<ProcessSnapshot> {
+    let recent = RECENT_PROCESS_SNAPSHOT.lock().unwrap();
+    recent
+        .as_ref()
+        .filter(|(path, snapshot)| {
+            can_reuse_snapshot(path.as_deref(), db_path, snapshot.full_at, Instant::now())
+        })
+        .map_or_else(Arc::default, |(_, snapshot)| snapshot.clone())
+}
+
+fn remember_process_snapshot(
+    db_path: Option<&std::path::Path>,
+    snapshot: Arc<ProcessSnapshot>,
+) {
+    if snapshot.rows.is_empty() {
+        return;
+    }
+    let mut recent = RECENT_PROCESS_SNAPSHOT.lock().unwrap();
+    // 并行采样可能乱序结束，同一数据源只保留较新的一帧。
+    if recent.as_ref().is_some_and(|(path, prior)| {
+        path.as_deref() == db_path && prior.full_at >= snapshot.full_at
+    }) {
+        return;
+    }
+    *recent = Some((db_path.map(std::path::Path::to_path_buf), snapshot));
+}
+
 /// 进程列表窗口句柄。
 pub struct ProcessListWindow {
     ui: crate::ProcessList,
-    /// 最近一次采样的全量进程行缓存（渲染/搜索/展开直接用，避免反复采样）。
-    /// 与采样线程共享同一个 Arc（构造时由 `cache` 传入，非新建），
-    /// 否则 `refresh()` 首帧读到的永远是空列表。
-    cache: Arc<Mutex<Vec<ProcessRow>>>,
-    /// 快照采集器（采样线程持有操作；本字段仅作 Arc 持有者，
-    /// 与采样线程闭包共享同一实例）
-    #[allow(dead_code)]
-    sampler: Arc<Mutex<ProcessSampler>>,
+    /// 采样线程发布的最近一帧，渲染与行操作共用。
+    cache: Arc<ProcessSnapshotCache>,
+    /// 用于重新打开时匹配同一数据源的快照。
+    db_path: Option<PathBuf>,
     /// 当前排序列 + 方向
     sort: Arc<Mutex<(String, bool)>>,
     /// 搜索关键字
@@ -2983,23 +3090,14 @@ pub struct ProcessListWindow {
     /// 仅作 Arc 持有者（复制回调持有同一 Arc 的 clone），本字段不直接读取。
     #[allow(dead_code)]
     detail_text: Arc<Mutex<String>>,
-    /// 自动刷新间隔（毫秒，来自 config.ui.process_refresh_ms；下拉可调）。
-    /// 仅作为 Arc 持有者（采样线程 / UI timer / 下拉回调共享同一 Arc），
-    /// 本结构体本身不读取。
-    #[allow(dead_code)]
-    _refresh_ms: Arc<Mutex<u64>>,
     /// 采样线程停止标志（Drop 时置位）
     stop_sampling: Arc<AtomicBool>,
     /// 手动刷新置位 → 采样线程立即采样（refresh() 用）
     sample_now: Arc<AtomicBool>,
-    /// 采样完成版本号（每次 +1；采样线程局部逻辑保留）。
-    /// refresh() 已改为非阻塞（不再同步等版本变化），此字段仅作 Arc 持有者。
-    #[allow(dead_code)]
-    cache_version: Arc<Mutex<u64>>,
-    /// 采样线程句柄（#12：采样移出 UI 线程）
-    sampler_handle: Option<std::thread::JoinHandle<()>>,
-    /// 刷新 Timer（Arc 共享：下拉改间隔时重启；持有防 drop）
-    _timer: Arc<slint::Timer>,
+    /// 隐藏窗口暂停采样，重新打开再恢复。
+    sampling_active: Arc<AtomicBool>,
+    /// 窗口几何对账定时器。
+    _timer: slint::Timer,
     /// 资源区弹窗唯一 id（lib.rs 跟踪表用；关闭时按 id 移除并 drop）
     id: usize,
     /// 是否为资源区派生的临时弹窗（决定扩展样式：工具窗口 vs 普通应用窗口）
@@ -3032,7 +3130,7 @@ impl ProcessListWindow {
         compact_columns: bool,
         is_popup: bool,
         initial_sort: &str,
-        db_path: Option<std::path::PathBuf>,
+        db_path: Option<PathBuf>,
         anchor: Option<&slint::Window>,
     ) -> anyhow::Result<Self> {
         let id = NEXT_WINDOW_ID.fetch_add(1, Ordering::SeqCst);
@@ -3062,156 +3160,149 @@ impl ProcessListWindow {
                 anchor.is_some()
             );
         }
-        let sampler: Arc<Mutex<ProcessSampler>> = Arc::new(Mutex::new(ProcessSampler::new(
-            db_path.as_deref(),
-        )));
         let sort: Arc<Mutex<(String, bool)>> =
             Arc::new(Mutex::new((initial_sort.to_string(), false)));
         let search: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let expanded: Arc<Mutex<std::collections::HashSet<String>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
-        let highlight_pct: Arc<Mutex<f32>> = Arc::new(Mutex::new(highlight_pct));
-        let total_mem: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
         let refresh_ms: Arc<Mutex<u64>> = Arc::new(Mutex::new(refresh_ms.max(200)));
-        // 渲染增量更新持有的 VecModel（None = 首次渲染前）
-        let model_arc: Arc<Mutex<Option<std::rc::Rc<slint::VecModel<crate::ProcessRowData>>>>> =
-            Arc::new(Mutex::new(None));
-        // 采样线程停止标志
         let stop_sampling = Arc::new(AtomicBool::new(false));
-        // 手动刷新：置位后采样线程立即采样（不等剩余间隔）
+        let sampling_active = Arc::new(AtomicBool::new(true));
         let sample_now = Arc::new(AtomicBool::new(false));
-        // 采样完成版本号（每次 +1；手动刷新等它变化后重绘）
-        let cache_version: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
-        // 进程行缓存（采样一次，渲染/搜索/展开/排序复用）
-        let cache: Arc<Mutex<Vec<ProcessRow>>> = Arc::new(Mutex::new(Vec::new()));
+        let cached_snapshot = recent_process_snapshot(db_path.as_deref());
+        let cache = Arc::new(Mutex::new(cached_snapshot));
         let cache_tick = cache.clone();
-        // CPU 核数缓存（render 复用；sysinfo::System::new() 枚举硬件很贵）
-        let nb_cpus: Arc<Mutex<usize>> = Arc::new(Mutex::new(
-            sampler.lock().unwrap().cpu_count().max(1),
-        ));
-        // 服务映射缓存（svchost 聚合用；采样线程 30s TTL 刷新，render 只读）
-        let services_cache: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
-        // 渲染共享状态（各回调 clone 一份 Arc，避免每个闭包 clone 4 个 Arc）
-        let shared: Arc<RenderShared> = Arc::new(RenderShared {
-            nb_cpus: nb_cpus.clone(),
-            highlight_pct: highlight_pct.clone(),
-            total_mem: total_mem.clone(),
-            model_arc: model_arc.clone(),
-            services: services_cache.clone(),
+        let shared = Arc::new(RenderShared {
+            highlight_pct,
+            render_pending: AtomicBool::new(false),
         });
         // 最近一次打开的详情文本（详情面板「复制」按钮用）
         let detail_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         // 关闭回调（资源区弹窗用；默认空，lib.rs 创建后按需注册）
         let on_closed: Arc<Mutex<Option<Box<dyn Fn() + Send>>>> = Arc::new(Mutex::new(None));
 
-        // #12 采样/渲染分离：采样线程独立跑（UI 只消费 cache 快照）。
-        //
-        // 两条节拍：
-        // - **全量采样**跟随 refresh_ms（下拉可调）：端口表 + 网络查询 +
-        //   每进程 IO/内存，几十毫秒级，不能高频；
-        // - **CPU 轻量刷新**固定 [`CPU_REFRESH_MS`]（1s）：同 sysinfo 的
-        //   cpu_usage 是「两次刷新的平均」，跟着 30s 走就成了 30 秒平均值，
-        //   突发负载全被抹平。1s 与任务管理器同窗口。
-        //
-        // - `sample_now`：手动刷新置位 → 线程立即全量采样（不等剩余间隔）
-        // - `cache_version`：每次采样完成 +1，手动刷新等它变化再重绘
-        //   （避免 UI 线程直接 sample() 与后台线程交错污染速率差分基线）
+        // 采样线程拥有自己的 sysinfo 与差分基线，各窗口的采样间隔仍可独立调整。
         let stop_thread = stop_sampling.clone();
-        let sampler_thread = sampler.clone();
+        let active_thread = sampling_active.clone();
         let cache_thread = cache_tick.clone();
         let refresh_thread = refresh_ms.clone();
-        let total_thread = total_mem.clone();
         let sample_now_thread = sample_now.clone();
-        let version_thread = cache_version.clone();
-        let services_thread = services_cache.clone();
-        let sampler_handle = std::thread::Builder::new()
-            .name("process-sampler".into())
-            .spawn(move || {
-                let prof = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
-                let mut deadline = Instant::now(); // 首轮立即采样
-                let mut svc_deadline = Instant::now(); // 首轮立即枚举服务
-                // 首轮全量采样刚建完 CPU 基线，CPU 通道顺延一个节拍
-                let mut cpu_deadline = Instant::now() + Duration::from_millis(CPU_REFRESH_MS);
-                // 上次全量采样时刻（手动触发的节流基准）
-                let mut last_sample_at: Option<Instant> = None;
-                loop {
-                    if stop_thread.load(Ordering::SeqCst) {
-                        break;
+        let weak_render = ui.as_weak();
+        let sort_render = sort.clone();
+        let search_render = search.clone();
+        let expanded_render = expanded.clone();
+        let shared_render = shared.clone();
+        let sampling_db_path = db_path.clone();
+        let sampler_task = move || {
+            let prof = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
+            let notify_render = || {
+                if shared_render.render_pending.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let ui = weak_render.clone();
+                let cache = cache_thread.clone();
+                let sort = sort_render.clone();
+                let search = search_render.clone();
+                let expanded = expanded_render.clone();
+                let shared = shared_render.clone();
+                if ui
+                    .upgrade_in_event_loop(move |ui| {
+                        render_pending_snapshot(&ui, &cache, &sort, &search, &expanded, &shared);
+                    })
+                    .is_err()
+                {
+                    shared_render.render_pending.store(false, Ordering::Release);
+                }
+            };
+            let mut sampler = None;
+            let mut deadline = Instant::now();
+            let mut svc_deadline = deadline;
+            let mut cpu_deadline = deadline;
+            let mut last_sample_at = None;
+            while !stop_thread.load(Ordering::Acquire) {
+                if !active_thread.load(Ordering::Acquire) {
+                    sampler = None;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+
+                let sampler = sampler.get_or_insert_with(|| {
+                    let mut sampler = ProcessSampler::new(sampling_db_path.as_deref());
+                    let rows = sampler.initial_rows();
+                    let mut current = cache_thread.lock().unwrap();
+                    if current.rows.is_empty() && !rows.is_empty() {
+                        *current = Arc::new(ProcessSnapshot {
+                            rows,
+                            nb_cpus: sampler.cpu_count(),
+                            total_mem: sampler.total_memory(),
+                            ..ProcessSnapshot::default()
+                        });
+                        drop(current);
+                        notify_render();
                     }
-                    // 手动触发（刷新按钮 / 点列头切换排序 / kill 后立即刷新）要节流：
-                    // 连点列头会连着置位，而一次全量采样要跑端口表 + sqlite 查询 +
-                    // 每进程 IO/内存（几十毫秒），500ms 内的数据差别没有意义。
-                    //
-                    // 注意**只 load 不 swap**：被节流时把请求留在原位，下一轮
-                    // （50ms 后）再看，避免「刚采完就点一下 → 请求被吞掉」。
-                    let forced = sample_now_thread.load(Ordering::SeqCst);
-                    let now = Instant::now();
-                    let forced_ready = manual_sample_ready(forced, last_sample_at, now);
-                    if now >= deadline || forced_ready {
-                        if forced {
-                            sample_now_thread.store(false, Ordering::SeqCst);
-                        }
-                        let t_sample = Instant::now();
-                        let rows = {
-                            let mut s = sampler_thread.lock().unwrap();
-                            let rows = s.sample();
-                            *total_thread.lock().unwrap() = s.total_memory();
-                            rows
-                        };
-                        *cache_thread.lock().unwrap() = rows;
-                        *version_thread.lock().unwrap() += 1;
-                        // 采样本身跑在后台线程，但它会吃满一个核并抢 cache 锁；
-                        // 拖拽时若与渲染抢 CPU，同样表现为掉帧 → 一并计入探针
-                        if prof {
-                            let ms = t_sample.elapsed().as_millis();
-                            if ms >= 20 {
-                                log::info!("[PROF] 采样线程 sample() {}ms", ms);
-                            }
-                        }
-                        deadline = Instant::now()
-                            + Duration::from_millis(
-                                (*refresh_thread.lock().unwrap()).clamp(200, 60_000),
-                            );
-                        // 全量采样已带最新 CPU，CPU 通道从此刻重新计时
-                        cpu_deadline = Instant::now() + Duration::from_millis(CPU_REFRESH_MS);
-                        last_sample_at = Some(Instant::now());
-                    } else if Instant::now() >= cpu_deadline {
-                        // CPU 轻量刷新：只读 GetProcessTimes，几毫秒，把新值
-                        // 合并进缓存行（不改行结构，render 时按 cpu 列排序自然跟上）。
-                        // 必须先放开 sampler 锁再拿 cache 锁——与全量分支的
-                        // 加锁顺序一致（sampler → cache），不会交叉死锁。
-                        let t_cpu = Instant::now();
-                        let cpu_map = {
-                            let mut s = sampler_thread.lock().unwrap();
-                            s.refresh_cpu_only()
-                        };
-                        {
-                            let mut c = cache_thread.lock().unwrap();
-                            for r in c.iter_mut() {
-                                if let Some(v) = cpu_map.get(&r.pid) {
-                                    r.cpu_usage = *v;
-                                }
-                            }
-                        }
-                        *version_thread.lock().unwrap() += 1;
-                        if prof {
-                            let ms = t_cpu.elapsed().as_millis();
-                            if ms >= 20 {
-                                log::info!("[PROF] CPU 轻量刷新 {}ms", ms);
-                            }
-                        }
-                        cpu_deadline = Instant::now() + Duration::from_millis(CPU_REFRESH_MS);
+                    deadline = Instant::now();
+                    svc_deadline = deadline;
+                    last_sample_at = None;
+                    sampler
+                });
+                if stop_thread.load(Ordering::Acquire) || !active_thread.load(Ordering::Acquire) {
+                    continue;
+                }
+                let forced = sample_now_thread.load(Ordering::Acquire);
+                let now = Instant::now();
+                let forced_ready = manual_sample_ready(forced, last_sample_at, now);
+                if now >= deadline || forced_ready {
+                    sample_now_thread.swap(false, Ordering::AcqRel);
+                    let rows = sampler.sample();
+                    let full_at = Instant::now();
+                    if stop_thread.load(Ordering::Acquire) || !active_thread.load(Ordering::Acquire) {
+                        continue;
                     }
-                    // 服务映射（SCM 枚举）独立于采样节奏：30s 刷一次足够
-                    //（服务启停罕见；首轮回填保证窗口打开即有 svchost 服务名）
-                    if Instant::now() >= svc_deadline {
-                        *services_thread.lock().unwrap() = service_map();
+                    let mut services = cache_thread.lock().unwrap().services.clone();
+                    if full_at >= svc_deadline {
+                        services = Arc::new(service_map());
                         svc_deadline = Instant::now() + Duration::from_secs(30);
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let snapshot = Arc::new(ProcessSnapshot {
+                        rows,
+                        nb_cpus: sampler.cpu_count(),
+                        total_mem: sampler.total_memory(),
+                        services,
+                        full_at: Some(full_at),
+                    });
+                    *cache_thread.lock().unwrap() = snapshot.clone();
+                    remember_process_snapshot(sampling_db_path.as_deref(), snapshot);
+                    notify_render();
+                    let finished = Instant::now();
+                    deadline = finished + Duration::from_millis(
+                        (*refresh_thread.lock().unwrap()).clamp(200, 60_000),
+                    );
+                    cpu_deadline = finished + Duration::from_millis(CPU_REFRESH_MS);
+                    last_sample_at = Some(finished);
+                    if prof && now.elapsed().as_millis() >= 20 {
+                        log::info!("[PROF] 采样线程全量采样 {}ms", now.elapsed().as_millis());
+                    }
+                } else if now >= cpu_deadline {
+                    let cpu_map = sampler.refresh_cpu_only();
+                    let mut current = cache_thread.lock().unwrap();
+                    for row in &mut Arc::make_mut(&mut current).rows {
+                        if let Some(cpu_usage) = cpu_map.get(&row.pid) {
+                            row.cpu_usage = *cpu_usage;
+                        }
+                    }
+                    drop(current);
+                    notify_render();
+                    cpu_deadline = Instant::now() + Duration::from_millis(CPU_REFRESH_MS);
+                    if prof && now.elapsed().as_millis() >= 20 {
+                        log::info!("[PROF] CPU 轻量刷新 {}ms", now.elapsed().as_millis());
+                    }
                 }
-            })?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
 
         // 拖动允许标志：300ms 后置 true
         let drag_allowed = Arc::new(AtomicBool::new(false));
@@ -3236,13 +3327,25 @@ impl ProcessListWindow {
         // 关闭按钮 → 隐藏窗口 + 通知关闭回调（资源区弹窗据此移除跟踪并 drop）
         let weak_close = ui.as_weak();
         let on_closed_for_close = on_closed.clone();
+        let active_for_close = sampling_active.clone();
         ui.on_close_requested(move || {
+            active_for_close.store(false, Ordering::Release);
             if let Some(ui) = weak_close.upgrade() {
                 let _ = ui.hide();
             }
             if let Some(cb) = on_closed_for_close.lock().unwrap().as_ref() {
                 cb();
             }
+        });
+
+        let active_for_native_close = sampling_active.clone();
+        let on_native_close = on_closed.clone();
+        ui.window().on_close_requested(move || {
+            active_for_native_close.store(false, Ordering::Release);
+            if let Some(callback) = on_native_close.lock().unwrap().as_ref() {
+                callback();
+            }
+            slint::CloseRequestResponse::HideWindow
         });
 
         // 排序：点击列头 → 切换排序列 / 方向 + 用缓存重绘 **并顺手采一帧**
@@ -3336,7 +3439,6 @@ impl ProcessListWindow {
         let expanded_rowmenu = expanded.clone();
         let shared_rowmenu = shared.clone();
         let sample_now_rowmenu = sample_now.clone();
-        let nb_cpus_rowmenu = nb_cpus.clone();
         let detail_text_rowmenu = detail_text.clone();
         ui.on_row_context_menu(move |pid: i32, name: slint::SharedString| {
             use crate::window::{RowMenuCmd, RowMenuOutcome};
@@ -3348,7 +3450,7 @@ impl ProcessListWindow {
                     // 「结束进程树」仅在有后代时显示：从当前快照沿 parent_pid 判定
                     let kill_tree_enabled = {
                         let rows = cache_rowmenu.lock().unwrap();
-                        !collect_process_tree(cur_pid as u32, &rows).is_empty()
+                        !collect_process_tree(cur_pid as u32, &rows.rows).is_empty()
                     };
                     match crate::window::show_row_menu_once(
                         ui.window(),
@@ -3381,7 +3483,7 @@ impl ProcessListWindow {
                             // 结束进程树：沿 parent_pid 递归枚举后代并逐个终止
                             let rows = cache_rowmenu.lock().unwrap().clone();
                             let (killed, err) =
-                                kill_process_tree(cur_pid as u32, &rows);
+                                kill_process_tree(cur_pid as u32, &rows.rows);
                             log::info!(
                                 "结束进程树 {} ({}): 已终止 {} 个进程",
                                 cur_name,
@@ -3420,7 +3522,6 @@ impl ProcessListWindow {
                                 &ui,
                                 cur_pid as u32,
                                 &cache_rowmenu,
-                                &nb_cpus_rowmenu,
                                 &detail_text_rowmenu,
                             );
                             log::info!("右键菜单查看进程 {} 详情", cur_pid);
@@ -3476,7 +3577,6 @@ impl ProcessListWindow {
             Arc::new(Mutex::new((0, Instant::now() - Duration::from_secs(1))));
         let last_click_for_cb = last_click.clone();
         let cache_click = cache_tick.clone();
-        let nb_cpus_click = nb_cpus.clone();
         let detail_text_click = detail_text.clone();
         let weak_click_ui = ui.as_weak();
         ui.on_row_clicked(move |pid: i32| {
@@ -3497,7 +3597,6 @@ impl ProcessListWindow {
                     &ui,
                     pid_u32,
                     &cache_click,
-                    &nb_cpus_click,
                     &detail_text_click,
                 );
                 log::info!("双击进程 {} 打开详情", pid_u32);
@@ -3592,7 +3691,14 @@ impl ProcessListWindow {
             }
         });
 
+        render(&ui, &cache, &sort, &search, &expanded, &shared);
         ui.show()?;
+        // 关闭期间只发停止信号，不在界面线程等待系统枚举结束。
+        std::mem::drop(
+            std::thread::Builder::new()
+                .name("process-sampler".into())
+                .spawn(sampler_task)?,
+        );
         // 落点已在 show 之前算好（planned）——推算成功时窗口首帧就是终态。
         // 兜底夹取**无条件跑**：`fit_window_to_work` 幂等，窗口已在工作区内
         // 时是零操作的纯比较，不会产生跳动；只有推算有偏差（多屏 DPI、
@@ -3637,76 +3743,24 @@ impl ProcessListWindow {
             }
         });
 
-        // 自动刷新：首帧用 150ms 快速间隔。采样线程首轮 sysinfo 初始化 +
-        // 友好名版本资源读取可能耗时数秒，快速 tick 保证窗口一打开、数据
-        // 一就绪就立即渲染（间隔即白屏下限，不能太大；空 cache 的 render
-        // 是毫秒级，密集 tick 无代价）；一旦渲染到非空数据，切到固定 1s
-        // 重绘节奏（CPU 通道 1s 更新，重绘必须同频才看得到）。
+        // 几何对账仍用原有的 1s 定时器。拖拽期间跳过的数据刷新在拖拽结束后补做。
         let weak_tick = ui.as_weak();
         let sort_tick = sort.clone();
         let search_tick = search.clone();
         let expanded_tick = expanded.clone();
         let shared_tick = shared.clone();
-        let cache_data_tick = cache_tick.clone();
-        let tick_timer = Arc::new(slint::Timer::default());
-        let timer_for_first = tick_timer.clone();
-        let first_done = Arc::new(AtomicBool::new(false));
-        let first_done_cb = first_done.clone();
-        // 拖拽卡顿探针（`FIND_STUTTER_PROF=1` 开启）：这拍的几何对账 / 重绘
-        // 各花多少毫秒。拖拽走原生模态尺寸循环时本项目所有 Slint 定时器仍在
-        // 同一线程派发，这里任何一段变慢都会直接体现为「拖一下卡一下」。
-        let prof_tick = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
+        let tick_timer = slint::Timer::default();
         tick_timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(150),
+            Duration::from_millis(CPU_REFRESH_MS),
             move || {
                 if let Some(ui) = weak_tick.upgrade() {
-                    // 用户正拖着边框/标题栏：这一拍整体跳过。
-                    //
-                    // 拖拽期间窗口尺寸由原生模态循环驱动，Slint 已经会按新的
-                    // 尺寸重排 + 重绘；此时再叠加一次全量 render（克隆整份缓存
-                    // + 分组排序 + set_row_data 差量比较）和一次几何对账，
-                    // 都是在同一个线程上和用户的拖拽抢帧 —— 只会让边缘跟手
-                    // 变差，而用户看到的数据晚一个刷新周期完全无感（拖拽本身
-                    // 只有一两秒）。拖拽结束后第一个 tick 立刻恢复正常刷新。
-                    if crate::window::size_move_active() {
-                        return;
-                    }
-                    let prof_t0 = Instant::now();
-                    // 几何对账兜底：拖拽写回丢失的尺寸同步若未被前两处
-                    // （按下 / 写回后）捕获，最迟在下一个刷新周期内自愈
-                    if ui.window().is_visible() {
+                    if ui.window().is_visible() && !crate::window::size_move_active() {
                         crate::window::reconcile_geometry(ui.window());
-                    }
-                    let prof_rec = prof_t0.elapsed().as_millis();
-                    let prof_r0 = Instant::now();
-                    render(
-                        &ui,
-                        &cache_tick,
-                        &sort_tick,
-                        &search_tick,
-                        &expanded_tick,
-                        &shared_tick,
-                    );
-                    if prof_tick {
-                        let rend = prof_r0.elapsed().as_millis();
-                        if prof_rec + rend >= 5 {
-                            log::info!(
-                                "[PROF] 详情页 tick 对账 {}ms / render {}ms",
-                                prof_rec,
-                                rend
-                            );
-                        }
-                    }
-                    // 首帧渲染到非空数据 → 进入稳态节奏（只切一次）。
-                    //
-                    // 重绘固定 [`CPU_REFRESH_MS`]（1s），**不再跟随列表刷新间隔**：
-                    // CPU 由采样线程按 1s 独立更新（`refresh_cpu_only`），如果重绘
-                    // 还是 30s 一次，新值要等半分钟才上屏，等于没改。render 只读
-                    // 缓存（毫秒级），1Hz 的开销远小于一次全量采样。
-                    let has_data = !cache_data_tick.lock().unwrap().is_empty();
-                    if has_data && !first_done_cb.swap(true, Ordering::SeqCst) {
-                        timer_for_first.set_interval(Duration::from_millis(CPU_REFRESH_MS));
+                        render_pending_snapshot(
+                            &ui, &cache_tick, &sort_tick, &search_tick, &expanded_tick,
+                            &shared_tick,
+                        );
                     }
                 }
             },
@@ -3732,21 +3786,16 @@ impl ProcessListWindow {
 
         Ok(Self {
             ui,
-            // 复用与采样线程共享的 cache Arc（而非 Mutex::new(Vec::new())）：
-            // 否则 refresh() 用 self.cache 渲染时读不到采样线程写入的数据，
-            // 进程详情页第一次打开（lib.rs 创建后立即 refresh()）会显示空列表。
             cache,
-            sampler,
+            db_path,
             sort,
             search,
             expanded,
             shared,
             detail_text,
-            _refresh_ms: refresh_ms,
             stop_sampling,
             sample_now,
-            cache_version,
-            sampler_handle: Some(sampler_handle),
+            sampling_active,
             _timer: tick_timer,
             id,
             is_popup,
@@ -3756,12 +3805,10 @@ impl ProcessListWindow {
 
     /// 立即刷新：用当前缓存重绘 + 通知采样线程尽快采样（若窗口已关闭则先显示）。
     ///
-    /// 非阻塞：不在 UI 线程同步死等采样完成（旧实现等 3s，首轮 sysinfo
-    /// 初始化可能耗时数秒 → 超时后渲染空缓存 → 首次显示空列表，且 3s 阻塞
-    /// 发生在菜单回调所在线程导致窗口卡顿）。数据未就绪时由 show() 里注册的
-    /// 1s 快速 tick 在采样完成后自动补齐渲染。
+    /// 最新快照就绪后由采样线程通知界面。
     pub fn refresh(&self) {
         if !self.ui.window().is_visible() {
+            *self.cache.lock().unwrap() = recent_process_snapshot(self.db_path.as_deref());
             // 重新显示前先把上次的位置夹回工作区（隐藏期间可能换屏 / 改分辨率）。
             // 必须在 show 之前——show 之后再夹，用户会先看到窗口在旧位置闪一下。
             crate::window::clamp_position_before_show(self.ui.window());
@@ -3784,6 +3831,7 @@ impl ProcessListWindow {
         // 而 show() 对「已可见」的窗口是空操作。refresh() 只由用户操作
         // （托盘菜单 / 悬浮窗点击）触发，不存在周期性抢前台的风险。
         crate::window::bring_to_front(self.ui.window());
+        self.shared.render_pending.store(false, Ordering::Release);
         render(
             &self.ui,
             &*self.cache,
@@ -3792,9 +3840,9 @@ impl ProcessListWindow {
             &self.expanded,
             &self.shared,
         );
-        // 通知采样线程尽快采样（异步，不等待）；不直接 sample()（避免与
-        // 后台采样线程共享 ProcessSampler 交错污染速率差分基线）
-        self.sample_now.store(true, Ordering::SeqCst);
+        // 通知采样线程尽快更新缓存，速率差分基线由采样线程维护。
+        self.sample_now.store(true, Ordering::Release);
+        self.sampling_active.store(true, Ordering::Release);
     }
 
     /// 底层 Slint 窗口（供 tick 守护重新设置窗口样式：普通应用窗口）。
@@ -3816,11 +3864,8 @@ impl ProcessListWindow {
 
 impl Drop for ProcessListWindow {
     fn drop(&mut self) {
-        // 停止采样线程（线程内 50ms 分段 sleep，join 很快返回，不阻塞 UI）
-        self.stop_sampling.store(true, Ordering::SeqCst);
-        if let Some(h) = self.sampler_handle.take() {
-            let _ = h.join();
-        }
+        // 不在 UI 线程等待正在执行的系统调用或查库。
+        self.stop_sampling.store(true, Ordering::Release);
     }
 }
 
@@ -4143,51 +4188,41 @@ fn manual_sample_ready(forced: bool, last: Option<Instant>, now: Instant) -> boo
 const LIST_TOP: f32 = 70.0;
 const ROW_HEIGHT: f32 = 29.0;
 
-/// 渲染共享的只读状态（各回调 clone 一份 `Arc<RenderShared>` 传入 render，
-/// 避免每个回调各自 clone 4 个 Arc）。
+/// 渲染回调共享的高亮阈值与待处理通知。
 struct RenderShared {
-    nb_cpus: Arc<Mutex<usize>>,
-    highlight_pct: Arc<Mutex<f32>>,
-    total_mem: Arc<Mutex<u64>>,
-    model_arc: Arc<Mutex<Option<std::rc::Rc<slint::VecModel<crate::ProcessRowData>>>>>,
-    /// 服务映射缓存（pid → 服务名列表，svchost 聚合用）。
-    /// 由采样线程按 30s TTL 刷新（SCM 枚举 10~100ms，不能每 render 都查——
-    /// 搜索框每敲一个字符都会触发 render）。
-    services: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>>,
+    highlight_pct: f32,
+    render_pending: AtomicBool,
 }
 
-/// 请求立即刷新：用当前缓存重绘一次 + 通知采样线程尽快采样，并延迟几次
-/// 重绘把采样完成后的新数据补上（非阻塞，UI 线程不等待采样）。
-///
-/// 刷新按钮与「停止进程 / 结束进程树」后复用：kill 后下一次自动刷新可能还要
-/// 等数十秒，期间已退出的进程仍留在列表里，需要立刻刷一次。
+/// 请求立即刷新：先显示缓存，然后通知采样线程。采样结束后主动推送新帧。
 #[allow(clippy::too_many_arguments)]
 fn request_immediate_refresh(
     ui: &crate::ProcessList,
-    cache: &Arc<Mutex<Vec<ProcessRow>>>,
-    sort: &Arc<Mutex<(String, bool)>>,
-    search: &Arc<Mutex<String>>,
-    expanded: &Arc<Mutex<std::collections::HashSet<String>>>,
-    shared: &Arc<RenderShared>,
-    sample_now: &Arc<AtomicBool>,
+    cache: &ProcessSnapshotCache,
+    sort: &Mutex<(String, bool)>,
+    search: &Mutex<String>,
+    expanded: &Mutex<std::collections::HashSet<String>>,
+    shared: &RenderShared,
+    sample_now: &AtomicBool,
 ) {
     render(ui, cache, sort, search, expanded, shared);
-    sample_now.store(true, Ordering::SeqCst);
-    // 采样线程 50ms 轮询 + 采样耗时：延迟几次重绘把新数据补上
-    // （常规采样 <500ms；首轮初始化慢时由 tick timer 兜底）
-    let weak = ui.as_weak();
-    for delay_ms in [300u64, 1000, 2000] {
-        let weak_late = weak.clone();
-        let cache_late = cache.clone();
-        let sort_late = sort.clone();
-        let search_late = search.clone();
-        let expanded_late = expanded.clone();
-        let shared_late = shared.clone();
-        slint::Timer::single_shot(Duration::from_millis(delay_ms), move || {
-            if let Some(ui) = weak_late.upgrade() {
-                render(&ui, &cache_late, &sort_late, &search_late, &expanded_late, &shared_late);
-            }
-        });
+    sample_now.store(true, Ordering::Release);
+}
+
+/// 把同一轮事件循环里的采样通知合并；原生拖拽期间留给几何定时器补画。
+fn render_pending_snapshot(
+    ui: &crate::ProcessList,
+    cache: &ProcessSnapshotCache,
+    sort: &Mutex<(String, bool)>,
+    search: &Mutex<String>,
+    expanded: &Mutex<std::collections::HashSet<String>>,
+    shared: &RenderShared,
+) {
+    if ui.window().is_visible()
+        && !crate::window::size_move_active()
+        && shared.render_pending.swap(false, Ordering::AcqRel)
+    {
+        render(ui, cache, sort, search, expanded, shared);
     }
 }
 
@@ -4199,28 +4234,25 @@ fn request_immediate_refresh(
 #[allow(clippy::too_many_arguments)]
 fn render(
     ui: &crate::ProcessList,
-    cache: &Mutex<Vec<ProcessRow>>,
+    cache: &ProcessSnapshotCache,
     sort: &Mutex<(String, bool)>,
     search: &Mutex<String>,
     expanded: &Mutex<std::collections::HashSet<String>>,
     shared: &RenderShared,
 ) {
     use slint::Model as _; // row_count / row_data（trait 方法）
-    let nb_cpus = *shared.nb_cpus.lock().unwrap();
-    let highlight_pct = *shared.highlight_pct.lock().unwrap();
-    let total_mem = *shared.total_mem.lock().unwrap();
-    let rows = cache.lock().unwrap().clone();
-
-    // 服务映射（svchost 特殊聚合用）：读采样线程维护的缓存（SCM 枚举
-    // 10~100ms 且服务列表变化极慢，不应每 render/每按键都查一次）
-    let services = shared.services.lock().unwrap().clone();
+    let snapshot = cache.lock().unwrap().clone();
+    let nb_cpus = snapshot.nb_cpus.max(1);
+    let total_mem = snapshot.total_mem;
+    let rates_ready = snapshot.full_at.is_some();
+    let highlight_pct = shared.highlight_pct;
 
     // 分组 + 组排序
     let (column, ascending) = {
         let s = sort.lock().unwrap();
         (s.0.clone(), s.1)
     };
-    let mut groups = group_processes(&rows, &services);
+    let mut groups = group_processes(&snapshot.rows, &snapshot.services);
     sort_groups(&mut groups, &column, ascending);
     ui.set_sort_column(SharedString::from(column));
     ui.set_sort_ascending(ascending);
@@ -4250,11 +4282,11 @@ fn render(
     for g in &groups {
         if g.children.is_empty() && g.services.is_empty() {
             // 单实例：普通行
-            items.push(row_display(&g.root, nb_cpus, highlight_pct, false));
+            items.push(row_display(&g.root, nb_cpus, highlight_pct, false, rates_ready));
         } else {
             // 多实例 / 服务宿主：父节点
             let agg = group_aggregate(g);
-            items.push(group_display(g, &agg, nb_cpus, highlight_pct, total_mem));
+            items.push(group_display(g, &agg, nb_cpus, highlight_pct, total_mem, rates_ready));
             if expanded_set.contains(&group_key(g)) {
                 // svchost：先展开服务列表（服务行只有名字，其余列全空 →
                 // 用 RowSpec::default()，pid 0 / 无高亮 / 非聚合行）
@@ -4270,14 +4302,14 @@ fn render(
                 }
                 // 再展开子进程
                 for r in &g.children {
-                    items.push(row_display(r, nb_cpus, highlight_pct, true));
+                    items.push(row_display(r, nb_cpus, highlight_pct, true, rates_ready));
                 }
             }
         }
     }
     // 增量更新 model：行数一致 → 只 set_row_data 变化行；行数变化 → 全量重建
-    let mut guard = shared.model_arc.lock().unwrap();
-    match guard.as_ref() {
+    let current = ui.get_process_model();
+    match current.as_any().downcast_ref::<slint::VecModel<crate::ProcessRowData>>() {
         Some(model) if model.row_count() == items.len() => {
             let mut changed = 0;
             for (i, item) in items.iter().enumerate() {
@@ -4289,10 +4321,7 @@ fn render(
             log::trace!("增量更新 {} 行", changed);
         }
         _ => {
-            let vec_model = slint::VecModel::from(items);
-            let rc = std::rc::Rc::new(vec_model);
-            ui.set_process_model(slint::ModelRc::from(rc.clone()));
-            *guard = Some(rc);
+            ui.set_process_model(slint::ModelRc::new(slint::VecModel::from(items)));
         }
     }
 }
@@ -4376,6 +4405,33 @@ mod tests {
     /// 只写「30s 自动刷新」会让人以为 CPU 也是 30 秒一个数——而那正是当日
     /// 现场：CPU 跟着列表间隔走，出来的是 30 秒平均值（DoubaoWork 界面
     /// 0.5%，PDH 2s 采样 1.5~2%）。修复后 CPU 固定 1s，标题要写清楚。
+    #[test]
+    fn process_snapshot_reuse_requires_recent_data_from_same_source() {
+        let now = Instant::now();
+        let source = std::path::Path::new("one.db");
+        let another_source = std::path::Path::new("two.db");
+        assert!(can_reuse_snapshot(Some(source), Some(source), Some(now), now));
+        assert!(!can_reuse_snapshot(Some(source), Some(another_source), Some(now), now));
+        assert!(!can_reuse_snapshot(Some(source), Some(source), None, now));
+        let older = now - SNAPSHOT_REUSE_AGE - Duration::from_millis(1);
+        assert!(!can_reuse_snapshot(Some(source), Some(source), Some(older), now));
+    }
+
+    #[test]
+    fn process_preview_does_not_display_missing_rates_as_zero() {
+        let process = row(1, "preview.exe", 8.0, 1);
+        let preview = row_display(&process, 4, 1.0, false, false);
+        assert_eq!(preview.cpu, "—");
+        assert_eq!(preview.disk, "—");
+        assert!(!preview.cpu_high);
+        assert_eq!(preview.name, "preview.exe");
+        assert_eq!(preview.mem, format_mem(process.memory_bytes).as_str());
+
+        let sampled = row_display(&process, 4, 1.0, false, true);
+        assert_eq!(sampled.cpu, "2.0%");
+        assert!(sampled.cpu_high);
+    }
+
     #[test]
     fn header_text_mentions_cpu_1s_and_list_interval() {
         let t = header_text(30_000);
@@ -5347,7 +5403,7 @@ mod tests {
         let mut r = row(1, "hog.exe", 10.0, 100);
         r.memory_pct = 25.0;
         r.physical_mem_pct = 1.25;
-        let d = row_display(&r, 8, 5.0, false);
+        let d = row_display(&r, 8, 5.0, false, true);
         assert!(d.mem_high, "提交大小 25% > 阈值 5%，应高亮");
         assert!(!d.physical_mem_high, "专用工作集 1.25% < 阈值 5%，不应高亮");
     }
@@ -5687,12 +5743,12 @@ mod tests {
         // 展示名优先用友好名；悬浮 full_name 保留原始 exe 名作为备用
         let mut r = row(1, "chrome.exe", 10.0, 100);
         r.display_name = "Google Chrome".to_string();
-        let d = row_display(&r, 8, 30.0, false);
+        let d = row_display(&r, 8, 30.0, false, true);
         assert_eq!(d.name, "Google Chrome");
         assert!(d.name_full.contains("chrome.exe"));
         // 无友好名时回退 exe 名
         let r2 = row(2, "svchost.exe", 1.0, 10);
-        let d2 = row_display(&r2, 8, 30.0, false);
+        let d2 = row_display(&r2, 8, 30.0, false, true);
         assert_eq!(d2.name, "svchost.exe");
     }
 
@@ -5708,7 +5764,7 @@ mod tests {
             services: vec![],
         };
         let agg = group_aggregate(&g);
-        let d = group_display(&g, &agg, 8, 30.0, 16 * 1024 * 1024 * 1024);
+        let d = group_display(&g, &agg, 8, 30.0, 16 * 1024 * 1024 * 1024, true);
         assert!(d.name.contains("Google Chrome"));
         assert!(d.name_full.contains("chrome.exe"));
         assert_eq!(d.group_key, "chrome.exe:100", "展开键应含 root pid（唯一化）");
@@ -5947,7 +6003,7 @@ mod tests {
         let mut groups = group_processes(&rows, &no_services());
         groups[0].root.display_name = "WebView2: MarkFlowy".into();
         let agg = group_aggregate(&groups[0]);
-        let d = group_display(&groups[0], &agg, 8, 30.0, 16 * 1024 * 1024 * 1024);
+        let d = group_display(&groups[0], &agg, 8, 30.0, 16 * 1024 * 1024 * 1024, true);
         assert!(d.name.contains("WebView2: MarkFlowy"));
         assert!(d.name.contains("(2)"));
         assert_eq!(d.group_key, "msedgewebview2.exe:200");

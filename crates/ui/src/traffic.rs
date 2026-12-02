@@ -6,21 +6,20 @@
 //!
 //! ## 线程模型（硬约束：UI 线程绝不碰 sqlite）
 //!
-//! - 查库统一走 [`load`]：后台线程查 [`daily_network_traffic_detail`]
+//! - 查库统一走 [`TrafficHistory::load`]：后台线程查 [`daily_network_traffic_detail`]
 //!   → `slint::invoke_from_event_loop` 把结果推回 UI 线程。
-//!   用 [`AtomicU64`] generation 防抖：每次发起查询自增，回到 UI 线程时比对，
-//!   过期结果直接丢弃（连点两次不会出现旧数据覆盖新数据）。
+//!   上一次查询的回调处理完前，后续请求复用该查询。
 //! - 视图内一切切换（日/周/月、对数/线性、翻月）**只读内存缓存重算**，
 //!   不重新查库：聚合与日历生成都是几十行的纯函数，UI 线程做无感知。
 //!
-//! ## 刷新时机（三条入口全走同一个门控）
+//! ## 刷新时机
 //!
 //! 1. 点悬浮窗入口 → `refresh()`。首次创窗也只走这条路径：`show()` **自己不再查库**，
 //!    否则建窗后调用方紧接着的 `refresh()` 会让开窗瞬间连打两次库；
 //! 2. 窗口可见时每 [`REFRESH_INTERVAL`] 低频刷新一次；隐藏（关闭按钮）立即停表，
 //!    隐藏期间就算表还活着也不查库（定时器回调里先卡一道 `is_visible`）；
-//! 3. [`LoadGate`] 保证「同一时刻只有一个查询在飞行中」，且两次查询至少间隔
-//!    [`MIN_LOAD_INTERVAL`]——双击入口、刷新与定时器撞车都只会查一次。
+//! 3. 悬浮窗就绪后可预查一次，结果与点击入口共用缓存。
+//! 4. [`LoadGate`] 保证同一时刻只有一个查询，并控制连续刷新之间的最小间隔。
 //!
 //! ## 口径
 //!
@@ -42,7 +41,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -129,94 +127,87 @@ impl CacheState {
 struct LoadGate {
     /// 最近一次真正发起查询的时刻（UI 线程写，UI 线程读）
     last_started: Option<Instant>,
-    /// 在飞查询的发起时刻；`None` = 当前没有查询在执行
-    in_flight_since: Option<Instant>,
+    /// 查询或结果回填是否仍在进行
+    in_flight: bool,
+    /// 预热失败后，第一次主动打开可以立即重试。
+    prewarm_failed: bool,
 }
 
-/// 在飞超时：正常查询是几十毫秒级的本地 SQL，超过这个时长说明回调丢了
-/// （事件循环销毁、`invoke_from_event_loop` 失败）。超时后允许重新发起，
-/// 否则一次丢回调就会让窗口永久停止刷新——比「可能重复查一次」坏得多。
-const STALE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadSource {
+    Open,
+    Auto,
+    Prewarm,
+}
 
 /// 闸门裁决：允许发起 / 跳过（附跳过原因，用于日志与测试）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadDecision {
     Start,
-    /// 上一次查询的回调丢了，按失效处理并重新发起
-    StartAfterStale,
     /// 已有查询在飞
     SkipInFlight,
     /// 距上次查询不足 [`MIN_LOAD_INTERVAL`]
     SkipTooSoon,
-}
-
-impl LoadDecision {
-    /// 这次裁决是否允许真正发起查询。
-    fn starts(self) -> bool {
-        matches!(self, LoadDecision::Start | LoadDecision::StartAfterStale)
-    }
+    /// 可见窗口已经触发过查询，无须再预热。
+    SkipPrewarm,
 }
 
 impl LoadGate {
-    /// 当前是否有查询在飞（不含超时失效的）。
-    ///
-    /// 生产路径只在 `admit` 内部判断，这个公开查询接口供测试与诊断使用；
-    /// 非测试构建没有调用点，故显式允许 dead_code 而不是把逻辑塞进判断里重复一遍。
-    #[allow(dead_code)]
-    fn is_in_flight(&self, now: Instant) -> bool {
-        self.in_flight_since
-            .is_some_and(|since| now.saturating_duration_since(since) < STALE_LOAD_TIMEOUT)
-    }
-
     /// 在 `now` 这一刻请求发起一次查询。
     ///
-    /// 两个条件都满足才放行，并就地记账（`last_started = now`、`in_flight_since = now`）；
+    /// 两个条件都满足才放行，并记录查询开始时刻；
     /// 否则原样返回跳过原因，**不改任何状态**——被挡的调用若推后 `last_started`，
     /// 每次被挡都会把下一次放行时间往后推，形成自我延长的死循环。
-    fn admit(&mut self, now: Instant) -> LoadDecision {
-        if let Some(since) = self.in_flight_since {
-            if now.saturating_duration_since(since) < STALE_LOAD_TIMEOUT {
-                return LoadDecision::SkipInFlight;
-            }
-            // 超时：上一次的回调丢了，直接接管
-            self.last_started = Some(now);
-            self.in_flight_since = Some(now);
-            return LoadDecision::StartAfterStale;
+    fn admit(&mut self, now: Instant, source: LoadSource) -> LoadDecision {
+        if self.in_flight {
+            return LoadDecision::SkipInFlight;
+        }
+        if source == LoadSource::Prewarm && self.last_started.is_some() {
+            return LoadDecision::SkipPrewarm;
         }
         if let Some(last) = self.last_started {
             // 时钟不会倒退，但仍用 saturating 相减，避免任何 panic 分支
-            if now.saturating_duration_since(last) < MIN_LOAD_INTERVAL {
+            let retry_failed_prewarm = source == LoadSource::Open && self.prewarm_failed;
+            if !retry_failed_prewarm && now.saturating_duration_since(last) < MIN_LOAD_INTERVAL {
                 return LoadDecision::SkipTooSoon;
             }
         }
         self.last_started = Some(now);
-        self.in_flight_since = Some(now);
+        self.in_flight = true;
+        self.prewarm_failed = false;
         LoadDecision::Start
     }
+}
 
-    /// 后台查询结束（无论成败）后清掉在飞标记。
-    fn finish(&mut self) {
-        self.in_flight_since = None;
+/// 查询线程或界面回调退出时释放闸门，线程创建和回调投递失败也会释放。
+struct LoadInFlight(Arc<Mutex<LoadGate>>);
+
+impl Drop for LoadInFlight {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().in_flight = false;
     }
+}
+
+/// 悬浮窗进程共享的历史流量缓存，启动预热和详情窗口共用。
+pub struct TrafficHistory {
+    db_path: PathBuf,
+    daily: Mutex<CacheState>,
+    gate: Arc<Mutex<LoadGate>>,
+    view: Mutex<Option<TrafficView>>,
+}
+
+#[derive(Clone)]
+struct TrafficView {
+    ui: slint::Weak<crate::TrafficStats>,
+    stats_mode: Arc<Mutex<i32>>,
+    scale_mode: Arc<Mutex<i32>>,
+    month: Arc<Mutex<(i32, u32)>>,
 }
 
 /// 历史流量统计窗口句柄。
 pub struct TrafficStatsWindow {
     ui: crate::TrafficStats,
-    /// 数据库路径（来自 config.toml）
-    db_path: PathBuf,
-    /// 日聚合缓存（后台线程写入，UI 线程只读重算；切换视图/翻月不重查库）
-    daily: Arc<Mutex<CacheState>>,
-    /// 刷新代号：后台结果回到 UI 线程时比对，过期即丢弃
-    generation: Arc<AtomicU64>,
-    /// 查询闸门（防重复查询）
-    gate: Arc<Mutex<LoadGate>>,
-    /// 统计方式（0=日 / 1=周 / 2=月）
-    stats_mode: Arc<Mutex<i32>>,
-    /// 图表比例（0=对数 / 1=线性）
-    scale_mode: Arc<Mutex<i32>>,
-    /// 日历当前显示的年月（本地时区当月为初值）
-    month: Arc<Mutex<(i32, u32)>>,
+    history: Arc<TrafficHistory>,
     /// 低频刷新定时器（窗口可见时运行，关闭窗口即 stop）
     refresh_timer: Arc<Mutex<Timer>>,
 }
@@ -227,10 +218,10 @@ pub struct TrafficStatsWindow {
 /// 早先每条路径都手抄一遍 `recompute(...)` 的五参数调用，加一个参数就要改五处。
 fn recompute_from_cache(
     ui: &crate::TrafficStats,
-    daily: &Arc<Mutex<CacheState>>,
-    stats_mode: &Arc<Mutex<i32>>,
-    scale_mode: &Arc<Mutex<i32>>,
-    month: &Arc<Mutex<(i32, u32)>>,
+    daily: &Mutex<CacheState>,
+    stats_mode: &Mutex<i32>,
+    scale_mode: &Mutex<i32>,
+    month: &Mutex<(i32, u32)>,
 ) {
     let state = daily.lock().unwrap().clone();
     let stats = *stats_mode.lock().unwrap();
@@ -246,10 +237,12 @@ impl TrafficStatsWindow {
     /// 若这里再查一次，开窗瞬间就会连打两次库（旧实现正是如此）。
     /// 首帧由下面的占位重算铺满，数据由那一次 `refresh()` 填。
     pub fn show(db_path: PathBuf) -> anyhow::Result<Self> {
+        Self::show_with_history(Arc::new(TrafficHistory::new(db_path)))
+    }
+
+    /// 打开窗口，有预热数据时先从共享缓存绘制。
+    pub fn show_with_history(history: Arc<TrafficHistory>) -> anyhow::Result<Self> {
         let ui = crate::TrafficStats::new()?;
-        let daily: Arc<Mutex<CacheState>> = Arc::new(Mutex::new(CacheState::default()));
-        let generation = Arc::new(AtomicU64::new(0));
-        let gate: Arc<Mutex<LoadGate>> = Arc::new(Mutex::new(LoadGate::default()));
         let stats_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
         let scale_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
         let month: Arc<Mutex<(i32, u32)>> = Arc::new(Mutex::new(current_month()));
@@ -258,8 +251,7 @@ impl TrafficStatsWindow {
         // 皮肤注入：让窗口外框跟随 skin.toml（与 Analysis / ProcessList 一致）
         apply_skin(&ui);
 
-        // 首帧先铺一份「本月 + 空数据」的日历占位（42 格），避免刷新回来前空白
-        recompute(&ui, &CacheState::default(), 0, 0, *month.lock().unwrap());
+        recompute_from_cache(&ui, &history.daily, &stats_mode, &scale_mode, &month);
 
         // 拖动：标题栏 TouchArea 传 dx/dy → window.set_position()
         let weak_drag = ui.as_weak();
@@ -295,7 +287,7 @@ impl TrafficStatsWindow {
         });
 
         // 统计方式（日/周/月）：只读缓存重算
-        let daily_for_mode = daily.clone();
+        let history_for_mode = Arc::clone(&history);
         let mode_for_stats = stats_mode.clone();
         let scale_for_mode = scale_mode.clone();
         let month_for_mode = month.clone();
@@ -314,7 +306,7 @@ impl TrafficStatsWindow {
                 // 统计方式已存进 stats_mode，这里统一从缓存重算（不再手抄参数）
                 recompute_from_cache(
                     &ui,
-                    &daily_for_mode,
+                    &history_for_mode.daily,
                     &mode_for_stats,
                     &scale_for_mode,
                     &month_for_mode,
@@ -323,7 +315,7 @@ impl TrafficStatsWindow {
         });
 
         // 图表比例（对数/线性）：只读缓存重算
-        let daily_for_scale = daily.clone();
+        let history_for_scale = Arc::clone(&history);
         let mode_for_scale = stats_mode.clone();
         let scale_for_scale = scale_mode.clone();
         let month_for_scale = month.clone();
@@ -336,7 +328,7 @@ impl TrafficStatsWindow {
                 ui.set_scale_mode(idx);
                 recompute_from_cache(
                     &ui,
-                    &daily_for_scale,
+                    &history_for_scale.daily,
                     &mode_for_scale,
                     &scale_for_scale,
                     &month_for_scale,
@@ -345,7 +337,7 @@ impl TrafficStatsWindow {
         });
 
         // 翻月（-1 / +1）：只重算日历，不查库
-        let daily_for_step = daily.clone();
+        let history_for_step = Arc::clone(&history);
         let mode_for_step = stats_mode.clone();
         let scale_for_step = scale_mode.clone();
         let month_for_step = month.clone();
@@ -358,7 +350,7 @@ impl TrafficStatsWindow {
             if let Some(ui) = weak_step.upgrade() {
                 recompute_from_cache(
                     &ui,
-                    &daily_for_step,
+                    &history_for_step.daily,
                     &mode_for_step,
                     &scale_for_step,
                     &month_for_step,
@@ -367,7 +359,7 @@ impl TrafficStatsWindow {
         });
 
         // 回到本月
-        let daily_for_reset = daily.clone();
+        let history_for_reset = Arc::clone(&history);
         let mode_for_reset = stats_mode.clone();
         let scale_for_reset = scale_mode.clone();
         let month_for_reset = month.clone();
@@ -377,7 +369,7 @@ impl TrafficStatsWindow {
             if let Some(ui) = weak_reset.upgrade() {
                 recompute_from_cache(
                     &ui,
-                    &daily_for_reset,
+                    &history_for_reset.daily,
                     &mode_for_reset,
                     &scale_for_reset,
                     &month_for_reset,
@@ -408,15 +400,15 @@ impl TrafficStatsWindow {
             }
         });
 
-        let win = Self {
-            ui,
-            db_path,
-            daily,
-            generation,
-            gate,
+        *history.view.lock().unwrap() = Some(TrafficView {
+            ui: ui.as_weak(),
             stats_mode,
             scale_mode,
             month,
+        });
+        let win = Self {
+            ui,
+            history,
             refresh_timer,
         };
         // 低频刷新：只在窗口可见时跑（隐藏时在 close 回调里 stop，这里也自检一次）
@@ -429,13 +421,7 @@ impl TrafficStatsWindow {
     /// 定时器持有的是 `Weak<crate::TrafficStats>`，窗口销毁后自动空转退出，不会泄漏。
     fn start_auto_refresh(&self) {
         let weak = self.ui.as_weak();
-        let daily = self.daily.clone();
-        let gate = self.gate.clone();
-        let generation = self.generation.clone();
-        let db_path = self.db_path.clone();
-        let stats_mode = self.stats_mode.clone();
-        let scale_mode = self.scale_mode.clone();
-        let month = self.month.clone();
+        let history = Arc::clone(&self.history);
         self.refresh_timer.lock().unwrap().start(
             TimerMode::Repeated,
             REFRESH_INTERVAL,
@@ -447,17 +433,7 @@ impl TrafficStatsWindow {
                 if !ui.window().is_visible() {
                     return;
                 }
-                load(
-                    &weak,
-                    &db_path,
-                    &daily,
-                    &gate,
-                    &generation,
-                    &stats_mode,
-                    &scale_mode,
-                    &month,
-                    false,
-                );
+                history.load(LoadSource::Auto);
             },
         );
     }
@@ -476,17 +452,7 @@ impl TrafficStatsWindow {
         // 复用已有窗口时前置（窗口不置顶，可能已被别的 APP 压到后面）
         crate::window::bring_to_front(self.ui.window());
 
-        load(
-            &self.ui.as_weak(),
-            &self.db_path,
-            &self.daily,
-            &self.gate,
-            &self.generation,
-            &self.stats_mode,
-            &self.scale_mode,
-            &self.month,
-            true,
-        );
+        self.history.load(LoadSource::Open);
     }
 
     /// 底层 Slint 窗口（供 lib.rs 1Hz tick 守护窗口样式）。
@@ -495,77 +461,88 @@ impl TrafficStatsWindow {
     }
 }
 
-/// 发起一次（受闸门约束的）后台查库，并在结果回到 UI 线程时写缓存 + 重算视图。
-///
-/// `log_skip` 只影响「被闸门挡下」时的日志：用户点入口（force 语义）时值得记一笔，
-/// 定时器每 15 秒都会被挡一次（例如上一次还没回来）则不必刷屏。
-#[allow(clippy::too_many_arguments)]
-fn load(
-    weak: &slint::Weak<crate::TrafficStats>,
-    db_path: &Path,
-    daily: &Arc<Mutex<CacheState>>,
-    gate: &Arc<Mutex<LoadGate>>,
-    generation: &Arc<AtomicU64>,
-    stats_mode: &Arc<Mutex<i32>>,
-    scale_mode: &Arc<Mutex<i32>>,
-    month: &Arc<Mutex<(i32, u32)>>,
-    log_skip: bool,
-) {
-    // 闸门裁决：同一时刻只允许一个查询在飞，且两次查询不贴在一起
-    let decision = gate.lock().unwrap().admit(Instant::now());
-    if !decision.starts() {
-        if log_skip {
-            log::debug!("历史流量统计：跳过本次查询（{decision:?}）");
+impl TrafficHistory {
+    pub fn new(db_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            daily: Mutex::new(CacheState::default()),
+            gate: Arc::new(Mutex::new(LoadGate::default())),
+            view: Mutex::new(None),
         }
-        return;
-    }
-    if decision == LoadDecision::StartAfterStale {
-        log::warn!("历史流量统计：上次查询的回调超时未归，重新发起");
     }
 
-    // 代号自增：本线程的结果若比当前代号旧，回到 UI 线程时丢弃
-    let my_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let gen_arc = Arc::clone(generation);
-    let gate_arc = Arc::clone(gate);
-    let weak = weak.clone();
-    let db_path = db_path.to_path_buf();
-    let daily = Arc::clone(daily);
-    let stats_mode = Arc::clone(stats_mode);
-    let scale_mode = Arc::clone(scale_mode);
-    let month = Arc::clone(month);
+    /// 在界面事件循环中请求一次后台预热，已有查询请求时跳过。
+    pub fn prewarm(self: &Arc<Self>) {
+        self.load(LoadSource::Prewarm);
+    }
 
-    let spawned = std::thread::Builder::new()
-        .name("traffic-daily".into())
-        .spawn(move || {
-            let outcome = query_daily(&db_path);
-            let _ = slint::invoke_from_event_loop(move || {
-                // 无论结果是否过期，都要先释放闸门，否则后续刷新永久卡住
-                gate_arc.lock().unwrap().finish();
-                if gen_arc.load(Ordering::SeqCst) != my_gen {
-                    return;
-                }
-                let Some(ui) = weak.upgrade() else {
-                    return;
-                };
-                let state = {
-                    let mut cache = daily.lock().unwrap();
-                    merge_outcome(&mut cache, outcome, Local::now());
-                    cache.clone()
-                };
-                recompute(
-                    &ui,
-                    &state,
-                    *stats_mode.lock().unwrap(),
-                    *scale_mode.lock().unwrap(),
-                    *month.lock().unwrap(),
-                );
+    fn load(self: &Arc<Self>, source: LoadSource) {
+        let decision = self.gate.lock().unwrap().admit(Instant::now(), source);
+        if decision != LoadDecision::Start {
+            if source == LoadSource::Open {
+                log::debug!("历史流量统计：跳过本次查询（{decision:?}）");
+            }
+            return;
+        }
+
+        let in_flight = LoadInFlight(Arc::clone(&self.gate));
+        let retrying_first_load = {
+            let mut state = self.daily.lock().unwrap();
+            !state.loaded && state.last_error.take().is_some()
+        };
+        if retrying_first_load {
+            self.render_view();
+        }
+
+        let history = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("traffic-daily".into())
+            .spawn(move || {
+                let outcome = query_daily(&history.db_path);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let _in_flight = in_flight;
+                    history.handle_outcome(source, outcome);
+                });
             });
-        });
 
-    // 线程起不来（极少见：系统线程耗尽）也必须放闸，否则本窗口再也不刷新
-    if spawned.is_err() {
-        gate.lock().unwrap().finish();
-        log::warn!("历史流量统计：查询线程启动失败，保留当前缓存");
+        if let Err(err) = spawned {
+            log::warn!("历史流量统计：查询线程启动失败（{err}）");
+            self.handle_outcome(source, TrafficOutcome::Failed("无法启动查询线程".into()));
+        }
+    }
+
+    fn handle_outcome(&self, source: LoadSource, outcome: TrafficOutcome) {
+        if source == LoadSource::Prewarm && matches!(&outcome, TrafficOutcome::Failed(_)) {
+            self.gate.lock().unwrap().prewarm_failed = true;
+            // 预热失败时，如果用户还没打开详情，下次打开直接从加载状态开始。
+            let visible = self
+                .view
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|view| view.ui.upgrade())
+                .is_some_and(|ui| ui.window().is_visible());
+            if !visible {
+                return;
+            }
+        }
+        merge_outcome(&mut self.daily.lock().unwrap(), outcome, Local::now());
+        self.render_view();
+    }
+
+    fn render_view(&self) {
+        let view = self.view.lock().unwrap().clone();
+        if let Some(view) = view {
+            if let Some(ui) = view.ui.upgrade() {
+                recompute_from_cache(
+                    &ui,
+                    &self.daily,
+                    &view.stats_mode,
+                    &view.scale_mode,
+                    &view.month,
+                );
+            }
+        }
     }
 }
 
@@ -956,15 +933,14 @@ fn recompute(
         })
         .collect();
 
-    // 空状态面板（`overlay.slint` 里硬编码的「暂无流量数据 / 服务未采集或数据库为空」）
-    // 只在**真的确认没数据**时才允许出现：查询成功过、无失败、且确实零行。
-    //
-    // 那两行文案是 .slint 里的字面量，本任务无权改（overlay-tooltip 所有权）；
-    // 而「查询失败」「首帧还没查到」都会命中 `!has-data` 从而把它显示出来，
-    // 恰好就是「把失败伪装成没流量」的原始 bug。这里的做法是压掉面板，
-    // 改由下面的汇总行说明真实状态。
-    let show_empty_panel = state.loaded && state.last_error.is_none() && rows.is_empty();
-    ui.set_has_data(!show_empty_panel);
+    ui.set_has_data(!rows.is_empty());
+    let (empty_title, empty_description) = match (state.loaded, state.last_error.is_some()) {
+        (_, true) => ("流量数据暂不可用", "窗口打开时会自动重试"),
+        (false, false) => ("正在加载流量数据…", "正在读取历史记录"),
+        (true, false) => ("暂无流量数据", "当前统计范围内没有流量记录"),
+    };
+    ui.set_empty_title(empty_title.into());
+    ui.set_empty_description(empty_description.into());
     ui.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
     // 汇总拆两段：主行（条数 + 累计）加粗，明细（上传 / 下载）弱化。
     // 首帧必须说「正在加载」，不能说「共 0 条」——把「还没查」显示成
@@ -1010,22 +986,22 @@ fn recompute(
             format_traffic_bytes(m_up.saturating_add(m_down))
         )));
         ui.set_cal_summary_sub(SharedString::from(format!(
-            "上传 {} · 下载 {}{}",
+            "上传 {} · 下载 {}{}{}",
             format_traffic_bytes(m_up),
             format_traffic_bytes(m_down),
-            if m_est { "（含估算值）" } else { "" }
+            if m_est { "（含估算值）" } else { "" },
+            if state.last_error.is_some() { " · 更新失败，显示上次结果" } else { "" }
         )));
     } else {
         // 三种「没有可信数字」的原因要分开说：还没查到 / 查失败 / 真的没数据。
         // 首帧占位（loaded = false）绝不能说成「暂无数据」——那正是本任务要修的坑。
-        ui.set_cal_summary_main(SharedString::from(if !state.loaded {
-            "正在加载…"
-        } else if state.last_error.is_some() {
-            "本月数据暂不可用"
-        } else {
-            "本月暂无数据"
-        }));
-        ui.set_cal_summary_sub(SharedString::new());
+        let title = match (state.loaded, state.last_error.is_some()) {
+            (_, true) => "本月数据暂不可用",
+            (false, false) => "正在加载…",
+            (true, false) => "本月暂无数据",
+        };
+        ui.set_cal_summary_main(title.into());
+        ui.set_cal_summary_sub(state.last_error.as_deref().unwrap_or_default().into());
     }
 }
 
@@ -1083,10 +1059,11 @@ fn summary_sub_text(
     any_estimated: bool,
     stats_mode: i32,
 ) -> String {
-    // 首帧（还没成功查过一次、也没失败）：说「正在读取」而不是「上传 0 B」，
-    // 后者跟「查到了但真没有流量」长得一模一样。
-    if !state.loaded && state.last_error.is_none() {
-        return "正在读取历史数据…".to_string();
+    if !state.loaded {
+        return match &state.last_error {
+            Some(err) => format!("数据暂不可用（{err}）"),
+            None => "正在读取历史数据…".to_string(),
+        };
     }
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!(
@@ -1096,11 +1073,7 @@ fn summary_sub_text(
     ));
     if let Some(err) = &state.last_error {
         // 失败时明确说「显示的还是上次的数据」，否则用户会把旧数字当实时值
-        parts.push(if state.loaded {
-            format!("数据可能不是最新（{err}），显示上次结果")
-        } else {
-            format!("数据暂不可用（{err}）")
-        });
+        parts.push(format!("数据可能不是最新（{err}），显示上次结果"));
     }
     if any_estimated {
         parts.push(format!("含估算值（{EST_MARK} 标记）"));
@@ -1547,6 +1520,7 @@ mod tests {
         let text = summary_sub_text(&cache, 0, 0, false, 0);
         assert!(text.contains("数据暂不可用"), "文案不符：{text}");
         assert!(!text.contains("上次结果"), "从没成功过，不该提「上次结果」：{text}");
+        assert!(!text.contains("上传"), "首查失败时没有可用数字：{text}");
     }
 
     // === 估算标记 ===
@@ -1716,79 +1690,102 @@ mod tests {
     /// 闸门基本语义：第一次放行、在飞时挡住、结束后间隔内仍挡住、间隔过了再放行。
     #[test]
     fn load_gate_blocks_duplicate_queries() {
-        let mut gate = LoadGate::default();
+        let gate = Arc::new(Mutex::new(LoadGate::default()));
         let t0 = Instant::now();
 
-        assert_eq!(gate.admit(t0), LoadDecision::Start, "首次应放行");
-        assert!(gate.is_in_flight(t0));
+        assert_eq!(gate.lock().unwrap().admit(t0, LoadSource::Open), LoadDecision::Start, "首次应放行");
+        let in_flight = LoadInFlight(Arc::clone(&gate));
         // 同一毫秒内再来一次（双击入口 / 定时器撞车）：在飞，挡住
-        assert_eq!(gate.admit(t0), LoadDecision::SkipInFlight);
+        assert_eq!(gate.lock().unwrap().admit(t0, LoadSource::Open), LoadDecision::SkipInFlight);
 
         // 查询回来，但距上次发起还不到 MIN_LOAD_INTERVAL
-        gate.finish();
-        assert_eq!(gate.admit(t0 + Duration::from_millis(500)), LoadDecision::SkipTooSoon);
+        drop(in_flight);
+        let mut gate = gate.lock().unwrap();
+        assert_eq!(gate.admit(t0 + Duration::from_millis(500), LoadSource::Open), LoadDecision::SkipTooSoon);
         // 恰好等于最小间隔：放行（边界取下界闭合）
-        assert_eq!(gate.admit(t0 + MIN_LOAD_INTERVAL), LoadDecision::Start);
+        assert_eq!(gate.admit(t0 + MIN_LOAD_INTERVAL, LoadSource::Open), LoadDecision::Start);
     }
 
-    /// 闸门放行会记账：被挡下时不得改动 `last_started` / 在飞标记，
+    /// 闸门放行会记账：被挡下时不得改动 `last_started` 或在飞标记，
     /// 否则一次被挡的调用会把「上次查询时间」推后，形成自我延长的死循环。
     #[test]
-    fn load_gate_skip_does_not_mutate_state() {
-        let mut gate = LoadGate::default();
+    fn abandoning_delayed_callback_unblocks_refresh_without_overlapping() {
+        let gate = Arc::new(Mutex::new(LoadGate::default()));
         let t0 = Instant::now();
-        assert_eq!(gate.admit(t0), LoadDecision::Start);
-        // 在飞时再来三次，全部挡下
-        for _ in 0..3 {
-            assert_eq!(gate.admit(t0 + Duration::from_secs(1)), LoadDecision::SkipInFlight);
-        }
-        assert_eq!(gate.last_started, Some(t0), "被挡的调用不得推后 last_started");
-        assert_eq!(gate.in_flight_since, Some(t0), "被挡的调用不得改动在飞时刻");
-    }
-
-    /// 查询线程起不来 / 结果过期时也要放闸，否则窗口永久不再刷新。
-    #[test]
-    fn load_gate_finish_allows_next_query_eventually() {
-        let mut gate = LoadGate::default();
-        let t0 = Instant::now();
-        assert_eq!(gate.admit(t0), LoadDecision::Start);
-        // 模拟后台结果回到 UI 线程：先 finish，再等间隔
-        gate.finish();
-        assert!(!gate.is_in_flight(t0));
-        assert_eq!(gate.admit(t0 + MIN_LOAD_INTERVAL), LoadDecision::Start);
-        // 连续 N 轮「放行 → 结束」都正常，说明不会锁死
-        for i in 1..=3u64 {
-            gate.finish();
-            assert_eq!(
-                gate.admit(t0 + MIN_LOAD_INTERVAL * (i as u32 + 1)),
-                LoadDecision::Start,
-                "第 {i} 轮应放行"
-            );
-        }
-    }
-
-    /// 在飞标记卡死（回调丢失）时，超时后必须能重新发起——
-    /// 否则一次异常就让历史窗口再也不更新，用户完全无感。
-    #[test]
-    fn load_gate_recovers_when_in_flight_is_stale() {
-        let mut gate = LoadGate::default();
-        let t0 = Instant::now();
-        assert_eq!(gate.admit(t0), LoadDecision::Start);
-        // 回调没回来：一直在飞
+        assert_eq!(gate.lock().unwrap().admit(t0, LoadSource::Open), LoadDecision::Start);
+        let in_flight = LoadInFlight(Arc::clone(&gate));
+        let callback = move || drop(in_flight);
+        let after_delay = t0 + Duration::from_secs(60);
         assert_eq!(
-            gate.admit(t0 + STALE_LOAD_TIMEOUT - Duration::from_secs(1)),
+            gate.lock().unwrap().admit(after_delay, LoadSource::Auto),
             LoadDecision::SkipInFlight,
-            "未到超时仍应视为在飞"
+            "回调等待过久也不能启动另一次查询"
         );
-        // 超过超时：接管
+        assert_eq!(gate.lock().unwrap().last_started, Some(t0));
+        // 线程创建或投递失败时，未执行的闭包退出作用域。
+        drop(callback);
         assert_eq!(
-            gate.admit(t0 + STALE_LOAD_TIMEOUT),
-            LoadDecision::StartAfterStale,
-            "超时后必须允许重新发起"
+            gate.lock().unwrap().admit(after_delay, LoadSource::Auto),
+            LoadDecision::Start,
+            "丢弃回调后必须能开始下次查询"
         );
-        assert!(LoadDecision::StartAfterStale.starts());
-        assert!(LoadDecision::Start.starts());
-        assert!(!LoadDecision::SkipInFlight.starts());
-        assert!(!LoadDecision::SkipTooSoon.starts());
+    }
+
+    #[test]
+    fn prewarm_and_open_share_one_query_and_cache() {
+        let history = TrafficHistory::new(PathBuf::new());
+        let now = Instant::now();
+        assert_eq!(
+            history.gate.lock().unwrap().admit(now, LoadSource::Prewarm),
+            LoadDecision::Start
+        );
+        let in_flight = LoadInFlight(Arc::clone(&history.gate));
+        assert_eq!(
+            history.gate.lock().unwrap().admit(now, LoadSource::Open),
+            LoadDecision::SkipInFlight
+        );
+        // 尚未创建窗口也能保存预热结果。
+        history.handle_outcome(
+            LoadSource::Prewarm,
+            TrafficOutcome::Ok(vec![detail(2026, 12, 1, 15, 20, false)]),
+        );
+        drop(in_flight);
+        let cache = history.daily.lock().unwrap();
+        assert!(cache.loaded);
+        assert_eq!(cache.rows[0].traffic.sent, 15);
+        assert_eq!(
+            history.gate.lock().unwrap().admit(now, LoadSource::Open),
+            LoadDecision::SkipTooSoon
+        );
+    }
+
+    #[test]
+    fn prewarm_skips_after_open_even_when_first_query_finished() {
+        let gate = Arc::new(Mutex::new(LoadGate::default()));
+        let now = Instant::now();
+        assert_eq!(gate.lock().unwrap().admit(now, LoadSource::Open), LoadDecision::Start);
+        drop(LoadInFlight(Arc::clone(&gate)));
+        assert_eq!(
+            gate.lock().unwrap().admit(now + MIN_LOAD_INTERVAL, LoadSource::Prewarm),
+            LoadDecision::SkipPrewarm
+        );
+    }
+
+    #[test]
+    fn failed_prewarm_without_window_allows_immediate_open_retry() {
+        let history = TrafficHistory::new(PathBuf::new());
+        let now = Instant::now();
+        assert_eq!(
+            history.gate.lock().unwrap().admit(now, LoadSource::Prewarm),
+            LoadDecision::Start
+        );
+        let in_flight = LoadInFlight(Arc::clone(&history.gate));
+        history.handle_outcome(LoadSource::Prewarm, TrafficOutcome::Failed("测试失败".into()));
+        drop(in_flight);
+        assert!(history.daily.lock().unwrap().last_error.is_none());
+        assert_eq!(
+            history.gate.lock().unwrap().admit(now, LoadSource::Open),
+            LoadDecision::Start
+        );
     }
 }

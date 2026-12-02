@@ -270,7 +270,10 @@ pub fn run() -> anyhow::Result<()> {
         std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
     let traffic_win_for_event = traffic_win.clone();
-    let traffic_db_path = config.storage.db_path.clone();
+    let traffic_history = Arc::new(traffic::TrafficHistory::new(std::path::PathBuf::from(
+        &config.storage.db_path,
+    )));
+    let traffic_history_for_event = traffic_history.clone();
 
     // 3a2b) 资源区左键点击：点悬浮窗 CPU / 内存 / 网络文字区 → 新开一个精简列
     //        进程弹窗，按点击维度排序（cpu/mem/net）。每次点击都是独立窗口，
@@ -341,17 +344,13 @@ pub fn run() -> anyhow::Result<()> {
     ui.on_event_count_clicked(move || {
         log::info!("今日卡顿点击: 打开卡顿分析");
         let mut guard = analysis_win_for_event.lock().unwrap();
-        if guard.is_none() {
+        if let Some(window) = guard.as_ref() {
+            window.refresh();
+        } else {
             match crate::analysis::AnalysisWindow::show() {
-                Ok(w) => *guard = Some(std::sync::Arc::new(w)),
-                Err(e) => {
-                    log::warn!("卡顿分析窗口打开失败: {}", e);
-                    return;
-                }
+                Ok(window) => *guard = Some(std::sync::Arc::new(window)),
+                Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
             }
-        }
-        if let Some(w) = guard.as_ref() {
-            w.refresh();
         }
     });
 
@@ -362,9 +361,7 @@ pub fn run() -> anyhow::Result<()> {
         log::info!("今日流量点击: 打开历史流量统计");
         let mut guard = traffic_win_for_event.lock().unwrap();
         if guard.is_none() {
-            match crate::traffic::TrafficStatsWindow::show(std::path::PathBuf::from(
-                traffic_db_path.clone(),
-            )) {
+            match traffic::TrafficStatsWindow::show_with_history(traffic_history_for_event.clone()) {
                 Ok(w) => *guard = Some(std::sync::Arc::new(w)),
                 Err(e) => {
                     log::warn!("历史流量统计窗口打开失败: {}", e);
@@ -436,20 +433,16 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 Some(crate::window::NativeMenuCmd::Analysis) => {
                     let mut guard = analysis_win_for_menu.lock().unwrap();
-                    if guard.is_none() {
+                    if let Some(window) = guard.as_ref() {
+                        window.refresh();
+                    } else {
                         match crate::analysis::AnalysisWindow::show() {
-                            Ok(w) => {
+                            Ok(window) => {
                                 log::info!("卡顿分析窗口已打开");
-                                *guard = Some(std::sync::Arc::new(w));
+                                *guard = Some(std::sync::Arc::new(window));
                             }
-                            Err(e) => {
-                                log::warn!("卡顿分析窗口打开失败: {}", e);
-                                return;
-                            }
+                            Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
                         }
-                    }
-                    if let Some(w) = guard.as_ref() {
-                        w.refresh(); // 立即查询 + 渲染
                     }
                 }
                 Some(crate::window::NativeMenuCmd::HideOverlay) => {
@@ -780,6 +773,11 @@ pub fn run() -> anyhow::Result<()> {
             }
         },
     );
+
+    // 悬浮窗进入事件循环后，再异步准备历史流量。提前点击时复用同一个查询。
+    slint::Timer::single_shot(Duration::from_millis(750), move || {
+        traffic_history.prewarm();
+    });
 
     // 5) 启动 Slint 事件循环（阻塞）
     slint::run_event_loop_until_quit()?;
