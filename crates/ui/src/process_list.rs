@@ -177,6 +177,10 @@ const TOTAL_WINDOW_SECS: i64 = 60;
 /// 必须大于服务端 flush 周期（~5s），否则正常 flush 空档会被误判为停摆。
 const NET_STALE_SECS: i64 = 15;
 
+/// 空表判活的心跳阈值：服务每 tick 写心跳，GUI 以 5 秒为界。
+/// `net_tracer_status` 只在状态翻转或每 60 秒刷新，单独使用它无法识别服务已退出后的空表。
+const NET_HEARTBEAT_STALE_SECS: i64 = 5;
+
 /// 单个进程的网络读数（速率 + 累计）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ProcessNetStat {
@@ -249,11 +253,22 @@ impl ProcessNetReader {
     ///
     /// **旧库兼容**：服务未升级时表里没有这两列（查询会报错 → 降级「—」），
     /// 或列存在但值全为 0（迁移补的 DEFAULT）。`session_id == 0 && pid_start == 0`
-    /// 视为无法判代的旧行，不参与实时速率计算，避免新旧数据混算。
+    /// 视为无法判代的旧行：不参与实时速率计算，仅以其累计值兜底展示。
     ///
-    /// 返回 `(pid → 读数, 采集器是否可用)`。可用 = status 表 enabled=1 且 5 分钟内更新过，
-    /// **并且**全表最新一行不超过 [`NET_STALE_SECS`] 秒——采集停摆时返回 `(空, false)`，
-    /// 让 UI 显示「—」，不拿十几秒前的旧数冒充实时。
+    /// 返回 `(pid → 读数, 采集器是否可用)`。可用性判定分三种情况：
+    ///
+    /// 1. `status` 表 `enabled != 1` 或 5 分钟内没更新 → `(空, false)`。
+    ///    服务主动说「我采不到」（ETW 初始化被拒 / 会话中途断流）。
+    /// 2. `status` 正常，但查询窗口内**有行且全部超过** [`NET_STALE_SECS`] → `(空, false)`。
+    ///    服务说能采、行却不再更新 = 采集停摆，不拿十几秒前的旧数冒充实时。
+    /// 3. `status` 正常、窗口内**一行都没有**，且服务心跳不超过
+    ///    [`NET_HEARTBEAT_STALE_SECS`] 秒 → `(空, true)`。
+    ///    这是「采集健康但确实没有任何进程流量」（ETW 刚启动、整机空闲），
+    ///    是可**信的空闲状态**，不能显示成「—」。
+    ///
+    /// 情况 2 与 3 的区别在「窗口里有没有行」：有陈旧行说明采集曾经在跑、现在停了；
+    /// 完全没有行还须用心跳排除服务退出，才能判定为健康空闲。把两者混为一谈
+    /// 会让「健康空闲」被误报成「采集失败」，或把服务停摆误报成「没流量」。
     fn read(&mut self) -> (HashMap<u32, ProcessNetStat>, bool) {
         // 连接可恢复：GUI 可能比服务先启动（库文件和表都还没建），开窗那一次打开
         // 失败不能变成永久「—」。每次 read 重试一次，成功后就一直复用。
@@ -297,6 +312,9 @@ impl ProcessNetReader {
         };
         // pid → (速率窗口内合计, 速率窗口行数, 最新行速率, 最新行累计, 该 pid 最新 ts, 该 pid 的 pid_start)
         let mut acc: HashMap<u32, (u64, u32, u64, u64, i64, u64)> = HashMap::new();
+        // pid → (最新 ts, 累计值)：服务未升级时的旧行无法判代，不参与速率，
+        // 但累计值本身是可信的绝对值，仍可用于兜底展示。
+        let mut legacy_total: HashMap<u32, (i64, u64)> = HashMap::new();
         // 全表最新 ts（只看 60s 窗口内即可：窗口外的行早已超过陈旧阈值）
         let mut max_ts: Option<i64> = None;
         let rows = stmt.query_map(rusqlite::params![since], |r| {
@@ -330,12 +348,23 @@ impl ProcessNetReader {
             let total = sent_total.saturating_add(recv_total);
             max_ts = Some(max_ts.map_or(ts, |m: i64| m.max(ts)));
             // 旧库行（session_id=0 且 pid_start=0，服务未升级）无法判代，
-            // 一律不参与实时速率计算，避免新旧混算；累计值仍可兜底展示。
+            // 不参与实时速率计算（避免新旧混算），但其累计值仍可信——累计是
+            // ETW 会话内单调递增的绝对值，不需要判代就能展示。单独记账兜底。
             let legacy = session_id == 0 && pid_start == 0;
             if legacy {
+                let e = legacy_total.entry(pid).or_insert((i64::MIN, 0));
+                if ts >= e.0 {
+                    e.0 = ts;
+                    e.1 = total;
+                }
                 continue;
             }
             // 只接受当前会话的行。旧会话的行保留 180s，查询窗口 60s，必然重叠。
+            //
+            // **已知局限**：`max_session` 取的是窗口内出现过的最大会话号。若服务刚重启、
+            // 新会话的第一拍还没落库，而旧会话的行仍在窗口内，这里会把旧会话号当成
+            // 「当前」，旧速率被当实时值显示。持续时间 = 新会话首个 tick 的间隔（≤1 秒），
+            // 量级可接受。根治需把 session_id 也写进 net_tracer_status 作交叉校验。
             if session_id != max_session {
                 continue;
             }
@@ -362,14 +391,14 @@ impl ProcessNetReader {
         // 陈旧判定：超过 NET_STALE_SECS 没有任何新行 = 采集停摆。宁可显示「—」，
         // 也不能把十几秒前的旧值当成实时速率（那正是「采集不到」被伪装成「没流量」）。
         //
-        // 两个条件都必须满足，缺一不可：
+        // 有数据时两个条件都必须满足，缺一不可：
         // - `status_ok`（net_tracer_status.enabled=1 且 5 分钟内更新）：服务主动说
         //   「我能采」，ETW 在初始化阶段就被拒（无权限）时只有它会为假；
         // - `fresh`（60s 窗口内确有新行）：服务说能采、但会话中途断了的时候，
         //   status 仍可能是 1（服务活着），只能靠「行不再更新」发现。
-        // 反过来讲：**只有 status_ok 而没有 fresh 的数据一定是过期数据**，
-        // 只有 fresh 而没有 status_ok 说明采集器自述不可用（旧服务的残留行），
-        // 两种都不该显示成实时数值。
+        // 反过来讲：有行但只有 status_ok、没有 fresh 时，数据一定已经过期；
+        // 有 fresh 而没有 status_ok 则说明采集器自述不可用（旧服务残留行）。
+        // 完全没有行是第三种情况，由下面的心跳单独判定。
         let fresh = max_ts.is_some_and(|m| now.timestamp() - m <= NET_STALE_SECS);
         // ① 服务自述不可采（ETW 初始化被拒 / 会话中途断流）→ 不可信，「—」
         if !status_ok {
@@ -382,9 +411,27 @@ impl ProcessNetReader {
         if max_ts.is_some() && !fresh {
             return (HashMap::new(), false);
         }
-        // ③ 无行 + status_ok → 健康但空闲，落到下面返回可信的空结果（known=true）
+        // ③ 无行不能单独证明健康：服务退出后 status 还能新鲜 5 分钟。
+        //    必须再用高频心跳确认服务仍活着；心跳缺失或过期仍显示「—」。
+        if max_ts.is_none() {
+            let heartbeat_ok = conn
+                .query_row(
+                    "SELECT timestamp FROM service_heartbeat WHERE id = 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
+                .is_some_and(|ts| {
+                    now.signed_duration_since(ts.with_timezone(&chrono::Utc))
+                        < chrono::Duration::seconds(NET_HEARTBEAT_STALE_SECS)
+                });
+            if !heartbeat_ok {
+                return (HashMap::new(), false);
+            }
+        }
 
-        let out = acc
+        let mut out: HashMap<u32, ProcessNetStat> = acc
             .into_iter()
             .map(|(pid, (sum, n, latest_bps, total, _, _))| {
                 // 速率窗口没有行（flush 滞后）→ 用最新行速率兜底，不要给 0
@@ -392,7 +439,13 @@ impl ProcessNetReader {
                 (pid, ProcessNetStat { bps, total })
             })
             .collect();
-        // 走到这里 fresh 与 status_ok 都为真，可用性可确定地报 true。
+        // 旧库行的累计兜底：只在当前会话完全没覆盖到该 pid 时才用（有当前数据
+        // 就以当前数据为准）。速率恒为 0——旧行无法判代，不拿它算实时速率。
+        for (pid, (_, total)) in legacy_total {
+            out.entry(pid)
+                .or_insert(ProcessNetStat { bps: 0, total });
+        }
+        // 走到这里 status_ok 为真，且「有行则 fresh / 无行则心跳新鲜」，可报可用。
         // 注意这里必须是 true 而不是回传 status_ok：两者语义已经在上面的分支里
         // 合并完了，调用方只需要「能不能信这批读数」这一个结论。
         (out, true)
@@ -4912,7 +4965,15 @@ mod tests {
                 PRIMARY KEY (ts, pid)) WITHOUT ROWID;
              CREATE TABLE net_tracer_status (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+                enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE service_heartbeat (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                timestamp TEXT NOT NULL, pid INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO service_heartbeat VALUES (1, ?1, 0)",
+            rusqlite::params![chrono::Utc::now().to_rfc3339()],
         )
         .unwrap();
         if let Some(en) = enabled {
@@ -5925,6 +5986,33 @@ mod tests {
         assert!(map.is_empty());
     }
 
+    /// 空表 + status 新鲜，但服务心跳缺失：服务可能已经退出，不能报健康空闲。
+    #[test]
+    fn process_net_reader_rejects_empty_table_without_heartbeat() {
+        let conn = net_test_conn(Some(1));
+        conn.execute("DELETE FROM service_heartbeat", []).unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(!known, "status 可残留 5 分钟，空表还须有心跳证明服务活着");
+        assert!(map.is_empty());
+    }
+
+    /// 空表 + status 新鲜，但心跳过期：同样不能把采集中断伪装成没流量。
+    #[test]
+    fn process_net_reader_rejects_empty_table_with_stale_heartbeat() {
+        let conn = net_test_conn(Some(1));
+        let old = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+        conn.execute(
+            "UPDATE service_heartbeat SET timestamp = ?1 WHERE id = 1",
+            rusqlite::params![old],
+        )
+        .unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(!known, "心跳过期说明服务已停摆，空表不可信");
+        assert!(map.is_empty());
+    }
+
     /// 有行但全部陈旧 → 采集停摆，必须「—」。
     ///
     /// 与上一个用例的区别只在「窗口里有没有陈旧行」：有陈旧行说明采集曾经在跑、
@@ -5980,7 +6068,7 @@ mod tests {
         assert_eq!(st.total, 100_000, "累计取新会话最新行（50000+50000）");
     }
 
-    /// 旧库行（session_id=0 且 pid_start=0）不参与实时速率，避免新旧混算。
+    /// 旧库行（session_id=0 且 pid_start=0）不参与实时速率，但累计可兜底。
     #[test]
     fn process_net_reader_ignores_legacy_rows_without_instance_id() {
         let conn = net_test_conn(Some(1));
@@ -5993,6 +6081,56 @@ mod tests {
         .unwrap();
         let mut reader = ProcessNetReader::from_conn(conn);
         let (map, _known) = reader.read();
-        assert!(!map.contains_key(&55), "无法判代的旧库行不参与实时速率计算");
+        let st = map.get(&55).expect("旧库行的累计值仍可兜底展示");
+        assert_eq!(st.bps, 0, "无法判代的旧库行不参与实时速率计算");
+        assert_eq!(st.total, 18_000, "累计值允许兜底展示");
+    }
+
+    /// 旧库行的累计值必须能兜底展示（速率恒 0，不参与实时速率）。
+    ///
+    /// 服务未升级时表里没有 session_id/pid_start，这些行的累计值仍可信——
+    /// 它是 ETW 会话内单调递增的绝对值，不需要判代。完全丢弃会让升级期间
+    /// 的累计列显示成 0，比显示旧值更糟。
+    #[test]
+    fn process_net_reader_shows_legacy_total_without_rate() {
+        let conn = net_test_conn(Some(1));
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) \
+             VALUES (?1, 66, 0, 0, 900, 900, 7000, 3000)",
+            rusqlite::params![now - 1],
+        )
+        .unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(known);
+        let st = map.get(&66).expect("旧库行的累计值应兜底展示");
+        assert_eq!(st.bps, 0, "旧行无法判代，不得参与实时速率");
+        assert_eq!(st.total, 10_000, "累计 = 上下行合计（7000+3000），仍可信");
+    }
+
+    /// 同一 pid 已有当前会话数据时，旧库累计不得覆盖当前值。
+    #[test]
+    fn process_net_reader_prefers_current_total_over_legacy() {
+        let conn = net_test_conn(Some(1));
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) \
+             VALUES (?1, 66, 0, 0, 900, 900, 7000, 3000)",
+            rusqlite::params![now - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO process_net (ts, pid, session_id, pid_start, sent_bps, recv_bps, sent_total, recv_total) \
+             VALUES (?1, 66, 1, 1700000000, 100, 100, 200, 300)",
+            rusqlite::params![now],
+        )
+        .unwrap();
+        let mut reader = ProcessNetReader::from_conn(conn);
+        let (map, known) = reader.read();
+        assert!(known);
+        let st = map.get(&66).unwrap();
+        assert_eq!(st.bps, 200);
+        assert_eq!(st.total, 500, "当前会话累计优先，旧库值只能兜底");
     }
 }
