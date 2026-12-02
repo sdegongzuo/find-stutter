@@ -665,7 +665,7 @@ mod tests {
             event_retention_days: 30,
             hot_retention_days: 0,
         };
-        let logger = Logger::new(&cfg).unwrap();
+        let _logger = Logger::new(&cfg).unwrap();
         let conn = Connection::open(&db).unwrap();
         let minute = chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S")
