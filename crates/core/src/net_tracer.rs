@@ -1250,8 +1250,8 @@ mod tests {
         let old_session = 0xABCDu64;
         let mut t = tracer_with_session(true, old_session);
         t.last.insert(300, PidBytes::default());
-        let gen = HashMap::from([(300u32, 11_000u64)]);
-        let tick = tick_with(&mut t, 1.0, Some(&gen), &[(300, PidBytes { sent: 10, recv: 20 })]);
+        let start_times = HashMap::from([(300u32, 11_000u64)]);
+        let tick = tick_with(&mut t, 1.0, Some(&start_times), &[(300, PidBytes { sent: 10, recv: 20 })]);
         assert_eq!(tick.rates.len(), 1);
         assert_eq!(tick.rates[0].session_id, old_session, "读数必须带上本会话号");
         std::mem::forget(t);
@@ -1261,7 +1261,7 @@ mod tests {
         assert!(rebuilt.id != old_session, "重建后会话号必须与上一代不同");
         let mut t2 = tracer_with_session(true, rebuilt.id);
         t2.last.insert(300, PidBytes::default());
-        let tick2 = tick_with(&mut t2, 1.0, Some(&gen), &[(300, PidBytes { sent: 10, recv: 20 })]);
+        let tick2 = tick_with(&mut t2, 1.0, Some(&start_times), &[(300, PidBytes { sent: 10, recv: 20 })]);
         assert_eq!(
             tick2.rates[0].session_id, rebuilt.id,
             "新会话的行必须打新会话号，旧行据此被读取侧排除"
@@ -1350,14 +1350,14 @@ mod tests {
     fn pid_start_comes_from_synced_snapshot() {
         let mut t = tracer_with_session(true, 4);
         t.last.insert(400, PidBytes::default());
-        let gen = HashMap::from([
+        let start_times = HashMap::from([
             (400u32, 1_650_000_000u64),
             (401u32, 1_650_000_500u64),
         ]);
         let tick = tick_with(
             &mut t,
             1.0,
-            Some(&gen),
+            Some(&start_times),
             &[
                 (400, PidBytes { sent: 7, recv: 8 }),
                 (401, PidBytes { sent: 9, recv: 10 }),
