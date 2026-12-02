@@ -23,6 +23,14 @@
 //   - 每列的行都挂行级 Tooltip：主区只放短文案，明细（本周流量、修复命令、
 //     秒级心跳、精确卡顿时间）全部挂在悬浮提示上，避免主区被撑爆。
 //
+// ⚠️ 已知限制（未修，见 README「已知限制」）：本项目的 winit + software 后端
+//   把 Tooltip 当 popup 画在主窗口同一块 surface 内（i-slint-core/window.rs
+//   的 render_components(&item_trees)），不另开原生窗口。70px 高的悬浮窗里
+//   提示框无处可画 → 实际不可见（已实测：悬停高亮正常、提示文字零像素）。
+//   下面的 Tooltip {} 与 *.tooltip-text 保留是有意的：文本已由 Rust 生成、
+//   有单测覆盖，等换成独立小窗口 / 就地变高 / 点击触发任一种载体后即可复用，
+//   不要误以为它们现在生效。
+//
 // 皮肤：颜色/字号/尺寸均由 Rust 端按 skin.toml 注入。
 
 import { Button, CheckBox, ComboBox, LineEdit, ListView, StandardListView } from "std-widgets.slint";
