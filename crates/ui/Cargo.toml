@@ -5,24 +5,11 @@ edition = "2024"
 description = "System stutter monitor - Slint UI overlay (replaces egui/eframe to fix transparent-window ghosting)"
 build = "build.rs"
 
-# ADR-0001：移除重复的 find-stutter-ui.exe 入口，收敛到单一 find-stutter 命令。
-# autobins = false 后 src/main.rs 不再被构建为 bin（文件保留，待用户确认后手动删除）；
-# GUI 唯一入口是 crates/bin 的 find-stutter（link 本库的 run()）。
 autobins = false
 
 [dependencies]
 find-stutter-core = { path = "../core" }
 
-# Slint 1.x：retained-mode 渲染 + 原生窗口层，
-# 透明 overlay 移动时由 Slint 的 winit 后端处理，无 egui 即时模式逐帧 OuterPosition 更新导致的重影/闪烁
-#
-# Features 说明：
-# - `default-features = false`：slint 的 default 包含 `backend-default` → 在编译时
-#   根据 target 自动选 backend（Windows=winit, Linux=x11/wayland, Mac=winit）。
-#   这会引入 GTK/X11 等平台依赖，且我们只发布 Windows。
-#   所以关掉 default，改用下面的精确 features。
-# - `backend-winit`：Windows 桌面平台 backend（也是 macOS 的 backend）。
-#   必须显式启用，否则运行时 "No default Slint platform was selected" 报错。
 slint = { version = "1", default-features = false, features = [
     "std",
     "compat-1-2",
@@ -33,48 +20,33 @@ slint = { version = "1", default-features = false, features = [
     "system-testing",
 ] }
 
-# P3：UI 只读模式直连 stutter.db
 rusqlite = { version = "0.40", features = ["bundled"] }
 
-# P3：时间戳解析（service heartbeat + stutter event timestamp）
 chrono = "0.4"
 
-# P3：stutter event snapshot 解析
 serde_json = "1"
 
-# M2：趋势图渲染（plotters → 内存 RGBA 缓冲 → slint::Image）。
-# 渲染在后台线程执行，避免 UI 冻结（PRD §6.3）。
 plotters = "0.3"
 
-# P2：进程详情列表（右键菜单「进程详情」按需采集一次快照，不写库）
 sysinfo = "0.39"
 
-# 纯数据皮肤配置（无 UI 框架依赖）
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 
-# 后台线程与 UI 线程同步
 parking_lot = "0.12"
 
-# F8：事件 CSV 导出（与 core 的 export_csv 同款，中文表头 + 自动引号转义）
 csv = "1.4"
 
-# 错误类型
 anyhow = "1"
 
-# 日志
 log = "0.4"
 env_logger = "0.11"
 
-# 配置 / 皮肤热加载（监听 config.toml 和 skins/ 目录变更）
 notify = "8.2"
 
-# P1：系统托盘图标 + 右键菜单
-# 系统托盘（tray-icon 0.26 配套 muda 0.21）
 tray-icon = "0.26"
 muda = "0.21"
 
-# 平台层（Windows 原生窗口句柄 + 点击穿透/置顶 + UAC 提权）
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -83,20 +55,19 @@ windows = { version = "0.62", features = [
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_System_ProcessStatus",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Time",
     "Win32_NetworkManagement_IpHelper",
     "Win32_UI_Shell",
+    "Win32_Storage_FileSystem",
     "Win32_UI_HiDpi",
     "Win32_System_Threading",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Console",
-    # 进程详情页内存兜底：NtQuerySystemInformation(SystemProcessInformation)
-    # 免句柄快照（受保护/SYSTEM 进程 OpenProcess 被拒时 GetProcessMemoryInfo
-    # 双双失败导致内存列错误显示 0，见 process_list.rs 的快照函数注释）
     "Wdk_System_SystemInformation",
     "Win32_System_WindowsProgramming",
 ] }
@@ -108,10 +79,6 @@ slint-build = "1.18"
 [dev-dependencies]
 i-slint-backend-testing = "1.18"
 
-# 仅 examples/screenshot_window 需要：
-# - Win32_Storage_Xps：windows 0.62 把 PrintWindow 归到了这个模块
-# - png：截图输出 PNG（体积远小于 BMP）
-# 主依赖不该为开发工具背这些，cargo 会做 feature 合并，故此处单独声明即可。
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = ["Win32_Storage_Xps"] }
 png = "0.18"

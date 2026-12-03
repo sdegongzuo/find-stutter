@@ -50,7 +50,7 @@ component ProcessTrafficColumns inherits HorizontalLayout {
 
     for title[column] in ["进程", "上传", "下载", "总流量"] : Rectangle {
         width: column == 0 ? max(0px, root.width - 506px) : 98px;
-        // 第一列占据剩余宽度，表头与表体共用同一套列定义。
+
         horizontal-stretch: column == 0 ? 1 : 0;
         if root.header : Button {
             width: parent.width;

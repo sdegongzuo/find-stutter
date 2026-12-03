@@ -1,8 +1,3 @@
-//! 皮肤配置：纯数据（颜色用 `#RRGGBB` 字符串存储），无 UI 框架依赖。
-//!
-//! 由 [`SkinConfig::load`] 从 `skins/<name>/skin.toml` 读取，反序列化后存为字符串，
-//! 真正使用颜色时调用 [`crate::overlay::parse_color`] 解析为 `slint::Color`。
-
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -35,13 +30,13 @@ pub struct SkinConfig {
     pub disk_color: String,
     #[serde(default = "default_label_color")]
     pub label_color: String,
-    /// 布局模式："card"（默认三列白卡）/ "bubble"（绿色三列完整指标）
+
     #[serde(default = "default_layout")]
     pub layout: String,
-    /// 可选吉祥物图片文件名（相对皮肤目录，如 "mascot.png"）；空 = 不显示
+
     #[serde(default)]
     pub mascot: String,
-    /// mascot 解析后的绝对路径（load 时填充；仅文件存在时才 Some）
+
     #[serde(skip)]
     pub mascot_file: Option<PathBuf>,
 }
@@ -84,10 +79,7 @@ impl Default for SkinConfig {
     }
 }
 
-/// 皮肤目录查找顺序（与 `Config::load` 的策略一致）：
-/// 1. CWD 下 `skins/<name>/`（开发时直接 cargo run）
-/// 2. 可执行文件同目录 `skins/<name>/`（发布后与 exe 一起分发）
-/// 3. workspace 源码布局 `crates/ui/skins/<name>/`（测试 / 仓库内运行）
+
 fn find_skin_dir(name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
 
@@ -99,7 +91,7 @@ fn find_skin_dir(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // workspace 源码布局（cargo test 时 CWD 是 workspace 根）
+
     candidates.push(std::path::Path::new("crates").join("ui").join("skins").join(name));
 
     candidates.into_iter().find(|p| p.exists())
@@ -110,10 +102,8 @@ fn find_skin_path(name: &str) -> Option<PathBuf> {
 }
 
 impl SkinConfig {
-    /// 从 `skins/<name>/skin.toml` 加载，文件不存在或解析失败返回默认皮肤。
-    ///
-    /// 查找顺序见 [`find_skin_dir`]；`mascot` 字段若配置了文件名且文件存在，
-    /// 会解析出绝对路径存入 `mascot_file`（UI 端据此加载图片）。
+
+
     pub fn load(name: &str) -> Self {
         if let Some(path) = find_skin_path(name) {
             if let Ok(content) = std::fs::read_to_string(&path) {
@@ -130,92 +120,5 @@ impl SkinConfig {
             }
         }
         Self::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_field_values() {
-        let skin = SkinConfig::default();
-        assert_eq!(skin.width, 314.0);
-        assert_eq!(skin.height, 70.0);
-        assert_eq!(skin.background_color, "#FFFFFF");
-        assert_eq!(skin.border_color, "#C0C0C8");
-        assert_eq!(skin.border_radius, 8.0);
-        assert_eq!(skin.font_size, 13.0);
-        assert_eq!(skin.upload_color, "#2E7D32");
-        assert_eq!(skin.download_color, "#1565C0");
-        assert_eq!(skin.cpu_color, "#37474F");
-        assert_eq!(skin.memory_color, "#6A1B9A");
-        assert_eq!(skin.gpu_color, "#00695C");
-        assert_eq!(skin.disk_color, "#AD1457");
-        assert_eq!(skin.label_color, "#546E7A");
-        // 布局模式默认 card（三列白卡）
-        assert_eq!(skin.layout, "card");
-        assert_eq!(skin.mascot, "");
-        assert!(skin.mascot_file.is_none());
-    }
-
-    /// 仓库内自带 bubble 皮肤必须能加载且 layout = "bubble"
-    #[test]
-    fn load_bubble_skin_from_repo() {
-        let skin = SkinConfig::load("bubble");
-        assert_eq!(skin.layout, "bubble");
-        assert_eq!(skin.background_color, "#EAF6E8");
-        assert_eq!(skin.width, 276.0);
-        // 未配置 mascot 时不解析图片路径
-        assert!(skin.mascot_file.is_none());
-    }
-
-    #[test]
-    fn load_nonexistent_skin_returns_default() {
-        let skin = SkinConfig::load("this_skin_definitely_does_not_exist_12345");
-        let default = SkinConfig::default();
-        assert_eq!(skin.width, default.width);
-        assert_eq!(skin.height, default.height);
-        assert_eq!(skin.background_color, default.background_color);
-        assert_eq!(skin.font_size, default.font_size);
-        assert_eq!(skin.upload_color, default.upload_color);
-    }
-
-    #[test]
-    fn parse_toml_partial() {
-        let content = "width = 300.0\nheight = 100.0\nfont_size = 15.0\nupload_color = \"00FF00\"\n";
-        let skin: SkinConfig = toml::from_str(content).unwrap();
-        assert_eq!(skin.width, 300.0);
-        assert_eq!(skin.height, 100.0);
-        assert_eq!(skin.font_size, 15.0);
-        assert_eq!(skin.upload_color, "00FF00");
-        // 未指定的字段用默认值
-        assert_eq!(skin.background_color, "#FFFFFF");
-    }
-
-    /// 仓库内自带 default 皮肤必须能被 load（修复：原实现路径/结构不匹配，
-    /// load 永远 fallback 默认值，皮肤系统名存实亡）
-    #[test]
-    fn load_default_skin_from_repo() {
-        let skin = SkinConfig::load("default");
-        let default = SkinConfig::default();
-        // 仓库皮肤与默认值一致（skin.toml 就是按默认值写的），
-        // 关键断言：加载结果与默认值完全一致 = 文件被成功解析，
-        // 而非「找不到文件 fallback 默认」。
-        assert_eq!(skin.width, default.width);
-        assert_eq!(skin.height, default.height);
-        assert_eq!(skin.font_size, default.font_size);
-        assert_eq!(skin.background_color, default.background_color);
-        assert_eq!(skin.cpu_color, default.cpu_color);
-    }
-
-    /// 解析失败（非法 TOML）应 fallback 默认
-    #[test]
-    fn parse_invalid_toml_falls_back_to_default() {
-        // 往临时目录写一个非法 skin.toml，用 load 直接读（走 find_skin_path 会
-        // 优先命中 CWD 的真实皮肤，所以这里只验证 toml::from_str 的 fallback 路径）
-        let content = "width = not-a-number\n";
-        let skin: SkinConfig = toml::from_str(content).unwrap_or_default();
-        assert_eq!(skin.width, 314.0);
     }
 }

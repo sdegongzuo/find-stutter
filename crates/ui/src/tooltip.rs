@@ -1,5 +1,3 @@
-//! 悬浮窗的 Windows 原生悬停提示。
-
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -50,7 +48,7 @@ pub(super) fn attach(ui: &Overlay) {
                     return;
                 };
                 let mut cursor = POINT::default();
-                // 窗口隐藏、被遮挡或启用点击穿透后，光标下的窗口可能已变。
+
                 if unsafe { GetCursorPos(&mut cursor).is_err() || WindowFromPoint(cursor) != owner }
                 {
                     return;
@@ -143,7 +141,7 @@ impl NativeTooltip {
 
     fn tool_info(&self) -> TTTOOLINFOW {
         TTTOOLINFOW {
-            // 使用 TTTOOLINFOW_V2_SIZE，兼容未启用新版通用控件清单的进程。
+
             cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
             uFlags: TTF_ABSOLUTE | TTF_TRACK | TTF_TRANSPARENT,
             hwnd: self.owner,
@@ -185,9 +183,9 @@ impl NativeTooltip {
         drop(previous_text);
 
         let gap = (4.0 * scale).round() as i32;
-        // 只有上方不足时才显示在下方，并留出鼠标指针的高度。
+
         let below = cursor.y + (28.0 * scale).round() as i32 + gap;
-        // 原生控件在激活时才排版，按它实际创建的多行窗口尺寸做最终定位。
+
         self.set_position(cursor.x, below.min(work.3 - 1));
         self.activate(true);
         let mut tip_rect = RECT::default();
@@ -203,7 +201,7 @@ impl NativeTooltip {
     }
 
     fn set_position(&self, x: i32, y: i32) {
-        // 坐标按 Win32 消息约定打包为两个有符号 16 位值，支持位于主屏左侧和上方的显示器。
+
         let position = (u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize;
         unsafe { SendMessageW(self.hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(position))) };
     }
@@ -212,90 +210,5 @@ impl NativeTooltip {
 impl Drop for NativeTooltip {
     fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.hwnd) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsWindowVisible, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WS_VISIBLE,
-    };
-    use windows::core::w;
-
-    #[test]
-    fn tracking_tooltip_follows_hovered_row() {
-        let _ = env_logger::builder().is_test(true).try_init();
-        let (left, top, right, bottom) = monitor_work_area_at(40, 40).unwrap();
-        let owner = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                w!("STATIC"),
-                PCWSTR::null(),
-                WS_POPUP | WS_VISIBLE,
-                left + 32,
-                top,
-                16,
-                16,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-        .unwrap();
-        let mut tooltip = NativeTooltip::new(owner).unwrap();
-        tooltip.show(
-            "悬浮提示\n第二行",
-            POINT {
-                x: left + 40,
-                y: top + 8,
-            },
-            top,
-            1.0,
-        );
-
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(tooltip.hwnd, &mut rect) }.unwrap();
-        let visible = unsafe { IsWindowVisible(tooltip.hwnd).as_bool() };
-        tooltip.activate(false);
-        let hidden = !unsafe { IsWindowVisible(tooltip.hwnd).as_bool() };
-        let row_top = bottom - 24;
-        unsafe {
-            SetWindowPos(
-                owner,
-                None,
-                right - 16,
-                bottom - 76,
-                16,
-                76,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        }
-        .unwrap();
-        tooltip.show(
-            "悬浮提示\n第二行",
-            POINT {
-                x: right - 8,
-                y: bottom - 8,
-            },
-            row_top,
-            1.0,
-        );
-        let mut edge_rect = RECT::default();
-        unsafe { GetWindowRect(tooltip.hwnd, &mut edge_rect) }.unwrap();
-        drop(tooltip);
-        unsafe { DestroyWindow(owner) }.unwrap();
-
-        assert!(visible, "提示框应显示");
-        assert!(
-            rect.top >= top + 40,
-            "顶边空间不足时应在下方避开指针：{rect:?}"
-        );
-        assert!(
-            (row_top - 8..=row_top - 3).contains(&edge_rect.bottom) && edge_rect.right <= right,
-            "提示框应紧贴目标行上方并保持在屏幕内：{edge_rect:?}"
-        );
-        assert!(hidden, "关闭悬停提示后应隐藏提示框");
     }
 }

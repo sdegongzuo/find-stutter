@@ -1,48 +1,12 @@
-// find-stutter overlay（沉浸式三列网格）
-//
-//   ┌──────────────────────────────────────────────────┐
-//   │ CPU 23%     ↑439.2M       ↑ 1023.9 KB/s              │
-//   │ 内存 94%    ↓2.7G         ↓ 2.4 KB/s                │
-//   │ ● 运行中 11:23  今日卡顿 1    卡顿 5分钟前          │
-//   └──────────────────────────────────────────────────┘
-//
-// 布局口径（三列三行，按「同类信息一列」划分）：
-//   列1 行1 CPU   列2 行1 ↑今日累计上行   列3 行1 ↑速率
-//   列1 行2 内存  列2 行2 ↓今日累计下行   列3 行2 ↓速率
-//   列1 行3 服务  列2 行3 今日卡顿 N      列3 行3 最近卡顿
-//
-// 设计要点：
-//   - card / bubble 共用同一三列三行网格，仅由皮肤改变配色、尺寸和吉祥物；
-//     避免两套布局的基线、命中区和文案各自漂移。
-//   - 标签弱化、数值加粗；CPU / 内存按 80% 预警、90%/95% 严重分级着色。
-//   - GPU 行保留代码但默认隐藏（show-gpu 开关，默认 false），需要时由 Rust 置位恢复。
-//   - 今日卡顿 0 时弱化，非 0 才用琥珀色强调，不与真实资源危险抢注意力。
-//   - 服务状态与心跳合并成一行「● 运行中 HH:MM」；暂停入口在右键菜单/托盘，
-//     窗口内无暂停热区。
-//   - 心跳由 Rust 转为本地时区后显示，避免 UTC 直出导致慢 8 小时。
-//   - 每列的行都挂行级 Tooltip：主区只放短文案，明细（本周流量、修复命令、
-//     秒级心跳、精确卡顿时间）全部挂在悬浮提示上，避免主区被撑爆。
-//
-// 悬浮窗由 Rust 使用 Windows 原生提示框，可显示在窗口边界外。
-//
-// 皮肤：颜色/字号/尺寸均由 Rust 端按 skin.toml 注入。
-
 import { Button, CheckBox, ComboBox, LineEdit, ListView, StandardListView } from "std-widgets.slint";
 import { TrafficDailyDetail, TrafficProcessRow } from "traffic-detail.slint";
-// 卡顿分析页面组件（PRD M1）：直接作为顶层组件定义在本文件末尾（export component
-// Analysis）。原因：slint 1.17 的 `include_modules!()` 只导出「传给 slint_build::compile
-// 的根文件」的顶层组件，被 `import` 的子文件组件不会进入 Rust 侧生成代码；若拆成独立
-// 文件再 import，Rust 端 `crate::Analysis` 取不到。故内联于此（避免与 src/analysis.rs 的
-// `analysis` Rust 模块混淆——slint 按 `export component` 名生成 `Analysis` 类型）。
 
-// 可点击的指标数字：常驻下划线标示「可点击区域」，鼠标悬浮加浅色底。
-// 几何（absolute-position + width/height）供 Overlay 做精确命中判定——
-// 只有数字可点，前面的标签不可点。
+
 component ClickableValue inherits Rectangle {
     in property <string> text;
     in property <color> text-color: #1e1e2e;
     in property <length> font-size: 14px;
-    // 资源数值强调（600）；「今日卡顿」是入口而非指标，用 400 保持弱化
+
     in property <int> font-weight: 600;
     in property <bool> hovered: false;
     in property <string> tooltip-text: "点击查看进程详情";
@@ -65,7 +29,7 @@ component ClickableValue inherits Rectangle {
         font-weight: root.font-weight;
         overflow: elide;
     }
-    // 保留下划线作为详情入口提示，但降低常态视觉噪声。
+
     Rectangle {
         x: root.pad-x;
         y: root.height - 2px;
@@ -85,15 +49,12 @@ export component Overlay inherits Window {
     height: root.skin-height;
     always-on-top: true;
     title: "find-stutter";
-    // 去掉 Windows 原生窗口装饰（标题栏 + 右上角最小化/最大化/关闭按钮 + resize 边框）
-    // — overlay 是悬浮窗，不要 app 框架干扰沉浸感
+
+
     no-frame: true;
     background: transparent;
 
-    // === 皮肤（Rust 端注入）===
-    // 配色风格对齐进程详情页（ProcessList）：白底 + 1px 边框 + 8px 圆角 + 深色文字。
-    // 字段保留 in property 是为了让 skin.toml 仍可覆盖（边框颜色/半径/背景色都在
-    // skin.toml 的 SkinConfig 里）。
+
     in property <length> skin-width: 314px;
     in property <length> skin-height: 70px;
     in property <brush> skin-bg: #ffffff;
@@ -106,79 +67,69 @@ export component Overlay inherits Window {
     in property <color> net-color: #1e1e2e;
     in property <color> hb-color: #8a8a92;
     in property <color> label-color: #7b7b85;
-    // 暂停态专用色：不能借用 event-color——后者在「今日卡顿 0」时是中性灰、
-    // 非 0 时是琥珀，会让同一个「已暂停」状态随卡顿数变色。
+
+
     in property <color> paused-color: #5b6b7f;
     in property <length> text-size: 13px;
     property <length> status-text-size: max(9px, root.text-size - 4px);
 
-    // === P3: 服务健康状态（角标模式：● + 文字，融进主区）===
+
     in property <string> service-status: "● 检测中";
     in property <brush> service-status-color: #888;
 
-    // === 指标 ===
-    // 标签与数字拆开：只有数字（ClickableValue）可点击弹出进程弹窗，
-    // 数字下方常驻下划线标示可点击区域，标签不可点。
+
     in property <string> cpu-label: "CPU";
     in property <string> cpu-value: "--";
     in property <string> mem-label: "内存";
     in property <string> mem-value: "--";
     in property <string> gpu-label: "GPU";
     in property <string> gpu-value: "--";
-    // GPU 行开关：默认 false（隐藏）。列1 的 GPU 行代码原样保留，
-    // 需要时由 Rust 端置 true 即可一键恢复，不必改布局。
+
+
     in property <bool> show-gpu: false;
-    // 标签用箭头而非「上传/下载」：中列在 360 宽下只有约 100px，
-    // 两个汉字（约 20px）会把「1023.9 KB/s」挤出列外压到右列文字上。
+
+
     in property <string> net-send-label: "↑";
     in property <string> net-send-value: "--";
     in property <string> net-recv-label: "↓";
     in property <string> net-recv-value: "--";
-    // 当日累计网络流量（默认显示；↑ 上行 / ↓ 下行分开，统计口径见 reader / sum_network_traffic）
+
     in property <string> net-today-up: "↑ --";
     in property <string> net-today-down: "↓ --";
-    // 列3 行1 / 行2 的悬浮提示（当日累计 + 本周明细 + 历史流量统计入口）
+
     in property <string> net-up-tip: "";
     in property <string> net-down-tip: "";
     in property <string> event-count: "今日卡顿 0";
-    // 仅显示本地时间（分钟级 HH:MM）；完整「最近心跳 HH:MM:SS」保留在 bubble-tip。
+
     in property <string> last-heartbeat: "--";
 
-    // card 与 bubble 共用同一三列网格，皮肤只改变配色、尺寸和可选吉祥物。
+
     in property <string> bubble-tip: "";
-    // 可选吉祥物图片（皮肤 mascot 字段；未配置/加载失败时隐藏）
+
     in property <image> mascot-image;
     in property <bool> mascot-visible: false;
 
-    // === 暂停界面刷新（后台服务仍采集；入口在右键菜单与托盘）===
+
     in-out property <bool> paused: false;
-    // 列2 行3：最近一次卡顿的相对时间（无记录时 "卡顿 --"）。
+
     in property <string> last-event: "卡顿 --";
-    // 列2 行3 悬浮提示（相对时间 + 本地完整时间 + 卡顿明细入口）
+
     in property <string> last-event-tip: "";
-    // 列1 行3 悬浮提示（服务状态 + 最近心跳完整时间；暂停时换成暂停说明）
+
     in property <string> service-line-tip: "";
 
-    // === 拖动 + 右键菜单 ===
-    // no-frame 模式下去掉了 Windows 原生 HTCAPTION，必须自己接管拖动。
-    // TouchArea.moved 在鼠标按下并移动时触发，self.mouse-x/y - self.pressed-x/y
-    // 是相对按下点的偏移。把偏移传给 Rust 端调 window.set_position()。
-    //
-    // 右键：pointer-event 检测 `PointerEventButton.right` + `Down`，
-    // 把窗口内坐标发给 Rust 端，由 Rust 用 Win32 原生 TrackPopupMenu
-    // 在鼠标位置弹系统菜单（可超出悬浮窗区域，不受窗口大小限制）。
+
     callback drag-moved(length, length);
-    // 拖动结束（左键松开）：Rust 端据此做「松手贴边」——距工作区边缘足够近
-    // 则吸附到该边缘。仅当确实拖动过才生效（原地单击不吸附）。
+
+
     callback drag-ended();
     callback menu-requested(length, length);
 
-    // 资源区左键点击：点 CPU / 内存 / 网络文字区 → 打开按该维度排序的进程弹窗。
-    // 参数 "cpu" / "mem" / "net"；未命中返回 ""（Rust 端忽略）。
+
     callback resource-clicked(string);
-    // 点「今日卡顿」→ 打开卡顿分析窗口（默认今日范围）。
+
     callback event-count-clicked();
-    // 点中列的今日累计上行 / 下行 → 打开历史流量统计窗口。
+
     callback traffic-clicked();
 
     callback tooltip-hover(bool);
@@ -195,7 +146,7 @@ export component Overlay inherits Window {
         tooltip-target == TooltipTarget.summary ? root.bubble-tip :
         tooltip-target == TooltipTarget.service ? root.service-line-tip :
         tooltip-target == TooltipTarget.last-event ? root.last-event-tip : "";
-    // 三列共用三行网格，用悬停项所在行的顶边定位提示框。
+
     out property <length> tooltip-anchor-y:
         tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.summary
             || tooltip-target == TooltipTarget.network-send || tooltip-target == TooltipTarget.upload
@@ -206,14 +157,12 @@ export component Overlay inherits Window {
         : main-service.absolute-position.y;
     changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
 
-    // === 资源区命中判定（全窗口 TouchArea 用坐标判定，见 ta.clicked）===
-    // card / bubble 共用同一网格，只有数字（ClickableValue）矩形可点；
-    // 标签 / GPU / 空白都不触发，避免布局调整后两套坐标漂移。
+
     function in-elem(px: length, py: length, rx: length, ry: length, rw: length, rh: length) -> bool {
         return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
     }
-    // 命中区必须先落在所属列内：数值文字宽于列宽时（如「1023.9 KB/s」），
-    // 元素矩形会溢出到相邻列，若只按元素矩形判定，点右列文字会误开网络进程窗。
+
+
     function in-col(px: length, cx: length, cw: length) -> bool {
         return px >= cx && px <= cx + cw;
     }
@@ -232,8 +181,8 @@ export component Overlay inherits Window {
         return root.in-col(x, today-column.absolute-position.x, today-column.width)
             && root.in-elem(x, y, main-event-text.absolute-position.x, main-event-text.absolute-position.y, main-event-text.width, main-event-text.height);
     }
-    // 「今日累计上行 / 下行」入口热区（中列前两行）：先限定在所属列内，
-    // 再分别匹配上行、下行两个数值矩形；窄窗口下文字溢出到相邻列时不会误判。
+
+
     function traffic-hit(x: length, y: length) -> bool {
         return root.traffic-target(x, y) != TooltipTarget.none;
     }
@@ -259,11 +208,11 @@ export component Overlay inherits Window {
         if (root.in-elem(x, y, main-last-event.absolute-position.x, main-last-event.absolute-position.y, main-last-event.width, main-last-event.height)) { return TooltipTarget.last-event; }
         return TooltipTarget.none;
     }
-    // 数字悬浮高亮：元素自身矩形内
+
     function hovering(el-x: length, el-y: length, el-w: length, el-h: length) -> bool {
         return ta.has-hover && root.in-elem(ta.mouse-x, ta.mouse-y, el-x, el-y, el-w, el-h);
     }
-    // 命名 ta 供数字悬浮态引用（has-hover / mouse-x）
+
     ta := TouchArea {
         z: 100;
         moved => {
@@ -276,21 +225,20 @@ export component Overlay inherits Window {
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
                 root.menu-requested(self.mouse-x, self.mouse-y);
             }
-            // 左键松开 → 拖动结束（贴边吸附时机）；原地单击由 Rust 端忽略
+
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
                 root.drag-ended();
             }
         }
-        // 用同一 TouchArea 坐标判断，不依赖 z 层级（多 TouchArea 叠层在
-        // 本窗口实测点击不生效，统一到一个 TouchArea 最可靠）。
-        // 暂停已移入右键菜单/托盘，窗口内不再有整行暂停热区。
+
+
         clicked => {
             if (root.event-count-hit(self.pressed-x, self.pressed-y)) {
                 root.event-count-clicked();
             } else if (root.traffic-hit(self.pressed-x, self.pressed-y)) {
                 root.traffic-clicked();
             } else {
-                // 仅命中资源区（CPU/内存/网络）才发回调，其余空白/GPU 区忽略
+
                 if (root.resource-kind(self.pressed-x, self.pressed-y) != "") {
                     root.resource-clicked(root.resource-kind(self.pressed-x, self.pressed-y));
                 }
@@ -298,7 +246,7 @@ export component Overlay inherits Window {
         }
     }
 
-    // === 单一背板（白底 + 1px 边框 + 8px 圆角，与进程详情页一致）===
+
     Rectangle {
         width: 100%;
         height: 100%;
@@ -307,9 +255,7 @@ export component Overlay inherits Window {
         border-color: root.skin-border-color;
         border-radius: root.skin-border-radius;
 
-        // 统一三列三行网格：card / bubble 共用，仅皮肤配色与尺寸不同。
-        // 行高 18px×3 + 行距 4px×2 = 62px；70px 总高下上下各留 4px。
-        // 暂停入口在右键菜单 / 托盘，窗口内不预留任何按钮区域。
+
         columns := Rectangle {
             y: (parent.height - 62px) / 2;
             height: 62px;
@@ -318,7 +264,7 @@ export component Overlay inherits Window {
             property <length> mascot-space: root.mascot-visible ? 40px : 0px;
             property <length> column-width: max(0px, (self.width - 2 * self.side-padding - self.mascot-space) / 3);
 
-            // 左列：CPU、内存与服务状态。
+
             main-col1 := VerticalLayout {
                 x: columns.side-padding;
                 width: columns.column-width;
@@ -364,8 +310,8 @@ export component Overlay inherits Window {
                         hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     }
                 }
-                // 行3：服务状态 + 分钟级心跳（原右列第一行，合并成一条，颜色沿用状态色）。
-                // 修复命令、秒级心跳等长文案都在 root.service-line-tip 里，整行可悬浮。
+
+
                 Rectangle {
                     height: 18px;
                     main-service := Text {
@@ -374,17 +320,14 @@ export component Overlay inherits Window {
                         height: 100%;
                         vertical-alignment: center;
                         text: root.service-status + " " + root.last-heartbeat;
-                        // 暂停态沿用专属色，避免同一个「已暂停」随资源危险色漂移
+
                         color: root.paused ? root.paused-color : root.service-status-color;
                         font-size: root.status-text-size;
                         overflow: elide;
                     }
                 }
-                // GPU 行：代码原样保留，默认隐藏（root.show-gpu 默认 false）。
-                // 必须用条件元素而不是 visible: false —— 后者虽然宽 0，仍会参与布局
-                // 并吃掉一个 spacing，在列尾留下一条看不见的空白带
-                //（写法参照文件末尾吉祥物的 if root.mascot-visible）。
-                // 皮肤需要恢复时由 Rust 端把 show-gpu 置 true，下面的代码不用改。
+
+
                 if root.show-gpu : Rectangle {
                     height: 18px;
                     main-gpu-lbl := Text {
@@ -397,7 +340,7 @@ export component Overlay inherits Window {
                         font-size: max(10px, root.text-size - 3px);
                     }
                     Text {
-                        // 与 CPU / 内存数值同一左基线，避免 GPU 单独右对齐造成参差。
+
                         x: main-gpu-lbl.preferred-width + 3px;
                         width: self.preferred-width;
                         height: 100%;
@@ -410,7 +353,7 @@ export component Overlay inherits Window {
                 }
             }
 
-            // 中列：今日累计上下行与今日卡顿。每个入口按自身宽度居中。
+
             today-column := VerticalLayout {
                 x: columns.side-padding + columns.column-width;
                 width: columns.column-width;
@@ -436,8 +379,8 @@ export component Overlay inherits Window {
                     tooltip-text: root.net-down-tip;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
-                // 「今日卡顿 N」也是入口（点开卡顿分析），必须和资源数值一样有
-                // 下划线与 hover 底色。字重 400：它是入口不是指标。
+
+
                 main-event-text := ClickableValue {
                     x: (parent.width - self.width) / 2;
                     width: min(self.content-width, parent.width);
@@ -450,7 +393,7 @@ export component Overlay inherits Window {
                 }
             }
 
-            // 右列：实时上下行与最近卡顿。两行共用箭头位置，数值各自靠右。
+
             live-column := VerticalLayout {
                 x: columns.side-padding + 2 * columns.column-width;
                 width: columns.column-width;
@@ -504,7 +447,7 @@ export component Overlay inherits Window {
                         hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     }
                 }
-                // 最近卡顿仅展示相对时间，详细时间由悬浮提示给出。
+
                 main-last-event := Text {
                     height: 18px;
                     horizontal-alignment: right;
@@ -516,7 +459,7 @@ export component Overlay inherits Window {
                 }
             }
 
-            // 吉祥物仅在显示时占用右侧空间。
+
             if root.mascot-visible : Image {
                 x: columns.width - columns.side-padding - self.width;
                 source: root.mascot-image;
@@ -529,9 +472,6 @@ export component Overlay inherits Window {
     }
 }
 
-// ================================================================
-// P2：伪任务栏窗口（横向窄条，显示在屏幕底部，可拖到任务栏位置）
-// ================================================================
 
 export component Taskbar inherits Window {
     width: 340px;
@@ -541,7 +481,7 @@ export component Taskbar inherits Window {
     no-frame: true;
     background: transparent;
 
-    // 皮肤注入（与 Overlay 一致）
+
     in property <brush> skin-bg: #000000cc;
     in property <color> cpu-color: #ffffff;
     in property <color> mem-color: #cce0ff;
@@ -551,7 +491,7 @@ export component Taskbar inherits Window {
     in property <color> event-color: #ffa0a0;
     in property <length> text-size: 11px;
 
-    // 指标文本（单行横向）
+
     in property <string> cpu-text: "CPU --";
     in property <string> mem-text: "内存 --";
     in property <string> gpu-text: "GPU --";
@@ -561,7 +501,7 @@ export component Taskbar inherits Window {
     in property <string> service-text: "● 检测中";
     in property <brush> service-color: #888;
 
-    // 拖动（与 Overlay 相同机制）
+
     callback drag-moved(length, length);
     TouchArea {
         z: 100;
@@ -590,77 +530,389 @@ export component Taskbar inherits Window {
     }
 }
 
-// ================================================================
-// P2：进程详情列表窗口（右键菜单「进程详情」打开）
-// 独立的置顶窗口，显示 sysinfo 采集的进程快照（CPU 降序）。
-// 白色背景 + 深色文字；拖动仅限标题栏（避免全窗口 TouchArea
-// 拦截按钮点击；也避免 TrackPopupMenu 模态后窗口被误拖）。
-// 多列自绘表格（ListView + 每行组件），列宽固定、超出截断 +
-// Tooltip 悬浮详情；窗口边缘 + 右下角 resize 手柄可缩放窗口。
-// ================================================================
 
-// 窗口 resize 边缘/角落方向（Rust 端据此决定改 size 还是同时改 position）
 enum ResizeEdge { NoEdge, Right, Bottom, Left, Top, TopLeft, TopRight, BottomLeft, BottomRight }
 
-// 进程表一行数据（Rust 端按此结构填充 model）
+
 struct ProcessRowData {
+    row-key: string,
     pid: int,
-    name: string,          // 显示名（截断；聚合父节点为 "name (N)"）
-    name-full: string,     // 完整名（悬浮详情）
-    group-key: string,     // 聚合键（原始进程名；非聚合行 = 空）
-    cpu: string,           // "45.2%"（归一化后）
-    cpu-high: bool,        // CPU 超过高亮阈值（标红加粗）
-    mem: string,           // "512 MB"（提交大小 Commit Size）
-    physical-mem: string,  // "420 MB"（物理内存/专用工作集）
-    mem-high: bool,        // 内存（提交大小）超过高亮阈值（标红加粗）
-    physical-mem-high: bool, // 专用工作集超过高亮阈值（标红加粗）
-    disk: string,          // "R 12K/s W 3K/s"（速率）
-    disk-full: string,     // 磁盘完整详情
-    net: string,           // 网络速率 "1.2M/s"
-    net-full: string,      // 网络速率完整详情
-    net-total: string,     // 累计网络传输量 "3.5G"
-    net-total-full: string, // 累计网络完整详情
-    port: string,          // 监听端口 "80, 443" / "—" / "80, 443 +3"
-    port-full: string,     // 端口完整列表（悬浮详情）
-    is-group: bool,        // 是否为聚合父节点
-    child-count: int,      // 聚合的子进程数（非聚合 = 0）
+    name: string,
+    name-full: string,
+    group-key: string,
+    icon: image,
+    has-icon: bool,
+    cpu: string,
+    cpu-heat: int,
+    cpu-idle: bool,
+    mem: string,
+    mem-heat: int,
+    mem-idle: bool,
+    physical-mem: string,
+    physical-mem-heat: int,
+    physical-mem-idle: bool,
+    disk: string,
+    disk-full: string,
+    disk-heat: int,
+    disk-idle: bool,
+    net: string,
+    net-full: string,
+    net-heat: int,
+    net-idle: bool,
+    net-total: string,
+    net-total-full: string,
+    net-total-heat: int,
+    net-total-idle: bool,
+    port: string,
+    port-full: string,
+    port-idle: bool,
+    is-group: bool,
+    is-expanded: bool,
+    is-child: bool,
+    is-service: bool,
+    is-window: bool,
+    child-count: int,
+    window-count: int,
     handle-high: bool,
     handle-badge: string,
-    show-pid: bool,
     located: bool,
+}
+
+component ToolbarChip inherits Rectangle {
+    in property <string> label;
+    in property <string> tip: "";
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> primary-active: false;
+    callback clicked();
+
+    height: 28px;
+    width: chip-text.preferred-width + 20px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: !root.enabled
+        ? #f3f5f8
+        : root.primary-active && root.active
+            ? (chip-ta.has-hover ? #1258bd : #1668dc)
+            : root.danger
+                ? (chip-ta.has-hover ? #fee4e2 : #fef3f2)
+                : root.active
+                    ? (chip-ta.has-hover ? #dcebff : #e8f2ff)
+                    : (chip-ta.has-hover ? #eef2f6 : #ffffff);
+    border-color: !root.enabled
+        ? #e5e9f0
+        : root.primary-active && root.active
+            ? #1668dc
+            : root.danger
+                ? #fecdca
+                : root.active
+                    ? #9ac5ff
+                    : #d5dbe3;
+
+    chip-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    chip-text := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.active || root.danger ? 600 : 500;
+        color: !root.enabled
+            ? #9aa4b2
+            : root.primary-active && root.active
+                ? #ffffff
+                : root.danger
+                    ? #b42318
+                    : root.active
+                        ? #1668dc
+                        : #263140;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component WinCaptionButton inherits Rectangle {
+    in property <string> symbol;
+    in property <string> tip: "";
+    in property <bool> is-close: false;
+    in property <bool> is-max-box: false;
+    in property <bool> is-restore-box: false;
+    callback clicked();
+
+    width: 30px;
+    height: 28px;
+    border-radius: 6px;
+    background: ta.has-hover
+        ? (root.is-close ? #e81123 : #e8edf3)
+        : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if !root.is-max-box && !root.is-restore-box: Text {
+        width: 100%;
+        height: 100%;
+        text: root.symbol;
+        font-size: 13px;
+        font-weight: 500;
+        color: ta.has-hover && root.is-close ? #ffffff : #475467;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.is-max-box: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+        border-width: 1.3px;
+        border-color: #475467;
+        border-radius: 1.5px;
+    }
+
+    if root.is-restore-box: Rectangle {
+        x: (parent.width - 11px) / 2;
+        y: (parent.height - 11px) / 2;
+        width: 11px;
+        height: 11px;
+
+        Rectangle {
+            x: 2.5px;
+            y: 0px;
+            width: 8.5px;
+            height: 8.5px;
+            border-width: 1.2px;
+            border-color: #475467;
+            border-radius: 1.5px;
+        }
+        Rectangle {
+            x: 0px;
+            y: 2.5px;
+            width: 8.5px;
+            height: 8.5px;
+            background: ta.has-hover ? #e8edf3 : #f4f6f9;
+            border-width: 1.2px;
+            border-color: #475467;
+            border-radius: 1.5px;
+        }
+    }
+
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component MetricHeatCell inherits Rectangle {
+    in property <string> text;
+    in property <string> tip: "";
+    in property <int> heat: 0;
+    in property <bool> idle: false;
+    in property <bool> sorted: false;
+    in property <bool> selected: false;
+
+    height: 100%;
+    background: root.heat >= 4 ? #f8b4a6
+        : root.heat == 3 ? #fbc97e
+        : root.heat == 2 ? #fde9b4
+        : root.heat == 1 ? #fef9e7
+        : root.selected ? transparent
+        : root.sorted ? #f5f8fc
+        : transparent;
+
+    Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: 100%;
+        text: root.text;
+        font-size: 12px;
+        font-weight: root.heat >= 4 ? 700 : root.heat >= 3 ? 600 : 400;
+        color: root.heat >= 4 ? #9f1d1d
+            : root.idle ? #c0c7d2
+            : #18202c;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component ChevronIcon inherits Rectangle {
+    in property <bool> expanded: false;
+    in property <color> stroke-color: #64748b;
+
+    width: 12px;
+    height: 12px;
+
+    if !root.expanded: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.6px;
+        MoveTo { x: 4; y: 2.5; }
+        LineTo { x: 8.2; y: 6; }
+        LineTo { x: 4; y: 9.5; }
+    }
+
+    if root.expanded: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.6px;
+        MoveTo { x: 2.5; y: 4; }
+        LineTo { x: 6; y: 8.2; }
+        LineTo { x: 9.5; y: 4; }
+    }
+}
+
+component SortArrowIcon inherits Rectangle {
+    in property <bool> ascending: false;
+    in property <color> stroke-color: #1668dc;
+
+    width: 10px;
+    height: 10px;
+
+    if !root.ascending: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        MoveTo { x: 2; y: 3.5; }
+        LineTo { x: 5; y: 6.8; }
+        LineTo { x: 8; y: 3.5; }
+    }
+
+    if root.ascending: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        MoveTo { x: 2; y: 6.8; }
+        LineTo { x: 5; y: 3.5; }
+        LineTo { x: 8; y: 6.8; }
+    }
+}
+
+component SortHeaderCell inherits Rectangle {
+    in property <string> label;
+    in property <string> col-key;
+    in property <string> sort-column;
+    in property <bool> sort-ascending;
+    in property <string> tip: "";
+    in property <bool> align-left: false;
+    in property <length> pad-left: 6px;
+    callback sort-requested(string);
+
+    property <bool> is-active: root.sort-column == root.col-key;
+    height: 100%;
+    background: hdr-ta.has-hover ? #edf2f8 : transparent;
+
+    hdr-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.sort-requested(root.col-key); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.pad-left;
+        padding-right: 6px;
+        spacing: 3px;
+
+        if !root.align-left: Rectangle { horizontal-stretch: 1; }
+
+        Text {
+            horizontal-stretch: 0;
+            height: 100%;
+            text: root.label;
+            color: root.is-active ? #1668dc : #526071;
+            font-size: 11px;
+            font-weight: root.is-active ? 700 : 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.is-active: SortArrowIcon {
+            y: (parent.height - self.height) / 2;
+            ascending: root.sort-ascending;
+            stroke-color: #1668dc;
+        }
+
+        if root.align-left: Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
 }
 
 component ProcessRow inherits Rectangle {
     in property <ProcessRowData> data;
-    // 精简列模式（资源区点击弹出的窗口）：隐藏 专用工作集 / 磁盘 / 累计网络 / 端口
-    in property <bool> compact: false;
-    callback group-toggle(string);
-    callback context-menu(int, string);
-    // 非聚合行单击（Rust 端做双击检测 → 弹详情面板）
-    callback row-clicked(int);
-    background: root.data.located ? #e8f2fd : transparent;
+    in property <bool> show-dev-columns: false;
+    in property <string> sort-column: "cpu";
+    in property <bool> selected: false;
 
-    // 行分隔线
+    callback group-toggle(string);
+    callback context-menu(string, int, string, bool, int);
+    callback row-clicked(string, int, string, bool, int);
+
+    property <bool> row-hovered: row-ta.has-hover || chevron-ta.has-hover;
+
+    background: root.selected ? #e6f2ff
+        : root.data.located ? #edf6ff
+        : root.row-hovered ? (root.data.is-window ? #eaf4ff : #f3f6fb)
+        : root.data.is-window ? #f5faff
+        : root.data.is-child ? #fafbfd
+        : #ffffff;
+
     Rectangle {
         y: parent.height - 1px;
         width: 100%;
         height: 1px;
-        background: #e0e0e0;
+        background: #f0f3f7;
     }
 
-    // 整行点击：聚合父节点展开/收起；普通行 → 双击检测（Rust 端）；右键弹菜单
-    TouchArea {
+    if root.selected: Rectangle {
+        x: 0px;
+        y: 2px;
+        width: 3px;
+        height: parent.height - 4px;
+        border-radius: 1.5px;
+        background: #1668dc;
+        z: 5;
+    }
+
+    row-ta := TouchArea {
+        z: 1;
         clicked => {
-            if (root.data.is-group) {
-                root.group-toggle(root.data.group-key);
-            } else {
-                root.row-clicked(root.data.pid);
-            }
+            root.row-clicked(
+                root.data.row-key,
+                root.data.pid,
+                root.data.name,
+                root.data.is-group,
+                root.data.child-count,
+            );
         }
         pointer-event(event) => {
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
-                // 只传 PID + 名称；菜单位置由 Rust 端 GetCursorPos() 取鼠标屏幕坐标
-                root.context-menu(root.data.pid, root.data.name);
+                root.context-menu(
+                    root.data.row-key,
+                    root.data.pid,
+                    root.data.name,
+                    root.data.is-group,
+                    root.data.child-count,
+                );
             }
         }
     }
@@ -668,287 +920,303 @@ component ProcessRow inherits Rectangle {
     HorizontalLayout {
         height: 100%;
         padding-left: 6px;
-        // 列间距 8px：PID-名称/数字-数字都让出空间，名字不会贴数字
-        spacing: 8px;
+        padding-right: 12px;
+        spacing: 2px;
 
-        // PID（右对齐贴近名称列；min/max-width 强制不被 layout 用 preferred-width 覆盖）
-        Text {
-            min-width: 56px;
-            max-width: 56px;
+        Rectangle {
+            min-width: 180px;
+            horizontal-stretch: 1;
             height: 100%;
-            text: root.data.is-group && !root.data.show-pid ? "" : root.data.pid;
-            color: #1e1e2e;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-        }
 
-        // 名称（左侧独立「展开箭头」占位 + 名字；聚合行显示 ▼/▶，非聚合行留空，
-        // 使所有进程名首字与列头对齐。子行缩进仍由 Rust 端前导空格实现）
-        HorizontalLayout {
-            min-width: 184px;
-            max-width: 184px;
-            height: 100%;
-            spacing: 0px;
-
-            // 展开箭头（固定 16px 占位：非聚合行为空，保证名字对齐）
-            Text {
-                min-width: 16px;
-                max-width: 16px;
+            if root.data.is-child: Rectangle {
+                x: 15px;
+                y: 0px;
+                width: 1px;
                 height: 100%;
-                text: root.data.is-group ? (root.data.child-count > 0 ? "▼" : "▶") : "";
-                color: #1e88e5;
-                font-size: 12px;
-                overflow: elide;
-                horizontal-alignment: left;
-                vertical-alignment: center;
+                background: #e2e8f0;
             }
 
-            // 进程名
-            Text {
-                min-width: 0px;
-                horizontal-stretch: 1;
+            HorizontalLayout {
+                x: root.data.is-child ? 22px : 4px;
+                width: parent.width - (root.data.is-child ? 26px : 8px);
                 height: 100%;
-                text: root.data.name;
-                color: root.data.is-group ? #1e88e5 : #1e1e2e;
-                font-size: 12px;
-                overflow: elide;
-                horizontal-alignment: left;
-                vertical-alignment: center;
-                Tooltip { text: @markdown("\{root.data.name-full}"); }
-            }
+                spacing: 6px;
 
-            if root.data.handle-high: Rectangle {
-                width: 74px;
-                height: 100%;
-                Text {
-                    x: 4px;
-                    width: parent.width - 4px;
+                Rectangle {
+                    width: 18px;
                     height: 100%;
-                    text: root.data.handle-badge;
-                    color: #b42318;
-                    font-size: 11px;
-                    font-weight: 600;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    Tooltip { text: @markdown("\{root.data.handle-badge}"); }
+
+                    if root.data.is-group: ChevronIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        expanded: root.data.is-expanded;
+                        stroke-color: root.data.is-expanded ? #1668dc : (chevron-ta.has-hover ? #18202c : #64748b);
+                    }
+
+                    chevron-ta := TouchArea {
+                        z: 4;
+                        enabled: root.data.is-group;
+                        mouse-cursor: root.data.is-group ? pointer : default;
+                        clicked => {
+                            if (root.data.is-group) {
+                                root.group-toggle(root.data.group-key);
+                            }
+                        }
+                    }
                 }
+
+                Rectangle {
+                    width: 16px;
+                    height: 100%;
+
+                    if root.data.has-icon && !root.data.is-window: Image {
+                        x: 0px;
+                        y: (parent.height - 16px) / 2;
+                        width: 16px;
+                        height: 16px;
+                        source: root.data.icon;
+                        image-fit: contain;
+                    }
+
+                    if root.data.is-window: Rectangle {
+                        x: 1px;
+                        y: (parent.height - 12px) / 2;
+                        width: 14px;
+                        height: 12px;
+                        border-radius: 2.5px;
+                        border-width: 1.2px;
+                        border-color: #0284c7;
+                        background: #ffffff;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 3.5px;
+                            background: #0284c7;
+                        }
+                    }
+
+                    if !root.data.has-icon && !root.data.is-service && !root.data.is-window: Rectangle {
+                        x: 1px;
+                        y: (parent.height - 14px) / 2;
+                        width: 14px;
+                        height: 14px;
+                        border-radius: 3px;
+                        background: #e8edf3;
+                    }
+
+                    if root.data.is-service: Rectangle {
+                        x: 4px;
+                        y: (parent.height - 8px) / 2;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: #94a3b8;
+                    }
+                }
+
+                if root.data.is-window: Rectangle {
+                    y: (parent.height - 18px) / 2;
+                    width: win-tag-lbl.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: #e0f2fe;
+                    border-width: 1px;
+                    border-color: #bae6fd;
+                    win-tag-lbl := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "窗口";
+                        color: #0369a1;
+                        font-size: 10px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 0;
+                    height: 100%;
+                    text: root.data.name;
+                    color: root.data.is-window ? #0c4a6e : root.data.is-service ? #526071 : #18202c;
+                    font-size: 12.5px;
+                    font-weight: root.data.is-group ? 600 : 400;
+                    overflow: elide;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    Tooltip { text: @markdown("\{root.data.name-full}"); }
+                }
+
+                if root.data.is-group && root.data.child-count > 1: Rectangle {
+                    y: (parent.height - 18px) / 2;
+                    width: count-lbl.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: root.selected ? #cfe4ff : #edf1f6;
+                    count-lbl := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.data.child-count;
+                        color: #475467;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    Tooltip { text: @markdown("共 \{root.data.child-count} 个进程"); }
+                }
+
+                if root.data.is-group && root.data.window-count > 0: Rectangle {
+                    y: (parent.height - 18px) / 2;
+                    width: wcount-lbl.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: #e0f2fe;
+                    border-width: 1px;
+                    border-color: #bae6fd;
+                    wcount-lbl := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "\{root.data.window-count} 窗口";
+                        color: #0369a1;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    Tooltip { text: @markdown("展开查看该应用打开的 \{root.data.window-count} 个窗口"); }
+                }
+
+                if root.data.handle-high: Rectangle {
+                    y: (parent.height - 18px) / 2;
+                    width: handle-lbl.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: #fef3f2;
+                    border-width: 1px;
+                    border-color: #fecdca;
+                    handle-lbl := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.data.handle-badge;
+                        color: #b42318;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        Tooltip { text: @markdown("\{root.data.handle-badge}"); }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
             }
         }
 
-        // CPU（高占用标红加粗；右对齐贴近下一列）
-        Text {
-            min-width: 56px;
-            max-width: 56px;
-            height: 100%;
-            text: data.cpu;
-            color: data.cpu-high ? #c44c4c : #1e1e2e;
-            font-weight: data.cpu-high ? 700 : 400;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
+        MetricHeatCell {
+            min-width: 72px;
+            max-width: 72px;
+            text: root.data.cpu;
+            heat: root.data.cpu-heat;
+            idle: root.data.cpu-idle;
+            sorted: root.sort-column == "cpu";
+            selected: root.selected;
         }
 
-        // 内存（提交大小；高占用标红加粗；右对齐）
-        Text {
-            min-width: 64px;
-            max-width: 64px;
-            height: 100%;
-            text: data.mem;
-            color: data.mem-high ? #c44c4c : #1e1e2e;
-            font-weight: data.mem-high ? 700 : 400;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
+        MetricHeatCell {
+            min-width: 92px;
+            max-width: 92px;
+            text: root.data.physical-mem;
+            heat: root.data.physical-mem-heat;
+            idle: root.data.physical-mem-idle;
+            sorted: root.sort-column == "pmem";
+            selected: root.selected;
         }
 
-        // 物理内存（专用工作集；高占用标红加粗；右对齐；精简列模式隐藏）
-        Text {
-            visible: !root.compact;
+        MetricHeatCell {
+            min-width: 82px;
+            max-width: 82px;
+            text: root.data.mem;
+            heat: root.data.mem-heat;
+            idle: root.data.mem-idle;
+            sorted: root.sort-column == "mem";
+            selected: root.selected;
+        }
+
+        MetricHeatCell {
             min-width: 76px;
             max-width: 76px;
-            height: 100%;
-            text: data.physical-mem;
-            color: data.physical-mem-high ? #c44c4c : #1e1e2e;
-            font-weight: data.physical-mem-high ? 700 : 400;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
+            text: root.data.net;
+            tip: root.data.net-full;
+            heat: root.data.net-heat;
+            idle: root.data.net-idle;
+            sorted: root.sort-column == "net";
+            selected: root.selected;
         }
 
-        // 磁盘（加宽到 132px 装下 "R 217.8K/s W 28.6K/s"；右对齐 + 悬浮完整；精简列模式隐藏）
-        Text {
-            visible: !root.compact;
-            min-width: 132px;
-            max-width: 132px;
-            height: 100%;
-            text: data.disk;
-            color: #1e1e2e;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{data.disk-full}"); }
+        MetricHeatCell {
+            min-width: 82px;
+            max-width: 82px;
+            text: root.data.net-total;
+            tip: root.data.net-total-full;
+            heat: root.data.net-total-heat;
+            idle: root.data.net-total-idle;
+            sorted: root.sort-column == "nettotal";
+            selected: root.selected;
         }
 
-        // 网络（速率；右对齐）
-        Text {
-            min-width: 56px;
-            max-width: 56px;
-            height: 100%;
-            text: data.net;
-            color: #1e1e2e;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{data.net-full}"); }
-        }
-
-        // 累计网络传输量（右对齐；精简列模式隐藏）
-        Text {
-            visible: !root.compact;
+        // C4: PID、磁盘、端口归入可按需展开的开发列
+        if root.show-dev-columns: Rectangle {
             min-width: 66px;
             max-width: 66px;
             height: 100%;
-            text: data.net-total;
-            color: #1e1e2e;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{data.net-total-full}"); }
-        }
-
-        // 端口（监听 TCP + UDP；右对齐；空时显示 "—"；110px 装下
-        // "80, 443 +11" 这类长列表，WorkBuddy(13) 等聚合行也能完整显示；精简列模式隐藏）
-        Text {
-            visible: !root.compact;
-            min-width: 110px;
-            max-width: 110px;
-            height: 100%;
-            text: data.port;
-            color: #1e1e2e;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{data.port-full}"); }
-        }
-    }
-}
-
-component ProcessResourceSummary inherits Rectangle {
-    in property <string> physical-text;
-    in property <string> pool-text;
-    in property <string> handles-text;
-    in property <int> pool-level;
-    in property <string> alert-text;
-    in property <string> navigation-status;
-    callback locate();
-
-    property <bool> has-alert: root.alert-text != "";
-    property <bool> separate-alert: root.has-alert && root.width < 780px;
-    property <length> metrics-line-height: 26px;
-    property <length> alert-line-height: 24px;
-    height: root.metrics-line-height + (root.separate-alert ? root.alert-line-height : 0px)
-        + (root.navigation-status != "" ? root.alert-line-height : 0px);
-    background: #f6f7f9;
-    border-radius: 5px;
-
-    HorizontalLayout {
-        x: 8px;
-        y: 0px;
-        width: root.has-alert && !root.separate-alert ? root.width - 284px : root.width - 16px;
-        height: root.metrics-line-height;
-        spacing: 8px;
-
-        Text {
-            min-width: 0px;
-            horizontal-stretch: 3;
-            text: root.physical-text;
-            color: #424b57;
-            font-size: 12px;
-            overflow: elide;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{root.physical-text}"); }
-        }
-        Text {
-            min-width: 0px;
-            horizontal-stretch: 4;
-            text: root.pool-text;
-            color: root.pool-level == 2 ? #b42318 : root.pool-level == 1 ? #965100 : #424b57;
-            font-size: 12px;
-            font-weight: root.pool-level > 0 ? 600 : 400;
-            overflow: elide;
-            vertical-alignment: center;
-            Tooltip {
-                text: @markdown("\{root.pool-text}\n\n分页池可被换出，非分页池驻留物理内存。内核池与进程专用工作集的统计口径不同。");
+            background: !root.selected && root.sort-column == "pid" ? #f5f8fc : transparent;
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: 100%;
+                text: root.data.pid > 0 ? root.data.pid : "—";
+                color: root.data.pid > 0 ? #526071 : #c0c7d2;
+                font-size: 11.5px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
-        Text {
-            min-width: 0px;
-            horizontal-stretch: 2;
-            text: root.handles-text;
-            color: #424b57;
-            font-size: 12px;
-            overflow: elide;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{root.handles-text}"); }
-        }
-    }
 
-    if root.has-alert: HorizontalLayout {
-        x: root.separate-alert ? 8px : root.width - 272px;
-        y: root.separate-alert ? root.metrics-line-height : 0px;
-        width: root.separate-alert ? root.width - 16px : 264px;
-        height: root.separate-alert ? root.alert-line-height : root.metrics-line-height;
-        spacing: 6px;
-
-        Text {
-            min-width: 0px;
-            horizontal-stretch: 1;
-            text: root.alert-text;
-            color: #b42318;
-            font-size: 12px;
-            font-weight: 600;
-            overflow: elide;
-            vertical-alignment: center;
-            Tooltip { text: @markdown("\{root.alert-text}"); }
+        if root.show-dev-columns: MetricHeatCell {
+            min-width: 86px;
+            max-width: 86px;
+            text: root.data.disk;
+            tip: root.data.disk-full;
+            heat: root.data.disk-heat;
+            idle: root.data.disk-idle;
+            sorted: root.sort-column == "disk";
+            selected: root.selected;
         }
-        Button {
-            width: 48px;
-            height: 22px;
-            text: "定位";
-            clicked => { root.locate(); }
-        }
-    }
 
-    if root.navigation-status != "": Text {
-        x: 8px;
-        y: root.metrics-line-height + (root.separate-alert ? root.alert-line-height : 0px);
-        width: root.width - 16px;
-        height: root.alert-line-height;
-        text: root.navigation-status;
-        color: #37597b;
-        font-size: 12px;
-        overflow: elide;
-        vertical-alignment: center;
-        Tooltip { text: @markdown("\{root.navigation-status}"); }
+        if root.show-dev-columns: Rectangle {
+            min-width: 112px;
+            max-width: 112px;
+            height: 100%;
+            background: !root.selected && root.sort-column == "port" ? #f5f8fc : transparent;
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: 100%;
+                text: root.data.port;
+                color: root.data.port-idle ? #c0c7d2 : #344054;
+                font-size: 11.5px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+                Tooltip { text: @markdown("\{root.data.port-full}"); }
+            }
+        }
     }
 }
 
-// 边缘/角落 resize 热区（TouchArea 参数化封装）：
-// - 按下（pointer-event down）→ request-start：通知 Rust 锁定基准
-// - 拖动（moved）→ request-resize：只回报边缘方向；位移由 Rust 端取
-//   原生光标差分。不要改回 TouchArea 坐标上报：热区随窗口缩放移动，
-//   元素相对差值混入已应用增量，会把拖拽变成半速跟随。
-// 子组件无法直接引用根 Window 的回调，经转发回调中转；8 处热区共用，
-// 避免每个 TouchArea 各写一份 pointer-event/moved 样板。
 component ResizeZone inherits TouchArea {
     in property <ResizeEdge> edge;
     in property <MouseCursor> zone-cursor;
@@ -966,84 +1234,91 @@ component ResizeZone inherits TouchArea {
 }
 
 export component ProcessList inherits Window {
-    // 全列宽度 = padding 12 + 列宽 800（56+184+56+64+76+132+56+66+110）+ 8 个列间距 64
-    // = 876，再留 ~24px 给滚动条，故 900。精简列模式只是右侧留白，不影响可读性。
-    // （原来 870 时全列会差 6px，端口列贴边被裁）
-    //
-    // ⚠ 这里必须用 `preferred-*` + `min/max-*`，**不能用 `width`/`height`**：
-    // Slint 文档明确「Setting the width will result in a fixed width」——写死
-    // width/height 会让窗口的布局约束变成 min == max，winit 据此把窗口标成
-    // 不可缩放（样式里没有 WS_THICKFRAME），而且**每次外部改尺寸都会被布局
-    // 约束拉回 900×506**，表现为「拖边缘光标会变、窗口纹丝不动，日志里一直
-    // 报 Slint 布局与原生窗口几何脱节」。改成 preferred + min/max 后
-    // min < max，窗口才真正可缩放，初始尺寸仍是 900×506。
-    // min/max 必须与 Rust 端 `RESIZE_MIN_W/H`、`RESIZE_MAX_W/H`
-    // （process_list.rs）以及 `WM_GETMINMAXINFO` 的夹取范围保持一致。
-    preferred-width: 900px;
-    preferred-height: 506px;
-    min-width: 500px;
-    min-height: 300px;
-    max-width: 1200px;
-    max-height: 900px;
-    // 不置顶：这是普通窗口，点别的 APP 就该被压到后面（只有 Overlay /
-    // Taskbar 保持置顶）。切回入口是任务栏按钮 / Alt-Tab / 托盘菜单。
+    preferred-width: 880px;
+    preferred-height: 580px;
+    min-width: 560px;
+    min-height: 340px;
+
     always-on-top: false;
     title: "find-stutter - 进程详情";
     no-frame: true;
     background: transparent;
 
     in property <[ProcessRowData]> process-model: [];
-    // 精简列模式：隐藏 专用工作集 / 磁盘 / 累计网络 / 端口（资源区点击弹出的窗口用）
-    in property <bool> compact-columns: false;
-    in property <string> header-text: "进程详情（30s 自动刷新）";
+    in property <bool> show-dev-columns: false;
+    in property <bool> pinned: false;
+    in property <bool> is-maximized: false;
+    in property <string> summary-count-text: "";
+    in property <string> refresh-hint-text: "CPU 1s · 其余 30s";
     in-out property <string> search-text: "";
-    in property <string> system-physical-text: "物理内存 —";
+
+    in property <string> system-physical-text: "内存 —";
+    in property <float> system-physical-ratio: 0.0;
     in property <string> system-pool-text: "内核池 —";
-    in property <string> system-handles-text: "总句柄 —";
+    in property <string> system-pool-tip: "";
+    in property <string> system-handles-text: "句柄 —";
     in property <int> system-pool-level: 0;
     in property <string> handle-alert-text: "";
     in property <string> navigation-status: "";
-    callback handle-alert-clicked();
-    // 排序列 + 方向（Rust 端维护，用于列头箭头显示）
+    in property <bool> has-active-filter: false;
+
+    // C3: 进程终止及操作的即时反馈条状态（0=无, 1=进行中, 2=成功, 3=警告/失败）
+    in property <string> feedback-text: "";
+    in property <int> feedback-kind: 0;
+    in property <bool> kill-busy: false;
+
+    in property <string> selected-row-key: "";
+    in property <int> selected-pid: 0;
+    in property <string> selected-name: "";
+    in property <bool> selected-is-group: false;
+    in property <int> selected-child-count: 0;
+
     in property <string> sort-column: "cpu";
     in property <bool> sort-ascending: false;
-    callback close-requested();
-    callback refresh-requested();
-    callback search-changed(string);
-    callback sort-requested(string);
-    // 刷新间隔下拉（传选中文本："0.5s"/"1s"/"2s"/"5s"/"30s"）
-    callback refresh-interval-changed(string);
-    // 聚合父节点展开/收起（传 group-key）
-    callback group-toggle(string);
-    // 行右键菜单（pid, 进程名；弹出位置由 Rust 端 GetCursorPos() 决定）
-    callback row-context-menu(int, string);
-    // 普通行单击（Rust 端做双击检测）
-    callback row-clicked(int);
-    // 刷新间隔下拉索引（Rust 端按配置设置；0.5s=0, 1s=1, 2s=2, 5s=3, 30s=4）
     in property <int> refresh-interval-index: 4;
-    // 进程详情面板（双击行弹出）
+
     in property <bool> detail-visible: false;
     in property <string> detail-title: "";
     in property <string> detail-text: "";
-    callback detail-close();
-    // 详情面板「复制」按钮（Rust 端全量复制 detail-text 到剪贴板）
-    callback detail-copy();
-    // 窗口边缘 / 右下角 resize：只传边缘方向；位移由 Rust 端用原生
-    // GetCursorPos 相对「按下点」差分得出（热区元素随窗口缩放移动，
-    // TouchArea 的元素相对差值不可信——见 ResizeSession 注释）。
-    callback resize-requested(ResizeEdge);
-    // 任一 resize 热区被按下：Rust 端锁定当前窗口矩形 + 光标屏幕位置作为
-    // 本次拖拽基准。目标矩形 = 基准矩形 + 光标累计位移，与 moved 事件到达
-    // 次数、热区是否随动均无关。
-    callback resize-started();
+    in property <image> detail-icon;
+    in property <bool> detail-has-icon: false;
+    in property <int> detail-pid: 0;
 
-    // 原生命中测试使用界面实际几何，摘要换行时列表顶部会随布局变化。
+    callback close-requested();
+    callback minimize-requested();
+    callback maximize-requested();
+    callback toggle-pin();
+    callback toggle-dev-columns();
+    callback refresh-requested();
+    callback search-changed(string);
+    callback clear-search();
+    callback clear-filter();
+    callback dismiss-feedback();
+    callback sort-requested(string);
+    callback refresh-interval-changed(string);
+    callback group-toggle(string);
+    callback row-context-menu(string, int, string, bool, int);
+    callback row-clicked(string, int, string, bool, int);
+    callback handle-alert-clicked();
+
+    callback end-selected-requested();
+    callback detail-selected-requested();
+    callback open-location-selected-requested();
+    callback detail-close();
+    callback detail-copy();
+    callback detail-kill();
+    callback detail-open-location();
+
+    callback resize-requested(ResizeEdge);
+    callback resize-started();
+    callback drag-started();
+
     out property <length> list-left: process-list-view.absolute-position.x;
     out property <length> list-top: process-list-view.absolute-position.y;
     out property <length> list-visible-width: process-list-view.visible-width;
     out property <length> list-visible-height: process-list-view.visible-height;
     out property <length> list-scroll-y: process-list-view.content-y;
-    out property <length> list-row-height: 29px;
+    out property <length> list-row-height: 32px;
 
     public function scroll-to-row(index: int) {
         if index < 0 || index >= root.process-model.length {
@@ -1056,264 +1331,657 @@ export component ProcessList inherits Window {
         process-list-view.content-y = -clamp(next-top, 0px, last-top);
     }
 
-    // 标题栏拖动（仅标题栏区域接收拖动事件）
-    callback drag-moved(length, length);
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.detail-visible) {
+                    root.detail-close();
+                } else if (root.has-active-filter) {
+                    root.clear-filter();
+                } else if (root.search-text != "") {
+                    root.clear-search();
+                } else {
+                    root.close-requested();
+                }
+                return accept;
+            }
+            if (event.text == Key.F5) {
+                root.refresh-requested();
+                return accept;
+            }
+            if (event.text == Key.Delete && !root.detail-visible && !search-input.has-focus && root.selected-pid > 0 && !root.kill-busy) {
+                root.end-selected-requested();
+                return accept;
+            }
+            if (event.text == Key.Return && !root.detail-visible && !search-input.has-focus && root.selected-pid > 0) {
+                root.detail-selected-requested();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #ffffff;
-        border-radius: 8px;
+        background: #f4f6f9;
+        border-radius: root.is-maximized ? 0px : 10px;
         border-width: 1px;
-        border-color: #c0c0c0;
+        border-color: #d0d7e2;
 
         VerticalLayout {
-            padding: 6px;
-            spacing: 6px;
+            padding: 10px;
+            spacing: 8px;
 
-            // 标题栏：标题 + 搜索 + 刷新 + 关闭（TouchArea 只覆盖标题栏）
             Rectangle {
-                height: 30px;
+                height: 36px;
+
                 TouchArea {
                     z: 0;
-                    moved => {
-                        root.drag-moved(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                            root.drag-started();
+                        }
                     }
                 }
+
                 HorizontalLayout {
                     z: 1;
-                    height: 30px;
+                    height: 100%;
                     spacing: 8px;
 
-                    Text {
-                        min-width: 0px;
+                    HorizontalLayout {
+                        spacing: 8px;
                         horizontal-stretch: 1;
-                        text: root.header-text;
-                        color: #1e1e2e;
-                        font-size: 14px;
-                        overflow: elide;
-                        vertical-alignment: center;
+                        min-width: 110px;
+
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            width: title-txt.preferred-width;
+                            height: 100%;
+                            TouchArea {
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                        root.drag-started();
+                                    }
+                                }
+                            }
+                            title-txt := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "进程详情";
+                                color: #18202c;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.summary-count-text != "": Rectangle {
+                            y: (parent.height - 20px) / 2;
+                            width: cnt-text.preferred-width + 14px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: #e7ecf3;
+                            TouchArea {
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                        root.drag-started();
+                                    }
+                                }
+                            }
+                            cnt-text := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.summary-count-text;
+                                color: #475467;
+                                font-size: 11px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            Tooltip { text: @markdown("\{root.refresh-hint-text}"); }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 100%;
+                            TouchArea {
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                        root.drag-started();
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    Rectangle { width: 1px; height: 100%; background: #d0d0d0; }
+                    Rectangle {
+                        y: (parent.height - 28px) / 2;
+                        min-width: 140px;
+                        preferred-width: 210px;
+                        max-width: 240px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: #ffffff;
+                        border-width: 1px;
+                        border-color: search-input.has-focus ? #1668dc : #d5dbe3;
 
-                    // 搜索框
-                    LineEdit {
-                        min-width: 120px;
-                        preferred-width: 180px;
-                        max-width: 200px;
-                        horizontal-stretch: 1;
-                        text <=> root.search-text;
-                        placeholder-text: "搜索进程名 / PID...";
-                        edited(text) => { root.search-changed(text); }
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 4px;
+                            spacing: 4px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 100%;
+                                clip: true;
+
+                                if root.search-text == "": Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "搜索名称 / PID / 端口";
+                                    color: #98a2b3;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                search-input := TextInput {
+                                    width: 100%;
+                                    height: 100%;
+                                    text <=> root.search-text;
+                                    color: #18202c;
+                                    font-size: 12px;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    selection-background-color: #cfe4ff;
+                                    selection-foreground-color: #18202c;
+                                    edited => { root.search-changed(self.text); }
+                                }
+                            }
+
+                            if root.search-text != "": Rectangle {
+                                y: (parent.height - 20px) / 2;
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 4px;
+                                background: clr-ta.has-hover ? #edf1f6 : transparent;
+                                clr-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.clear-search(); }
+                                }
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "×";
+                                    color: #667085;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                     }
 
-                    Rectangle { width: 1px; height: 100%; background: #d0d0d0; }
+                    // C4: 按需切换开发列（PID / 磁盘 / 端口）
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "开发列";
+                        tip: "显示或隐藏 PID、磁盘、端口列";
+                        active: root.show-dev-columns;
+                        clicked => { root.toggle-dev-columns(); }
+                    }
 
                     ComboBox {
-                        width: 84px;
+                        y: (parent.height - 28px) / 2;
+                        width: 72px;
+                        height: 28px;
                         model: ["0.5s", "1s", "2s", "5s", "30s"];
                         current-index: root.refresh-interval-index;
                         selected(value) => { root.refresh-interval-changed(value); }
-                        Tooltip { text: @markdown("自动刷新间隔"); }
+                        Tooltip { text: @markdown("全量刷新间隔（CPU 始终 1s 刷新）"); }
                     }
 
-                    Button {
-                        text: "刷新";
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "刷新";
+                        tip: "立即刷新 (F5)";
                         clicked => { root.refresh-requested(); }
                     }
 
-                    Button {
-                        text: "关闭";
-                        clicked => { root.close-requested(); }
+                    Rectangle {
+                        y: (parent.height - 18px) / 2;
+                        width: 1px;
+                        height: 18px;
+                        background: #d5dbe3;
+                    }
+
+                    // C5: 特殊时候可临时浮在其他应用最上面，平常保持不置顶
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: root.pinned ? "已置顶" : "置顶";
+                        tip: root.pinned ? "取消置顶（切到其他应用时退到后面）" : "置顶窗口（保持浮在其他应用最上面）";
+                        active: root.pinned;
+                        primary-active: true;
+                        clicked => { root.toggle-pin(); }
+                    }
+
+                    HorizontalLayout {
+                        y: (parent.height - 28px) / 2;
+                        spacing: 2px;
+                        WinCaptionButton {
+                            symbol: "—";
+                            tip: "最小化";
+                            clicked => { root.minimize-requested(); }
+                        }
+                        WinCaptionButton {
+                            symbol: "";
+                            is-max-box: !root.is-maximized;
+                            is-restore-box: root.is-maximized;
+                            tip: root.is-maximized ? "还原" : "最大化";
+                            clicked => { root.maximize-requested(); }
+                        }
+                        WinCaptionButton {
+                            symbol: "×";
+                            tip: "关闭 (Esc)";
+                            is-close: true;
+                            clicked => { root.close-requested(); }
+                        }
                     }
                 }
             }
 
-            ProcessResourceSummary {
-                physical-text: root.system-physical-text;
-                pool-text: root.system-pool-text;
-                handles-text: root.system-handles-text;
-                pool-level: root.system-pool-level;
-                alert-text: root.handle-alert-text;
-                navigation-status: root.navigation-status;
-                locate => { root.handle-alert-clicked(); }
-            }
+            Rectangle {
+                height: 38px;
+                background: #ffffff;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #e5e9f0;
 
-            // 列头（点击排序；箭头显示当前排序列与方向）
-            HorizontalLayout {
-                z: 2;
-                height: 22px;
-                padding-left: 6px;
-                // 与数据行同间距 8px
-                spacing: 8px;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 8px;
+                    spacing: 10px;
 
-                // 每个列头：Text + TouchArea + 排序箭头
-                Rectangle {
-                    min-width: 56px;
-                    max-width: 56px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("pid"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "PID" + (root.sort-column == "pid" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 12px;
+                        min-width: 160px;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 8px;
+                            mem-lbl := Text {
+                                horizontal-stretch: 0;
+                                width: self.preferred-width;
+                                text: root.system-physical-text;
+                                color: #344054;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                y: (parent.height - 6px) / 2;
+                                width: 52px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #e8edf3;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width * clamp(root.system-physical-ratio, 0.0, 1.0);
+                                    height: 100%;
+                                    border-radius: 3px;
+                                    background: root.system-physical-ratio >= 0.9 ? #d92d20
+                                        : root.system-physical-ratio >= 0.8 ? #d97706
+                                        : #1668dc;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: (parent.height - 22px) / 2;
+                            width: pool-lbl.preferred-width + (root.system-pool-level > 0 ? 14px : 2px);
+                            height: 22px;
+                            border-radius: 6px;
+                            background: root.system-pool-level == 2 ? #fef3f2
+                                : root.system-pool-level == 1 ? #fffaeb
+                                : transparent;
+                            pool-lbl := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.system-pool-text;
+                                color: root.system-pool-level == 2 ? #b42318
+                                    : root.system-pool-level == 1 ? #b54708
+                                    : #526071;
+                                font-size: 12px;
+                                font-weight: root.system-pool-level > 0 ? 600 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.system-pool-tip != "": Tooltip { text: @markdown("\{root.system-pool-tip}"); }
+                        }
+
+                        Text {
+                            text: root.system-handles-text;
+                            color: #526071;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if root.handle-alert-text != "": HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: root.handle-alert-text;
+                                color: #b42318;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            ToolbarChip {
+                                y: (parent.height - self.height) / 2;
+                                label: "定位";
+                                danger: true;
+                                clicked => { root.handle-alert-clicked(); }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
                     }
-                }
-                Rectangle {
-                    min-width: 184px;
-                    max-width: 184px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("name"); } }
-                    Text {
-                        // 左移 16px 对齐名称列的箭头占位，使「名称」与进程名首字对齐
-                        x: 16px;
-                        width: 168px;
-                        height: 100%;
-                        text: "名称" + (root.sort-column == "name" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    min-width: 56px;
-                    max-width: 56px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("cpu"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "CPU" + (root.sort-column == "cpu" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    min-width: 64px;
-                    max-width: 64px;
-                    height: 100%;
-                    Tooltip { text: @markdown("提交大小（Commit Size），与任务管理器「详细信息」页「内存」列口径一致"); }
-                    TouchArea { clicked => { root.sort-requested("mem"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "内存" + (root.sort-column == "mem" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    visible: !root.compact-columns;
-                    min-width: 76px;
-                    max-width: 76px;
-                    height: 100%;
-                    Tooltip { text: @markdown("专用工作集（Private Working Set），与任务管理器「进程」页「内存」列口径一致"); }
-                    TouchArea { clicked => { root.sort-requested("pmem"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "专用工作集" + (root.sort-column == "pmem" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    visible: !root.compact-columns;
-                    min-width: 132px;
-                    max-width: 132px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("disk"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "磁盘" + (root.sort-column == "disk" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    min-width: 56px;
-                    max-width: 56px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("net"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "网络" + (root.sort-column == "net" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    visible: !root.compact-columns;
-                    min-width: 66px;
-                    max-width: 66px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("nettotal"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "累计网络" + (root.sort-column == "nettotal" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    visible: !root.compact-columns;
-                    min-width: 110px;
-                    max-width: 110px;
-                    height: 100%;
-                    TouchArea { clicked => { root.sort-requested("port"); } }
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "端口" + (root.sort-column == "port" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
-                        color: #606060;
-                        font-size: 11px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        ToolbarChip {
+                            y: (parent.height - self.height) / 2;
+                            label: "详情";
+                            tip: "查看所选进程详情 (Enter)";
+                            enabled: root.selected-pid > 0;
+                            clicked => { root.detail-selected-requested(); }
+                        }
+
+                        ToolbarChip {
+                            y: (parent.height - self.height) / 2;
+                            label: "位置";
+                            tip: "打开可执行文件所在目录";
+                            enabled: root.selected-pid > 0;
+                            clicked => { root.open-location-selected-requested(); }
+                        }
+
+                        // C3: 选中行后一键结束任务（组行默认结束整个进程树），无需反复钻右键菜单
+                        ToolbarChip {
+                            y: (parent.height - self.height) / 2;
+                            label: root.kill-busy ? "正在结束..."
+                                : (root.selected-is-group && root.selected-child-count > 1)
+                                    ? "结束全部 (\{root.selected-child-count})"
+                                    : "结束任务";
+                            tip: "结束所选程序 (Delete)";
+                            danger: root.selected-pid > 0 && !root.kill-busy;
+                            enabled: root.selected-pid > 0 && !root.kill-busy;
+                            clicked => { root.end-selected-requested(); }
+                        }
                     }
                 }
             }
 
-            // 进程列表（自绘多列，超出截断 + Tooltip；聚合行点击展开/收起，右键弹菜单）
-            process-list-view := ListView {
-                for row in root.process-model : ProcessRow {
-                    height: root.list-row-height;
-                    data: row;
-                    compact: root.compact-columns;
-                    group-toggle(key) => { root.group-toggle(key); }
-                    context-menu(pid, name) => { root.row-context-menu(pid, name); }
-                    row-clicked(pid) => { root.row-clicked(pid); }
+            if root.feedback-text != "" || root.navigation-status != "": Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                border-width: 1px;
+                background: root.feedback-text != ""
+                    ? (root.feedback-kind == 2 ? #ecfdf3
+                        : root.feedback-kind == 3 ? #fef3f2
+                        : #eff6ff)
+                    : #eff6ff;
+                border-color: root.feedback-text != ""
+                    ? (root.feedback-kind == 2 ? #abefc6
+                        : root.feedback-kind == 3 ? #fecdca
+                        : #bfdbfe)
+                    : #bfdbfe;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 8px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        y: (parent.height - 14px) / 2;
+                        width: 14px;
+                        height: 14px;
+
+                        if root.feedback-text != "" && root.feedback-kind == 2: Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-width: 14;
+                            viewbox-height: 14;
+                            stroke: #067647;
+                            stroke-width: 1.8px;
+                            MoveTo { x: 2.5; y: 7.2; }
+                            LineTo { x: 5.6; y: 10.3; }
+                            LineTo { x: 11.5; y: 3.8; }
+                        }
+
+                        if root.feedback-text != "" && root.feedback-kind == 3: Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-width: 14;
+                            viewbox-height: 14;
+                            stroke: #b42318;
+                            stroke-width: 1.8px;
+                            MoveTo { x: 3.5; y: 3.5; }
+                            LineTo { x: 10.5; y: 10.5; }
+                            MoveTo { x: 10.5; y: 3.5; }
+                            LineTo { x: 3.5; y: 10.5; }
+                        }
+
+                        if root.feedback-text == "" || (root.feedback-kind != 2 && root.feedback-kind != 3): Rectangle {
+                            x: 3px;
+                            y: 3px;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: #1d4ed8;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.feedback-text != "" ? root.feedback-text : root.navigation-status;
+                        color: root.feedback-text != ""
+                            ? (root.feedback-kind == 2 ? #067647
+                                : root.feedback-kind == 3 ? #b42318
+                                : #1d4ed8)
+                            : #1d4ed8;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.has-active-filter: ToolbarChip {
+                        y: (parent.height - 22px) / 2;
+                        height: 22px;
+                        label: "返回全部";
+                        clicked => { root.clear-filter(); }
+                    }
+
+                    if root.feedback-text != "": Rectangle {
+                        y: (parent.height - 20px) / 2;
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 4px;
+                        background: fb-cls.has-hover ? #00000010 : transparent;
+                        fb-cls := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.dismiss-feedback(); }
+                        }
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "×";
+                            color: #667085;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                background: #ffffff;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #e5e9f0;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle {
+                        height: 30px;
+                        background: #f8f9fb;
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            width: 100%;
+                            height: 1px;
+                            background: #e5e9f0;
+                        }
+
+                        HorizontalLayout {
+                            height: 100%;
+                            padding-left: 6px;
+                            padding-right: 12px;
+                            spacing: 2px;
+
+                            SortHeaderCell {
+                                min-width: 180px;
+                                horizontal-stretch: 1;
+                                label: "名称";
+                                col-key: "name";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                align-left: true;
+                                pad-left: 28px;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            SortHeaderCell {
+                                min-width: 72px;
+                                max-width: 72px;
+                                label: "CPU";
+                                col-key: "cpu";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            SortHeaderCell {
+                                min-width: 92px;
+                                max-width: 92px;
+                                label: "专用工作集";
+                                col-key: "pmem";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                tip: "专用工作集（Private Working Set），与系统任务管理器「进程」页内存列口径一致";
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            SortHeaderCell {
+                                min-width: 82px;
+                                max-width: 82px;
+                                label: "内存";
+                                col-key: "mem";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                tip: "提交大小（Commit Size），含虚拟提交内存";
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            SortHeaderCell {
+                                min-width: 76px;
+                                max-width: 76px;
+                                label: "网络";
+                                col-key: "net";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            SortHeaderCell {
+                                min-width: 82px;
+                                max-width: 82px;
+                                label: "累计网络";
+                                col-key: "nettotal";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            if root.show-dev-columns: SortHeaderCell {
+                                min-width: 66px;
+                                max-width: 66px;
+                                label: "PID";
+                                col-key: "pid";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            if root.show-dev-columns: SortHeaderCell {
+                                min-width: 86px;
+                                max-width: 86px;
+                                label: "磁盘";
+                                col-key: "disk";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+
+                            if root.show-dev-columns: SortHeaderCell {
+                                min-width: 112px;
+                                max-width: 112px;
+                                label: "端口";
+                                col-key: "port";
+                                sort-column: root.sort-column;
+                                sort-ascending: root.sort-ascending;
+                                sort-requested(c) => { root.sort-requested(c); }
+                            }
+                        }
+                    }
+
+                    process-list-view := ListView {
+                        vertical-stretch: 1;
+                        for row in root.process-model : ProcessRow {
+                            height: root.list-row-height;
+                            data: row;
+                            show-dev-columns: root.show-dev-columns;
+                            sort-column: root.sort-column;
+                            selected: root.selected-row-key != "" && row.row-key == root.selected-row-key;
+                            group-toggle(key) => { root.group-toggle(key); }
+                            context-menu(rk, pid, name, is-g, cc) => {
+                                root.row-context-menu(rk, pid, name, is-g, cc);
+                            }
+                            row-clicked(rk, pid, name, is-g, cc) => {
+                                root.row-clicked(rk, pid, name, is-g, cc);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // === 窗口边缘 resize 热区（覆盖在主内容之上，详情面板之下）===
-    // 按下 → resize-started 锁定基准矩形；拖动 → resize-requested 按基准 + 累计位移换算
-    // 8px 取 Windows 原生可缩放窗口边框热区的通行宽度（6px 偏窄不好抓）
     property <length> resize-margin: 8px;
 
-    // 左边缘
     ResizeZone {
         x: 0;
         y: root.resize-margin;
@@ -1324,7 +1992,7 @@ export component ProcessList inherits Window {
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-    // 右边缘
+
     ResizeZone {
         x: parent.width - root.resize-margin;
         y: root.resize-margin;
@@ -1335,7 +2003,7 @@ export component ProcessList inherits Window {
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-    // 上边缘
+
     ResizeZone {
         x: root.resize-margin;
         y: 0;
@@ -1346,7 +2014,7 @@ export component ProcessList inherits Window {
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-    // 下边缘
+
     ResizeZone {
         x: root.resize-margin;
         y: parent.height - root.resize-margin;
@@ -1357,7 +2025,7 @@ export component ProcessList inherits Window {
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-    // 左上角
+
     ResizeZone {
         x: 0;
         y: 0;
@@ -1368,7 +2036,7 @@ export component ProcessList inherits Window {
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-    // 右上角
+
     ResizeZone {
         x: parent.width - root.resize-margin;
         y: 0;
@@ -1379,7 +2047,7 @@ export component ProcessList inherits Window {
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-    // 左下角
+
     ResizeZone {
         x: 0;
         y: parent.height - root.resize-margin;
@@ -1391,48 +2059,83 @@ export component ProcessList inherits Window {
         request-resize(e) => { root.resize-requested(e); }
     }
 
-    // === 进程详情面板（双击行弹出；覆盖层）===
     Rectangle {
         visible: root.detail-visible;
         x: 0;
         y: 0;
         width: parent.width;
         height: parent.height;
-        background: #00000066; // 半透明遮罩
+        background: #0f172a55;
+        z: 50;
+
+        TouchArea {
+            clicked => { root.detail-close(); }
+        }
 
         Rectangle {
-            x: 60px;
-            y: 40px;
-            width: parent.width - 120px;
-            height: parent.height - 80px;
+            x: max(24px, (parent.width - min(680px, parent.width - 48px)) / 2);
+            y: max(24px, (parent.height - min(440px, parent.height - 48px)) / 2);
+            width: min(680px, parent.width - 48px);
+            height: min(440px, parent.height - 48px);
             background: #ffffff;
-            border-radius: 8px;
+            border-radius: 10px;
             border-width: 1px;
-            border-color: #c0c0c0;
+            border-color: #d0d7e2;
+
+            TouchArea {}
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: 16px;
+                spacing: 10px;
 
-                // 标题行：标题 + 关闭按钮
                 HorizontalLayout {
-                    height: 28px;
+                    height: 30px;
                     spacing: 8px;
+
+                    if root.detail-has-icon: Image {
+                        y: (parent.height - 20px) / 2;
+                        width: 20px;
+                        height: 20px;
+                        source: root.detail-icon;
+                        image-fit: contain;
+                    }
+
                     Text {
                         text: root.detail-title;
-                        color: #1e1e2e;
+                        color: #18202c;
                         font-size: 14px;
                         font-weight: 700;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    Button {
-                        text: "复制";
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "打开位置";
+                        enabled: root.detail-pid > 0;
+                        clicked => { root.detail-open-location(); }
+                    }
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "结束进程";
+                        danger: true;
+                        enabled: root.detail-pid > 0 && !root.kill-busy;
+                        clicked => { root.detail-kill(); }
+                    }
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "复制";
                         clicked => { root.detail-copy(); }
                     }
-                    Button {
-                        text: "关闭";
+
+                    WinCaptionButton {
+                        y: (parent.height - self.height) / 2;
+                        symbol: "×";
+                        tip: "关闭 (Esc)";
+                        is-close: true;
                         clicked => { root.detail-close(); }
                     }
                 }
@@ -1440,68 +2143,54 @@ export component ProcessList inherits Window {
                 Rectangle {
                     width: 100%;
                     height: 1px;
-                    background: #d0d0d0;
+                    background: #e5e9f0;
                 }
 
-                // 详情内容（等宽字体，多行；只读 TextInput → 可拖选文本，
-                // Ctrl+C 复制选中；「复制」按钮全量复制）
-                TextInput {
-                    width: 100%;
-                    height: 100%;
-                    text: root.detail-text;
-                    color: #1e1e2e;
-                    font-size: 13px;
-                    font-family: "Consolas";
-                    wrap: word-wrap;
-                    single-line: false;
-                    read-only: true;
-                    vertical-alignment: top;
-                    selection-background-color: #cfe8ff;
-                    selection-foreground-color: #1e1e2e;
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: #f8fafc;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #e5e9f0;
+
+                    TextInput {
+                        x: 10px;
+                        y: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height - 20px;
+                        text: root.detail-text;
+                        color: #18202c;
+                        font-size: 12.5px;
+                        font-family: "Consolas";
+                        wrap: word-wrap;
+                        single-line: false;
+                        read-only: true;
+                        vertical-alignment: top;
+                        selection-background-color: #cfe4ff;
+                        selection-foreground-color: #18202c;
+                    }
                 }
             }
         }
     }
 
-    // 右下角 resize 热区：必须与 8 个边缘热区同为「窗口直接子元素 + 显式几何」。
-    // 不可包进 Rectangle（原 16px 手柄 = Rectangle { ResizeZone + Text }）：
-    // 该嵌套结构在 200% 缩放下实测会让角落吞掉全部指针事件（resize-started
-    // 都不触发），且遮住右/下边缘热区靠角的尾部，表现为右下角无法缩放。
     ResizeZone {
-        x: parent.width - 24px;
-        y: parent.height - 24px;
-        width: 24px;
-        height: 24px;
+        x: parent.width - 20px;
+        y: parent.height - 20px;
+        width: 20px;
+        height: 20px;
         edge: ResizeEdge.BottomRight;
         zone-cursor: nwse-resize;
         request-start => { root.resize-started(); }
         request-resize(e) => { root.resize-requested(e); }
     }
-
-    // 斜纹视觉指示（纯 Text 不参与命中，作窗口级兄弟节点叠在热区之上）
-    Text {
-        text: "╲";
-        color: #909090;
-        font-size: 12px;
-        x: parent.width - 13px;
-        y: parent.height - 15px;
-    }
 }
 
-// ================================================================
-// PRD M1 / M2：卡顿分析窗口（右键菜单 / 托盘「卡顿分析」打开）。
-// 独立的置顶窗口，打开/刷新时只读查询 stutter.db 一次（不常驻采样）。
-// 白色背景 + 深色文字，沿用进程详情页风格。
-//
-// 拖动仅限标题栏（与 ProcessList 一致），避免全窗口 TouchArea 拦截按钮。
-// 趋势图由 Rust 端用 plotters 渲染位图（后台线程），经 slint::Image 推回。
-// ================================================================
 
-// 单个 KPI 卡片（标签 + 大号数值）
 component KpiCard inherits Rectangle {
     in property <string> label;
     in property <string> value;
-    // 皮肤：背景 / 边框 / 文字色跟随 Analysis 注入（默认与浅色皮肤一致）
+
     in property <brush> card-bg: #f5f6fa;
     in property <color> card-border: #e2e4ea;
     in property <color> text-color: #1e1e2e;
@@ -1531,36 +2220,36 @@ component KpiCard inherits Rectangle {
 
 struct CauseBarRow { label: string, count: string, fraction: float, }
 
-// 关联进程排行的同名记录计数。
+
 struct CulpritRow {
-    name: string,          // 进程名（同名不同 PID 已合并）
-    count: string,         // "12 次"
-    duration: string,      // "3.5min"（关联卡顿累计时长）
-    max-cpu: string,       // "95.0%" 最高单次 CPU
-    max-mem: string,       // "512 MB" 最高单次内存
-    bar-fraction: float,   // 0..1，相对最大出现次数的条形宽度比例
+    name: string,
+    count: string,
+    duration: string,
+    max-cpu: string,
+    max-mem: string,
+    bar-fraction: float,
 }
 
-// 原始事件表一行数据（Rust 端按此结构填充 event-model；高级模式 F5）
+
 struct EventRow {
     key: string,
-    id: int,               // 事件主键（stutter_events.id），供钻取卡关联（F-RC10）
-    time: string,          // 本地时区时间 "YYYY-MM-DD HH:MM:SS"
-    duration: string,      // "1500" 持续毫秒（数字串，便于排序显示）
-    duration-ms: int,      // 原始毫秒（备用，当前未直接用于排序）
-    severity: string,      // 严重程度中文标签（轻微/严重/危急）
-    causes: string,        // 触发原因（「；」拼接）
-    culprits: string,      // 元凶进程（「,」拼接）
+    id: int,
+    time: string,
+    duration: string,
+    duration-ms: int,
+    severity: string,
+    causes: string,
+    culprits: string,
 }
 
-// 元凶进程榜单行（slint 原生 Rectangle 拼条形，可随主题、可交互）
+
 component CulpritBar inherits Rectangle {
     in property <CulpritRow> data;
-    // 点击钻取（高级模式）：把进程名抛给 Analysis 根组件 → Rust 端按名过滤事件表
+
     callback culprit-clicked(string);
     height: 22px;
     TouchArea {
-        // 整行可点：高级模式点击 → 钻取到该进程参与的事件
+
         clicked => { root.culprit-clicked(data.name); }
     }
     HorizontalLayout {
@@ -1576,7 +2265,7 @@ component CulpritBar inherits Rectangle {
             vertical-alignment: center;
             horizontal-alignment: left;
         }
-        // 条形槽 + 实际条形（宽度按比例）
+
         Rectangle {
             horizontal-stretch: 1;
             height: 12px;
@@ -1614,15 +2303,13 @@ component CulpritBar inherits Rectangle {
 export component Analysis inherits Window {
     width: 880px;
     height: 720px;
-    // 同 ProcessList：普通窗口，不置顶（覆盖层窗口才置顶）
+
     always-on-top: false;
     title: "find-stutter - 卡顿分析";
     no-frame: true;
     background: transparent;
 
-    // === 皮肤（Rust 端注入，对齐 Overlay / ProcessList 风格）===
-    // 主框架背景 / 边框 / 圆角 / 文字色跟随 skin.toml；内部面板沿用固定浅色中性色
-    // （与进程详情页内部区域一致，M5 仅把外框接入皮肤系统，细节深浅色留待打磨）。
+
     in property <brush> skin-bg: #ffffff;
     in property <color> skin-border-color: #c0c0c0;
     in property <length> skin-border-radius: 8px;
@@ -1631,62 +2318,60 @@ export component Analysis inherits Window {
     in property <color> skin-panel-bg: #fafbfc;
     in property <color> skin-panel-border: #e2e4ea;
 
-    // === 状态（Rust 端注入 / 读取）===
-    // 高级模式（基础=false / 高级=true）；in-out 以便 slint 端标题栏按钮本地翻转，
-    // 翻转后通过 toggle-mode-changed 通知 Rust 端记录。
+
     in-out property <bool> advanced-mode: false;
-    // 当前时间范围索引（0今日/1近7天/2近30天/3自定义）；仅状态保留，Rust 端以
-    // range-changed 的选中文本为准映射。
+
+
     in-out property <int> time-range-index: 0;
-    // F7：自动刷新间隔索引（0关闭/1=30秒/2=60秒/3=5分钟，默认 30 秒）
+
     in-out property <int> auto-refresh-index: 1;
-    // F1：分桶粒度索引（0小时/1=15分钟/2=天，默认小时）
+
     in-out property <int> bucket-index: 0;
-    // 4 张 KPI 卡片文本（Rust 端 set_kpi_* 写入）
+
     in property <string> kpi-today: "—";
     in property <string> kpi-worst: "—";
     in property <string> kpi-peak: "—";
     in property <string> kpi-top: "—";
-    // 趋势图位图（Rust 端后台线程渲染后 set_trend_image 写入）
+
     in property <image> trend-image;
-    // 是否有趋势图（无数据时保持占位文本）
+
     in property <bool> has-chart: false;
-    // F2：元凶进程 Top N 榜模型（Rust 端 set_culprit_model 写入；基础 Top5 / 高级 Top10）
+
     in property <[CulpritRow]> culprit-model: [];
-    // F2：是否有元凶数据（无数据时榜区显示占位文本）
+
     in property <bool> has-culprits: false;
-    // F2：基础模式一句话结论（Rust 端生成，如「XX 是今日最大的卡顿元凶」）
+
     in property <string> culprit-conclusion: "";
-    // F4：卡顿类型占比饼图位图（Rust 端后台线程渲染后 set_cause_image 写入）
+
     in property <[CauseBarRow]> cause-model;
     in property <[string]> trend-buckets;
     in property <string> period-filter;
-    // F4：是否有类型占比图（无数据时保持占位文本）
+
     in property <bool> has-cause: false;
-    // F3：系统资源关联图位图（Rust 端后台线程渲染后 set_resource_image 写入）
+
     in property <image> resource-image;
-    // F3：是否有资源图（无 samples 时保持占位文本）
+
     in property <bool> has-resource: false;
-    // F5：原始事件表模型（高级模式，Rust 端 set_event_model 写入）
+
     in property <[EventRow]> event-model: [];
-    // F5：事件表当前条数文案（如「共 12 条」/「筛选：app.exe（3 条）」）
+
     in property <string> event-count-text: "";
-    // F5：钻取筛选中的进程名（空串=不过滤）；由 Rust 端写回用于显示筛选条
+
     in property <string> drill-name: "";
-    // F8：导出状态提示（如「已导出：卡顿事件_今日.csv」/ 失败原因）
+
     in property <string> export-status: "";
-    // F5：自定义范围编辑区是否可见（仅「自定义」被选中且高级模式时显示）
+
     in-out property <bool> show-custom-editor: false;
-    // F5：自定义范围起止（本地时区文本，如 "2026-08-01 00:00:00"）
+
     in-out property <string> custom-from: "";
     in-out property <string> custom-to: "";
-    // F5：事件表排序列 + 方向（Rust 端维护，用于列头箭头显示）。
-    // 列名取值：time / duration / severity / causes / culprits
+
+
     in property <string> sort-column: "time";
     in property <bool> sort-ascending: true;
-    // F3（高级）：资源图 hover 最近卡顿事件信息面板文本（Rust 端 on_resource_hover 写入）
+
     in-out property <string> resource-hover-info: "";
-    // F3（高级）：点击原始事件表某行 → 该次卡顿的 snapshot 详情面板文本
+
     in-out property <string> event-detail: "";
     in property <string> selected-event-key;
     in property <[string]> event-process-names;
@@ -1694,75 +2379,74 @@ export component Analysis inherits Window {
     in property <string> report-summary;
     in property <float> resource-marker: -1;
 
-    // === F-RC10/11/13：根因钻取卡（模态覆盖层）状态与内容 ===
-    // 模态是否可见（点事件行 → Rust 端置 true 并填充下方属性；关闭回调置 false）
+
     in-out property <bool> root-cause-visible: false;
-    // 主因文本（cause_kind_label 映射后的中文）
+
     in property <string> rc-primary: "";
-    // 置信度 0..1（进度条宽度比例）
+
     in property <float> rc-confidence: 0.0;
-    // 置信度文字标签（高 / 较高 / 主因不显著，疑多因并发）
+
     in property <string> rc-confidence-label: "";
-    // 因果链（cause_chain 映射后的中文，以「 → 」连接）
+
     in property <string> rc-chain: "";
-    // 基线偏离（deviation_flags 结果，多行文本）
+
     in property <string> rc-deviation: "";
-    // 画像对比（match_profile 结果：匹配已知画像 / 新情况）
+
     in property <string> rc-profile: "";
-    // F-RC14/16：软件根因区块（元凶软件 + 事件日志命中 / 可疑模块 / 调用栈热点）
+
     in property <string> rc-software-root: "";
     in property <string> rc-win-events: "";
     in property <string> rc-modules: "";
     in property <string> rc-stack-hotspots: "";
-    // F-RC15/16：结论保存/回溯状态（Rust 端写入）
+
     in property <string> rc-saved-version: "";
     in-out property <string> rc-saved-status: "";
-    // 前导曲线（事件 ±60s 资源图）；rc-has-leading 控制占位文本
+
     in property <image> rc-leading-image;
     in property <bool> rc-has-leading: false;
-    // F-RC12 what-if：客户端可调阈值（不改 service）；detector 默认阈值作初值（字符串，ComboBox 选中）
+
     in-out property <string> wi-cpu: "90";
     in-out property <string> wi-mem-pct: "90";
     in-out property <string> wi-disk-busy: "95";
-    // F-RC12 what-if 重算结果文本
+
     in property <string> wi-result: "";
 
     callback close-requested();
     callback refresh-requested();
     callback toggle-mode-changed(bool);
     callback range-changed(string);
-    // F7：自动刷新间隔变更（选中文本：关闭 / 30 秒 / 60 秒 / 5 分钟）
+
     callback auto-refresh-changed(string);
-    // F1：分桶粒度变更（选中文本：小时 / 15 分钟 / 天）
+
     callback bucket-changed(string);
     callback drag-moved(length, length);
-    // F8：点击「导出 CSV」→ Rust 端执行导出（写到用户可写目录）
+
     callback export-csv-requested();
-    // F5：点击元凶榜某进程 → Rust 端按 name 过滤事件表（高级模式钻取）
+
     callback culprit-clicked(string);
-    // F5：自定义范围「应用」→ Rust 端以自定义区间重查
+
     callback custom-range-applied(string, string);
-    // F5：清除钻取筛选
+
     callback clear-drill-requested();
-    // F5：事件表列头点击排序（传列名 time/duration/severity/causes/culprits）
+
     callback sort-requested(string);
-    // F3（高级）：资源图 hover 触发（传鼠标 X 比例 0..1），Rust 端据此定位最近卡顿事件
+
     callback resource-hover(float);
     callback open-current-process(string);
     callback open-event-report();
     callback period-clicked(string);
-    // F3（高级）：点击原始事件表某行（传该行在模型中的序号），Rust 端加载 snapshot 详情
+
     callback row-clicked(int);
-    // F-RC10/12/13：根因钻取卡「关闭」→ Rust 端隐藏模态
+
     callback root-cause-closed();
-    // F-RC15/16：根因钻取卡「保存结论 / 回溯结论」→ Rust 端 UPSERT / 只读回读
+
     callback rc-save-report();
     callback rc-load-report();
-    // F-RC12：what-if「用当前阈值重算」→ Rust 端用 wi-* 阈值对当前事件 snapshot 调 detect_core
+
     callback what-if-requested();
-    // F3（高级）：切换某资源指标显隐（名 "cpu"/"mem"/"disk_read"/"disk_write"/"gpu"，状态）
+
     callback metric-toggled(string, bool);
-    // F3（高级）：切换磁盘对数轴
+
     callback log-axis-changed(bool);
 
     Rectangle {
@@ -1777,7 +2461,7 @@ export component Analysis inherits Window {
             padding: 6px;
             spacing: 6px;
 
-            // 标题栏：标题 + 基础/高级 + 时间范围 + 刷新 + 关闭
+
             Rectangle {
                 height: 30px;
                 TouchArea {
@@ -1800,7 +2484,7 @@ export component Analysis inherits Window {
 
                     Rectangle { width: 1px; height: 100%; background: #d0d0d0; }
 
-                    // 基础/高级 切换：点击翻转 advanced-mode 并通知 Rust 端
+
                     Button {
                         text: root.advanced-mode ? "基础" : "高级";
                         clicked => {
@@ -1809,7 +2493,7 @@ export component Analysis inherits Window {
                         }
                     }
 
-                    // 时间范围下拉（选中文本经 range-changed 传 Rust 端映射索引）
+
                     ComboBox {
                         width: 110px;
                         model: ["今日", "近7天", "近30天", "自定义"];
@@ -1820,7 +2504,7 @@ export component Analysis inherits Window {
                         }
                     }
 
-                    // F7：自动刷新（仅高级模式可见，默认 30 秒）
+
                     ComboBox {
                         width: 95px;
                         visible: root.advanced-mode;
@@ -1829,7 +2513,7 @@ export component Analysis inherits Window {
                         selected(value) => { root.auto-refresh-changed(value); }
                     }
 
-                    // F1：分桶粒度（仅高级模式可见，默认小时）
+
                     ComboBox {
                         width: 95px;
                         visible: root.advanced-mode;
@@ -1850,7 +2534,7 @@ export component Analysis inherits Window {
                 }
             }
 
-            // KPI 卡片行（4 张）
+
             HorizontalLayout {
                 height: 62px;
                 spacing: 6px;
@@ -1860,7 +2544,7 @@ export component Analysis inherits Window {
                 KpiCard { label: "关联记录最多的进程"; value: root.kpi-top; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
             }
 
-            // 自定义范围只在编辑时占据布局高度。
+
             if root.advanced-mode && root.show-custom-editor : Rectangle {
                 height: 34px;
                 background: root.skin-panel-bg;
@@ -1913,7 +2597,7 @@ export component Analysis inherits Window {
                                 TouchArea {
                                     enabled: root.has-chart && root.trend-buckets.length > 0;
                                     mouse-cursor: pointer;
-                                    // 位图横坐标扣除绘图区左边距、刻度宽度及右边距。
+
                                     clicked => {
                                         if self.mouse-x >= self.width * 54 / 860 && self.mouse-x < self.width * 852 / 860 {
                                             root.period-clicked(root.trend-buckets[floor((self.mouse-x / self.width * 860 - 54) / 798 * root.trend-buckets.length)]);
@@ -1923,7 +2607,7 @@ export component Analysis inherits Window {
                             }
                         }
                     }
-                    // 高级模式：原始事件表（时间|时长|等级|原因|元凶）+ 导出 + 钻取筛选条
+
                     Rectangle {
                         visible: root.advanced-mode;
                         min-height: 176px;
@@ -1935,7 +2619,7 @@ export component Analysis inherits Window {
                         VerticalLayout {
                             padding: 6px;
                             spacing: 4px;
-                            // 标题行：表名 + 导出按钮 + 清除筛选
+
                             HorizontalLayout {
                                 spacing: 6px;
                                 Text {
@@ -1945,13 +2629,13 @@ export component Analysis inherits Window {
                                     font-weight: 700;
                                     vertical-alignment: center;
                                 }
-                                // 弹性占位把按钮推到右端
+
                                 Rectangle { min-width: 4px; }
                                 HorizontalLayout {
                                     horizontal-stretch: 0;
                                     Button {
                                         text: "导出 CSV";
-                                        // F8：点击 → Rust 端导出当前范围事件
+
                                         clicked => { root.export-csv-requested(); }
                                     }
                                     Button {
@@ -1961,14 +2645,14 @@ export component Analysis inherits Window {
                                     }
                                 }
                             }
-                            // 钻取筛选条：点击元凶榜后显示「筛选：name」
+
                             Text {
                                 visible: root.drill-name != "" || root.period-filter != "";
                                 text: "筛选　" + root.period-filter + "  " + root.drill-name;
                                 color: root.skin-subtext-color;
                                 font-size: 12px;
                             }
-                            // 事件表（可滚动）。列头可点击排序，箭头显示当前排序列与方向
+
                             Rectangle {
                                 height: 18px;
                                 background: #eef0f4;
@@ -2028,7 +2712,7 @@ export component Analysis inherits Window {
                                 for row[index] in root.event-model : Rectangle {
                                     height: 22px;
                                     background: row.key == root.selected-event-key ? #dcecf8 : transparent;
-                                    // F3（高级）：点击整行 → 该次卡顿 snapshot 详情（index 为模型序号）
+
                                     TouchArea {
                                         clicked => { root.row-clicked(index); }
                                     }
@@ -2044,7 +2728,7 @@ export component Analysis inherits Window {
                                     }
                                 }
                             }
-                            // 条数提示 + 导出状态
+
                             Text {
                                 text: root.event-count-text;
                                 color: root.skin-subtext-color;
@@ -2138,8 +2822,7 @@ export component Analysis inherits Window {
                 }
             }
 
-            // F3：系统资源关联图（全宽底部区；双轴：左 CPU%/内存%，右 磁盘 B/s）
-            // 基础模式整区（标题 + 图 + hover 信息 + 可选指标）一并隐藏（PRD F5「隐藏资源图」）
+
             Rectangle {
                 visible: root.advanced-mode;
                 height: 164px;
@@ -2157,8 +2840,8 @@ export component Analysis inherits Window {
                         font-size: 13px;
                         font-weight: 700;
                     }
-                    // F3（高级）：资源图 hover 看最近卡顿事件。外包 TouchArea 捕获 pointer-event；
-                    // 悬停（kind==move）时按鼠标 X 比例触发 resource-hover 回调；离开（cancel）清空。
+
+
                     TouchArea {
                         visible: root.has-resource && root.advanced-mode;
                         Image {
@@ -2189,7 +2872,7 @@ export component Analysis inherits Window {
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
-                    // F3（高级）：hover 信息面板（最近卡顿事件的时间/等级/原因/元凶）
+
                     Text {
                         visible: root.advanced-mode && root.resource-hover-info != "";
                         text: root.resource-hover-info;
@@ -2197,7 +2880,7 @@ export component Analysis inherits Window {
                         font-size: 11px;
                         wrap: word-wrap;
                     }
-                    // F3（高级）：可选指标 + 对数轴（仅高级模式出现，基础模式不触发）
+
                     HorizontalLayout {
                         visible: root.advanced-mode;
                         spacing: 8px;
@@ -2212,9 +2895,7 @@ export component Analysis inherits Window {
             }
         }
 
-        // ===== F-RC10/12/13：根因钻取卡（模态覆盖层）=====
-        // 点原始事件表某行时由 Rust 端置 root-cause-visible=true 并填充各属性；
-        // 「关闭」按钮触发 root-cause-closed 回调置 false。纯展示 + 客户端 what-if，不改库。
+
         Rectangle {
             visible: root.root-cause-visible;
             width: 100%;
@@ -2243,7 +2924,7 @@ export component Analysis inherits Window {
                             }
                         }
                     }
-                    // 主因 + 置信度 + 因果链 + 基线偏离 + 画像对比
+
                     Rectangle {
                         background: #f5f6fa; border-radius: 6px;
                         VerticalLayout { padding: 8px; spacing: 4px;
@@ -2259,7 +2940,7 @@ export component Analysis inherits Window {
                             Text { text: "画像对比：" + root.rc-profile; color: #606066; font-size: 12px; wrap: word-wrap; }
                         }
                     }
-                    // 前导曲线（事件 ±60s 资源图）
+
                     Rectangle {
                         min-height: 150px; vertical-stretch: 1;
                         background: #fafbfc; border-radius: 6px; border-width: 1px; border-color: #e2e4ea;
@@ -2269,7 +2950,7 @@ export component Analysis inherits Window {
                             Text { visible: !root.rc-has-leading; text: "暂无采样数据"; color: #909098; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                         }
                     }
-                    // F-RC12 what-if：阈值滑块（纯客户端模拟，不改 service）
+
                     Rectangle {
                         background: #f5f6fa; border-radius: 6px;
                         VerticalLayout { padding: 8px; spacing: 4px;
@@ -2290,7 +2971,7 @@ export component Analysis inherits Window {
                             Text { text: root.wi-result; color: #2c7a3d; font-size: 11px; wrap: word-wrap; }
                         }
                     }
-                            // F-RC14/16：软件根因区块（元凶软件 / 事件日志 / 可疑模块 / 调用栈热点）
+
                             Rectangle {
                                 background: #f5f6fa; border-radius: 6px;
                                 VerticalLayout { padding: 8px; spacing: 4px;
@@ -2301,7 +2982,7 @@ export component Analysis inherits Window {
                                     Text { text: "调用栈热点：" + root.rc-stack-hotspots; color: #606066; font-size: 11px; wrap: word-wrap; }
                                 }
                             }
-                            // F-RC15/16：结论保存 / 回溯
+
                             Rectangle {
                                 background: #f5f6fa; border-radius: 6px;
                                 VerticalLayout { padding: 8px; spacing: 4px;
@@ -2319,62 +3000,42 @@ export component Analysis inherits Window {
     }
 }
 
-// ================================================================
-// 历史流量统计窗口（悬浮窗列3 行1 / 行2 的今日累计流量点击打开）
-//
-// 与 Analysis 同款窗口模式：no-frame + 透明背景 + 白底背板 + 自绘标题栏
-// （拖动经 callback drag-moved 交给 Rust 调 window.set_position）。
-// 数据全部由 Rust 侧后台线程查库后注入：本文件只做展示与交互状态，
-// 任何聚合/换算都不在本组件里发生（UI 线程绝不碰 sqlite）。
-//
-// 两种视图共用同一份「日聚合」缓存：
-//   - 列表视图：日 / 周 / 月三种聚合 + 比例条
-//   - 日历视图：当前月 6×7 格按流量分档着色
-// ================================================================
 
-// 列表视图一行（Rust 端按此结构填充 rows）
 struct TrafficRow {
-    label: string,      // 日期标签（"2026-11-03" / "2026/第 45 周" / "2026/11"）
-    up: string,         // 上传（已格式化，如 "1.05 GB"）
-    down: string,       // 下载
-    total: string,      // 总流量
-    ratio: float,       // 0..1，图表列条形长度比例（0 表示不画条）
+    label: string,
+    up: string,
+    down: string,
+    total: string,
+    ratio: float,
 }
 
-// 日历一格（42 格；day 为 0 表示尚未填充的占位格）
+
 struct CalCell {
-    drill-date: string, // 有数据的本月日期为 ISO 日期
-    day: int,           // 日号（1..31）
-    level: int,         // -1 = 当日无样本；0..4 = 流量档位
-    in-month: bool,     // 是否属于当前显示的月份
-    is-today: bool,     // 今天：2px accent 描边
-    total-text: string, // 右上角紧凑流量（如 "3.2G"；无数据为空串）
+    drill-date: string,
+    day: int,
+    level: int,
+    in-month: bool,
+    is-today: bool,
+    total-text: string,
 }
 
-// ================================================================
-// 设计令牌（颜色 / 度量）统一在 TrafficStats 根组件声明（c-* / m-*），
-// 子组件通过属性注入引用，不再各写裸色值；子组件只接受语义名，
-// 不感知业务含义，整体调色时只需要改根组件那一处。
-// ================================================================
 
-// 日历单格：左上角日号 + 右上角当日流量 + 按档位着色的底色
 component CalDayCell inherits Rectangle {
     in property <CalCell> data;
     callback picked(string);
-    // 5 档填充色（由根组件注入，与右侧图例同源）
+
     in property <color> lv0;
     in property <color> lv1;
     in property <color> lv2;
     in property <color> lv3;
     in property <color> lv4;
-    in property <color> fg-color;      // 格内文字（统一深色，不再用白字）
-    in property <color> muted-fg;      // 非本月日号
-    in property <color> empty-bg;      // 本月但无数据
-    in property <color> ring-color;    // 今天描边
-    in property <color> edge-color;    // 普通格 1px 描边
+    in property <color> fg-color;
+    in property <color> muted-fg;
+    in property <color> empty-bg;
+    in property <color> ring-color;
+    in property <color> edge-color;
 
-    // 高度跟随父行（父行 min-height 56px，多余空间由 6 行均分），
-    // 这里写 100% 而不是固定 56px，否则行被拉高后格子会顶部对齐留白
+
     height: 100%;
     horizontal-stretch: 1;
     border-radius: 6px;
@@ -2395,7 +3056,7 @@ component CalDayCell inherits Rectangle {
         return fg-color;
     }
 
-    // 左上角日号（热力格的信息锚点，比右上角流量小字更醒目）
+
     Text {
         x: 6px;
         y: 5px;
@@ -2404,7 +3065,7 @@ component CalDayCell inherits Rectangle {
         font-size: 12px;
         font-weight: 600;
     }
-    // 右上角当日流量（弱化到 70%，不与日号抢注意力）
+
     Text {
         x: 6px;
         y: 6px;
@@ -2421,10 +3082,7 @@ component CalDayCell inherits Rectangle {
     }
 }
 
-// 视图切换标签（分段控件里的一格）
-// 选中态只有白底、无边框：外层槽已有 1px 描边，tab 再画一圈就是双重边框
-//（实测截图如此）。层次靠 白底 vs 透明槽底 + 字重 600/400 区分；
-// 未选中 hover 给浅底，提供「可以点」的预期。
+
 component TrafficTab inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -2455,12 +3113,12 @@ component TrafficTab inherits Rectangle {
     }
 }
 
-// 月份导航按钮（自绘：1px 描边 + hover 底色，替代系统 Button）
+
 component NavButton inherits Rectangle {
     in property <string> label;
     in property <length> btn-width: 28px;
     in property <color> text-color;
-    // 不能叫 border-color：Rectangle 已有同名内置属性，Slint 禁止覆盖。
+
     in property <color> edge-color;
     in property <color> hover-bg;
     callback picked();
@@ -2486,7 +3144,7 @@ component NavButton inherits Rectangle {
     }
 }
 
-// 列表视图一行：日期左对齐、三个数值右对齐、末列「基线 + 渐变条」
+
 component TrafficListRow inherits Rectangle {
     in property <TrafficRow> data;
     in property <bool> clickable: false;
@@ -2527,8 +3185,8 @@ component TrafficListRow inherits Rectangle {
                 clicked => { root.picked(root.data.label); }
             }
         }
-        // 上传/下载用柔和语义色（绿/蓝低饱和），扫读时三个数字不再粘连；
-        // 饱和度压低到与整体灰白版式协调
+
+
         Text {
             width: 120px;
             text: data.up;
@@ -2557,10 +3215,8 @@ component TrafficListRow inherits Rectangle {
             horizontal-alignment: right;
             overflow: elide;
         }
-        // 图表列：垂直居中一条 1px 基线，条形叠在基线上（不再铺满整列的灰槽）。
-        // 本列必须 height:100% 撑满行：HorizontalLayout 会把固定高度的子元素
-        // 顶对齐，8px 的小组件贴在行顶、条形骑在行边界上（实测截图如此）；
-        // 改为撑满后由内部两个矩形各自按行高垂直居中。
+
+
         Rectangle {
             horizontal-stretch: 1;
             height: 100%;
@@ -2585,13 +3241,13 @@ component TrafficListRow inherits Rectangle {
 export component TrafficStats inherits Window {
     width: 880px;
     height: 620px;
-    // 同 Analysis：普通窗口，不置顶（窗口样式由 Rust 侧 ensure_app_window_for 守护）
+
     always-on-top: false;
     title: "find-stutter - 历史流量统计";
     no-frame: true;
     background: transparent;
 
-    // === 皮肤（Rust 端注入，与 Analysis / ProcessList 一致）===
+
     in property <brush> skin-bg: #ffffff;
     in property <color> skin-border-color: #c0c0c0;
     in property <length> skin-border-radius: 8px;
@@ -2600,7 +3256,7 @@ export component TrafficStats inherits Window {
     in property <color> skin-panel-bg: #fafbfc;
     in property <color> skin-panel-border: #e2e4ea;
 
-    // === 设计令牌：中性色 ===
+
     in property <color> c-panel: #f8f9fb;
     in property <color> c-panel-border: #e9ebf0;
     in property <color> c-divider: #eef0f4;
@@ -2608,13 +3264,13 @@ export component TrafficStats inherits Window {
     in property <color> c-text: #3d424b;
     in property <color> c-text-muted: #8b919b;
     in property <color> c-row-alt: #fbfcfe;
-    // === 设计令牌：强调色 ===
+
     in property <color> c-accent: #e89a2e;
     in property <color> c-accent-soft: #fdf3e3;
-    // 上传/下载语义色（低饱和绿/蓝，与灰白版式协调；表头仍统一 muted）
+
     in property <color> c-up: #3f7a4f;
     in property <color> c-down: #3d6fa8;
-    // === 设计令牌：日历 5 档（降饱和，统一深色字）===
+
     in property <color> c-cal-0: #a8d3ee;
     in property <color> c-cal-1: #a9d3a2;
     in property <color> c-cal-2: #f3dd9a;
@@ -2623,25 +3279,25 @@ export component TrafficStats inherits Window {
     in property <color> c-cal-fg: #2e333a;
     in property <color> c-cal-muted: #c2c6ce;
     in property <color> c-cal-empty: #fafbfc;
-    // === 设计令牌：度量 ===
+
     in property <length> m-pad: 16px;
     in property <length> m-gap: 12px;
 
-    // === 数据（Rust 端写：rows / cells 在 UI 线程由纯函数重算，查库在后台）===
+
     in property <[TrafficRow]> rows: [];
     in property <[CalCell]> cells: [];
-    // 列表汇总：主行（"共 12 条 · 累计 356.59 GB"）+ 次要行（"上传 … · 下载 …"）
+
     in property <string> summary-main: "";
     in property <string> summary-sub: "";
-    // 日历汇总：同上两段（主行含「本月总流量」标签）
+
     in property <string> cal-summary-main: "";
     in property <string> cal-summary-sub: "";
     in property <string> month-text: "";
-    // 0=列表 / 1=日历（slint 端本地翻转后回调 Rust）
+
     in-out property <int> view-index: 0;
-    // 0=日 / 1=周 / 2=月
+
     in-out property <int> stats-mode: 0;
-    // 0=对数 / 1=线性
+
     in-out property <int> scale-mode: 1;
     in property <bool> has-data: false;
     in property <string> empty-title: "暂无流量数据";
@@ -2671,9 +3327,9 @@ export component TrafficStats inherits Window {
     callback view-changed(int);
     callback stats-mode-changed(int);
     callback scale-mode-changed(int);
-    // 翻月：-1 / +1
+
     callback month-step(int);
-    // 回到本月
+
     callback month-reset();
 
     Rectangle {
@@ -2689,7 +3345,7 @@ export component TrafficStats inherits Window {
             padding: 0;
             spacing: 0;
 
-            // ===== 标题栏（44px，整条可拖动，底部 1px 分隔）=====
+
             Rectangle {
                 height: 44px;
 
@@ -2712,7 +3368,7 @@ export component TrafficStats inherits Window {
                     padding-right: 12px;
                     spacing: 10px;
 
-                    // accent 竖条：标题的视觉锚点
+
                     Rectangle {
                         width: 4px;
                         height: 16px;
@@ -2728,7 +3384,7 @@ export component TrafficStats inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
 
-                    // 自绘关闭按钮：28×28，hover 出浅底 + 红色叉
+
                     Rectangle {
                         width: 28px;
                         height: 100%;
@@ -2758,7 +3414,7 @@ export component TrafficStats inherits Window {
                 }
             }
 
-            // ===== 内容区 =====
+
             Rectangle {
                 vertical-stretch: 1;
                 if root.detail-date != "" : TrafficDailyDetail {
@@ -2798,7 +3454,7 @@ export component TrafficStats inherits Window {
                     padding: root.m-pad;
                     spacing: root.m-gap;
 
-                    // 视图切换：分段控件（panel 底槽 + 选中白底）
+
                     Rectangle {
                         width: 184px;
                         height: 32px;
@@ -2834,21 +3490,18 @@ export component TrafficStats inherits Window {
                         }
                     }
 
-                    // ===== 视图内容区（两视图共享同一容器，靠 visible 切换）=====
+
                     Rectangle {
                         vertical-stretch: 1;
 
-                        // ---------- 列表视图 ----------
+
                         VerticalLayout {
                             visible: root.view-index == 0;
                             width: 100%;
                             height: 100%;
                             spacing: 10px;
 
-                            // 工具栏：左侧统计方式，右侧图表比例。
-                            // 不做灰条底：fluent ComboBox 自带白底+描边，嵌在
-                            // 灰条上像两块白色补丁（用户截图抓出）；控件直接排在
-                            // 窗口白底上只剩描边，风格统一。
+
                             Rectangle {
                                 height: 34px;
                                 HorizontalLayout {
@@ -2887,7 +3540,7 @@ export component TrafficStats inherits Window {
                                 }
                             }
 
-                            // 表头：无底色，仅底部 1px 分隔线（列宽与数据行严格一致）
+
                             Rectangle {
                                 height: 28px;
                                 Rectangle {
@@ -2908,7 +3561,7 @@ export component TrafficStats inherits Window {
                                 }
                             }
 
-                            // 表体
+
                             Rectangle {
                                 vertical-stretch: 1;
                                 background: #ffffff;
@@ -2934,7 +3587,7 @@ export component TrafficStats inherits Window {
                                     }
                                 }
 
-                                // 空状态：简笔柱状图 icon + 两行文案，主次分明
+
                                 VerticalLayout {
                                     visible: !root.has-data;
                                     width: 100%;
@@ -2943,7 +3596,7 @@ export component TrafficStats inherits Window {
                                     spacing: 6px;
                                     Rectangle {
                                         height: 40px;
-                                        // 三根柱子的极简 icon（空态视觉锚点）
+
                                         Path {
                                             x: (parent.width - 36px) / 2;
                                             y: (parent.height - 24px) / 2;
@@ -2968,7 +3621,7 @@ export component TrafficStats inherits Window {
                                 }
                             }
 
-                            // 汇总：右对齐两行（主行加粗，明细弱化另起一行）
+
                             VerticalLayout {
                                 height: 34px;
                                 spacing: 1px;
@@ -2990,14 +3643,14 @@ export component TrafficStats inherits Window {
                             }
                         }
 
-                        // ---------- 日历视图 ----------
+
                         VerticalLayout {
                             visible: root.view-index == 1;
                             width: 100%;
                             height: 100%;
                             spacing: 10px;
 
-                            // 月份导航：自绘按钮（‹ / 本月 / ›），整条与列表工具栏同高
+
                             HorizontalLayout {
                                 height: 32px;
                                 spacing: 8px;
@@ -3040,7 +3693,7 @@ export component TrafficStats inherits Window {
                                 Rectangle { horizontal-stretch: 1; }
                             }
 
-                            // 日历网格 + 右侧图例
+
                             HorizontalLayout {
                                 vertical-stretch: 1;
                                 spacing: 16px;
@@ -3049,7 +3702,7 @@ export component TrafficStats inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 8px;
 
-                                    // 星期表头（周日开头；统一弱化色，不用红蓝）
+
                                     HorizontalLayout {
                                         height: 20px;
                                         spacing: 4px;
@@ -3063,8 +3716,7 @@ export component TrafficStats inherits Window {
                                         }
                                     }
 
-                                    // 6 × 7 = 42 格（行高以 56px 为下限，剩余空间均分，
-                                    // 避免窗口固定 620 高时网格下方留出空洞）
+
                                     for r in 6 : HorizontalLayout {
                                         min-height: 56px;
                                         vertical-stretch: 1;
@@ -3086,7 +3738,7 @@ export component TrafficStats inherits Window {
                                     }
                                 }
 
-                                // 图例：132px 固定列，顶部与网格顶部对齐（星期 20 + 间距 8）
+
                                 VerticalLayout {
                                     width: 132px;
                                     padding-top: 28px;
@@ -3131,7 +3783,7 @@ export component TrafficStats inherits Window {
                                 }
                             }
 
-                            // 本月汇总：右对齐两行（主数值加粗，明细弱化另起一行）
+
                             VerticalLayout {
                                 height: 34px;
                                 spacing: 1px;

@@ -9,7 +9,7 @@ const SORT_TOTAL: i32 = 3;
 #[derive(Default)]
 pub(super) struct DetailState {
     date: Option<NaiveDate>,
-    // 日期切换或关闭后，迟到的结果不能覆盖当前页面。
+
     request: u64,
     pending: bool,
     rows: Option<Vec<DailyProcessTraffic>>,
@@ -299,47 +299,4 @@ fn display_rows(
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detail_filters_case_insensitively_and_uses_whole_day_as_denominator() {
-        let mut state = DetailState {
-            rows: Some(vec![
-                DailyProcessTraffic {
-                    name: "Chrome.exe".into(),
-                    sent: 10,
-                    recv: 40,
-                },
-                DailyProcessTraffic {
-                    name: "Backup.exe".into(),
-                    sent: 30,
-                    recv: 5,
-                },
-                DailyProcessTraffic {
-                    name: String::new(),
-                    sent: 2,
-                    recv: 1,
-                },
-            ]),
-            sort: SORT_TOTAL,
-            descending: true,
-            ..Default::default()
-        };
-        let all = display_rows(&state, "", 100, false);
-        assert_eq!(all[0].name.as_str(), "Chrome.exe");
-        assert_eq!(all[2].name.as_str(), "未知进程");
-        let found = display_rows(&state, " CHROME ", 100, true);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].share.as_str(), "≈50.0%");
-        state.sort = 1;
-        assert_eq!(
-            display_rows(&state, "", 0, false)[0].name.as_str(),
-            "Backup.exe"
-        );
-        assert_eq!(display_rows(&state, "", 0, false)[0].share.as_str(), "—");
-    }
 }

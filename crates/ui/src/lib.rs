@@ -1,26 +1,3 @@
-//! find-stutter UI overlay (P3 read-only mode).
-//!
-//! ## P3 架构变化
-//!
-//! 不再在 GUI 内启动 Collector 线程。GUI 只做一件事：
-//! 1Hz 轮询 `stutter.db`（由 find-stutter-service 后台持续写入）。
-//!
-//! - 删除 `spawn_collector()` / `Collector` 实例
-//! - 新增 [`reader::DbReader`]：SQLite 只读连接 + 服务健康检测
-//! - 1Hz 定时器 → 调 `DbReader::poll()` → 拿 `PollResult` 喂 Slint
-//!
-//! 服务健康检测：
-//! - `Running`：心跳在 5s 内
-//! - `Stale`：心跳存在但 > 5s
-//! - `Stopped`：心跳表为空
-//! - `NoDatabase`：stutter.db 不存在
-//!
-//! UI 反应：
-//! - `Running` → 右列首行绿色 "● 运行中 · HH:MM:SS"
-//! - `Stale`   → 黄色 "● 数据延迟"
-//! - `Stopped` / `NoDatabase` → 红色 "● 服务已停止"
-//! - 暂停按钮在非 Running 时禁用
-
 pub mod analysis;
 pub mod analytics;
 pub mod auto_start;
@@ -30,6 +7,7 @@ pub mod hotreload;
 pub mod logging;
 pub mod notify;
 pub mod overlay;
+pub mod process_icons;
 pub mod process_list;
 pub mod reader;
 pub mod skin;
@@ -40,9 +18,9 @@ pub mod tray;
 mod tooltip;
 pub mod window;
 
-/// 趋势图渲染入口（chart.rs；M2 用 plotters 实现，M1 为桩）。
+
 pub(crate) use chart::render_trend_chart;
-/// F3 系统资源关联图渲染入口（chart.rs；M4，双轴：CPU%/内存% + 磁盘 B/s）。
+
 pub(crate) use chart::render_resource_chart;
 
 use std::rc::Rc;
@@ -57,29 +35,10 @@ use crate::reader::{DbReader, PollResult};
 
 slint::include_modules!();
 
-/// 1Hz 轮询 tick 周期
+
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
-/// 选择渲染后端：**默认软件光栅化**（`renderer-software`）。
-///
-/// ## 为什么不用 femtovg / OpenGL 作默认
-///
-/// 2026-11-03 针对「进程详情页连续拖放卡顿和延迟」实测：本机主屏（3120×2080）
-/// 由虚拟显示适配器驱动（`Win32_VideoController` 里同时挂着
-/// `Honor Virtual Display Device` / `GameViewer Virtual Display Adapter` /
-/// `IddDesk Device`），femtovg 在这种显示路径上提交帧会被反复阻塞——
-///
-/// | 渲染器 | 每步窗口线程阻塞（120 步 × 3px / 8ms） |
-/// |--------|----------------------------------------|
-/// | femtovg (GL) | 中位 3ms，**最大 2828ms**，全程带 300–2000ms 长尾 |
-/// | software     | 中位 5.3ms，**最大 12.9ms**，两轮完全一致 |
-///
-/// 也就是说 GL 的帧提交延迟直接变成了「拖一下卡一下」。本程序是纯 2D 小界面
-/// （悬浮窗 + 进程列表 + 折线图），软件光栅化的代价完全可接受：拖拽期间单核
-/// ~70%（只在重绘时消耗），静止时只在属性变化时重绘。
-///
-/// 保留覆盖入口：显式设置了 `SLINT_BACKEND`（如 `SLINT_BACKEND=winit-femtovg`）
-/// 时不干预，便于在有正经 GPU 的机器上换回 GL。
+
 fn select_renderer() {
     if std::env::var_os("SLINT_BACKEND").is_some() {
         log::info!("检测到 SLINT_BACKEND，跳过渲染器默认选择");
@@ -91,21 +50,16 @@ fn select_renderer() {
         .select()
     {
         Ok(()) => log::info!("渲染后端: winit + software（软件光栅化）"),
-        // 选不上不致命：`select` 失败时 Slint 会走它自己的默认后端，
-        // 功能照常，只是可能重新引入 GL 帧提交抖动。
+
+
         Err(e) => log::warn!("软件渲染器选择失败，回退 Slint 默认后端: {}", e),
     }
 }
 
-/// 启动 UI overlay（只读模式）。
-///
-/// 加载 config.toml → 构造 `DbReader` → 起 1Hz 定时器 → 启动 Slint 事件循环。
-///
-/// 日志：用 `try_init` 容忍重复（bin crate 也可能 init 一次），
-///       重复时静默忽略，不影响主流程。
+
 pub fn run() -> anyhow::Result<()> {
-    // 日志 stderr + gui.log 双写，并装 panic 钩子：release 下 GUI 会 FreeConsole，
-    // 没有落盘日志的话「进程突然消失」将无从取证（panic 也不会进 WER）。
+
+
     logging::init();
     logging::install_panic_hook();
 
@@ -120,12 +74,7 @@ pub fn run() -> anyhow::Result<()> {
         config.storage.db_path
     );
 
-    // 统一工作目录到 config 所在目录（= db 所在目录）。
-    // 原因：双击 / explorer / 计划任务启动时 CWD 是 `target\release` 甚至
-    // `C:\Windows`，而下面 skins/、热加载监听、CSV 导出等都按相对路径找 ——
-    // 若不收口，皮肤会退回默认配色、热加载直接失效（日志里那条
-    // `skins dir "skins" does not exist` 就是这么来的）。
-    // Config::load 已把 db_path 解析成绝对路径，用它的父目录即可。
+
     if let Some(dir) = std::path::Path::new(&config.storage.db_path).parent() {
         let same = std::env::current_dir()
             .map(|c| c == dir)
@@ -138,20 +87,16 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
 
-    // 低内存模式：软件渲染器经 SLINT_BACKEND 环境变量选择，必须发生在任何 Slint
-    // 窗口/平台层创建之前。（edition 2024 起 set_var 为 unsafe；此处处于 main 线程
-    // 启动早期、尚无并发读者，单次写入安全。）
+
     if config.ui.software_render {
-        // SAFETY：见上——启动早期、无并发环境变量访问。
+
         unsafe {
             std::env::set_var("SLINT_BACKEND", "winit-software");
         }
         log::info!("软件渲染模式已启用 (SLINT_BACKEND=winit-software)");
     }
 
-    // 0) P3+：自动检测 + 启动后台服务（不影响 GUI 启动，失败只记日志）。
-    //    自动测试环境可用 FIND_STUTTER_SKIP_SERVICE=1 或
-    //    config.toml [ui] auto_start_service = false 完全跳过（避免弹 UAC）。
+
     let auto = if config.ui.auto_start_service
         && !auto_start::auto_start_disabled()
     {
@@ -170,26 +115,23 @@ pub fn run() -> anyhow::Result<()> {
         log::warn!("后台服务: {}", auto.message());
     }
 
-    // 0b) P2：配置 / 皮肤热加载 watcher（notify 失败则降级为不监听）
+
     let watcher = hotreload::ConfigWatcher::new("config.toml", "skins").unwrap_or_else(|e| {
         log::warn!("配置热加载 watcher 启动失败 ({}), 热更新禁用", e);
         hotreload::ConfigWatcher::disabled()
     });
 
-    // 1) 加载皮肤
+
     let skin_cfg = skin::SkinConfig::load(&config.ui.skin);
     let state = Arc::new(Mutex::new(OverlayState::new(skin_cfg)));
 
-    // 2) 构造只读 reader（db 暂时不存在不会立即失败，下一次 tick 会重试）
+
     let reader = Arc::new(DbReader::new(config.storage.db_path.clone()));
 
-    // 3) 启动 Slint 窗口
+
     let ui = Overlay::new()?;
-    // 3a) 接管拖动：no-frame 模式下去掉了原生 HTCAPTION，
-    //     必须把 TouchArea 的 dx/dy 转成 window.set_position()。
-    //     on_drag_moved 要求 callback 是 'static，所以 clone Weak 拿进来。
-    // 拖动标记：区分「拖动过再松手」与「原地单击」——只有前者触发贴边吸附。
-    // 位移超过 ~3 逻辑像素才算真正拖动，抵消单击时的抖动。
+
+
     let dragged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dragged_for_move = dragged.clone();
     let weak_ui_for_drag = ui.as_weak();
@@ -202,21 +144,20 @@ pub fn run() -> anyhow::Result<()> {
             let window = ui.window();
             let scale = window.scale_factor();
             let pos = window.position();
-            // dx/dy 是 logical px，转 physical px 后叠加
+
             let new_x = pos.x + (dx as f32 * scale) as i32;
             let new_y = pos.y + (dy as f32 * scale) as i32;
             window.set_position(PhysicalPosition::new(new_x, new_y));
         }
     });
 
-    // 松手贴边：拖动结束（左键松开）且确实拖动过时，把窗口吸附到所在
-    // 显示器工作区最近的边缘（阈值内才吸）。
+
     let snap_enabled = config.ui.snap_enabled;
     let snap_threshold = config.ui.snap_threshold;
     let weak_ui_for_drag_end = ui.as_weak();
     ui.on_drag_ended(move || {
         if !dragged.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return; // 原地单击，不吸附
+            return;
         }
         if !snap_enabled {
             return;
@@ -230,42 +171,38 @@ pub fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     tooltip::attach(&ui);
     ui.show()?;
-    // 3a) 悬浮窗不显示在 Windows 系统任务栏（WS_EX_TOOLWINDOW 工具窗口样式）；
-    //     注意：winit 在 show 后会重算扩展样式覆盖手动设置，所以这里先设一次，
-    //     再由下方 1Hz tick 每 tick 守护（ensure_tool_window_for 幂等）。
+
+
     crate::window::ensure_tool_window_for(ui.window());
 
-    // 3a2) 右键菜单（Win32 原生 TrackPopupMenu，可超出悬浮窗区域）
-    //      menu-requested(x, y) = 窗口内逻辑坐标 → 原生菜单 → 执行动作
-    //      「进程详情」→ 按需创建进程列表窗口 + sysinfo 采集一次快照
+
     let weak_ui_for_menu = ui.as_weak();
     let state_for_menu = state.clone();
-    // 托盘可用标记：托盘线程在下方 3b 才启动，「隐藏悬浮窗」菜单项是条件显示
-    //（托盘是唯一恢复入口，托盘失败时不给该入口，避免窗口藏起来找不回）。
-    // 菜单回调与托盘启动共享这个原子标记，启动后置位即可。
+
+
     let tray_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tray_ok_for_menu = tray_ok.clone();
-    // 进程详情页配置（高亮阈值 + 刷新间隔；由菜单闭包捕获）
+
     let proc_highlight_pct = config.ui.process_highlight_pct;
     let proc_handle_threshold = config.detection.handle_leak_threshold;
     let proc_refresh_ms = config.ui.process_refresh_ms;
-    // 进程详情页的「网络」列数据来自 service 采集落库（ETW），需要 db 路径；
-    let proc_db_path_for_res = config.storage.db_path.clone();
+
     let proc_db_path = std::path::PathBuf::from(&config.storage.db_path);
-    // 进程列表窗口：首次打开时创建，之后复用（每次打开都重新采集刷新）
+
     let process_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::process_list::ProcessListWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // C5: 统一复用单一「进程详情」主窗口，任何入口唤起都直接找回并带到最前，避免生成多个被压住的重复窗口
     let open_process = {
         let slot = process_win.clone();
         let anchor = ui.as_weak();
-        Rc::new(move |current_name: Option<&str>| {
+        Rc::new(move |sort_col: Option<&str>, current_name: Option<&str>| {
             let mut slot = slot.lock().unwrap();
             if let Some(window) = slot.as_ref() {
                 if let Some(name) = current_name {
                     window.navigate_current_process(name);
                 } else {
-                    window.refresh();
+                    window.focus_with_sort(sort_col);
                 }
                 return;
             }
@@ -276,7 +213,7 @@ pub fn run() -> anyhow::Result<()> {
                 proc_refresh_ms,
                 false,
                 false,
-                "cpu",
+                sort_col.unwrap_or(""),
                 Some(proc_db_path.clone()),
                 anchor.as_ref().map(|ui| ui.window()),
             ) {
@@ -291,7 +228,7 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
     };
-    // 卡顿分析窗口：复用进程详情页的「首次创建 + 复用 + refresh」模式（PRD M1 F6）
+
     let analysis_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -307,7 +244,7 @@ pub fn run() -> anyhow::Result<()> {
             match crate::analysis::AnalysisWindow::show() {
                 Ok(window) => {
                     let open_process = open_process.clone();
-                    window.on_open_current_process(move |name| open_process(Some(&name)));
+                    window.on_open_current_process(move |name| open_process(None, Some(&name)));
                     log::info!("卡顿分析窗口已打开");
                     *slot = Some(Arc::new(window));
                 }
@@ -315,7 +252,7 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
     };
-    // 历史流量统计窗口：同款「首次创建 + 复用 + refresh」模式（悬浮窗列3 的今日累计流量入口）
+
     let traffic_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -325,79 +262,19 @@ pub fn run() -> anyhow::Result<()> {
     )));
     let traffic_history_for_event = traffic_history.clone();
 
-    // 3a2b) 资源区左键点击：点悬浮窗 CPU / 内存 / 网络文字区 → 新开一个精简列
-    //        进程弹窗，按点击维度排序（cpu/mem/net）。每次点击都是独立窗口，
-    //        故用 Vec 跟踪：每 tick 守护 toolwindow 样式；关闭时经 on_closed
-    //        回调按 id 移除并 drop（停下该窗口的采样线程）。
-    let resource_wins: std::sync::Arc<
-        std::sync::Mutex<Vec<std::sync::Arc<crate::process_list::ProcessListWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let resource_closed: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let weak_ui_for_res = ui.as_weak();
-    let resource_wins_cb = resource_wins.clone();
-    let resource_closed_cb = resource_closed.clone();
+    let open_process_for_res = open_process.clone();
     ui.on_resource_clicked(move |kind: slint::SharedString| {
-        // 维度映射（含「点内存 → 专用工作集 + 全列」的取舍）在
-        // `process_list::resource_sort` 里，纯函数、有单测；这里只做窗口编排。
-        // 悬浮窗上那个「内存 xx%」是全机物理内存使用率（总-可用），不是各进程
-        // 专用工作集求和——两者只在"看谁占得多"这个取向上保持一致。
         let Some(target) = crate::process_list::resource_sort(kind.as_str()) else {
-            return; // 未命中资源区（返回空串）
+            return;
         };
-        let sort = target.key.to_string();
-        let compact = !target.full_columns;
-        // 日志给中文列名 + 内部 key：排障时看 "pmem/专用工作集" 不用二次翻译，
-        // 但 key 才是列头箭头比对、sort_groups 分支的真正输入，两者都留。
-        let sort_label = match sort.as_str() {
-            "cpu" => "CPU",
-            "pmem" => "专用工作集",
-            "net" => "网络",
-            _ => sort.as_str(),
-        };
-        log::info!(
-            "资源区点击: 打开进程弹窗（按 {} 排序[{}]，{}）",
-            sort_label,
-            sort,
-            if compact { "精简列" } else { "全列" }
-        );
-        // 落点在 ProcessListWindow::show 内部、**显示之前**算好：贴悬浮窗下方
-        // （放下不翻上方）并夹进工作区。放到 show 之后再做，会先画出一帧
-        // 默认位置，用户看到「先露一截、再跳到完整位置」的闪动。
-        let anchor = weak_ui_for_res.upgrade();
-        let w = match crate::process_list::ProcessListWindow::show(
-            proc_highlight_pct,
-            proc_handle_threshold,
-            proc_refresh_ms,
-            compact,
-            true, // 资源区临时弹窗：不占任务栏
-            &sort,
-            Some(std::path::PathBuf::from(proc_db_path_for_res.clone())),
-            anchor.as_ref().map(|u| u.window()),
-        ) {
-            Ok(w) => w,
-            Err(e) => {
-                log::warn!("资源区进程弹窗打开失败: {}", e);
-                return;
-            }
-        };
-        let w = std::sync::Arc::new(w);
-        let wid = w.id();
-        let closed = resource_closed_cb.clone();
-        w.set_on_closed(move || {
-            closed.lock().unwrap().push(wid);
-        });
-        resource_wins_cb.lock().unwrap().push(w);
+        open_process_for_res(Some(target.key), None);
     });
 
-    // 3a2c) 点悬浮窗「今日卡顿 N」→ 直接打开卡顿分析窗口（默认今日范围），
-    // 与右键菜单复用同一个窗口句柄：已打开时只刷新并前置，避免重复建窗。
+
     let open_analysis_for_event = open_analysis.clone();
     ui.on_event_count_clicked(move || open_analysis_for_event());
 
-    // 3a2d) 点悬浮窗列3 行1 / 行2 的「↑今日累计上行 / ↓今日累计下行」→ 打开历史流量统计窗口（与「今日卡顿」同构：
-    // 首次创窗，之后只 refresh + 前置，不重复建窗）。查库全在窗口内部的后台线程，
-    // 这里只做窗口编排。
+
     ui.on_traffic_clicked(move || {
         log::info!("今日流量点击: 打开历史流量统计");
         let mut guard = traffic_win_for_event.lock().unwrap();
@@ -429,7 +306,7 @@ pub fn run() -> anyhow::Result<()> {
                     let p = s.paused;
                     drop(s);
                     log::info!("右键菜单暂停监控: {}", if p { "暂停" } else { "恢复" });
-                    // 同步悬浮窗右下角按钮文字（slint 端按钮仅本地翻转自己的状态）
+
                     if let Some(ui2) = weak_ui_for_menu.upgrade() {
                         ui2.set_paused(p);
                     }
@@ -445,7 +322,7 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 }
                 Some(crate::window::NativeMenuCmd::ProcessList) => {
-                    open_process_for_menu(None);
+                    open_process_for_menu(None, None);
                 }
                 Some(crate::window::NativeMenuCmd::Quit) => {
                     log::info!("右键菜单退出");
@@ -455,22 +332,19 @@ pub fn run() -> anyhow::Result<()> {
                     open_analysis_for_menu();
                 }
                 Some(crate::window::NativeMenuCmd::HideOverlay) => {
-                    // 隐藏悬浮窗：恢复入口是托盘（左键单击 / 托盘菜单）。
-                    // 该菜单项仅在托盘可用时出现（见 show_context_menu 的 allow_hide）。
+
+
                     log::info!("右键菜单隐藏悬浮窗（托盘可恢复）");
                     if let Err(e) = ui.hide() {
                         log::warn!("隐藏悬浮窗失败: {}", e);
                     }
                 }
-                None => {} // 用户取消（点空白 / Esc）
+                None => {}
             }
         }
     });
 
-    // 3a3) 暂停入口已收敛到右键菜单 / 托盘；悬浮窗本体不再有可点击暂停区，
-    //      避免右列整行热区误触。
 
-    // 3b) P1：系统托盘图标（后台线程 + win32 消息循环；失败不阻塞 GUI）
     let tray: Option<std::sync::Arc<crate::tray::Tray>> =
         match crate::tray::Tray::spawn() {
             Ok(t) => {
@@ -482,17 +356,14 @@ pub fn run() -> anyhow::Result<()> {
                 None
             }
         };
-    // 托盘就绪 → 允许右键菜单出现「隐藏悬浮窗」（否则窗口藏起来无法恢复）
+
     if tray.is_some() {
         tray_ok.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    // 3b2) 悬浮窗关闭请求（Alt+F4 / 外部 WM_CLOSE）：
-    //      托盘可用时改成「隐藏」（与右键菜单「隐藏悬浮窗」一致，常驻监控不该被
-    //      误按 Alt+F4 杀掉）；托盘不可用时按退出处理。
-    //      **必须记日志**：这条路径此前无声退出，13:44 那次「窗口突然消失」就查不出原因。
+
     let tray_ok_for_close = tray_ok.clone();
-    // 注：Overlay 的 .slint 没有声明 close-requested 回调，这里用窗口级 API。
+
     let weak_ui_for_close = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(ui) = weak_ui_for_close.upgrade() {
@@ -508,7 +379,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     });
 
-    // 3c) P2：任务栏嵌入（伪任务栏窗口，config.ui.taskbar = true 时启用）
+
     let taskbar: Option<std::sync::Arc<crate::taskbar::TaskbarWindow>> =
         if config.ui.taskbar {
             match crate::taskbar::TaskbarWindow::show() {
@@ -525,15 +396,7 @@ pub fn run() -> anyhow::Result<()> {
             None
         };
 
-    // 4) 1Hz 轮询：**DB 读取放后台线程**，UI 线程只负责取最新结果并推给 Slint。
-    //
-    // 为什么必须分线程（2026-11-03 实测）：当时 `poll_light()` 每 10 次 tick 会把
-    // 「今日 + 本周」流量从零全表重算，28 万行上要 180–230ms。查询跑在 UI 线程上时，
-    // 拖窗口边缘只要撞上它，原生尺寸循环就停摆约 200ms。
-    //
-    // 2026-12-03 起常规刷新改为按 samples.id 增量累加，10 秒路径不再扫全表。
-    // 线程拆分仍然保留：启动和每 30 分钟的全量校准仍可能扫过本周冷数据，
-    // 其它只读查询也不该堵住窗口。UI 线程只 `try_recv`（纳秒级），慢了最多晚一拍。
+
     let (poll_tx, poll_rx) = std::sync::mpsc::channel::<PollResult>();
     {
         let reader_for_thread = reader.clone();
@@ -549,7 +412,7 @@ pub fn run() -> anyhow::Result<()> {
                         log::info!("[PROF] 后台 poll_light {}ms", ms);
                     }
                 }
-                // 发送失败 = UI 已退出（接收端 drop）→ 结束线程
+
                 if poll_tx.send(poll).is_err() {
                     break;
                 }
@@ -558,8 +421,8 @@ pub fn run() -> anyhow::Result<()> {
                     std::thread::sleep(POLL_INTERVAL - spent);
                 }
             });
-        // 线程创建失败绝不能静默：UI 只 try_recv，收不到数据时界面会一直
-        // 显示空数据且日志里毫无痕迹，排障无从下手。
+
+
         if let Err(e) = spawned {
             log::error!("db-poller 线程创建失败: {}（界面将收不到任何 DB 数据）", e);
         }
@@ -572,36 +435,23 @@ pub fn run() -> anyhow::Result<()> {
     let process_win_for_tick = process_win.clone();
     let analysis_win_for_tick = analysis_win.clone();
     let traffic_win_for_tick = traffic_win.clone();
-    let resource_wins_for_tick = resource_wins.clone();
-    let resource_closed_for_tick = resource_closed.clone();
+    let open_process_for_tray = open_process.clone();
 
-    // 测试钩子：FIND_STUTTER_TEST_OPEN_PROCESS=1 时启动后打开进程详情窗口，
-    // 供自动化回归直连（绕开右键菜单的模拟点击不可靠问题）。
-    //
-    // **延迟 1s 再开**：Slint 的 show() 是异步建窗，紧随其后的几百毫秒里悬浮窗
-    // 的 HWND 还取不到（`window_handle()` 返回 Err），落点算不出来；真实使用中
-    // 这段空窗由用户操作耗时覆盖，测试必须模拟同样的时序，否则量到的是异常路径。
     if std::env::var("FIND_STUTTER_TEST_OPEN_PROCESS").as_deref() == Ok("1") {
-        log::info!("[TEST] 环境变量命中：1s 后打开进程详情窗口");
-        slint::Timer::single_shot(Duration::from_millis(1000), move || open_process(None));
+        let open_process_for_test = open_process.clone();
+        slint::Timer::single_shot(Duration::from_millis(1000), move || {
+            open_process_for_test(None, None)
+        });
     }
-    // 「连续拖放卡顿」排查探针：`FIND_STUTTER_PROF=1` 时每个 1Hz tick 打印
-    // 各段耗时（DB 轮询 / 状态更新 / 推 Slint）。默认关闭且一次也不写日志。
-    //
-    // 为什么需要：边缘拖拽走 Windows 原生模态尺寸循环，UI 线程在这期间仍要
-    // 派发这个 tick——tick 里任何一段阻塞都会直接变成「拖拽卡一拍」，而
-    // 单看总耗时无法区分是 sqlite 读、状态合并还是 Slint 属性写入。
+
+
     let prof_tick = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
     timer.start(
         slint::TimerMode::Repeated,
         POLL_INTERVAL,
         move || {
-            // 用户正拖着某个窗口的边框 / 标题栏：这一拍整体让路。
-            //
-            // 拖拽期间窗口尺寸由 Windows 原生模态循环驱动，UI 线程上任何额外
-            // 工作（写 Slint 属性 → 触发另一次重绘、守护窗口样式、消费托盘命令）
-            // 都是在和用户的鼠标抢同一帧。数据晚一拍推送完全不可感知（拖拽本身
-            // 也就一两秒），拖拽结束后第一个 tick 立刻恢复正常。
+
+
             if crate::window::size_move_active() {
                 return;
             }
@@ -609,11 +459,8 @@ pub fn run() -> anyhow::Result<()> {
             let prof_poll;
             let prof_state;
             let prof_push;
-            // -2) 守护窗口样式（winit 在 show / 状态变化时会重算扩展样式）：
-            //     悬浮窗 + 伪任务栏 + 资源区临时弹窗 = 工具窗口（不进系统任务栏、不进 Alt-Tab）；
-            //     进程详情页 + 卡顿分析页 = 普通应用窗口（要留在任务栏，作为
-            //     被其它 APP 压下去后的切回入口）。两者都幂等，样式无变化时
-            //     零开销（微秒级）。
+
+
             if let Some(ui) = weak_ui.upgrade() {
                 crate::window::ensure_tool_window_for(ui.window());
                 if let Some(tb) = &taskbar_for_tick {
@@ -625,38 +472,28 @@ pub fn run() -> anyhow::Result<()> {
                 if let Some(aw) = analysis_win_for_tick.lock().unwrap().as_ref() {
                     crate::window::ensure_app_window_for(aw.window());
                 }
-                // 历史流量统计窗口同为普通应用窗口（留在任务栏 / Alt-Tab）
+
                 if let Some(tw) = traffic_win_for_tick.lock().unwrap().as_ref() {
                     crate::window::ensure_app_window_for(tw.window());
                 }
-                // 资源区弹窗：先移除已关闭的（drop 停采样线程），再守护剩余
-                {
-                    let mut wins = resource_wins_for_tick.lock().unwrap();
-                    let closed: Vec<usize> = resource_closed_for_tick
-                        .lock()
-                        .unwrap()
-                        .drain(..)
-                        .collect();
-                    if !closed.is_empty() {
-                        wins.retain(|w| !closed.contains(&w.id()));
-                    }
-                    // 资源区弹窗是临时窗口（工具窗口样式）：关闭后移除跟踪即可
-                    for w in wins.iter() {
-                        crate::window::ensure_tool_window_for(w.window());
-                    }
-                }
             }
-            // -1) 消费托盘命令（后台线程投递）
+
             if let Some(tray) = &tray_for_tick {
                 while let Some(cmd) = tray.try_recv() {
                     if let Some(ui) = weak_ui.upgrade() {
                         let mut s = state_for_tick.lock();
-                        crate::tray::apply_command(&ui, &mut s, cmd, || open_analysis());
+                        crate::tray::apply_command(
+                            &ui,
+                            &mut s,
+                            cmd,
+                            || open_process_for_tray(None, None),
+                            || open_analysis(),
+                        );
                     }
                 }
             }
 
-            // 0) 消费热加载事件（配置 / 皮肤变更）
+
             if let Some(ev) = watcher.try_recv() {
                 match &ev {
                     hotreload::HotReloadEvent::ConfigChanged(_) => {
@@ -664,7 +501,7 @@ pub fn run() -> anyhow::Result<()> {
                             find_stutter_core::Config::load("config.toml")
                         {
                             log::info!("config.toml 热更新: db={}", new_config.storage.db_path);
-                            // 皮肤名变了 → 重新加载皮肤
+
                             if new_config.ui.skin != config.ui.skin {
                                 let new_skin = skin::SkinConfig::load(&new_config.ui.skin);
                                 state_for_tick.lock().skin = new_skin;
@@ -673,7 +510,7 @@ pub fn run() -> anyhow::Result<()> {
                         }
                     }
                     hotreload::HotReloadEvent::SkinChanged { skin_name, .. } => {
-                        // 只热更新当前启用的皮肤
+
                         if skin_name == &config.ui.skin {
                             log::info!("skin.toml 热更新: {}", skin_name);
                             let new_skin = skin::SkinConfig::load(skin_name);
@@ -685,20 +522,19 @@ pub fn run() -> anyhow::Result<()> {
             }
 
             let paused = state_for_tick.lock().paused;
-            // 后台线程（db-poller）把结果投进 channel：这里只取最新一条——UI 线程
-            // 被长时间占用后 channel 里可能积压多条，逐条 apply 毫无意义（只有
-            // 最后一帧会显示），直接跳到最新。
+
+
             let prof_a = std::time::Instant::now();
             let mut latest: Option<PollResult> = None;
             while let Ok(p) = poll_rx.try_recv() {
                 latest = Some(p);
             }
             prof_poll = prof_a.elapsed().as_millis();
-            // 1) 更新共享状态（暂停时也保持数据新鲜，恢复后立即显示最新值）
+
             let prof_b = std::time::Instant::now();
             if let Some(poll) = &latest {
                 state_for_tick.lock().update_from_poll(poll);
-                // 1b) P2：检测到新的 Major/Critical 事件 → 弹系统通知（暂停时不弹）
+
                 if !paused {
                     let mut s = state_for_tick.lock();
                     if let Some(ev) = &poll.event {
@@ -714,26 +550,20 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             prof_state = prof_b.elapsed().as_millis();
-            // 2) 推到 Slint（窗口已关闭时不操作；暂停时冻结指标显示）
+
             let prof_c = std::time::Instant::now();
             if !paused {
                 if let Some(ui) = weak_ui.upgrade() {
                     let mut s = state_for_tick.lock();
                     overlay::apply_metrics(&ui, &mut s);
-                    // P2：任务栏窗口同步（若启用）
+
                     if let Some(tb) = &taskbar_for_tick {
                         tb.apply(&s);
                     }
                 }
             } else { match weak_ui.upgrade() { Some(ui) => {
-                // 暂停中：指标冻结，但服务状态行明确显示「已暂停」，
-                // 恢复后由 apply_metrics 恢复为真实服务状态。
-                //
-                // `set_paused(true)` 必须在这里补：`apply_metrics` 只在 `!paused`
-                // 分支调用，而按钮文案、第二行提示都由 slint 的 `paused` 驱动。
-                // 漏掉的后果（P1-1）：从托盘暂停后首行写「已暂停」，按钮仍写
-                // 「暂停」、第二行仍显示心跳——同一窗口三个互相矛盾的信号，
-                // 且此时点「暂停」实际是恢复，用户被反向操作。
+
+
                 ui.set_paused(true);
                 ui.set_service_status(slint::SharedString::from("已暂停"));
                 ui.set_service_status_color(slint::Brush::SolidColor(
@@ -756,15 +586,15 @@ pub fn run() -> anyhow::Result<()> {
         },
     );
 
-    // 悬浮窗进入事件循环后，再异步准备历史流量。提前点击时复用同一个查询。
+
     slint::Timer::single_shot(Duration::from_millis(750), move || {
         traffic_history.prewarm();
     });
 
-    // 5) 启动 Slint 事件循环（阻塞）
+
     slint::run_event_loop_until_quit()?;
-    // 走到这里 = 事件循环正常结束（quit_event_loop 或最后一个窗口关闭）。
-    // 这一行是「正常退出」与「进程被杀 / 崩溃」的分界线：没有它就没有收尾机会。
+
+
     log::info!("事件循环已退出，GUI 进程正常结束");
     Ok(())
 }

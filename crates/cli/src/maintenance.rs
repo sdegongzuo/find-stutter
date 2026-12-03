@@ -1,15 +1,8 @@
-//! `maintenance` 子命令：立即完成存量冷数据降采样并按需收缩数据库文件。
-//!
-//! 背景：SQLite 的 DELETE 不缩小文件——降采样释放的页进入空闲链供复用，
-//! 文件高水位不变；真正回收磁盘需要 [`VACUUM`](find_stutter_core::Logger::vacuum)
-//! 重写整库。WAL 模式下 VACUUM 需要独占：服务并发写库时会 busy 失败，
-//! 因此输出中附带停服指引（status 子命令同款非提权查询）。
-
 use anyhow::Context;
 use find_stutter_core::{Config, Logger};
 use rusqlite::OpenFlags;
 
-/// 只读统计快照
+
 struct DbStats {
     file_mb: f64,
     page_count: i64,
@@ -44,14 +37,13 @@ fn mb(pages: i64, page_size: i64) -> f64 {
     (pages.max(0) * page_size) as f64 / (1024.0 * 1024.0)
 }
 
-/// 入口：`find-stutter.exe maintenance [--skip-vacuum]`。
-/// 步骤：前置统计 → 全量分批降采样 → 空闲页占比达标则 VACUUM → 收尾统计。
+
 pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
     let config = Config::load("config.toml").unwrap_or_default();
     let hot_days = config.storage.hot_retention_days as i64;
     let db_path = config.storage.db_path.clone();
 
-    // 服务在跑则提示：降采样可并发，VACUUM 需要独占
+
     let svc = crate::service_status::status_json();
     let svc_running = svc["scm"]["state"].as_str() == Some("running");
 
@@ -77,7 +69,7 @@ pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
     };
 
     let mid = collect_stats(&db_path)?;
-    let page_size: i64 = 4096; // SQLite 默认页大小；占比计算只关心比值，绝对值仅用于展示
+    let page_size: i64 = 4096;
     let free_ratio = mid.freelist_pages as f64 / mid.page_count.max(1) as f64;
 
     if skip_vacuum {
@@ -89,7 +81,7 @@ pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
         match logger.vacuum() {
             Ok(()) => json(serde_json::json!({"phase": "vacuum", "status": "ok"})),
             Err(e) => {
-                // busy 非致命：降采样已持久化，收缩可稍后重跑本命令
+
                 json(serde_json::json!({
                     "phase": "vacuum", "status": "failed", "error": e.to_string(),
                     "hint": "服务并发写库导致独占失败：以管理员执行 find-stutter-service stop 后重跑本命令",

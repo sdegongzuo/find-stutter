@@ -15,8 +15,11 @@ windows = { version = "0.62", features = [
     "Win32_System_EventLog",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Time",
-    # elevate.rs：UAC 提权（ShellExecuteExW + "runas"，ADR-0001 下沉公共实现）
     "Win32_UI_Shell",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
 wmi = "0.18"
 rusqlite = { version = "0.40", features = ["bundled"] }

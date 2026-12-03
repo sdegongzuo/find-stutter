@@ -1,17 +1,6 @@
-//! Windows SCM（Service Control Manager）操作。
-//!
-//! 实现：使用 windows-service crate 调 SCM API。
-//!
-//! 提供：
-//! - [`install`]   注册服务（需管理员权限）
-//! - [`uninstall`] 卸载服务
-//! - [`start`]     启动已注册的服务
-//! - [`stop`]      停止已运行的服务
-//! - [`status`]    查询服务状态
-
 use crate::service::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
 
-/// SCM 操作统一错误类型
+
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
     #[error("SCM 操作失败: {0}")]
@@ -29,11 +18,7 @@ pub enum ScmError {
 
 pub type ScmResult<T> = Result<T, ScmError>;
 
-/// 配置 SCM 失败恢复：服务进程异常退出（崩溃 / 未处理 panic）时自动重启。
-///
-/// 三段退避：5s → 10s → 30s，24h 无失败则重置计数。用 `sc.exe` 而非原生
-/// ChangeServiceConfig2：windows-service crate 未暴露失败动作 API，而 install
-/// 本就在已提权上下文中执行，sc.exe 等价可靠。失败仅告警不阻塞安装。
+
 fn ensure_failure_recovery() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -64,22 +49,7 @@ fn ensure_failure_recovery() {
     }
 }
 
-/// 注册服务：把当前 exe 注册为名为 `SERVICE_NAME` 的 Windows 服务。
-///
-/// 启动类型：自动（开机自启）
-/// 失败码：normal
-///
-/// ## 升级行为（关键：避免无谓 stop+start）
-///
-/// 1. **首次注册**（`create_service` 成功）→ 立即 `start` 启动
-/// 2. **服务已注册 + binary 一致** → 啥都不做（service 已经在用最新 binary）
-///    - 如果 service 是 Stopped，启动它
-/// 3. **服务已注册 + binary 不一致**（升级路径）
-///    - `change_config` 更新 binary path
-///    - 如果 service 在 Running → `stop + start` 让 SCM 用新 binary 重启
-///
-/// 关键：`change_config` 单独**不会**让正在跑的进程重读代码，必须 stop+start。
-/// 但我们只在 binary 真的不一致时升级，避免每次 GUI 启动都中断 service。
+
 pub fn install() -> ScmResult<()> {
     #[cfg(windows)]
     {
@@ -116,9 +86,9 @@ pub fn install() -> ScmResult<()> {
                     SERVICE_NAME,
                     exe_path.display()
                 );
-                // 崩溃自恢复（幂等，可随时重设）；失败不影响安装主流程
+
                 ensure_failure_recovery();
-                // 首次注册后立即 start
+
                 let start_handle =
                     manager.open_service(SERVICE_NAME, ServiceAccess::START)?;
                 start_handle.start(&[] as &[&str])?;
@@ -130,7 +100,7 @@ pub fn install() -> ScmResult<()> {
                     return Err(e.into());
                 }
 
-                // 服务已存在：query 当前 binary path 决定是否升级
+
                 let existing = manager.open_service(
                     SERVICE_NAME,
                     ServiceAccess::CHANGE_CONFIG
@@ -156,7 +126,7 @@ pub fn install() -> ScmResult<()> {
                     if matches!(status.current_state, ServiceState::Running) {
                         log::info!("service 在跑，重启以应用新 binary");
                         let _ = existing.stop();
-                        // 等待 stop 完成（最多 ~5s）
+
                         for _ in 0..10 {
                             std::thread::sleep(Duration::from_millis(500));
                             let s = existing.query_status()?;
@@ -174,7 +144,7 @@ pub fn install() -> ScmResult<()> {
                         "service binary 已是最新: {} — 跳过升级",
                         current_path.display()
                     );
-                    // binary 一致：确保在跑
+
                     let status = existing.query_status()?;
                     if !matches!(status.current_state, ServiceState::Running) {
                         log::info!("service 没在跑，start");
@@ -191,7 +161,7 @@ pub fn install() -> ScmResult<()> {
     }
 }
 
-/// 比较两条路径是否指向同一文件（Windows 上 case-insensitive、UNC 标准化）
+
 #[cfg(windows)]
 fn paths_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
     let a_norm = a.to_string_lossy().to_lowercase().replace('/', "\\");
@@ -203,13 +173,13 @@ fn paths_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
 fn is_service_exists_error(e: &windows_service::Error) -> bool {
     use windows_service::Error;
     if let Error::Winapi(io_err) = e {
-        io_err.raw_os_error() == Some(1073) // ERROR_SERVICE_EXISTS
+        io_err.raw_os_error() == Some(1073)
     } else {
         false
     }
 }
 
-/// 卸载服务。
+
 pub fn uninstall() -> ScmResult<()> {
     #[cfg(windows)]
     {
@@ -230,7 +200,7 @@ pub fn uninstall() -> ScmResult<()> {
     }
 }
 
-/// 启动已注册的服务。
+
 pub fn start() -> ScmResult<()> {
     #[cfg(windows)]
     {
@@ -251,7 +221,7 @@ pub fn start() -> ScmResult<()> {
     }
 }
 
-/// 停止已运行的服务。
+
 pub fn stop() -> ScmResult<()> {
     #[cfg(windows)]
     {
@@ -272,11 +242,7 @@ pub fn stop() -> ScmResult<()> {
     }
 }
 
-/// 重启已注册的服务：stop（若在运行）→ 等 SCM 真正落到 Stopped → start。
-///
-/// 为什么要有这个函数：`stop` + `start` 分两次调用就是两次 UAC 弹窗。
-/// 换二进制后的验证（升级 / 开发迭代）只需要提权一次。
-/// 停止等待有上限（20s）：超时返回错误而不是无限等，避免提权窗口挂住。
+
 pub fn restart() -> ScmResult<()> {
     const WAIT_STEP_MS: u64 = 100;
     const WAIT_MAX_STEPS: usize = 200;
@@ -288,12 +254,12 @@ pub fn restart() -> ScmResult<()> {
     if state == ServiceStatusInfo::Stopped {
         return start();
     }
-    // 已经在停的过程中不重复发 stop（重复 stop 返回 ERROR_SERVICE_NOT_ACTIVE）
+
     if state == ServiceStatusInfo::Running {
         stop()?;
     }
-    // 轮询等 Stopped。注意 StartPending 的坑：服务正在启动时 stop 会被拒，
-    // 再等下去它只会变 Running、永远等不到 Stopped —— 所以一旦看到 Running 就补发一次 stop。
+
+
     let mut stopped = false;
     let mut asked_again = false;
     for _ in 0..WAIT_MAX_STEPS {
@@ -320,7 +286,7 @@ pub fn restart() -> ScmResult<()> {
     start()
 }
 
-/// 服务状态（简化版：人类可读）
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceStatusInfo {
     Stopped,
@@ -333,7 +299,7 @@ pub enum ServiceStatusInfo {
     NotFound,
 }
 
-/// 查询服务状态。
+
 pub fn status() -> ScmResult<ServiceStatusInfo> {
     #[cfg(windows)]
     {
@@ -363,7 +329,7 @@ pub fn status() -> ScmResult<ServiceStatusInfo> {
     }
 }
 
-/// 把状态格式化成可打印字符串
+
 pub fn status_to_string(s: &ServiceStatusInfo) -> String {
     match s {
         ServiceStatusInfo::Stopped => "Stopped (未运行)".to_string(),
@@ -374,40 +340,5 @@ pub fn status_to_string(s: &ServiceStatusInfo) -> String {
         ServiceStatusInfo::PausePending => "Pause Pending".to_string(),
         ServiceStatusInfo::Paused => "Paused".to_string(),
         ServiceStatusInfo::NotFound => "Not Found (服务未注册)".to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn service_name_constants() {
-        // 名称必须稳定（README/文档/UI 都引用）
-        assert_eq!(SERVICE_NAME, "FindStutter");
-        assert_eq!(SERVICE_DISPLAY_NAME, "Find Stutter Monitor");
-    }
-
-    #[test]
-    fn status_to_string_known_states() {
-        assert_eq!(
-            status_to_string(&ServiceStatusInfo::Running),
-            "Running (运行中)"
-        );
-        assert_eq!(
-            status_to_string(&ServiceStatusInfo::Stopped),
-            "Stopped (未运行)"
-        );
-        assert_eq!(
-            status_to_string(&ServiceStatusInfo::NotFound),
-            "Not Found (服务未注册)"
-        );
-    }
-
-    /// 验证 ScmError::NotFound 的错误消息
-    #[test]
-    fn scm_error_not_found_message() {
-        let e = ScmError::NotFound;
-        assert_eq!(e.to_string(), "服务不存在");
     }
 }

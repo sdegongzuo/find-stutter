@@ -1,13 +1,3 @@
-# 气泡皮肤（bubble）：绿色完整指标三列布局
-# 布局：与 card 相同的三列三行——列1 CPU/内存/服务状态+心跳、
-# 列2 今日累计上行/下行/今日卡顿、列3 上传/下载/最近卡顿；
-# GPU 行默认隐藏（overlay.slint 的 show-gpu 开关），鼠标悬浮各行显示完整明细 tooltip。
-#
-# 颜色格式 #RRGGBB。风格参考截图中的绿色圆角气泡网速悬浮窗：
-#   - 浅绿底 + 深绿描边 + 大圆角
-#   - 文字统一深灰绿（label_color），各项指标同色
-#
-# 布局模式：bubble（绿色气泡）；card 为默认三列白卡
 layout = "bubble"
 
 width = 276.0
@@ -18,5 +8,4 @@ border_radius = 14.0
 font_size = 13.0
 label_color = "#3A4A36"
 
-# 可选吉祥物图片：把 PNG 放到本目录并填写文件名（如 "mascot.png"），留空不显示
 mascot = ""

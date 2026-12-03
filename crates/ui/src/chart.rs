@@ -1,18 +1,8 @@
-//! 趋势图渲染（PRD §6.2 方案 A：plotters → slint::Image）。
-//!
-//! 在后台线程把趋势图（次数堆叠柱状 + severity 配色）画到内存 RGBA 缓冲，
-//! 转 `slint::SharedImageBuffer` 后经回调推回 UI 线程，由 UI 线程转
-//! `slint::Image` 设置。整个渲染不触碰 slint 窗口，可安全在后台线程执行
-//! （PRD §6.3：趋势图渲染较重，放后台避免 UI 冻结）。
-
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use crate::analytics::{ResourceData, ResourcePoint, ResourceView, TrendPoint};
 
-/// 把 plotters 的 RGB（3 字节/像素）缓冲转成 slint 可用的 RGBA8 缓冲（alpha=255 不透明）。
-///
-/// plotters 的 `BitMapBackend::with_buffer` 按 RGB 解释缓冲，渲染完再补 alpha=255
-/// 交给 slint。趋势图/饼图/资源图三处都需要这一步，统一收敛到本函数避免重复。
+
 fn rgb_to_rgba8(rgb: &[u8], w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
     let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
     {
@@ -29,19 +19,12 @@ fn rgb_to_rgba8(rgb: &[u8], w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
     buffer
 }
 
-/// 渲染趋势图。
-///
-/// - 成功：回调收到 `Some(SharedPixelBuffer<Rgba8Pixel>)`（已渲染的位图）。
-/// - 失败/无数据：回调收到 `None`（UI 端保持占位文本）。
-///
-/// `on_done` 在后台线程调用（调用方负责 `invoke_from_event_loop` 推回 UI），
-/// 因此本函数本身不触碰 slint 窗口；`SharedPixelBuffer` 是 `Send`，
-/// 可安全跨线程传回 UI 线程后转 `slint::Image::from_rgba8`。
+
 pub(crate) fn render_trend_chart<F>(trend: &[TrendPoint], w: u32, h: u32, on_done: F)
 where
     F: FnOnce(Option<SharedPixelBuffer<Rgba8Pixel>>) + Send + 'static,
 {
-    // 空数据 → 无图（UI 端显示「暂无趋势数据」占位）
+
     if trend.is_empty() {
         on_done(None);
         return;
@@ -49,8 +32,8 @@ where
 
     let width = w.max(1);
     let height = h.max(1);
-    // plotters 的 BitMapBackend 缓冲按 RGB（3 字节/像素）解释，
-    // 渲染完再转 RGBA8（alpha=255）交给 slint。
+
+
     let mut rgb: Vec<u8> = vec![0xFF; (width * height * 3) as usize];
 
     {
@@ -90,7 +73,7 @@ where
             .draw()
             .ok();
 
-        // severity 配色：minor 浅蓝 / major 橙 / critical 红（堆叠）
+
         for (i, p) in trend.iter().enumerate() {
             let x0 = i as f64;
             let x1 = x0 + 0.7;
@@ -115,21 +98,17 @@ where
         root.present().ok();
     }
 
-    // RGB → RGBA8（alpha=255 不透明）
+
     let buffer = rgb_to_rgba8(&rgb, width, height);
 
     on_done(Some(buffer));
 }
 
 
-/// 把分桶键缩成坐标轴短标签（兼容三种粒度，PRD §4 F1 / E11）：
-/// - 天粒度键 `YYYY-MM-DD`       → `MM-DD`
-/// - 小时粒度键 `YYYY-MM-DD HH:00` → `HH:00`
-/// - 15 分钟粒度键 `YYYY-MM-DD HH:30`（或 `HH:15`/`HH:45`）→ `HH:MM`
 fn short_label(bucket: &str) -> String {
     let parts: Vec<&str> = bucket.split(' ').collect();
     match parts.as_slice() {
-        // 仅日期（天粒度）：YYYY-MM-DD → MM-DD
+
         [date] => {
             let d: Vec<&str> = date.split('-').collect();
             if d.len() == 3 {
@@ -138,32 +117,14 @@ fn short_label(bucket: &str) -> String {
                 date.to_string()
             }
         }
-        // 日期+时间（小时 / 15 分钟粒度）：取 `HH:MM` 部分
+
         [_, hm] => hm.to_string(),
-        // 其它（异常格式）原样返回，便于排查
+
         _ => bucket.to_string(),
     }
 }
 
-/// 渲染系统资源关联图（PRD F3 / M4）。
-///
-/// 与趋势图/饼图同范式：后台线程把 plotters 图（双 Y 轴）画到内存 RGBA 缓冲 →
-/// `SharedPixelBuffer` → 经回调推回 UI 线程转 `slint::Image`。
-///
-/// 内容：
-/// - 左轴（0-100）：CPU% / 内存% 绘 min–max 浅色带（Polygon，同色调低 alpha）+ avg 实线，
-///   GPU%（可选，仅 avg 实线，Nullable 时跳过）；min–max 带保留尖峰，避免只画 avg 被抹平
-///   （PRD §6.3/§8 要求看出与卡顿尖峰的对应）。
-/// - 右轴（磁盘 B/s 自适应量程）：磁盘读 / 写 B/s 同样绘 min–max 浅色带 + avg 实线
-///   （`ResourcePoint` 含 disk_read/write 的 min/max/avg，PRD §6.3「每像素桶取 min/max/avg」）；
-///   量纲差异用双轴处理（详见 `ResourceData` 注释；不再归一到左轴以免 % 曲线被淹没）。
-/// - 卡顿事件竖线：在事件桶位置画浅红竖线，直观看卡顿是否对齐资源尖峰。
-/// - X 轴域用「完整桶数」（0..bucket_count），与 `data.points.x` / `data.event_x` 真实桶序号对齐。
-/// - `view`：高级模式可选指标 + 对数轴（PRD §4 F3）：仅绘制 `view` 中启用的系列；
-///   磁盘读/写 B/s 在 `view.log_disk` 为真时改用对数归一（仍落在左轴 0-100 区，
-///   右轴 formatter 还原 B/s 不变），使数量级悬殊的磁盘尖峰可见。
-///
-/// - 成功：回调收到 `Some(...)`；无采样点（points 为空）→ `None`（UI 占位）。
+
 pub(crate) fn render_resource_chart<F>(
     data: &ResourceData,
     w: u32,
@@ -187,20 +148,13 @@ pub(crate) fn render_resource_chart<F>(
         let root = BitMapBackend::with_buffer(&mut rgb, (width, height)).into_drawing_area();
         root.fill(&WHITE).ok();
 
-        // X 轴域必须用「完整桶数」而非「非空桶数」：data.points.x 与 data.event_x
-        // 都是真实桶序号（0..bucket_count-1），只有用完整桶数做域，曲线与卡顿竖线才对齐，
-        // 否则（旧实现用非空桶数 n）曲线会被压缩、竖线错位到错误位置。
-        // 桶数 = 覆盖整段需 floor(span/bucket_secs)+1（含起止桶，故 +1）
+
         let bucket_count: f64 =
             (((data.span_secs + data.bucket_secs - 1) / data.bucket_secs) as f64) + 1.0;
         let max_disk = data.max_disk();
         let has_gpu = view.gpu && data.points.iter().any(|p| p.gpu_avg.is_some());
 
-        // 双轴处理量纲差异（PRD F3）：左轴 0-100 画 CPU%/内存%/GPU%；
-        // 磁盘 B/s 与 % 差几个数量级，单独放右轴。为兼容 plotters 0.3.7 的 API，
-        // 两条轴坐标都取 0-100，磁盘值按 max_disk 归一到 0-100 后画在左轴坐标区，
-        // 右轴标签由 formatter 把 0-100 还原为 B/s（见 fmt_bytes）。这样既不淹没
-        // % 曲线，又能在同一像素区叠出磁盘曲线。
+
         let mut chart = ChartBuilder::on(&root)
             .margin(8)
             .x_label_area_size(34)
@@ -227,7 +181,7 @@ pub(crate) fn render_resource_chart<F>(
             .draw()
             .ok();
 
-        // 卡顿事件竖线（浅红，置于最底层）
+
         for ex in &data.event_x {
             let x = *ex as f64;
             chart
@@ -238,9 +192,7 @@ pub(crate) fn render_resource_chart<F>(
                 .ok();
         }
 
-        // CPU% / 内存%：min–max 浅色带（Polygon 填充，比实线更浅的同色调、低 alpha）
-        // + avg 实线。只画 avg 会把尖峰抹平（PRD §6.3/§8 要求看出与卡顿尖峰的对应）。
-        // 仅当 view 对应开关开启时绘制（F3 高级可选指标）。
+
         if view.cpu {
             chart
                 .draw_series(std::iter::once(Polygon::new(
@@ -248,7 +200,7 @@ pub(crate) fn render_resource_chart<F>(
                     RGBColor(0xc4, 0x4c, 0x4c).mix(0.15).filled(),
                 )))
                 .ok();
-            // 左轴：CPU% avg（红）
+
             chart
                 .draw_series(LineSeries::new(
                     data.points.iter().map(|p| (p.x as f64, p.cpu_avg as f64)),
@@ -263,7 +215,7 @@ pub(crate) fn render_resource_chart<F>(
                     RGBColor(0x4c, 0x9a, 0xc4).mix(0.15).filled(),
                 )))
                 .ok();
-            // 左轴：内存% avg（蓝）
+
             chart
                 .draw_series(LineSeries::new(
                     data.points.iter().map(|p| (p.x as f64, p.mem_avg as f64)),
@@ -271,7 +223,7 @@ pub(crate) fn render_resource_chart<F>(
                 ))
                 .ok();
         }
-        // 左轴：GPU%（可选，橙）—仅 avg 实线（GPU 仅有 avg，无 min/max）
+
         if has_gpu {
             chart
                 .draw_series(LineSeries::new(
@@ -283,11 +235,7 @@ pub(crate) fn render_resource_chart<F>(
                 .ok();
         }
 
-        // 磁盘读/写 B/s：归一到 0-100 后画在左轴坐标区（右轴标签已还原为 B/s）。
-        // view.log_disk 为真时改用对数归一：norm(b)=log10(b+1)/log10(max_disk+1)*100，
-        // 仍落在 0-100 左轴坐标区，使数量级悬殊的磁盘尖峰可见。
-        // 磁盘同样含 min/max/avg：先画 min–max 浅色带（同色调低 alpha），再画 avg 实线，
-        // 保留尖峰（PRD §6.3/§8）。norm 闭包统一处理线性/对数归一，min/max/avg 共用之。
+
         let denom = if view.log_disk {
             (max_disk + 1.0).log10().max(f64::MIN_POSITIVE)
         } else {
@@ -337,7 +285,7 @@ pub(crate) fn render_resource_chart<F>(
                 .ok();
         }
 
-        // 图例（右上角）：仅列已启用的系列
+
         let mut legend: Vec<(RGBColor, &str)> = Vec::new();
         if view.cpu {
             legend.push((RGBColor(0xc4, 0x4c, 0x4c), "CPU%"));
@@ -372,13 +320,13 @@ pub(crate) fn render_resource_chart<F>(
         root.present().ok();
     }
 
-    // RGB → RGBA8（alpha=255 不透明）
+
     let buffer = rgb_to_rgba8(&rgb, width, height);
 
     on_done(Some(buffer));
 }
 
-/// 字节数（B/s）转人类可读短标签（供资源图右轴使用）。
+
 fn fmt_bytes(b: f64) -> String {
     if b >= 1e9 {
         format!("{:.1}G", b / 1e9)
@@ -391,11 +339,7 @@ fn fmt_bytes(b: f64) -> String {
     }
 }
 
-/// 构造 min–max 带的闭合坐标（正向 (x,min) 序列 + 反向 (x,max) 序列）。
-///
-/// 供资源图 `Polygon` 填充：CPU%/内存% 的 min–max 浅色带叠在 avg 实线之下，
-/// 把整段区间的波动（尖峰）显示出来（PRD §6.3/§8）。`data.points.x` 是真实桶序号，
-/// 与 X 轴域（完整桶数）对齐。
+
 fn band_polygon(
     points: &[ResourcePoint],
     min: impl Fn(&ResourcePoint) -> f64,

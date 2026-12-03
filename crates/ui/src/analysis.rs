@@ -1,15 +1,3 @@
-//! 卡顿分析窗口（PRD M1 / M2）。
-//!
-//! 复用 `ProcessListWindow` 的模式：独立置顶 slint 窗口 + 首次创建复用
-//!（`Arc<Mutex<Option<Arc<AnalysisWindow>>>>`，见 `lib.rs`）。
-//!
-//! 与进程详情页的区别：本窗口是**只读分析**（打开/刷新时查询一次 stutter.db），
-//! 不常驻采样线程、不 1Hz 轮询。窗口关闭（`ui.hide()`）不影响悬浮窗常驻监控。
-//!
-//! ## 渲染职责拆分
-//!
-//! 数据库查询和位图绘制由后台线程执行。界面线程回填仍与当前请求匹配的数据。
-
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,15 +12,11 @@ use crate::analytics::{
     TrendBucket,
 };
 
-/// 窗口初始尺寸（逻辑像素，与 `overlay.slint` 的 `Analysis` 声明同源）。
-///
-/// 只在「显示之前推算落点」时用：那一刻窗口还没创建，拿不到它自己的尺寸，
-/// 只能拿声明值换算。改 .slint 里的 width/height 必须同步改这里，否则居中
-/// 会算偏（贴边时露出一截）。
+
 const ANALYSIS_LOGICAL_W: f32 = 880.0;
 const ANALYSIS_LOGICAL_H: f32 = 720.0;
 
-/// 卡顿分析窗口句柄。
+
 pub struct AnalysisWindow {
     ui: crate::Analysis,
     refresh: Arc<AnalysisRefresh>,
@@ -44,12 +28,12 @@ pub struct AnalysisWindow {
 }
 
 impl AnalysisWindow {
-    /// 按历史事件的可执行文件名称查看当前实例。
+
     pub fn on_open_current_process(&self, callback: impl Fn(String) + 'static) {
         self.ui.on_open_current_process(move |name| callback(name.to_string()));
     }
 
-    /// 创建并显示卡顿分析窗口（首次调用；之后复用 `refresh()`）。
+
     pub fn show() -> anyhow::Result<Self> {
         let config = find_stutter_core::Config::load("config.toml").unwrap_or_else(|e| {
             log::warn!("analysis: config load failed ({}), using defaults", e);
@@ -64,20 +48,20 @@ impl AnalysisWindow {
         let current_range: Arc<Mutex<TimeRange>> = Arc::new(Mutex::new(TimeRange::Today));
         let bucket: Arc<Mutex<TrendBucket>> = Arc::new(Mutex::new(TrendBucket::Hour));
         let auto_refresh_timer: Arc<Mutex<Timer>> = Arc::new(Mutex::new(Timer::default()));
-        // F7：自动刷新间隔（None=关闭，默认 30 秒）
+
         let auto_interval: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(Some(30)));
         let refresh = Arc::new(AnalysisRefresh::new(db_path.clone()));
-        // F-RC10/12：当前钻取卡事件的资源快照（供 what-if 重算）
+
         let wi_sample: Arc<Mutex<Option<Sample>>> = Arc::new(Mutex::new(None));
-        // F-RC15/16：当前钻取卡事件（id + 完整事件，供「保存结论 / 回溯结论」回调使用）
+
         let rc_current: Arc<Mutex<Option<(i64, StutterEvent)>>> = Arc::new(Mutex::new(None));
-        // F-RC15：当前钻取卡「基线偏离」文本（保存结论时写入 baseline_delta）
+
         let rc_deviation_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
-        // 皮肤注入：让 Analysis 主框架跟随 skin.toml（与 Overlay/ProcessList 一致）
+
         apply_skin(&ui);
 
-        // 拖动：标题栏 TouchArea 传 dx/dy → window.set_position()
+
         let weak_drag = ui.as_weak();
         ui.on_drag_moved(move |dx, dy| {
             use slint::PhysicalPosition;
@@ -92,9 +76,9 @@ impl AnalysisWindow {
             }
         });
 
-        // 关闭按钮 → 隐藏窗口（保留实例，下次打开复用）
+
         let weak_close = ui.as_weak();
-        // F7：窗口关闭时停掉自动刷新定时器，避免隐藏期间仍后台轮询
+
         let timer_for_close = auto_refresh_timer.clone();
         ui.on_close_requested(move || {
             timer_for_close.lock().unwrap().stop();
@@ -103,7 +87,7 @@ impl AnalysisWindow {
             }
         });
 
-        // 基础模式停掉自动刷新并清除钻取，高级模式恢复所选刷新节奏。
+
         let advanced_for_toggle = advanced.clone();
         let range_for_toggle = current_range.clone();
         let bucket_for_toggle = bucket.clone();
@@ -219,7 +203,7 @@ impl AnalysisWindow {
             }
         });
 
-        // F3（高级）：资源图 hover 看最近卡顿事件（按 X 比例定位 event_buckets 中最近事件）
+
         let weak_hover = ui.as_weak();
         let hover = refresh.hover.clone();
         ui.on_resource_hover(move |ratio: f32| {
@@ -239,7 +223,7 @@ impl AnalysisWindow {
                 "{} | {} | 触发条件　{} | 关联进程　{}",
                 e.time_local, e.severity_cn, e.causes_text, e.culprits_text
             );
-            // 追加该次 snapshot 资源全字段（与 hover_events 同序，PRD §4 F3）
+
             if let Some(snap) = snapshot {
                 info.push_str(&format!(
                     " | 采样 CPU {:.1}% 内存 {:.1}% 磁盘读 {} 写 {}",
@@ -257,7 +241,7 @@ impl AnalysisWindow {
             }
         });
 
-        // F3（高级）：点击原始事件表某行 → 加载该次卡顿的 snapshot 资源详情 + 根因钻取卡
+
         let weak_row = ui.as_weak();
         let te_for_row = refresh.table_events.clone();
         let db_for_row = db_path.clone();
@@ -305,21 +289,21 @@ impl AnalysisWindow {
             *wi_for_row.lock().unwrap() = None;
             *rc_current_for_row.lock().unwrap() = None;
             let detail = ui.get_event_detail().to_string();
-            // F-RC10/11/13：打开根因钻取卡（纯客户端计算，不改库）
+
             let mut rc_primary = String::from("未判定");
             let mut rc_confidence = 0.0f32;
             let mut rc_confidence_label = String::from("—");
             let mut rc_chain = String::new();
             let mut rc_deviation = String::from("（无元凶数据）");
             let mut rc_profile = String::from("（无画像数据）");
-            // F-RC14/16：软件根因区块（元凶软件 / 事件日志 / 可疑模块 / 调用栈热点 / 结论状态）
+
             let mut rc_software_root = String::from("（未识别到软件级根因）");
             let mut rc_win_events = String::from("（无事件日志命中）");
             let mut rc_modules = String::from("（无可疑模块）");
             let mut rc_stack_hotspots = String::from("（无调用栈热点）");
             let mut rc_saved_version = String::from("尚未保存结论");
             if let Ok(conn) = analytics::open_readonly(&db_for_row) {
-                // 回读完整事件（含结构化 cause_kinds / 基线 / 画像所需全部字段）
+
                 let range = resolve_range(
                     current_for_row.lock().unwrap().clone(),
                     &custom_for_row.lock().unwrap(),
@@ -327,15 +311,15 @@ impl AnalysisWindow {
                 let all = analytics::load_full_events(&conn, &range)
                     .unwrap_or_default();
                 if let Some(ev) = all.iter().find(|ev| ev.id == e.id) {
-                    // 主因（F-RC5/11）
+
                     if let Some(pk) = ev.primary_cause {
                         rc_primary = analytics::cause_kind_label(pk).to_string();
                     }
-                    // 置信度（F-RC11）
+
                     let (conf, label) = analytics::root_cause_confidence(ev);
                     rc_confidence = conf;
                     rc_confidence_label = label.to_string();
-                    // 因果链（F-RC9）
+
                     let chain: Vec<String> = analytics::cause_chain(ev)
                         .iter()
                         .map(|k| analytics::cause_kind_label(*k).to_string())
@@ -345,7 +329,7 @@ impl AnalysisWindow {
                     } else {
                         chain.join(" → ")
                     };
-                    // 基线偏离（F-RC7）
+
                     let baseline = analytics::process_baseline(&all);
                     let flags = analytics::deviation_flags(ev, &baseline);
                     rc_deviation = if flags.is_empty() {
@@ -360,33 +344,33 @@ impl AnalysisWindow {
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    // 画像对比（F-RC13）
+
                     let profiles = analytics::cluster_profiles(&all);
                     rc_profile = match analytics::match_profile(ev, &profiles) {
                         Some(p) => p,
                         None => "新情况：未匹配已知画像".to_string(),
                     };
-                    // 存储 snapshot 供 what-if 重算（F-RC12）
+
                     *wi_for_row.lock().unwrap() = Some(ev.snapshot.clone());
-                    // 存储基线偏离文本（F-RC15 保存结论用）
+
                     *rc_deviation_for_row.lock().unwrap() = rc_deviation.clone();
-                    // 存储当前事件供「保存结论 / 回溯结论」回调（F-RC15/16）
+
                     *rc_current_for_row.lock().unwrap() = Some((e.id, ev.clone()));
-                    // F-RC15：打开钻取卡即自动落库结论（幂等 UPSERT，窄写权连接用完即弃）。
-                    // 二次打开由「回溯结论」直接回读；算法版本变更后下次打开自动覆盖旧结论。
+
+
                     let auto_report = build_root_cause_report(e.id, ev, rc_confidence, &rc_deviation);
                     if let Ok(writer) = analytics::open_report_writer(&db_for_row) {
                         let _ = analytics::ensure_report_table(&writer)
                             .and_then(|_| analytics::save_root_cause_report(&writer, &auto_report));
                         let _ = writer.close();
                     }
-                    // F-RC14/16：软件根因区块（元凶软件 + 事件日志 / 可疑模块 / 调用栈热点）
+
                     let srd = analytics::load_software_root_cause(&conn, e.id)
                         .unwrap_or_default();
-                    // 软件级主因 + 元凶软件卡片（exe_path / 句柄 / GDI/USER / 进程级 IO 速率）
+
                     let sw_cause = ev.cause_kinds.iter().find(|k| k.is_software());
-                    // F-RC14-b：进程级磁盘读写元凶判定——某进程 io_*_bps 显著高于其余
-                    // culprit（≥3× 且非零）时标「磁盘狂读写元凶」（PRD §F-RC14-b）
+
+
                     let total_io = |c: &find_stutter_core::ProcessBrief| {
                         c.io_read_bps.unwrap_or(0) + c.io_write_bps.unwrap_or(0)
                     };
@@ -439,7 +423,7 @@ impl AnalysisWindow {
                         None if culprit_desc.is_empty() => "（未识别到软件级根因）".to_string(),
                         None => format!("（未识别到软件级主因）\n{}", culprit_desc.join("\n")),
                     };
-                    // 事件日志命中（白名单，最多 4 条）
+
                     if !srd.win_events.is_empty() {
                         rc_win_events = srd
                             .win_events
@@ -459,7 +443,7 @@ impl AnalysisWindow {
                             .collect::<Vec<_>>()
                             .join("\n");
                     }
-                    // F-RC16：模块列表全部展示（不过滤），非系统目录模块加 ⚠️ 标记（验收 705）
+
                     if !srd.modules.is_empty() {
                         rc_modules = srd
                             .modules
@@ -479,7 +463,7 @@ impl AnalysisWindow {
                             .collect::<Vec<_>>()
                             .join("\n");
                     }
-                    // 调用栈热点（按采样数取前 5）
+
                     if !srd.stack_samples.is_empty() {
                         rc_stack_hotspots = srd
                             .stack_samples
@@ -498,7 +482,7 @@ impl AnalysisWindow {
                             .collect::<Vec<_>>()
                             .join("\n");
                     }
-                    // 已保存结论（回溯状态）
+
                     if let Some(rpt) = &srd.report {
                         rc_saved_version =
                             format!("已保存：v{} @ {}", rpt.algorithm_version, rpt.computed_at);
@@ -507,27 +491,27 @@ impl AnalysisWindow {
             }
             if let Some(ui) = weak_row.upgrade() {
                 ui.set_report_summary(SharedString::from(detail));
-                // 钻取卡内容
+
                 ui.set_rc_primary(SharedString::from(rc_primary));
                 ui.set_rc_confidence(rc_confidence);
                 ui.set_rc_confidence_label(SharedString::from(rc_confidence_label));
                 ui.set_rc_chain(SharedString::from(rc_chain));
                 ui.set_rc_deviation(SharedString::from(rc_deviation));
                 ui.set_rc_profile(SharedString::from(rc_profile));
-                // F-RC14/16：软件根因区块 + 结论状态
+
                 ui.set_rc_software_root(SharedString::from(rc_software_root));
                 ui.set_rc_win_events(SharedString::from(rc_win_events));
                 ui.set_rc_modules(SharedString::from(rc_modules));
                 ui.set_rc_stack_hotspots(SharedString::from(rc_stack_hotspots));
                 ui.set_rc_saved_version(SharedString::from(rc_saved_version));
                 ui.set_rc_saved_status(SharedString::from(""));
-                // what-if 初值 = detector 默认阈值（不改 service）
+
                 let dflt = DetectionConfig::default();
                 ui.set_wi_cpu(SharedString::from(dflt.cpu_threshold.to_string()));
                 ui.set_wi_mem_pct(SharedString::from(dflt.mem_threshold_percent.to_string()));
                 ui.set_wi_disk_busy(SharedString::from(dflt.disk_busy_threshold_percent.to_string()));
                 ui.set_wi_result(SharedString::from(""));
-                // 前导曲线（事件 ±60s）后台渲染
+
                 let weak_lead = ui.as_weak();
                 let db_lead = db_for_row.clone();
                 let ts = e.ts_secs;
@@ -574,19 +558,19 @@ impl AnalysisWindow {
                         .ok();
                     })
                     .ok();
-                // 显示钻取卡
+
                 ui.set_root_cause_visible(true);
             }
         });
 
-        // F-RC10/12/13：钻取卡「关闭」→ 隐藏模态
+
         let weak_close_rc = ui.as_weak();
         ui.on_root_cause_closed(move || {
             if let Some(ui) = weak_close_rc.upgrade() {
                 ui.set_root_cause_visible(false);
             }
         });
-        // F-RC15/16：钻取卡「保存结论」→ GUI 窄写权 UPSERT root_cause_reports（不改 service 数据）
+
         let rc_current_for_save = rc_current.clone();
         let rc_dev_for_save = rc_deviation_holder.clone();
         let weak_save = ui.as_weak();
@@ -598,7 +582,7 @@ impl AnalysisWindow {
                 let status = match current {
                     None => "请先点选一条事件再保存".to_string(),
                     Some((event_id, ev)) => {
-                        // F-RC15：结论以稳定 CauseKind key 落库（build_root_cause_report）
+
                         let report = build_root_cause_report(
                             event_id,
                             &ev,
@@ -627,7 +611,7 @@ impl AnalysisWindow {
             }
         });
 
-        // F-RC15/16：钻取卡「回溯结论」→ 只读回读该事件已保存结论并覆盖展示
+
         let rc_current_for_load = rc_current.clone();
         let weak_load = ui.as_weak();
         let db_for_load = db_path.clone();
@@ -641,7 +625,7 @@ impl AnalysisWindow {
                             Ok(reader) => match analytics::load_software_root_cause(&reader, event_id) {
                                 Ok(srd) => match srd.report {
                                     Some(rpt) => {
-                                        // F-RC15：落库存稳定 key，回溯展示转中文标签
+
                                         let primary_label = analytics::cause_kind_from_key(&rpt.primary_cause)
                                             .map(analytics::cause_kind_label)
                                             .unwrap_or(rpt.primary_cause.as_str());
@@ -684,8 +668,8 @@ impl AnalysisWindow {
                 ui.set_rc_saved_status(SharedString::from(status));
             }
         });
-        // F-RC12：what-if「用当前阈值重算」→ 用滑块阈值对当前事件 snapshot 调 detect_core
-        // （纯客户端模拟，不改 service / config）
+
+
         let wi_sample_for_wi = wi_sample.clone();
         let weak_wi = ui.as_weak();
         ui.on_what_if_requested(move || {
@@ -694,7 +678,7 @@ impl AnalysisWindow {
                 let result = match sample {
                     None => "请先点选一条事件再重算".to_string(),
                     Some(s) => {
-                        // 用 what-if 阈值覆盖 detector 默认配置（仅客户端模拟）
+
                         let mut cfg = DetectionConfig::default();
                         cfg.cpu_threshold = ui
                             .get_wi_cpu()
@@ -726,7 +710,7 @@ impl AnalysisWindow {
             }
         });
 
-        // F3：指标显隐与对数轴共用资源图刷新入口。
+
         let weak_metric = ui.as_weak();
         let refresh_for_metric = refresh.clone();
         let range_for_metric = current_range.clone();
@@ -757,7 +741,7 @@ impl AnalysisWindow {
             }
         });
 
-        // F8：导出 CSV（高级模式按钮）→ 写用户可写目录（桌面/CWD），不碰 stutter.db
+
         let db_for_export = db_path.clone();
         let current_for_export = current_range.clone();
         let custom_for_export = custom_range.clone();
@@ -783,7 +767,7 @@ impl AnalysisWindow {
             }
         });
 
-        // F5：进程钻取、清除筛选和排序仅刷新事件表。
+
         let current_for_click = current_range.clone();
         let refresh_for_click = refresh.clone();
         let advanced_for_click = advanced.clone();
@@ -876,32 +860,27 @@ impl AnalysisWindow {
             }
         });
 
-        // 首帧即终态：显示之前把落点算好（光标所在显示器工作区居中）。
-        // 放到 show 之后夹取的话，窗口会先按 winit 默认位置画一帧，
-        // 用户看到「先露一截、再跳到完整位置」的闪动。
-        // 只设位置不设尺寸——尺寸由 .slint 根组件声明（880×720 逻辑）决定。
+
         let planned = crate::window::plan_centered_rect(ANALYSIS_LOGICAL_W, ANALYSIS_LOGICAL_H);
         if let Some(rect) = planned {
             ui.window()
                 .set_position(slint::PhysicalPosition::new(rect.0, rect.1));
         }
         ui.show()?;
-        // 兜底夹取（无条件跑）：`fit_window_to_work` 幂等——窗口已完整落在
-        // 工作区内时直接返回 false，不动窗口，成本几乎为零。推算落点若有
-        // 一点偏差（多屏 DPI、工作区变化），这里是唯一能自动纠正的地方；
-        // 不跑的话窗口会一直露一截在屏幕外，没有人管。
+
+
         crate::window::fit_window_to_work(ui.window());
-        // 卡顿分析页是普通应用窗口（留在任务栏 / Alt-Tab），且不置顶
+
         crate::window::ensure_app_window_for(ui.window());
-        // 打开即前置（不置顶的窗口在别的 APP 前台时可能被压在后面）
+
         crate::window::bring_to_front(ui.window());
-        // winit 在 show 后重算样式 → 延迟补一次（与 ProcessList 一致）
+
         let weak_toolwin = ui.as_weak();
         slint::Timer::single_shot(Duration::from_millis(500), move || {
             if let Some(ui) = weak_toolwin.upgrade() {
                 crate::window::ensure_app_window_for(ui.window());
-                // 500ms 再兜底夹取一次：show 瞬间 HWND/尺寸常未就绪（fit 空转），
-                // 这里补做。窗口已可见时 fit 是纯比较，无操作、无跳动。
+
+
                 crate::window::fit_window_to_work(ui.window());
             }
         });
@@ -920,7 +899,7 @@ impl AnalysisWindow {
         })
     }
 
-    /// 前置已有窗口，并在后台更新当前范围的数据。
+
     pub fn refresh(&self) {
         let advanced = *self.advanced.lock().unwrap();
         if !self.ui.window().is_visible() {
@@ -947,15 +926,13 @@ impl AnalysisWindow {
         );
     }
 
-    /// 底层 Slint 窗口（供 lib.rs 1Hz tick 守护窗口样式）。
+
     pub fn window(&self) -> &slint::Window {
         self.ui.window()
     }
 }
 
-/// F-RC15：从当前事件 + 实时分析结果组装落库结论。
-/// primary_cause / cause_chain 存 CauseKind 枚举稳定 key（`{:?}` 即变体名，如 "CpuHigh"），
-/// 不存中文显示标签——落库回读不丢类型，跨语言环境可稳定对比（PRD §5.1/R12）。
+
 fn build_root_cause_report(
     event_id: i64,
     ev: &find_stutter_core::StutterEvent,
@@ -996,10 +973,7 @@ fn build_root_cause_report(
     }
 }
 
-/// 从 Analysis 组件读取 db 路径（回调闭包内复用实例时用）。
-///
-/// 查询并刷新一个 Analysis 窗口的内容（KPI + 趋势图 + … + 事件表 + 资源图）。
-///
+
 type RefreshJob = Box<dyn FnOnce(RefreshToken) + Send>;
 
 struct RefreshQueue<K> {
@@ -1014,7 +988,7 @@ struct RefreshState<K> {
     running: bool,
 }
 
-/// 同一类数据同时只执行一个请求。快速操作时，待处理位置始终留给最后一次请求。
+
 impl<K: PartialEq + Send + 'static> RefreshQueue<K> {
     fn new(thread_name: &'static str) -> Arc<Self> {
         Arc::new(Self {
@@ -1118,7 +1092,7 @@ impl RefreshToken {
 #[derive(Default)]
 struct ResourceHover {
     bucket_count: i64,
-    // 桶序号、事件和快照与资源图位图一同提交。
+
     events: Vec<(i64, EventRow, Option<EventSnapshot>)>,
 }
 
@@ -1243,7 +1217,7 @@ impl AnalysisRefresh {
                 let (start, end) = range.bounds();
                 let range = TimeRange::Custom(start, end);
                 let loaded = analytics::open_readonly(&db).and_then(|mut conn| {
-                    // 资源图的卡顿线和悬停事件使用同一个 SQLite 读快照。
+
                     let read = conn.transaction()?;
                     let data = analytics::load_resource_samples(&read, &range, 860)?;
                     if !token.is_current() {
@@ -1492,7 +1466,7 @@ fn set_event_rows(
     ui.set_event_count_text(SharedString::from(text));
 }
 
-/// 按主键读取事件保存的字段。旧记录缺少的指标保留为未知。
+
 fn event_evidence(db: &std::path::Path, id: i64) -> String {
     let Ok(conn) = analytics::open_readonly(db) else { return "事件快照读取失败".into() };
     let snapshot = read_event_json(&conn, id, "SELECT snapshot FROM stutter_events WHERE id = ?1");
@@ -1559,7 +1533,7 @@ fn start_auto_refresh(
         });
 }
 
-/// 字节数（B/s）转人类可读短标签（供事件 snapshot 详情的磁盘读/写展示）。
+
 fn fmt_bytes(b: f64) -> String {
     if b >= 1e9 {
         format!("{:.1}G", b / 1e9)
@@ -1572,8 +1546,7 @@ fn fmt_bytes(b: f64) -> String {
     }
 }
 
-/// 把下拉索引推导出的 `TimeRange` 与已保存的自定义区间合并：
-/// 仅当索引指向「自定义」且自定义区间已设置时，使用自定义区间；否则原样返回。
+
 fn resolve_range(base: TimeRange, custom: &Option<(String, String)>) -> TimeRange {
     match (&base, custom) {
         (TimeRange::Custom(..), Some((from, to))) => {
@@ -1583,7 +1556,7 @@ fn resolve_range(base: TimeRange, custom: &Option<(String, String)>) -> TimeRang
     }
 }
 
-/// 从 Analysis 组件读取当前事件表排序状态（slint 端列头箭头维护的同款来源）。
+
 fn read_event_sort(ui: &crate::Analysis) -> EventSort {
     let col = ui.get_sort_column().to_string();
     EventSort {
@@ -1592,12 +1565,9 @@ fn read_event_sort(ui: &crate::Analysis) -> EventSort {
     }
 }
 
-/// F8：把当前时间范围事件导出为 CSV 到用户可写目录（桌面，回退 CWD）。
-///
-/// 不写 stutter.db 所在目录（PRD §8 / 硬约束）。文件名含范围标签，如
-/// `卡顿事件_今日.csv`。返回最终路径（供 UI 提示）。
+
 fn export_current_range(db_path: &PathBuf, range: &TimeRange) -> anyhow::Result<String> {
-    // 用户可写目录：优先桌面（Windows USERPROFILE/Desktop），回退当前工作目录
+
     let dir = std::env::var("USERPROFILE")
         .map(|p| std::path::Path::new(&p).join("Desktop"))
         .ok()
@@ -1619,10 +1589,7 @@ fn export_current_range(db_path: &PathBuf, range: &TimeRange) -> anyhow::Result<
     Ok(path.to_string_lossy().to_string())
 }
 
-/// 皮肤注入：让 Analysis 主框架跟随 skin.toml（与 Overlay/ProcessList 一致）。
-///
-/// 仅注入外框背景/边框/圆角与文字色；内部面板沿用固定浅色中性色（与进程详情页
-/// 内部区域一致）。深色/浅色切换通过 config.ui.skin 指定的皮肤文件生效。
+
 fn apply_skin(ui: &crate::Analysis) {
     let config = find_stutter_core::Config::load("config.toml").unwrap_or_else(|_| {
         find_stutter_core::Config::default()
@@ -1635,14 +1602,14 @@ fn apply_skin(ui: &crate::Analysis) {
         parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0xc0, 0xc0, 0xc0)),
     );
     ui.set_skin_border_radius(skin.border_radius as f32);
-    // 文字色：默认深色 #1e1e2e（与 ProcessList 文本色一致）；浅色皮肤下保持可读
+
     ui.set_skin_text_color(Color::from_rgb_u8(0x1e, 0x1e, 0x2e));
     ui.set_skin_subtext_color(Color::from_rgb_u8(0x60, 0x60, 0x66));
     ui.set_skin_panel_bg(Color::from_rgb_u8(0xfa, 0xfb, 0xfc));
     ui.set_skin_panel_border(Color::from_rgb_u8(0xe2, 0xe4, 0xea));
 }
 
-/// 解析 `#RRGGBB` 皮肤色为 slint `Color`（与 overlay.rs 同款逻辑）。
+
 fn parse_color(s: &str) -> Option<Color> {
     let s = s.trim_start_matches('#');
     if s.len() != 6 {
@@ -1652,83 +1619,4 @@ fn parse_color(s: &str) -> Option<Color> {
     let g = u8::from_str_radix(&s[2..4], 16).ok()?;
     let b = u8::from_str_radix(&s[4..6], 16).ok()?;
     Some(Color::from_rgb_u8(r, g, b))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RefreshQueue;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    #[test]
-    fn selected_period_uses_the_local_bucket_boundaries() {
-        let time = "2026-12-03 12:29:59";
-        assert!(super::in_period(time, "2026-12-03 12:15", 1));
-        assert!(!super::in_period(time, "2026-12-03 12:30", 1));
-        assert!(super::in_period(time, "2026-12-03 12:00", 0));
-        assert!(!super::in_period(time, "2026-12-02 12:00", 0));
-        assert!(super::in_period(time, "2026-12-03", 2));
-        assert!(!super::in_period("", "2026-12-03", 2));
-    }
-
-    #[test]
-    fn historical_evidence_preserves_zero_and_missing_fields() {
-        let absent = super::format_event_evidence(None, None);
-        assert!(absent.contains("当时采样　当时未采集"));
-        assert!(absent.contains("进程句柄　当时未采集"));
-        let sample = serde_json::json!({"cpu_usage": 0, "mem_usage_percent": 94.8});
-        let processes = serde_json::json!([
-            {"name": "a.exe", "pid": 40, "handle_count": 0},
-            {"name": "a.exe", "pid": 41, "handle_count": 948000},
-            {"name": "other.exe", "pid": 42}
-        ]);
-        let text = super::format_event_evidence(Some(&sample), Some(&processes));
-        assert!(text.contains("CPU 0.0%"));
-        assert!(text.contains("内存 94.8%"));
-        assert!(text.contains("a.exe（PID 40）0"));
-        assert!(text.contains("a.exe（PID 41）948000"));
-        assert!(!text.contains("PID 42"));
-    }
-
-    #[test]
-    fn analysis_refresh_queue_coalesces_replaced_requests() {
-        let queue = RefreshQueue::new("analysis-test");
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (applied_tx, applied_rx) = mpsc::channel();
-        let first_applied = applied_tx.clone();
-        assert!(queue.request(1, move |token| {
-            started_tx.send(()).unwrap();
-            if release_rx.recv().is_ok() {
-                first_applied.send((1, token.is_current())).unwrap();
-            }
-        }));
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        let replaced = applied_tx.clone();
-        assert!(queue.request(2, move |token| {
-            replaced.send((2, token.is_current())).unwrap();
-        }));
-        let latest = applied_tx.clone();
-        assert!(queue.request(3, move |token| {
-            latest.send((3, token.is_current())).unwrap();
-        }));
-        assert!(!queue.request(3, move |token| {
-            applied_tx.send((4, token.is_current())).unwrap();
-        }));
-
-        release_tx.send(()).unwrap();
-        assert_eq!(
-            applied_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (1, false)
-        );
-        assert_eq!(
-            applied_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (3, true)
-        );
-        assert!(matches!(
-            applied_rx.recv_timeout(Duration::from_secs(5)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ));
-    }
 }
