@@ -3,9 +3,10 @@
 ## 环境要求
 
 - **OS**: Windows 10/11
-- **Rust**: 1.75+ (stable，本机 1.97.1)
-- **rtk**: 0.42+（cargo 工具链包装，本机位于 `/d/app/cargo/bin/rtk`；项目约定所有
-  cargo 命令用 `rtk cargo ...` 包裹，裸 cargo 亦可）
+- **Rust**: 1.85 或更高版本（工作区使用 Rust 2024 edition）
+- **RTK**: 本机 Cargo 命令统一使用 `rtk cargo ...`，GitHub Actions 使用 runner 的 Cargo。
+
+在开发机维护本项目时，按 [构建与测试](docs/并行开发规范.md#3-构建与测试) 使用共享构建槽。在队列内执行下文的 Cargo 命令。
 
 ## 快速开始
 
@@ -19,11 +20,7 @@ cd find-stutter
 ### 2. 编译
 
 ```bash
-# 使用 rtk（项目约定）
 rtk cargo build --release
-
-# 或直接用 cargo
-cargo build --release
 ```
 
 产物（均在 `target/release/`）：

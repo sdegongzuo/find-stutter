@@ -1,13 +1,11 @@
-# Windows 测试流水线：本机队列的快速闸门 + 云端的权威闸门。
-# 约束详见 docs/并行开发规范.md §3 与 §9。
+# Windows 工作区测试，本机验证和远端集成见 docs/并行开发规范.md §3 与 §5。
 name: windows-test
 
 on:
   push:
     branches: [main]
   pull_request:
-  # 合并队列（GitHub 原生或第三方）入队时派发的是 merge_group 事件，
-  # 缺这个触发器会导致 required check 永远不上报、合并被卡住。
+  # GitHub 原生合并队列通过 merge_group 触发检查。
   merge_group:
 
 env:
@@ -18,7 +16,7 @@ env:
 
 jobs:
   test:
-    # job 名即 required status check 的 context，分支保护里要填 "test"。
+    # 如果配置必需检查，使用此 job 名 test。
     name: test
     runs-on: windows-latest
     timeout-minutes: 30
@@ -38,9 +36,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      # 不要加 --all-targets / --examples：三个 examples 需要真实交互式桌面，
-      # 而 GitHub-hosted Windows runner 以服务方式运行、没有交互桌面。
-      # 6 个 UI 集成测试用 Slint 无头 testing backend，可以正常跑。
+      # 需要真实交互桌面的示例单独验证，工作区测试使用无头环境。
       - name: 运行工作区测试
         run: cargo test --workspace -- --test-threads=2
 

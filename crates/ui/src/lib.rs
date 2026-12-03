@@ -518,16 +518,13 @@ pub fn run() -> anyhow::Result<()> {
 
     // 4) 1Hz 轮询：**DB 读取放后台线程**，UI 线程只负责取最新结果并推给 Slint。
     //
-    // 为什么必须分线程（2026-11-03 实测）：`poll_light()` 每 10 次 tick 会跑一次
-    // 「今日 + 本周累计网络流量」`SUM(net_*_bps) FROM samples WHERE timestamp
-    // BETWEEN …`，在本机 28 万行的 samples 上是 180–230ms 的索引范围扫描。这条
-    // 查询跑在 UI 线程上时，用户拖窗口边缘只要撞上它，整个原生尺寸循环就停摆
-    // 200ms —— 表现为「连续拖放卡顿和延迟」（探针 `FIND_STUTTER_PROF=1` 的
-    // `[PROF] 1Hz tick 2xx ms（poll 2xx ms / …）` 就是它）。
+    // 为什么必须分线程（2026-11-03 实测）：当时 `poll_light()` 每 10 次 tick 会把
+    // 「今日 + 本周」流量从零全表重算，28 万行上要 180–230ms。查询跑在 UI 线程上时，
+    // 拖窗口边缘只要撞上它，原生尺寸循环就停摆约 200ms。
     //
-    // 查询成本还会随 samples 保留量增长（30 天 retention 可达数百万行），
-    // 所以这里不是「把间隔调大」而是彻底移出 UI 线程：无论查询多慢，UI 线程
-    // 只是 `try_recv` 一次（纳秒级），慢了最多晚一拍刷新，绝不阻塞窗口。
+    // 2026-12-03 起常规刷新改为按 samples.id 增量累加，10 秒路径不再扫全表。
+    // 线程拆分仍然保留：启动和每 30 分钟的全量校准仍可能扫过本周冷数据，
+    // 其它只读查询也不该堵住窗口。UI 线程只 `try_recv`（纳秒级），慢了最多晚一拍。
     let (poll_tx, poll_rx) = std::sync::mpsc::channel::<PollResult>();
     {
         let reader_for_thread = reader.clone();

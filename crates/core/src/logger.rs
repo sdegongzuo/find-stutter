@@ -1173,9 +1173,29 @@ pub fn sum_network_traffic_detail(
     start: &str,
     end: &str,
 ) -> anyhow::Result<TrafficEstimate> {
-    let start = normalize_bound(start);
-    let end_excl = bound_exclusive_end(end);
     let has_bytes = samples_has_column(conn, "net_sent_bytes");
+    let raw = sum_traffic_half_open(
+        conn,
+        &normalize_bound(start),
+        &bound_exclusive_end(end),
+        has_bytes,
+    )?;
+    Ok(publish_traffic(raw))
+}
+
+/// 半开区间上的未钳位合计。发布给 UI 前才 clamp，增量累加必须保留负值。
+struct RawTraffic {
+    sent: i64,
+    recv: i64,
+    estimated: bool,
+}
+
+fn sum_traffic_half_open(
+    conn: &Connection,
+    start_incl: &str,
+    end_excl: &str,
+    has_bytes: bool,
+) -> anyhow::Result<RawTraffic> {
     let sql = format!(
         "SELECT COALESCE(SUM({}), 0), COALESCE(SUM({}), 0), COALESCE(SUM({}), 0) \
          FROM samples WHERE timestamp >= ?1 AND timestamp < ?2",
@@ -1184,14 +1204,142 @@ pub fn sum_network_traffic_detail(
         row_estimated(has_bytes),
     );
     let (sent, recv, estimated): (i64, i64, i64) =
-        conn.query_row(&sql, params![start, end_excl], |row| {
+        conn.query_row(&sql, params![start_incl, end_excl], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    Ok(TrafficEstimate {
-        // 负值（网卡计数回绕等异常）clamp 到 0，避免 u64 溢出
-        sent: sent.max(0) as u64,
-        recv: recv.max(0) as u64,
+    Ok(RawTraffic {
+        sent,
+        recv,
         estimated: estimated > 0,
+    })
+}
+
+fn publish_traffic(raw: RawTraffic) -> TrafficEstimate {
+    TrafficEstimate {
+        // 负值（网卡计数回绕等异常）clamp 到 0，避免 u64 溢出
+        sent: raw.sent.max(0) as u64,
+        recv: raw.recv.max(0) as u64,
+        estimated: raw.estimated,
+    }
+}
+
+/// 自 `after_id` 之后追加扫描得到的流量增量。
+///
+/// 字节量是未钳位的合计，调用方自己累加后再 clamp。`max_id` 包含时间窗外的行
+/// （降采样刚插入的历史分钟行：新 id、旧 timestamp），调用方应把它记成新水位，
+/// 否则这些行每次刷新都会被重新读到。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficDelta {
+    /// 窗口内新增的发送字节，可为负
+    pub sent: i64,
+    /// 窗口内新增的接收字节，可为负
+    pub recv: i64,
+    /// 窗口内新增行是否含估算值
+    pub estimated: bool,
+    /// 本批中 `timestamp < end` 的最大 id；没有这样的行时等于 `after_id`
+    pub max_id: i64,
+}
+
+/// 只累加 `samples.id > after_id` 且落在 `[start, end]` 内的行。
+///
+/// `id` 是 `INTEGER PRIMARY KEY`，`WHERE id > ?` 从该行定位，只读水位之后的新行。
+/// 时间条件放在 `CASE` 里而不是 `WHERE`：放进 `WHERE` 会改走 `idx_samples_ts`，
+/// 把整段「今日」索引范围再扫一遍。窗口外的新行（冷区降采样插入的分钟行）
+/// 不计入字节量，但会计入 `max_id`——那些字节在建立水位的全量快照里已经算过。
+pub fn sum_network_traffic_after_id(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    after_id: i64,
+) -> anyhow::Result<TrafficDelta> {
+    let start = normalize_bound(start);
+    let end_excl = bound_exclusive_end(end);
+    let has_bytes = samples_has_column(conn, "net_sent_bytes");
+    let (sent, recv, estimated, max_id): (i64, i64, i64, i64) = conn.query_row(
+        &traffic_after_id_sql(has_bytes),
+        params![start, end_excl, after_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    Ok(TrafficDelta {
+        sent,
+        recv,
+        estimated: estimated > 0,
+        max_id,
+    })
+}
+
+/// 增量扫描的 SQL。测试用它核对查询计划确实走主键。
+fn traffic_after_id_sql(has_bytes: bool) -> String {
+    let sent = row_sent_bytes(has_bytes);
+    let recv = row_recv_bytes(has_bytes);
+    let est = row_estimated(has_bytes);
+    format!(
+        "SELECT \
+            COALESCE(SUM(CASE WHEN timestamp >= ?1 AND timestamp < ?2 THEN ({sent}) ELSE 0 END), 0), \
+            COALESCE(SUM(CASE WHEN timestamp >= ?1 AND timestamp < ?2 THEN ({recv}) ELSE 0 END), 0), \
+            COALESCE(SUM(CASE WHEN timestamp >= ?1 AND timestamp < ?2 THEN ({est}) ELSE 0 END), 0), \
+            COALESCE(MAX(CASE WHEN timestamp < ?2 THEN id END), ?3) \
+         FROM samples WHERE id > ?3"
+    )
+}
+
+/// 本周「今日零点之前」与「今日」两段流量，外加同一读视图下的最大 `samples.id`。
+///
+/// 悬浮窗用它建立增量水位：之后只调用 [`sum_network_traffic_after_id`]。
+/// 两段求和与 `MAX(id)` 包在同一个只读事务里，避免求和之后、取水位之前插入的行
+/// 被水位跳过，从此少算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficWindowSnapshot {
+    /// `[本周起点, 今日零点)` 的未钳位发送字节。周一当天为 0。
+    pub before_sent: i64,
+    /// `[本周起点, 今日零点)` 的未钳位接收字节。
+    pub before_recv: i64,
+    /// 今日零点之前的本周行是否含估算值
+    pub before_estimated: bool,
+    /// `[今日零点, now]` 的未钳位发送字节
+    pub today_sent: i64,
+    /// `[今日零点, now]` 的未钳位接收字节
+    pub today_recv: i64,
+    /// 今日行是否含估算值
+    pub today_estimated: bool,
+    /// 本次快照可见的最大 `samples.id`
+    pub max_id: i64,
+}
+
+/// 一次读视图里取出「本周今日之前」与「今日」两段流量，以及最大 id。
+pub fn snapshot_week_and_today_traffic(
+    conn: &Connection,
+    week_start: &str,
+    today_start: &str,
+    now: &str,
+) -> anyhow::Result<TrafficWindowSnapshot> {
+    let tx = conn.unchecked_transaction()?;
+    let has_bytes = samples_has_column(&tx, "net_sent_bytes");
+    let week_norm = normalize_bound(week_start);
+    let today_norm = normalize_bound(today_start);
+    let now_excl = bound_exclusive_end(now);
+    let before = if week_norm < today_norm {
+        sum_traffic_half_open(&tx, &week_norm, &today_norm, has_bytes)?
+    } else {
+        RawTraffic {
+            sent: 0,
+            recv: 0,
+            estimated: false,
+        }
+    };
+    let today = sum_traffic_half_open(&tx, &today_norm, &now_excl, has_bytes)?;
+    let max_id: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM samples", [], |row| {
+        row.get(0)
+    })?;
+    tx.commit()?;
+    Ok(TrafficWindowSnapshot {
+        before_sent: before.sent,
+        before_recv: before.recv,
+        before_estimated: before.estimated,
+        today_sent: today.sent,
+        today_recv: today.recv,
+        today_estimated: today.estimated,
+        max_id,
     })
 }
 
@@ -2091,6 +2239,97 @@ mod tests {
         drop(conn);
         drop(logger);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 增量扫描只加窗口内的新行，并越过「新 id、旧时间」的历史回填。
+    /// 查询计划必须走 INTEGER PRIMARY KEY，不能退回 timestamp 索引。
+    #[test]
+    fn sum_after_id_skips_rewritten_history_and_uses_primary_key() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("after_id.db");
+        let _logger = Logger::new(&StorageConfig {
+            db_path: db.to_string_lossy().into_owned(),
+            retention_days: 30,
+            event_retention_days: 7,
+            hot_retention_days: 0,
+        })
+        .unwrap();
+        let conn = Connection::open(&db).unwrap();
+        for (ts, sent, recv) in [
+            ("2026-12-01T00:00:01.000000+00:00", 999_i64, 1_i64),
+            ("2026-12-03T00:00:01.000000+00:00", 10_i64, 20_i64),
+        ] {
+            conn.execute(
+                "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+                params![ts, sent, recv],
+            )
+            .unwrap();
+        }
+
+        let start = "2026-12-03T00:00:00+00:00";
+        let end = "2026-12-03T00:00:10+00:00";
+        let first = sum_network_traffic_after_id(&conn, start, end, 0).unwrap();
+        assert_eq!((first.sent, first.recv), (10, 20));
+        assert!(!first.estimated);
+        assert_eq!(first.max_id, 2, "水位要越过窗口外的历史行");
+
+        // 模拟降采样：新 id、旧 timestamp，字节量不得再计入今日。
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps, net_sent_bytes, net_recv_bytes) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params!["2026-12-01T00:00:00", 999_i64, 1_i64, 999_i64, 1_i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            params!["2026-12-03T00:00:02.000000+00:00", 7_i64, 8_i64],
+        )
+        .unwrap();
+        let second = sum_network_traffic_after_id(&conn, start, end, first.max_id).unwrap();
+        assert_eq!((second.sent, second.recv), (7, 8), "历史回填行不能加进今日");
+        assert!(second.max_id > first.max_id);
+
+        let plan = {
+            let sql = format!("EXPLAIN QUERY PLAN {}", traffic_after_id_sql(true));
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let detail_col = stmt.column_count() - 1;
+            let mut rows = stmt.query([]).unwrap();
+            let mut plan = String::new();
+            while let Some(row) = rows.next().unwrap() {
+                let detail: String = row.get(detail_col).unwrap();
+                plan.push_str(&detail);
+                plan.push('\n');
+            }
+            plan
+        };
+        assert!(
+            plan.contains("PRIMARY KEY"),
+            "增量扫描应走主键，实际计划:\n{plan}"
+        );
+
+        let snap = snapshot_week_and_today_traffic(
+            &conn,
+            "2026-12-01T00:00:00+00:00",
+            "2026-12-03T00:00:00+00:00",
+            end,
+        )
+        .unwrap();
+        assert_eq!((snap.today_sent, snap.today_recv), (17, 28));
+        assert_eq!(
+            (snap.before_sent, snap.before_recv),
+            (1998, 2),
+            "今日零点前的原始行与分钟行都算进基准，且只算一次"
+        );
+        assert!(!snap.today_estimated);
+        assert!(!snap.before_estimated);
+        assert_eq!(snap.max_id, 4);
+        let detail = sum_network_traffic_detail(&conn, start, end).unwrap();
+        assert_eq!((detail.sent, detail.recv), (17, 28));
+
+        drop(conn);
+        drop(_logger);
         std::fs::remove_dir_all(&dir).ok();
     }
 

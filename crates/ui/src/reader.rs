@@ -5,7 +5,8 @@
 //! - `latest_heartbeat`（服务健康检测）
 //! - `latest_event`（上次卡顿事件，用于「上次闪烁」提示）
 //! - `event_count_today`（今日卡顿计数）
-//! - 今日 / 本周累计网络流量（悬浮窗流量显示，节流见 `TRAFFIC_REFRESH_EVERY`）
+//! - 今日 / 本周累计网络流量（悬浮窗流量显示；每 10 次 poll 按 id 增量累加，
+//!   全量校准见 `TRAFFIC_RECONCILE_EVERY`）
 //!
 //! 在 WAL 模式下，服务写库不阻塞 GUI 读；GUI 也不需要与 Collector 共享线程。
 //!
@@ -75,18 +76,61 @@ pub struct PollResult {
     pub week_net_bytes: (u64, u64),
 }
 
+/// 打开后的只读连接，以及打开时探测好的表结构。
+///
+/// `stutter_events.build_induced` 每秒的今日计数都要知道列在不在。
+/// `PRAGMA table_info` 放到连接打开时做一次，而不是每次 poll 都做。
+struct LiveConn {
+    conn: Connection,
+    events_build_induced: bool,
+}
+
+/// 今日 / 本周流量的增量游标。
+///
+/// 字节量保持未钳位的 `i64`，发布给界面时再 clamp。若中途把负值饱和成 0，
+/// 后面的正增量会把合计抬起来，和「整段求和后再 clamp」对不上。
+struct TrafficCursor {
+    week_start: chrono::DateTime<chrono::Utc>,
+    today_start: chrono::DateTime<chrono::Utc>,
+    /// 已消费的最大 `samples.id`。之后只读比它大的行。
+    last_id: i64,
+    /// `[本周起点, 今日零点)` 的未钳位合计。周一当天为 0。
+    before_sent: i64,
+    before_recv: i64,
+    before_estimated: bool,
+    /// `[今日零点, 上次刷新上界]` 的未钳位合计。
+    today_sent: i64,
+    today_recv: i64,
+    today_estimated: bool,
+    last_full: std::time::Instant,
+}
+
+impl TrafficCursor {
+    fn published(&self) -> ((u64, u64), (u64, u64)) {
+        let today = (clamp_bytes(self.today_sent), clamp_bytes(self.today_recv));
+        let week = (
+            clamp_bytes(self.before_sent.saturating_add(self.today_sent)),
+            clamp_bytes(self.before_recv.saturating_add(self.today_recv)),
+        );
+        (today, week)
+    }
+}
+
+fn clamp_bytes(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
 /// SQLite reader + 服务健康检测器。
 ///
 /// 启动时打开 stutter.db（失败时不退出，下次 tick 重试），
 /// 每次 `poll()` 复用同一连接跑只读查询。
 pub struct DbReader {
     db_path: PathBuf,
-    conn: Mutex<Option<Connection>>,
+    conn: Mutex<Option<LiveConn>>,
     /// 心跳超过此间隔视为 Stale（默认 5s）
     pub stale_threshold: Duration,
-    /// 累计流量刷新节流：每 N 次 poll 才真正跑一次 SUM 查询。
-    /// 累计值变化慢，而 SUM 需扫过当日全部样本行（一天最多 ~8.6 万行），
-    /// 1Hz 全量重算纯属浪费；10s 刷新粒度对「累计流量」显示足够。
+    /// 累计流量刷新节流：每 N 次 poll 才真正查一次库。
+    /// 常规路径只按 `samples.id` 累加新增行；全量重算见 `traffic_reconcile_every`。
     traffic_refresh_every: u32,
     /// 流量求和的节流计数器。
     ///
@@ -95,9 +139,11 @@ pub struct DbReader {
     /// `Arc<DbReader>` 失去 `Send`，进而无法跨线程。原子写的成本在纳秒级，
     /// 相对一次 sqlite 查询完全可忽略。
     traffic_tick: std::sync::atomic::AtomicU32,
-    /// 最近一次流量统计缓存：`(今日 (sent, recv), 本周 (sent, recv))`。
-    /// db 打不开时也返回缓存而非清零，避免界面数字闪烁。
-    traffic_cache: Mutex<((u64, u64), (u64, u64))>,
+    /// 流量增量游标。`None` 表示还没建立水位，下次刷新做全量快照。
+    /// db 打不开时也保留它，避免界面数字闪烁。
+    traffic: Mutex<Option<TrafficCursor>>,
+    /// 距上次全量校准超过此时长，下次刷新就重扫本周。
+    traffic_reconcile_every: Duration,
     /// 今日累计流量是否含**估算值**（历史库被旧版本降采样过的分钟行只能按
     /// 峰值 ×60 反推，真实字节量已不可恢复）。
     ///
@@ -109,8 +155,13 @@ pub struct DbReader {
     week_estimated: std::sync::atomic::AtomicBool,
 }
 
-/// 累计流量查询节流周期（次）：每 N 次 poll 刷一次今日/本周 SUM。
+/// 累计流量查询节流周期（次）：每 N 次 poll 刷一次今日/本周流量。
 const TRAFFIC_REFRESH_EVERY: u32 = 10;
+
+/// 全量校准周期。冷区降采样会删掉旧原始行、插入新 id 的分钟行；增量水位会跳过
+/// 这些回填行。新降采样保持字节总量不变，这个周期用来把估算标记、删行和
+/// 时钟回拨拉回全表真值。
+const TRAFFIC_RECONCILE_EVERY: Duration = Duration::from_secs(30 * 60);
 
 impl DbReader {
     /// 用 config.toml 默认路径构造 reader（找不到 db 不会立即失败）
@@ -127,7 +178,8 @@ impl DbReader {
             stale_threshold: Duration::from_secs(5),
             traffic_refresh_every: TRAFFIC_REFRESH_EVERY,
             traffic_tick: std::sync::atomic::AtomicU32::new(0),
-            traffic_cache: Mutex::new(((0, 0), (0, 0))),
+            traffic: Mutex::new(None),
+            traffic_reconcile_every: TRAFFIC_RECONCILE_EVERY,
             today_estimated: std::sync::atomic::AtomicBool::new(false),
             week_estimated: std::sync::atomic::AtomicBool::new(false),
         }
@@ -145,7 +197,17 @@ impl DbReader {
 
     /// 读缓存的流量统计（db 打不开 / 未刷新时返回最近一次结果）。
     fn cached_traffic(&self) -> ((u64, u64), (u64, u64)) {
-        *self.traffic_cache.lock()
+        self.traffic
+            .lock()
+            .as_ref()
+            .map(TrafficCursor::published)
+            .unwrap_or(((0, 0), (0, 0)))
+    }
+
+    /// 测试用：把全量校准间隔收短，验证原地改写最终会回到全表真值。
+    #[cfg(test)]
+    fn set_traffic_reconcile_every(&mut self, every: Duration) {
+        self.traffic_reconcile_every = every;
     }
 
     /// 完整轮询（含事件 snapshot/culprits 反序列化）——供测试与需要事件详情的调用方使用。
@@ -176,7 +238,11 @@ impl DbReader {
                 Ok(c) => {
                     // 强制 WAL 读视图（read-only 连接仍可读 WAL 内的未 checkpoint 数据）
                     let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
-                    *guard = Some(c);
+                    let events_build_induced = events_has_column(&c, "build_induced");
+                    *guard = Some(LiveConn {
+                        conn: c,
+                        events_build_induced,
+                    });
                 }
                 Err(e) => {
                     log::warn!("DbReader: open {:?} failed: {}", self.db_path, e);
@@ -192,7 +258,7 @@ impl DbReader {
                 }
             }
         }
-        let Some(conn) = guard.as_ref() else {
+        let Some(live) = guard.as_ref() else {
             return PollResult {
                 summary: None,
                 event: None,
@@ -203,6 +269,8 @@ impl DbReader {
                 week_net_bytes: cached.1,
             };
         };
+        // 后面的只读查询都走这条连接；列存在性用打开时的探测结果。
+        let conn = &live.conn;
 
         // 2) 读取最新原始采样，同完整轮询共用查询。
         let summary = read_latest_sample_summary(conn).ok().flatten();
@@ -222,7 +290,7 @@ impl DbReader {
             let (start, end) = find_stutter_core::logger::local_today_bounds();
             // 构建自伤事件不计入「今日卡顿 N 次」（2026-10-16 治理），与
             // logger.event_count_today / analytics.load_kpi 同口径。
-            let sql = if events_has_column(conn, "build_induced") {
+            let sql = if live.events_build_induced {
                 "SELECT COUNT(*) FROM stutter_events \
                  WHERE timestamp BETWEEN ?1 AND ?2 AND build_induced = 0"
             } else {
@@ -236,34 +304,20 @@ impl DbReader {
         };
 
         // 4b) 今日 / 本周累计网络流量（悬浮窗原「磁盘读写速率」位改显累计流量）。
-        // 口径：samples 约 1Hz 落库，net_sent_bps / net_recv_bps 是该秒传输字节数
-        // （网卡计数差分），窗口内求和即近似累计字节量——跨重启成立，故不用
-        // net_*_total（开机累计、重启清零）。每 traffic_refresh_every 次 poll 才真正
-        // 查库一次，其余 tick 读缓存（SUM 需扫当日全部样本行，逐秒重算太浪费）。
+        // 口径仍是 samples 逐行字节量求和（见 logger::sum_network_traffic_detail）：
+        // 原始 1Hz 行取该秒差分，降采样分钟行取分钟 SUM，跨重启成立。
+        // 每 traffic_refresh_every 次 poll 才查库；常规刷新只累加 id 大于水位的新行，
+        // 不再把本周几十万行重扫一遍。查询失败时保留上一份缓存。
         let (today_net_bytes, week_net_bytes) = {
             let tick = self
                 .traffic_tick
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let refresh = tick % self.traffic_refresh_every == 0;
-            let mut cache = self.traffic_cache.lock();
-            if refresh {
-                // 用 *_detail 而不是 sum_network_traffic：后者把「是否含估算值」丢掉，
-                // 而历史库里被旧版本降采样过的分钟行只能按峰值 ×60 估算，必须让上层
-                // 能告诉用户这个数字不精确。旧签名保留是为了不破坏既有调用方。
-                let (t0, t1) = find_stutter_core::logger::local_today_bounds();
-                if let Ok(v) = find_stutter_core::logger::sum_network_traffic_detail(conn, &t0, &t1) {
-                    cache.0 = (v.sent, v.recv);
-                    self.today_estimated.store(v.estimated, std::sync::atomic::Ordering::Relaxed);
+            if tick % self.traffic_refresh_every == 0 {
+                if let Err(e) = self.refresh_traffic(conn) {
+                    log::warn!("DbReader: 刷新累计流量失败，沿用上次缓存: {e}");
                 }
-                let (w0, w1) = find_stutter_core::logger::local_this_week_bounds();
-                if let Ok(v) = find_stutter_core::logger::sum_network_traffic_detail(conn, &w0, &w1) {
-                    cache.1 = (v.sent, v.recv);
-                    self.week_estimated.store(v.estimated, std::sync::atomic::Ordering::Relaxed);
-                }
-                // 查询失败时数字与 estimated 都必须保留：界面继续显示上次缓存，
-                // 标记也必须描述该缓存，不能把旧估算值误标成精确值。
             }
-            *cache
+            self.cached_traffic()
         };
 
         // 5) 读最近一次事件（用于「上次闪烁」提示）。
@@ -429,9 +483,79 @@ impl DbReader {
         }
     }
 
-    /// 关闭底层连接（UI 退出时调用）
+    /// 刷新今日 / 本周累计流量。
+    ///
+    /// 启动、跨本地日、跨周一，或距上次全量超过 `traffic_reconcile_every` 时重做快照。
+    /// 其余刷新只把 `samples.id` 大于水位的新行加进「今日」；本周 = 今日零点前的
+    /// 基准 + 今日。失败时不改游标。
+    fn refresh_traffic(&self, conn: &Connection) -> anyhow::Result<()> {
+        let (today_start, now) = find_stutter_core::logger::local_today_bounds_utc();
+        let (week_start, _) = find_stutter_core::logger::local_this_week_bounds_utc();
+        let mut cursor = self.traffic.lock();
+        let need_full = match cursor.as_ref() {
+            None => true,
+            Some(c) => {
+                c.week_start != week_start
+                    || c.today_start != today_start
+                    || c.last_full.elapsed() >= self.traffic_reconcile_every
+            }
+        };
+        if need_full {
+            let snap = find_stutter_core::logger::snapshot_week_and_today_traffic(
+                conn,
+                &week_start.to_rfc3339(),
+                &today_start.to_rfc3339(),
+                &now.to_rfc3339(),
+            )?;
+            let today_estimated = snap.today_estimated;
+            let week_estimated = snap.before_estimated || snap.today_estimated;
+            *cursor = Some(TrafficCursor {
+                week_start,
+                today_start,
+                last_id: snap.max_id,
+                before_sent: snap.before_sent,
+                before_recv: snap.before_recv,
+                before_estimated: snap.before_estimated,
+                today_sent: snap.today_sent,
+                today_recv: snap.today_recv,
+                today_estimated,
+                last_full: std::time::Instant::now(),
+            });
+            drop(cursor);
+            self.store_traffic_flags(today_estimated, week_estimated);
+        } else {
+            let c = cursor.as_mut().expect("增量路径下流量游标一定已经建立");
+            let delta = find_stutter_core::logger::sum_network_traffic_after_id(
+                conn,
+                &today_start.to_rfc3339(),
+                &now.to_rfc3339(),
+                c.last_id,
+            )?;
+            c.today_sent = c.today_sent.saturating_add(delta.sent);
+            c.today_recv = c.today_recv.saturating_add(delta.recv);
+            c.today_estimated |= delta.estimated;
+            c.last_id = delta.max_id;
+            let today_estimated = c.today_estimated;
+            let week_estimated = c.before_estimated || c.today_estimated;
+            drop(cursor);
+            self.store_traffic_flags(today_estimated, week_estimated);
+        }
+        Ok(())
+    }
+
+    fn store_traffic_flags(&self, today_estimated: bool, week_estimated: bool) {
+        self.today_estimated
+            .store(today_estimated, std::sync::atomic::Ordering::Relaxed);
+        self.week_estimated
+            .store(week_estimated, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 关闭底层连接（UI 退出时调用）。
+    ///
+    /// 水位一并作废：库可能在关闭期间被换掉或降采样，下次打开重新做全量快照。
     pub fn close(&self) {
         *self.conn.lock() = None;
+        *self.traffic.lock() = None;
     }
 }
 
@@ -989,6 +1113,190 @@ mod tests {
         assert_eq!(event.duration_ms, 0, "轻量路径不读 duration_ms");
         assert!(event.causes.is_empty(), "轻量路径不读 causes");
         assert!(event.culprits.is_empty(), "轻量路径不读 culprits");
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    /// 连续 `TRAFFIC_REFRESH_EVERY` 次 poll 必含一次流量刷新，返回最后一次结果。
+    fn poll_through_traffic_refresh(reader: &DbReader) -> PollResult {
+        let mut last = reader.poll();
+        for _ in 1..super::TRAFFIC_REFRESH_EVERY {
+            last = reader.poll();
+        }
+        last
+    }
+
+    /// 水位建立后只累加新插入的行；未到刷新点时界面仍显示上一份缓存。
+    #[test]
+    fn poll_accumulates_only_new_traffic_rows() {
+        let db = unique_db("net_incr");
+        let cfg = StorageConfig {
+            db_path: db.clone(),
+            retention_days: 30,
+            event_retention_days: 30,
+            hot_retention_days: 0,
+        };
+        let _logger = Logger::new(&cfg).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let now = chrono::Utc::now();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![now.to_rfc3339(), 1000_i64, 2000_i64],
+        )
+        .unwrap();
+
+        let reader = DbReader::new(&db);
+        let first = reader.poll();
+        assert_eq!(first.today_net_bytes, (1000, 2000));
+        assert_eq!(first.week_net_bytes, (1000, 2000));
+
+        // 用插入当下的时间，而不是「第一行时间 + 1 秒」：测试跑得比 1 秒快时，
+        // 后者会落在本次刷新上界之外，增量查询正确地先不计入。
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![chrono::Utc::now().to_rfc3339(), 50_i64, 80_i64],
+        )
+        .unwrap();
+        assert_eq!(
+            reader.poll().today_net_bytes,
+            (1000, 2000),
+            "未到刷新点时应继续显示上一份缓存"
+        );
+
+        let got = poll_through_traffic_refresh(&reader);
+        assert_eq!(got.today_net_bytes, (1050, 2080));
+        assert_eq!(got.week_net_bytes, (1050, 2080));
+        assert!(!reader.today_traffic_estimated());
+        assert!(!reader.week_traffic_estimated());
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    /// 降采样把冷区原始行换成新 id 的分钟行。增量路径必须跳过这些回填，
+    /// 今日和本周都只增加刷新窗口里真正的新样本。
+    #[test]
+    fn poll_incremental_traffic_ignores_downsampled_history_rewrite() {
+        let db = unique_db("net_incr_ds");
+        let cfg = StorageConfig {
+            db_path: db.clone(),
+            retention_days: 30,
+            event_retention_days: 30,
+            hot_retention_days: 1,
+        };
+        let logger = Logger::new(&cfg).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let now = chrono::Utc::now();
+        let old = now - chrono::Duration::days(2);
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![old.to_rfc3339(), 400_i64, 10_i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![now.to_rfc3339(), 5_i64, 6_i64],
+        )
+        .unwrap();
+
+        let reader = DbReader::new(&db);
+        let first = reader.poll();
+        assert_eq!(
+            logger.downsample_cold_samples_all(1).unwrap(),
+            1,
+            "两天前的原始行应聚成 1 个分钟行"
+        );
+
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![chrono::Utc::now().to_rfc3339(), 7_i64, 8_i64],
+        )
+        .unwrap();
+        let got = poll_through_traffic_refresh(&reader);
+        assert_eq!(
+            (
+                got.today_net_bytes.0 - first.today_net_bytes.0,
+                got.today_net_bytes.1 - first.today_net_bytes.1
+            ),
+            (7, 8)
+        );
+        assert_eq!(
+            (
+                got.week_net_bytes.0 - first.week_net_bytes.0,
+                got.week_net_bytes.1 - first.week_net_bytes.1
+            ),
+            (7, 8),
+            "降采样重写的历史行不能被增量再加一次"
+        );
+
+        let (t0, t1) = find_stutter_core::logger::local_today_bounds();
+        let (w0, w1) = find_stutter_core::logger::local_this_week_bounds();
+        let today = find_stutter_core::logger::sum_network_traffic_detail(&conn, &t0, &t1).unwrap();
+        let week = find_stutter_core::logger::sum_network_traffic_detail(&conn, &w0, &w1).unwrap();
+        assert_eq!(got.today_net_bytes, (today.sent, today.recv));
+        assert_eq!(got.week_net_bytes, (week.sent, week.recv));
+        assert_eq!(reader.today_traffic_estimated(), today.estimated);
+        assert_eq!(reader.week_traffic_estimated(), week.estimated);
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    /// 没有新 id 时，增量路径看不到对旧行的原地修改。
+    #[test]
+    fn poll_incremental_ignores_in_place_edits_until_reconcile() {
+        let db = unique_db("net_edit");
+        let cfg = StorageConfig {
+            db_path: db.clone(),
+            retention_days: 30,
+            event_retention_days: 30,
+            hot_retention_days: 0,
+        };
+        let _logger = Logger::new(&cfg).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![chrono::Utc::now().to_rfc3339(), 1000_i64, 2000_i64],
+        )
+        .unwrap();
+
+        let reader = DbReader::new(&db);
+        assert_eq!(reader.poll().today_net_bytes, (1000, 2000));
+        conn.execute("UPDATE samples SET net_sent_bps = 5000", [])
+            .unwrap();
+        let got = poll_through_traffic_refresh(&reader);
+        assert_eq!(
+            got.today_net_bytes.0, 1000,
+            "没有新 id 时，原地修改要等全量校准"
+        );
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    /// 全量校准会把水位重新对齐到当前表，原地修改因此能被看到。
+    #[test]
+    fn poll_reconcile_picks_up_in_place_sample_edits() {
+        let db = unique_db("net_reconcile");
+        let cfg = StorageConfig {
+            db_path: db.clone(),
+            retention_days: 30,
+            event_retention_days: 30,
+            hot_retention_days: 0,
+        };
+        let _logger = Logger::new(&cfg).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES (?1, ?2, ?3)",
+            rusqlite::params![chrono::Utc::now().to_rfc3339(), 1000_i64, 2000_i64],
+        )
+        .unwrap();
+
+        let mut reader = DbReader::new(&db);
+        reader.set_traffic_reconcile_every(Duration::ZERO);
+        assert_eq!(reader.poll().today_net_bytes.0, 1000);
+        conn.execute("UPDATE samples SET net_sent_bps = 5000", [])
+            .unwrap();
+        let got = poll_through_traffic_refresh(&reader);
+        assert_eq!(got.today_net_bytes.0, 5000, "校准后应看到原地修改");
+        assert_eq!(got.today_net_bytes.1, 2000);
 
         std::fs::remove_file(&db).ok();
     }
