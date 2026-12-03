@@ -244,7 +244,7 @@ impl TrafficStatsWindow {
     pub fn show_with_history(history: Arc<TrafficHistory>) -> anyhow::Result<Self> {
         let ui = crate::TrafficStats::new()?;
         let stats_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
-        let scale_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
+        let scale_mode = Arc::new(Mutex::new(ui.get_scale_mode()));
         let month: Arc<Mutex<(i32, u32)>> = Arc::new(Mutex::new(current_month()));
         let refresh_timer: Arc<Mutex<Timer>> = Arc::new(Mutex::new(Timer::default()));
 
