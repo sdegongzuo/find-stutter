@@ -32,7 +32,8 @@
 //!
 //! sysinfo 的 `cpu_usage` 是「两次采样增量 ÷ 系统增量 × 核数」，必须
 //! **复用同一个 `System` 实例**持续采样；每次新建会丢基线导致首采失真。
-//! 本模块持有 `Mutex<System>` 供刷新循环复用。
+//! 本模块按 `db_path` 维护共享后台采样器，所有同数据源进程窗口共用唯一一条
+//! 采样线程与唯一一个 [`ProcessSampler`] 实例。
 //!
 //! ## 两条采样节拍（2026-11-03 修「CPU 数据不对」）
 //!
@@ -49,9 +50,9 @@
 //! 第一屏 CPU 全 0.0%」。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, SharedString};
@@ -3154,8 +3155,12 @@ type ProcessSnapshotCache = Mutex<Arc<ProcessSnapshot>>;
 
 /// 首屏只复用同一数据源的近期快照，旧采样不会长期留在新弹窗里。
 const SNAPSHOT_REUSE_AGE: Duration = Duration::from_secs(5);
-static RECENT_PROCESS_SNAPSHOT: Mutex<Option<(Option<PathBuf>, Arc<ProcessSnapshot>)>> =
-    Mutex::new(None);
+static RECENT_PROCESS_SNAPSHOT: OnceLock<Mutex<HashMap<Option<PathBuf>, Arc<ProcessSnapshot>>>> =
+    OnceLock::new();
+
+fn recent_snapshot_store() -> &'static Mutex<HashMap<Option<PathBuf>, Arc<ProcessSnapshot>>> {
+    RECENT_PROCESS_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn can_reuse_snapshot(
     source: Option<&std::path::Path>,
@@ -3168,13 +3173,13 @@ fn can_reuse_snapshot(
 }
 
 fn recent_process_snapshot(db_path: Option<&std::path::Path>) -> Arc<ProcessSnapshot> {
-    let recent = RECENT_PROCESS_SNAPSHOT.lock().unwrap();
+    let key = db_path.map(std::path::Path::to_path_buf);
+    let recent = recent_snapshot_store().lock().unwrap();
     recent
-        .as_ref()
-        .filter(|(path, snapshot)| {
-            can_reuse_snapshot(path.as_deref(), db_path, snapshot.full_at, Instant::now())
-        })
-        .map_or_else(Arc::default, |(_, snapshot)| snapshot.clone())
+        .get(&key)
+        .filter(|snapshot| can_reuse_snapshot(db_path, db_path, snapshot.full_at, Instant::now()))
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn remember_process_snapshot(
@@ -3184,23 +3189,680 @@ fn remember_process_snapshot(
     if snapshot.rows.is_empty() {
         return;
     }
-    let mut recent = RECENT_PROCESS_SNAPSHOT.lock().unwrap();
+    let key = db_path.map(std::path::Path::to_path_buf);
+    let now = Instant::now();
+    let mut recent = recent_snapshot_store().lock().unwrap();
+    // 顺手清理其它数据源已过期的缓存，避免多临时库测试累积条目。
+    recent.retain(|k, prior| {
+        k == &key
+            || prior
+                .full_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= SNAPSHOT_REUSE_AGE)
+    });
     // 并行采样可能乱序结束，同一数据源只保留较新的一帧。
-    if recent.as_ref().is_some_and(|(path, prior)| {
-        path.as_deref() == db_path && prior.full_at >= snapshot.full_at
-    }) {
+    if recent
+        .get(&key)
+        .is_some_and(|prior| prior.full_at >= snapshot.full_at)
+    {
         return;
     }
-    *recent = Some((db_path.map(std::path::Path::to_path_buf), snapshot));
+    recent.insert(key, snapshot);
+}
+
+/// 后台采样数据源抽象。
+///
+/// 生产环境使用 [`RealProcessSnapshotSource`]（内部持有唯一 [`ProcessSampler`]）；
+/// 单元测试可注入轻量替身，以确定性方式验证共享线程、采样次数、最小刷新间隔与句柄释放。
+trait ProcessSnapshotSource: Send {
+    fn initial_rows(&mut self) -> Vec<ProcessRow>;
+    fn sample(&mut self) -> Vec<ProcessRow>;
+    fn refresh_cpu_only(&mut self) -> HashMap<u32, f32>;
+    fn cpu_count(&self) -> usize;
+    fn total_memory(&self) -> u64;
+    fn system_mem_summary(&mut self) -> Option<SystemMemSummary>;
+    fn service_map(&mut self) -> HashMap<u32, Vec<String>>;
+}
+
+struct RealProcessSnapshotSource {
+    sampler: ProcessSampler,
+}
+
+impl RealProcessSnapshotSource {
+    fn new(db_path: Option<&std::path::Path>) -> Self {
+        Self {
+            sampler: ProcessSampler::new(db_path),
+        }
+    }
+}
+
+impl ProcessSnapshotSource for RealProcessSnapshotSource {
+    fn initial_rows(&mut self) -> Vec<ProcessRow> {
+        self.sampler.initial_rows()
+    }
+
+    fn sample(&mut self) -> Vec<ProcessRow> {
+        self.sampler.sample()
+    }
+
+    fn refresh_cpu_only(&mut self) -> HashMap<u32, f32> {
+        self.sampler.refresh_cpu_only()
+    }
+
+    fn cpu_count(&self) -> usize {
+        self.sampler.cpu_count()
+    }
+
+    fn total_memory(&self) -> u64 {
+        self.sampler.total_memory()
+    }
+
+    fn system_mem_summary(&mut self) -> Option<SystemMemSummary> {
+        collect_system_mem_summary()
+    }
+
+    fn service_map(&mut self) -> HashMap<u32, Vec<String>> {
+        service_map()
+    }
+}
+
+type SnapshotSourceFactory =
+    Arc<dyn Fn(Option<&std::path::Path>) -> Box<dyn ProcessSnapshotSource> + Send + Sync>;
+
+type SubscriberNotify = Arc<dyn Fn() + Send + Sync>;
+
+/// 共享采样器的调度时序参数（生产走默认值，单元测试可缩短窗口加速验证）。
+#[derive(Clone, Copy, Debug)]
+struct SamplerTiming {
+    min_refresh_ms: u64,
+    max_refresh_ms: u64,
+    cpu_refresh: Duration,
+    manual_gap: Duration,
+    service_refresh: Duration,
+}
+
+impl Default for SamplerTiming {
+    fn default() -> Self {
+        Self {
+            min_refresh_ms: 200,
+            max_refresh_ms: 60_000,
+            cpu_refresh: Duration::from_millis(CPU_REFRESH_MS),
+            manual_gap: MIN_MANUAL_SAMPLE_GAP,
+            service_refresh: Duration::from_secs(30),
+        }
+    }
+}
+
+/// 按 `db_path` 分桶复用的共享采样器注册表。
+///
+/// 真实运行中主进程详情窗口与资源区临时弹窗共用同一个 `db_path`，因此共享唯一一条
+/// 后台采样线程与唯一一个 `ProcessSampler`；不同临时 `db_path` 的隔离测试则天然隔离。
+/// 使用 `Weak` 持有 hub，所有订阅者注销且后台线程退出后自动释放。
+struct SharedSamplerRegistry {
+    hubs: Mutex<HashMap<Option<PathBuf>, Weak<SharedProcessSampler>>>,
+    factory: SnapshotSourceFactory,
+    timing: SamplerTiming,
+}
+
+impl SharedSamplerRegistry {
+    fn new(factory: SnapshotSourceFactory, timing: SamplerTiming) -> Self {
+        Self {
+            hubs: Mutex::new(HashMap::new()),
+            factory,
+            timing,
+        }
+    }
+
+    fn get_or_create(&self, db_path: Option<PathBuf>) -> Arc<SharedProcessSampler> {
+        let mut hubs = self.hubs.lock().unwrap();
+        hubs.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = hubs.get(&db_path).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let hub = SharedProcessSampler::new(
+            db_path.clone(),
+            Arc::clone(&self.factory),
+            self.timing,
+        );
+        hubs.insert(db_path, Arc::downgrade(&hub));
+        hub
+    }
+}
+
+static SHARED_SAMPLER_REGISTRY: OnceLock<SharedSamplerRegistry> = OnceLock::new();
+
+fn shared_process_sampler(db_path: Option<PathBuf>) -> Arc<SharedProcessSampler> {
+    let registry = SHARED_SAMPLER_REGISTRY.get_or_init(|| {
+        SharedSamplerRegistry::new(
+            Arc::new(|path| Box::new(RealProcessSnapshotSource::new(path))),
+            SamplerTiming::default(),
+        )
+    });
+    registry.get_or_create(db_path)
+}
+
+struct SubscriberEntry {
+    active: bool,
+    refresh_ms: u64,
+    notify: SubscriberNotify,
+}
+
+struct SharedSamplerState {
+    next_sub_id: u64,
+    subscribers: HashMap<u64, SubscriberEntry>,
+    sample_now: bool,
+    worker_running: bool,
+    worker_spawn_count: u64,
+}
+
+impl SharedSamplerState {
+    fn new() -> Self {
+        Self {
+            next_sub_id: 1,
+            subscribers: HashMap::new(),
+            sample_now: false,
+            worker_running: false,
+            worker_spawn_count: 0,
+        }
+    }
+
+    fn has_active(&self) -> bool {
+        self.subscribers.values().any(|s| s.active)
+    }
+
+    fn min_refresh_ms(&self, timing: &SamplerTiming) -> Option<u64> {
+        self.subscribers
+            .values()
+            .filter(|s| s.active)
+            .map(|s| s.refresh_ms.clamp(timing.min_refresh_ms, timing.max_refresh_ms))
+            .min()
+    }
+
+    fn active_notifiers(&self) -> Vec<SubscriberNotify> {
+        self.subscribers
+            .values()
+            .filter(|s| s.active)
+            .map(|s| Arc::clone(&s.notify))
+            .collect()
+    }
+}
+
+/// 同一 `db_path` 下的共享后台采样 hub。
+///
+/// 锁顺序约定（严格单向，防死锁）：`state` → `cache` → `RECENT_PROCESS_SNAPSHOT`。
+/// 系统调用（创建/销毁采样器、`sample`、`refresh_cpu_only`、`service_map`）与订阅者
+/// UI 通知回调一律在锁外执行。
+struct SharedProcessSampler {
+    db_path: Option<PathBuf>,
+    cache: Arc<ProcessSnapshotCache>,
+    state: Mutex<SharedSamplerState>,
+    wake: Condvar,
+    factory: SnapshotSourceFactory,
+    timing: SamplerTiming,
+}
+
+enum WorkerAction {
+    InitSource,
+    FullSample,
+    CpuOnly,
+}
+
+impl SharedProcessSampler {
+    fn new(
+        db_path: Option<PathBuf>,
+        factory: SnapshotSourceFactory,
+        timing: SamplerTiming,
+    ) -> Arc<Self> {
+        let initial = recent_process_snapshot(db_path.as_deref());
+        Arc::new(Self {
+            db_path,
+            cache: Arc::new(Mutex::new(initial)),
+            state: Mutex::new(SharedSamplerState::new()),
+            wake: Condvar::new(),
+            factory,
+            timing,
+        })
+    }
+
+    fn cache(&self) -> Arc<ProcessSnapshotCache> {
+        Arc::clone(&self.cache)
+    }
+
+    /// 供空闲态首屏或隐藏窗口重开前调用：若当前没有任何活跃订阅者且缓存已过期，
+    /// 则用同数据源近期缓存刷新（过期则回空），避免闪现很久前的旧数据。
+    fn prepare_snapshot_if_idle(&self) {
+        let st = self.state.lock().unwrap();
+        if !st.has_active() {
+            self.refresh_stale_cache_locked();
+        }
+    }
+
+    /// 必须在已持有 `self.state` 且确认无活跃订阅者时调用（遵守 `state` → `cache` 锁序）。
+    fn refresh_stale_cache_locked(&self) {
+        let now = Instant::now();
+        let mut current = self.cache.lock().unwrap();
+        if !can_reuse_snapshot(
+            self.db_path.as_deref(),
+            self.db_path.as_deref(),
+            current.full_at,
+            now,
+        ) {
+            *current = recent_process_snapshot(self.db_path.as_deref());
+        }
+    }
+
+    /// 先以非活跃态注册订阅者（不立即启动线程），待窗口 `show()` 成功后再激活。
+    fn register_inactive(
+        self: &Arc<Self>,
+        refresh_ms: u64,
+        notify: SubscriberNotify,
+    ) -> SamplerSubscription {
+        let clamped = refresh_ms.clamp(self.timing.min_refresh_ms, self.timing.max_refresh_ms);
+        let mut st = self.state.lock().unwrap();
+        let id = st.next_sub_id;
+        st.next_sub_id += 1;
+        st.subscribers.insert(
+            id,
+            SubscriberEntry {
+                active: false,
+                refresh_ms: clamped,
+                notify,
+            },
+        );
+        SamplerSubscription {
+            hub: Arc::clone(self),
+            id,
+        }
+    }
+
+    #[cfg(test)]
+    fn subscribe(
+        self: &Arc<Self>,
+        refresh_ms: u64,
+        notify: SubscriberNotify,
+    ) -> std::io::Result<SamplerSubscription> {
+        let sub = self.register_inactive(refresh_ms, notify);
+        sub.set_active(true)?;
+        Ok(sub)
+    }
+
+    fn set_active(self: &Arc<Self>, id: u64, active: bool) -> std::io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let was_idle = !st.has_active();
+        let Some(entry) = st.subscribers.get_mut(&id) else {
+            return Ok(());
+        };
+        if active {
+            if was_idle {
+                self.refresh_stale_cache_locked();
+            }
+            entry.active = true;
+            self.ensure_worker_started(&mut st)?;
+        } else {
+            entry.active = false;
+            if !st.has_active() {
+                // 所有窗口均已隐藏：清除悬空的手动刷新请求，唤醒后台线程释放采样器。
+                st.sample_now = false;
+            }
+        }
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn activate_and_sample_now(self: &Arc<Self>, id: u64) -> std::io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let was_idle = !st.has_active();
+        let Some(entry) = st.subscribers.get_mut(&id) else {
+            return Ok(());
+        };
+        if was_idle {
+            self.refresh_stale_cache_locked();
+        }
+        entry.active = true;
+        st.sample_now = true;
+        self.ensure_worker_started(&mut st)?;
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn set_refresh_ms(&self, id: u64, refresh_ms: u64) {
+        let clamped = refresh_ms.clamp(self.timing.min_refresh_ms, self.timing.max_refresh_ms);
+        let mut st = self.state.lock().unwrap();
+        if let Some(entry) = st.subscribers.get_mut(&id) {
+            entry.refresh_ms = clamped;
+            self.wake.notify_all();
+        }
+    }
+
+    fn request_sample_now(&self, id: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.subscribers.contains_key(&id) {
+            st.sample_now = true;
+            self.wake.notify_all();
+        }
+    }
+
+    fn unsubscribe(&self, id: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.subscribers.remove(&id);
+        if !st.has_active() {
+            st.sample_now = false;
+        }
+        self.wake.notify_all();
+    }
+
+    fn has_active_subscribers(&self) -> bool {
+        self.state.lock().unwrap().has_active()
+    }
+
+    fn ensure_worker_started(
+        self: &Arc<Self>,
+        st: &mut SharedSamplerState,
+    ) -> std::io::Result<()> {
+        if st.worker_running {
+            return Ok(());
+        }
+        st.worker_running = true;
+        st.worker_spawn_count += 1;
+        let hub = Arc::clone(self);
+        match std::thread::Builder::new()
+            .name("process-sampler".into())
+            .spawn(move || run_worker(hub))
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                st.worker_running = false;
+                st.worker_spawn_count -= 1;
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_spawn_count(&self) -> u64 {
+        self.state.lock().unwrap().worker_spawn_count
+    }
+
+    #[cfg(test)]
+    fn worker_running(&self) -> bool {
+        self.state.lock().unwrap().worker_running
+    }
+}
+
+/// 单个进程窗口持有的采样订阅凭证；`Drop` 时自动注销订阅，不阻塞 UI 线程。
+struct SamplerSubscription {
+    hub: Arc<SharedProcessSampler>,
+    id: u64,
+}
+
+impl SamplerSubscription {
+    fn handle(&self) -> SamplerSubscriptionHandle {
+        SamplerSubscriptionHandle {
+            hub: Arc::clone(&self.hub),
+            id: self.id,
+        }
+    }
+
+    fn prepare_if_idle(&self) {
+        self.hub.prepare_snapshot_if_idle();
+    }
+
+    fn set_active(&self, active: bool) -> std::io::Result<()> {
+        self.hub.set_active(self.id, active)
+    }
+
+    fn activate_and_sample_now(&self) -> std::io::Result<()> {
+        self.hub.activate_and_sample_now(self.id)
+    }
+
+    #[cfg(test)]
+    fn set_refresh_ms(&self, refresh_ms: u64) {
+        self.hub.set_refresh_ms(self.id, refresh_ms);
+    }
+
+    #[cfg(test)]
+    fn request_sample_now(&self) {
+        self.hub.request_sample_now(self.id);
+    }
+}
+
+impl Drop for SamplerSubscription {
+    fn drop(&mut self) {
+        // 不在 UI 线程等待正在执行的系统调用或查库。
+        self.hub.unsubscribe(self.id);
+    }
+}
+
+/// 供 Slint 回调闭包使用的轻量订阅句柄；仅转达状态变化，不控制注销生命周期。
+#[derive(Clone)]
+struct SamplerSubscriptionHandle {
+    hub: Arc<SharedProcessSampler>,
+    id: u64,
+}
+
+impl SamplerSubscriptionHandle {
+    fn set_active(&self, active: bool) {
+        if let Err(e) = self.hub.set_active(self.id, active) {
+            log::warn!("切换进程共享采样状态失败 (active={active}): {e}");
+        }
+    }
+
+    fn set_refresh_ms(&self, refresh_ms: u64) {
+        self.hub.set_refresh_ms(self.id, refresh_ms);
+    }
+
+    fn request_sample_now(&self) {
+        self.hub.request_sample_now(self.id);
+    }
+}
+
+/// 共享后台采样线程主循环：同一 `db_path` 最多运行 1 条线程、持有 1 个数据源实例。
+fn run_worker(hub: Arc<SharedProcessSampler>) {
+    let prof = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
+    let mut source: Option<Box<dyn ProcessSnapshotSource>> = None;
+    let mut last_sample_at: Option<Instant> = None;
+    let mut svc_deadline = Instant::now();
+    let mut cpu_deadline = Instant::now();
+    let mut cached_services: Arc<HashMap<u32, Vec<String>>> =
+        hub.cache.lock().unwrap().services.clone();
+
+    loop {
+        let action = {
+            let mut st = hub.state.lock().unwrap();
+            loop {
+                if st.subscribers.is_empty() {
+                    // 所有订阅者都已注销：原子标停后再在锁外释放采样器并退出线程。
+                    st.worker_running = false;
+                    drop(st);
+                    drop(source);
+                    return;
+                }
+                let Some(min_refresh_ms) = st.min_refresh_ms(&hub.timing) else {
+                    // 活跃数为 0（所有窗口均隐藏）：先在锁外释放采样器（释放 sysinfo 句柄），
+                    // 再挂起等待任一窗口恢复活跃或全部注销。
+                    if source.is_some() {
+                        drop(st);
+                        source = None;
+                        last_sample_at = None;
+                        st = hub.state.lock().unwrap();
+                        continue;
+                    }
+                    st = hub.wake.wait(st).unwrap();
+                    continue;
+                };
+
+                if source.is_none() {
+                    break WorkerAction::InitSource;
+                }
+
+                let now = Instant::now();
+                let full_deadline = last_sample_at
+                    .map(|t| t + Duration::from_millis(min_refresh_ms))
+                    .unwrap_or(now);
+                let forced_ready = manual_sample_ready_with_gap(
+                    st.sample_now,
+                    last_sample_at,
+                    now,
+                    hub.timing.manual_gap,
+                );
+                if now >= full_deadline || forced_ready {
+                    st.sample_now = false;
+                    break WorkerAction::FullSample;
+                }
+                if now >= cpu_deadline {
+                    break WorkerAction::CpuOnly;
+                }
+
+                // 精确休眠到下一次全量采样、1Hz CPU 刷新或被节流的手动刷新到期，零忙等。
+                let mut next_wake = full_deadline.min(cpu_deadline);
+                if st.sample_now {
+                    if let Some(last) = last_sample_at {
+                        next_wake = next_wake.min(last + hub.timing.manual_gap);
+                    }
+                }
+                let wait_dur = next_wake.saturating_duration_since(now);
+                if wait_dur.is_zero() {
+                    continue;
+                }
+                let (guard, _) = hub.wake.wait_timeout(st, wait_dur).unwrap();
+                st = guard;
+            }
+        };
+
+        match action {
+            WorkerAction::InitSource => {
+                let mut new_source = (hub.factory)(hub.db_path.as_deref());
+                let rows = new_source.initial_rows();
+                let summary = new_source.system_mem_summary();
+                let nb_cpus = new_source.cpu_count();
+                let total_mem = new_source.total_memory();
+                let notify_list = {
+                    let st = hub.state.lock().unwrap();
+                    if !st.has_active() {
+                        Vec::new()
+                    } else {
+                        let mut current = hub.cache.lock().unwrap();
+                        cached_services = current.services.clone();
+                        if current.rows.is_empty() && !rows.is_empty() {
+                            *current = Arc::new(ProcessSnapshot {
+                                rows,
+                                summary,
+                                nb_cpus,
+                                total_mem,
+                                ..ProcessSnapshot::default()
+                            });
+                            st.active_notifiers()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                for cb in notify_list {
+                    cb();
+                }
+                svc_deadline = Instant::now();
+                cpu_deadline = Instant::now();
+                last_sample_at = None;
+                source = Some(new_source);
+            }
+            WorkerAction::FullSample => {
+                let Some(src) = source.as_mut() else {
+                    continue;
+                };
+                let sample_started = Instant::now();
+                let rows = src.sample();
+                let full_at = Instant::now();
+                if !hub.has_active_subscribers() {
+                    continue;
+                }
+                if full_at >= svc_deadline {
+                    cached_services = Arc::new(src.service_map());
+                    svc_deadline = Instant::now() + hub.timing.service_refresh;
+                }
+                let summary = src.system_mem_summary();
+                let snapshot = Arc::new(ProcessSnapshot {
+                    rows,
+                    summary,
+                    sample_started: Some(sample_started),
+                    nb_cpus: src.cpu_count(),
+                    total_mem: src.total_memory(),
+                    services: cached_services.clone(),
+                    full_at: Some(full_at),
+                });
+                let notify_list = {
+                    let st = hub.state.lock().unwrap();
+                    if !st.has_active() {
+                        Vec::new()
+                    } else {
+                        *hub.cache.lock().unwrap() = snapshot.clone();
+                        st.active_notifiers()
+                    }
+                };
+                if !notify_list.is_empty() {
+                    remember_process_snapshot(hub.db_path.as_deref(), snapshot);
+                    for cb in notify_list {
+                        cb();
+                    }
+                }
+                let finished = Instant::now();
+                cpu_deadline = finished + hub.timing.cpu_refresh;
+                last_sample_at = Some(finished);
+                if prof && sample_started.elapsed().as_millis() >= 20 {
+                    log::info!(
+                        "[PROF] 采样线程全量采样 {}ms",
+                        sample_started.elapsed().as_millis()
+                    );
+                }
+            }
+            WorkerAction::CpuOnly => {
+                let Some(src) = source.as_mut() else {
+                    continue;
+                };
+                let started = Instant::now();
+                let cpu_map = src.refresh_cpu_only();
+                let base = hub.cache.lock().unwrap().clone();
+                let notify_list = if base.rows.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut updated = (*base).clone();
+                    for row in &mut updated.rows {
+                        if let Some(cpu_usage) = cpu_map.get(&row.pid) {
+                            row.cpu_usage = *cpu_usage;
+                        }
+                    }
+                    let next = Arc::new(updated);
+                    let st = hub.state.lock().unwrap();
+                    if !st.has_active() {
+                        Vec::new()
+                    } else {
+                        let mut current = hub.cache.lock().unwrap();
+                        if Arc::ptr_eq(&current, &base) {
+                            *current = next;
+                            st.active_notifiers()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                for cb in notify_list {
+                    cb();
+                }
+                cpu_deadline = Instant::now() + hub.timing.cpu_refresh;
+                if prof && started.elapsed().as_millis() >= 20 {
+                    log::info!(
+                        "[PROF] CPU 轻量刷新 {}ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// 进程列表窗口句柄。
 pub struct ProcessListWindow {
     ui: crate::ProcessList,
-    /// 采样线程发布的最近一帧，渲染与行操作共用。
+    /// 共享采样线程发布的最近一帧，渲染与行操作共用。
     cache: Arc<ProcessSnapshotCache>,
-    /// 用于重新打开时匹配同一数据源的快照。
-    db_path: Option<PathBuf>,
     /// 当前排序列 + 方向
     sort: Arc<Mutex<(String, bool)>>,
     /// 搜索关键字
@@ -3213,12 +3875,8 @@ pub struct ProcessListWindow {
     /// 仅作 Arc 持有者（复制回调持有同一 Arc 的 clone），本字段不直接读取。
     #[allow(dead_code)]
     detail_text: Arc<Mutex<String>>,
-    /// 采样线程停止标志（Drop 时置位）
-    stop_sampling: Arc<AtomicBool>,
-    /// 手动刷新置位 → 采样线程立即采样（refresh() 用）
-    sample_now: Arc<AtomicBool>,
-    /// 隐藏窗口暂停采样，重新打开再恢复。
-    sampling_active: Arc<AtomicBool>,
+    /// 共享后台采样器订阅凭证（Drop 时自动注销，所有窗口关闭后优雅退出后台线程）。
+    subscription: SamplerSubscription,
     /// 窗口几何对账定时器。
     _timer: slint::Timer,
     /// 资源区弹窗唯一 id（lib.rs 跟踪表用；关闭时按 id 移除并 drop）
@@ -3226,7 +3884,7 @@ pub struct ProcessListWindow {
     /// 是否为资源区派生的临时弹窗（决定扩展样式：工具窗口 vs 普通应用窗口）
     is_popup: bool,
     /// 关闭回调（资源区弹窗用：关闭按钮点击后通知调用方移除跟踪，
-    /// 触发 drop 以停止采样线程，避免多次点击累积常驻线程）
+    /// 触发 drop 以注销采样订阅，避免多次点击累积窗口资源）
     on_closed: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
 }
 
@@ -3289,12 +3947,9 @@ impl ProcessListWindow {
         let search: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let expanded: Arc<Mutex<std::collections::HashSet<String>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
-        let refresh_ms: Arc<Mutex<u64>> = Arc::new(Mutex::new(refresh_ms.max(200)));
-        let stop_sampling = Arc::new(AtomicBool::new(false));
-        let sampling_active = Arc::new(AtomicBool::new(true));
-        let sample_now = Arc::new(AtomicBool::new(false));
-        let cached_snapshot = recent_process_snapshot(db_path.as_deref());
-        let cache = Arc::new(Mutex::new(cached_snapshot));
+        let initial_refresh_ms = refresh_ms.clamp(200, 60_000);
+        let hub = shared_process_sampler(db_path);
+        let cache = hub.cache();
         let cache_tick = cache.clone();
         let shared = Arc::new(RenderShared {
             highlight_pct,
@@ -3307,133 +3962,35 @@ impl ProcessListWindow {
         // 关闭回调（资源区弹窗用；默认空，lib.rs 创建后按需注册）
         let on_closed: Arc<Mutex<Option<Box<dyn Fn() + Send>>>> = Arc::new(Mutex::new(None));
 
-        // 采样线程拥有自己的 sysinfo 与差分基线，各窗口的采样间隔仍可独立调整。
-        let stop_thread = stop_sampling.clone();
-        let active_thread = sampling_active.clone();
-        let cache_thread = cache_tick.clone();
-        let refresh_thread = refresh_ms.clone();
-        let sample_now_thread = sample_now.clone();
+        // 向按 db_path 分桶的共享后台采样器注册订阅：仅在当前窗口活跃时接收重绘通知，
+        // 同一数据源的所有窗口共用唯一一条后台采样线程与唯一一个 ProcessSampler。
         let weak_render = ui.as_weak();
+        let cache_render = cache_tick.clone();
         let sort_render = sort.clone();
         let search_render = search.clone();
         let expanded_render = expanded.clone();
         let shared_render = shared.clone();
-        let sampling_db_path = db_path.clone();
-        let sampler_task = move || {
-            let prof = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
-            let notify_render = || {
-                if shared_render.render_pending.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                let ui = weak_render.clone();
-                let cache = cache_thread.clone();
-                let sort = sort_render.clone();
-                let search = search_render.clone();
-                let expanded = expanded_render.clone();
-                let shared = shared_render.clone();
-                if ui
-                    .upgrade_in_event_loop(move |ui| {
-                        render_pending_snapshot(&ui, &cache, &sort, &search, &expanded, &shared);
-                    })
-                    .is_err()
-                {
-                    shared_render.render_pending.store(false, Ordering::Release);
-                }
-            };
-            let mut sampler = None;
-            let mut deadline = Instant::now();
-            let mut svc_deadline = deadline;
-            let mut cpu_deadline = deadline;
-            let mut last_sample_at = None;
-            while !stop_thread.load(Ordering::Acquire) {
-                if !active_thread.load(Ordering::Acquire) {
-                    sampler = None;
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-
-                let sampler = sampler.get_or_insert_with(|| {
-                    let mut sampler = ProcessSampler::new(sampling_db_path.as_deref());
-                    let rows = sampler.initial_rows();
-                    let summary = collect_system_mem_summary();
-                    let mut current = cache_thread.lock().unwrap();
-                    if current.rows.is_empty() && !rows.is_empty() {
-                        *current = Arc::new(ProcessSnapshot {
-                            rows,
-                            summary,
-                            nb_cpus: sampler.cpu_count(),
-                            total_mem: sampler.total_memory(),
-                            ..ProcessSnapshot::default()
-                        });
-                        drop(current);
-                        notify_render();
-                    }
-                    deadline = Instant::now();
-                    svc_deadline = deadline;
-                    last_sample_at = None;
-                    sampler
-                });
-                if stop_thread.load(Ordering::Acquire) || !active_thread.load(Ordering::Acquire) {
-                    continue;
-                }
-                let forced = sample_now_thread.load(Ordering::Acquire);
-                let now = Instant::now();
-                let forced_ready = manual_sample_ready(forced, last_sample_at, now);
-                if now >= deadline || forced_ready {
-                    sample_now_thread.swap(false, Ordering::AcqRel);
-                    let sample_started = Instant::now();
-                    let rows = sampler.sample();
-                    let full_at = Instant::now();
-                    if stop_thread.load(Ordering::Acquire) || !active_thread.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let mut services = cache_thread.lock().unwrap().services.clone();
-                    if full_at >= svc_deadline {
-                        services = Arc::new(service_map());
-                        svc_deadline = Instant::now() + Duration::from_secs(30);
-                    }
-                    if stop_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let snapshot = Arc::new(ProcessSnapshot {
-                        rows,
-                        summary: collect_system_mem_summary(),
-                        sample_started: Some(sample_started),
-                        nb_cpus: sampler.cpu_count(),
-                        total_mem: sampler.total_memory(),
-                        services,
-                        full_at: Some(full_at),
-                    });
-                    *cache_thread.lock().unwrap() = snapshot.clone();
-                    remember_process_snapshot(sampling_db_path.as_deref(), snapshot);
-                    notify_render();
-                    let finished = Instant::now();
-                    deadline = finished + Duration::from_millis(
-                        (*refresh_thread.lock().unwrap()).clamp(200, 60_000),
-                    );
-                    cpu_deadline = finished + Duration::from_millis(CPU_REFRESH_MS);
-                    last_sample_at = Some(finished);
-                    if prof && now.elapsed().as_millis() >= 20 {
-                        log::info!("[PROF] 采样线程全量采样 {}ms", now.elapsed().as_millis());
-                    }
-                } else if now >= cpu_deadline {
-                    let cpu_map = sampler.refresh_cpu_only();
-                    let mut current = cache_thread.lock().unwrap();
-                    for row in &mut Arc::make_mut(&mut current).rows {
-                        if let Some(cpu_usage) = cpu_map.get(&row.pid) {
-                            row.cpu_usage = *cpu_usage;
-                        }
-                    }
-                    drop(current);
-                    notify_render();
-                    cpu_deadline = Instant::now() + Duration::from_millis(CPU_REFRESH_MS);
-                    if prof && now.elapsed().as_millis() >= 20 {
-                        log::info!("[PROF] CPU 轻量刷新 {}ms", now.elapsed().as_millis());
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(50));
+        let notify: SubscriberNotify = Arc::new(move || {
+            if shared_render.render_pending.swap(true, Ordering::AcqRel) {
+                return;
             }
-        };
+            let ui = weak_render.clone();
+            let cache = cache_render.clone();
+            let sort = sort_render.clone();
+            let search = search_render.clone();
+            let expanded = expanded_render.clone();
+            let shared = shared_render.clone();
+            if ui
+                .upgrade_in_event_loop(move |ui| {
+                    render_pending_snapshot(&ui, &cache, &sort, &search, &expanded, &shared);
+                })
+                .is_err()
+            {
+                shared_render.render_pending.store(false, Ordering::Release);
+            }
+        });
+        let subscription = hub.register_inactive(initial_refresh_ms, notify);
+        let sub_handle = subscription.handle();
 
         // 拖动允许标志：300ms 后置 true
         let drag_allowed = Arc::new(AtomicBool::new(false));
@@ -3455,12 +4012,12 @@ impl ProcessListWindow {
             }
         });
 
-        // 关闭按钮 → 隐藏窗口 + 通知关闭回调（资源区弹窗据此移除跟踪并 drop）
+        // 关闭按钮 → 隐藏窗口 + 暂停本窗口订阅 + 通知关闭回调（资源区弹窗据此移除跟踪并 drop）
         let weak_close = ui.as_weak();
         let on_closed_for_close = on_closed.clone();
-        let active_for_close = sampling_active.clone();
+        let sub_for_close = sub_handle.clone();
         ui.on_close_requested(move || {
-            active_for_close.store(false, Ordering::Release);
+            sub_for_close.set_active(false);
             if let Some(ui) = weak_close.upgrade() {
                 let _ = ui.hide();
             }
@@ -3469,10 +4026,10 @@ impl ProcessListWindow {
             }
         });
 
-        let active_for_native_close = sampling_active.clone();
+        let sub_for_native_close = sub_handle.clone();
         let on_native_close = on_closed.clone();
         ui.window().on_close_requested(move || {
-            active_for_native_close.store(false, Ordering::Release);
+            sub_for_native_close.set_active(false);
             if let Some(callback) = on_native_close.lock().unwrap().as_ref() {
                 callback();
             }
@@ -3483,8 +4040,8 @@ impl ProcessListWindow {
         //
         // 排序结果取决于「点这一下」的数据：缓存可能已经陈旧（其余列默认
         // 30s 才刷一次），只拿旧缓存排会排出过时的名次——用户点「按 CPU
-        // 降序」，榜首却还是几分钟前那个高占用进程。所以点列头顺带置位
-        // `sample_now`，采样线程立刻补一帧，到齐后自动按新值重排。
+        // 降序」，榜首却还是几分钟前那个高占用进程。所以点列头顺带触发
+        // 共享采样器立即补一帧，到齐后自动按新值重排。
         //
         // 仍然不阻塞 UI：先用缓存给出顺序（点了就有反应），新数据回来
         // 再换一次；不会像旧实现那样在 UI 线程死等采样。
@@ -3494,7 +4051,7 @@ impl ProcessListWindow {
         let search_sort = search.clone();
         let expanded_sort = expanded.clone();
         let shared_sort = shared.clone();
-        let sample_now_sort = sample_now.clone();
+        let sub_sort = sub_handle.clone();
         ui.on_sort_requested(move |column: slint::SharedString| {
             {
                 let mut g = sort_for_cb.lock().unwrap();
@@ -3514,7 +4071,7 @@ impl ProcessListWindow {
                     &search_sort,
                     &expanded_sort,
                     &shared_sort,
-                    &sample_now_sort,
+                    &sub_sort,
                 );
             }
         });
@@ -3540,16 +4097,16 @@ impl ProcessListWindow {
             }
         });
 
-        // 刷新按钮 → 通知采样线程立即采样 + 等完成 + 重绘
+        // 刷新按钮 → 通知共享采样线程立即采样 + 重绘
         let weak_refresh = ui.as_weak();
         let cache_refresh = cache_tick.clone();
         let sort_refresh = sort.clone();
         let search_refresh = search.clone();
         let expanded_refresh = expanded.clone();
         let shared_refresh = shared.clone();
-        let sample_now_btn = sample_now.clone();
+        let sub_refresh = sub_handle.clone();
         ui.on_refresh_requested(move || {
-            // 非阻塞（与 refresh() 一致）：立即用当前缓存重绘 + 通知采样线程
+            // 非阻塞（与 refresh() 一致）：立即用当前缓存重绘 + 通知共享采样线程
             // 尽快采样；不在 UI 线程死等采样完成（旧实现轮询等 3s，首轮
             // sysinfo 初始化慢时窗口整个冻结）。
             if let Some(ui) = weak_refresh.upgrade() {
@@ -3560,7 +4117,7 @@ impl ProcessListWindow {
                     &search_refresh,
                     &expanded_refresh,
                     &shared_refresh,
-                    &sample_now_btn,
+                    &sub_refresh,
                 );
             }
         });
@@ -3576,7 +4133,7 @@ impl ProcessListWindow {
         let search_rowmenu = search.clone();
         let expanded_rowmenu = expanded.clone();
         let shared_rowmenu = shared.clone();
-        let sample_now_rowmenu = sample_now.clone();
+        let sub_rowmenu = sub_handle.clone();
         let detail_text_rowmenu = detail_text.clone();
         ui.on_row_context_menu(move |pid: i32, name: slint::SharedString| {
             use crate::window::{RowMenuCmd, RowMenuOutcome};
@@ -3613,7 +4170,7 @@ impl ProcessListWindow {
                                 &search_rowmenu,
                                 &expanded_rowmenu,
                                 &shared_rowmenu,
-                                &sample_now_rowmenu,
+                                &sub_rowmenu,
                             );
                             break;
                         }
@@ -3641,7 +4198,7 @@ impl ProcessListWindow {
                                 &search_rowmenu,
                                 &expanded_rowmenu,
                                 &shared_rowmenu,
-                                &sample_now_rowmenu,
+                                &sub_rowmenu,
                             );
                             break;
                         }
@@ -3694,7 +4251,7 @@ impl ProcessListWindow {
         let weak_alert = ui.as_weak();
         let (alert_cache, alert_sort) = (cache.clone(), sort.clone());
         let (alert_search, alert_expanded) = (search.clone(), expanded.clone());
-        let (alert_shared, alert_refresh) = (shared.clone(), sample_now.clone());
+        let (alert_shared, alert_sub) = (shared.clone(), sub_handle.clone());
         ui.on_handle_alert_clicked(move || {
             let Some(ui) = weak_alert.upgrade() else { return };
             {
@@ -3709,7 +4266,7 @@ impl ProcessListWindow {
                     None => {
                         // 受保护进程可能无法打开，后台快照仍能核对实例身份。
                         nav.pending = Some((target, Some(Instant::now())));
-                        alert_refresh.store(true, Ordering::Release);
+                        alert_sub.request_sample_now();
                         nav.notice = "正在核对目标进程…".into();
                     }
                 }
@@ -3857,14 +4414,11 @@ impl ProcessListWindow {
             }
         });
 
+        subscription.prepare_if_idle();
         render(&ui, &cache, &sort, &search, &expanded, &shared);
         ui.show()?;
-        // 关闭期间只发停止信号，不在界面线程等待系统枚举结束。
-        std::mem::drop(
-            std::thread::Builder::new()
-                .name("process-sampler".into())
-                .spawn(sampler_task)?,
-        );
+        // 激活共享采样订阅：同一 db_path 下按需复用或启动唯一后台采样线程。
+        subscription.set_active(true)?;
         // 落点已在 show 之前算好（planned）——推算成功时窗口首帧就是终态。
         // 兜底夹取**无条件跑**：`fit_window_to_work` 幂等，窗口已在工作区内
         // 时是零操作的纯比较，不会产生跳动；只有推算有偏差（多屏 DPI、
@@ -3881,8 +4435,8 @@ impl ProcessListWindow {
         // 因此在下方 500ms 延迟回调里重试；install 幂等。
         crate::window::install_native_resize(ui.window());
         // 初始化标题栏：刷新间隔下拉索引 + header 显示当前节奏
-        ui.set_refresh_interval_index(interval_ms_to_index(*refresh_ms.lock().unwrap()));
-        ui.set_header_text(SharedString::from(header_text(*refresh_ms.lock().unwrap())));
+        ui.set_refresh_interval_index(interval_ms_to_index(initial_refresh_ms));
+        ui.set_header_text(SharedString::from(header_text(initial_refresh_ms)));
         // 窗口样式按角色分两类：
         // - 主进程详情页：普通应用窗口（留在任务栏 / Alt-Tab），配合不置顶——
         //   点别的 APP 就被压到后面，任务栏按钮是切回入口；
@@ -3939,11 +4493,12 @@ impl ProcessListWindow {
 
         // 刷新间隔下拉 → 只影响「全量数据」（端口 / 网络 / 磁盘 IO / 内存明细）
         // 的采样节拍；CPU 列固定 1s 独立刷新（见 CPU_REFRESH_MS），不随下拉变化。
-        let refresh_ms_for_cb = refresh_ms.clone();
+        // 多窗口共享采样器会实时按所有活跃窗口的最小间隔调度。
+        let sub_interval = sub_handle.clone();
         let weak_interval_ui = ui.as_weak();
         ui.on_refresh_interval_changed(move |value: slint::SharedString| {
             let ms = interval_text_to_ms(value.as_str());
-            *refresh_ms_for_cb.lock().unwrap() = ms;
+            sub_interval.set_refresh_ms(ms);
             log::info!("列表刷新间隔改为 {}ms（CPU 仍按 1s 刷新）", ms);
             if let Some(ui) = weak_interval_ui.upgrade() {
                 ui.set_header_text(SharedString::from(header_text(ms)));
@@ -3953,15 +4508,12 @@ impl ProcessListWindow {
         Ok(Self {
             ui,
             cache,
-            db_path,
             sort,
             search,
             expanded,
             shared,
             detail_text,
-            stop_sampling,
-            sample_now,
-            sampling_active,
+            subscription,
             _timer: tick_timer,
             id,
             is_popup,
@@ -3989,7 +4541,7 @@ impl ProcessListWindow {
     /// 显示缓存并请求后台立即采样；隐藏窗口会先恢复。
     pub fn refresh(&self) {
         if !self.ui.window().is_visible() {
-            *self.cache.lock().unwrap() = recent_process_snapshot(self.db_path.as_deref());
+            self.subscription.prepare_if_idle();
             // 重新显示前先把上次的位置夹回工作区（隐藏期间可能换屏 / 改分辨率）。
             // 必须在 show 之前——show 之后再夹，用户会先看到窗口在旧位置闪一下。
             crate::window::clamp_position_before_show(self.ui.window());
@@ -4021,9 +4573,10 @@ impl ProcessListWindow {
             &self.expanded,
             &self.shared,
         );
-        // 通知采样线程尽快更新缓存，速率差分基线由采样线程维护。
-        self.sample_now.store(true, Ordering::Release);
-        self.sampling_active.store(true, Ordering::Release);
+        // 激活订阅并通知共享采样线程尽快更新缓存，速率差分基线由共享采样器维护。
+        if let Err(e) = self.subscription.activate_and_sample_now() {
+            log::warn!("恢复进程共享采样线程失败: {e}");
+        }
     }
 
     /// 底层 Slint 窗口（供 tick 守护重新设置窗口样式：普通应用窗口）。
@@ -4037,7 +4590,7 @@ impl ProcessListWindow {
     }
 
     /// 注册关闭回调（资源区弹窗用；关闭按钮点击后触发，通知调用方从跟踪表
-    /// 移除本窗口 → Arc 计数归零 → drop 停止采样线程）。
+    /// 移除本窗口 → Arc 计数归零 → drop 注销采样订阅）。
     pub fn set_on_closed(&self, f: impl Fn() + Send + 'static) {
         *self.on_closed.lock().unwrap() = Some(Box::new(f));
     }
@@ -4045,8 +4598,7 @@ impl ProcessListWindow {
 
 impl Drop for ProcessListWindow {
     fn drop(&mut self) {
-        // 不在 UI 线程等待正在执行的系统调用或查库。
-        self.stop_sampling.store(true, Ordering::Release);
+        // 成员 `subscription` 在随后自动 Drop 并注销订阅；不在 UI 线程等待系统调用。
     }
 }
 
@@ -4356,11 +4908,20 @@ fn header_text(list_interval_ms: u64) -> String {
 
 /// 手动触发（`sample_now`）此刻是否该真的采一帧。
 ///
-/// 抽成纯函数是为了能单测「节流窗口」这个时序判据——它是 `load` 而非
-/// `swap` 语义的核心：被节流时调用方必须把请求留在原位，否则「刚采完
-/// 就点一下」那次的请求会被吞掉。
+/// 抽成纯函数是为了能单测「节流窗口」这个时序判据——它是「仅放行时清除、
+/// 被节流时保留请求」语义的核心，否则「刚采完就点一下」那次的请求会被吞掉。
+fn manual_sample_ready_with_gap(
+    forced: bool,
+    last: Option<Instant>,
+    now: Instant,
+    gap: Duration,
+) -> bool {
+    forced && last.is_none_or(|t| now.duration_since(t) >= gap)
+}
+
+#[cfg(test)]
 fn manual_sample_ready(forced: bool, last: Option<Instant>, now: Instant) -> bool {
-    forced && last.is_none_or(|t| now.duration_since(t) >= MIN_MANUAL_SAMPLE_GAP)
+    manual_sample_ready_with_gap(forced, last, now, MIN_MANUAL_SAMPLE_GAP)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4481,7 +5042,7 @@ struct RenderShared {
     render_pending: AtomicBool,
 }
 
-/// 请求立即刷新：先显示缓存，然后通知采样线程。采样结束后主动推送新帧。
+/// 请求立即刷新：先显示缓存，然后唤醒共享采样线程。采样结束后主动推送新帧。
 #[allow(clippy::too_many_arguments)]
 fn request_immediate_refresh(
     ui: &crate::ProcessList,
@@ -4490,10 +5051,10 @@ fn request_immediate_refresh(
     search: &Mutex<String>,
     expanded: &Mutex<std::collections::HashSet<String>>,
     shared: &RenderShared,
-    sample_now: &AtomicBool,
+    subscription: &SamplerSubscriptionHandle,
 ) {
     render(ui, cache, sort, search, expanded, shared);
-    sample_now.store(true, Ordering::Release);
+    subscription.request_sample_now();
 }
 
 /// 把同一轮事件循环里的采样通知合并；原生拖拽期间留给几何定时器补画。
@@ -6646,5 +7207,503 @@ mod tests {
         let (map, known) = reader.read();
         assert!(known, "服务与采集器健康，仅新会话尚无流量行");
         assert!(!map.contains_key(&88), "旧会话 1 的行不能冒充当前会话 2 的实时速率");
+    }
+
+    // ===== 共享后台进程采样器（多窗口复用单线程与单一 ProcessSampler）=====
+
+    #[derive(Default)]
+    struct FakeSourceMetrics {
+        created: AtomicUsize,
+        live: AtomicUsize,
+        dropped: AtomicUsize,
+        initial_calls: AtomicUsize,
+        sample_calls: AtomicUsize,
+        cpu_calls: AtomicUsize,
+        service_calls: AtomicUsize,
+        sample_delay: Mutex<Option<Duration>>,
+        seen_paths: Mutex<Vec<Option<PathBuf>>>,
+    }
+
+    struct FakeProcessSnapshotSource {
+        metrics: Arc<FakeSourceMetrics>,
+        label: String,
+    }
+
+    impl FakeProcessSnapshotSource {
+        fn factory(metrics: Arc<FakeSourceMetrics>) -> SnapshotSourceFactory {
+            Arc::new(move |path| {
+                metrics.created.fetch_add(1, Ordering::SeqCst);
+                metrics.live.fetch_add(1, Ordering::SeqCst);
+                metrics
+                    .seen_paths
+                    .lock()
+                    .unwrap()
+                    .push(path.map(std::path::Path::to_path_buf));
+                let label = path
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                Box::new(Self {
+                    metrics: Arc::clone(&metrics),
+                    label,
+                })
+            })
+        }
+    }
+
+    impl Drop for FakeProcessSnapshotSource {
+        fn drop(&mut self) {
+            self.metrics.live.fetch_sub(1, Ordering::SeqCst);
+            self.metrics.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl ProcessSnapshotSource for FakeProcessSnapshotSource {
+        fn initial_rows(&mut self) -> Vec<ProcessRow> {
+            self.metrics.initial_calls.fetch_add(1, Ordering::SeqCst);
+            vec![row(100, &format!("init-{}", self.label), 0.0, 64)]
+        }
+
+        fn sample(&mut self) -> Vec<ProcessRow> {
+            if let Some(delay) = *self.metrics.sample_delay.lock().unwrap() {
+                std::thread::sleep(delay);
+            }
+            let seq = self.metrics.sample_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            vec![row(100, &format!("sample-{}-{}", self.label, seq), seq as f32 * 10.0, 128)]
+        }
+
+        fn refresh_cpu_only(&mut self) -> HashMap<u32, f32> {
+            let seq = self.metrics.cpu_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut map = HashMap::new();
+            map.insert(100, 100.0 + seq as f32);
+            map
+        }
+
+        fn cpu_count(&self) -> usize {
+            4
+        }
+
+        fn total_memory(&self) -> u64 {
+            16 * GIB
+        }
+
+        fn system_mem_summary(&mut self) -> Option<SystemMemSummary> {
+            Some(SystemMemSummary {
+                total: 16 * GIB,
+                available: 8 * GIB,
+                paged: GIB,
+                nonpaged: GIB / 2,
+                handles: 50_000,
+            })
+        }
+
+        fn service_map(&mut self) -> HashMap<u32, Vec<String>> {
+            self.metrics.service_calls.fetch_add(1, Ordering::SeqCst);
+            HashMap::new()
+        }
+    }
+
+    fn fast_timing() -> SamplerTiming {
+        SamplerTiming {
+            min_refresh_ms: 20,
+            max_refresh_ms: 60_000,
+            cpu_refresh: Duration::from_millis(45),
+            manual_gap: Duration::from_millis(80),
+            service_refresh: Duration::from_secs(30),
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool, msg: &str) {
+        let start = Instant::now();
+        while !pred() {
+            assert!(start.elapsed() < timeout, "等待超时: {msg}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn counting_notifier() -> (Arc<AtomicUsize>, SubscriberNotify) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let notify: SubscriberNotify = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        (count, notify)
+    }
+
+    /// 多个订阅者共享同一 `db_path` 时，只启动 1 条后台线程、创建 1 个采样器，
+    /// 采样次数不随窗口数翻倍，且所有活跃订阅者都能收到更新。
+    #[test]
+    fn shared_sampler_reuses_single_thread_and_source_across_subscribers() {
+        let metrics = Arc::new(FakeSourceMetrics::default());
+        let registry = SharedSamplerRegistry::new(
+            FakeProcessSnapshotSource::factory(Arc::clone(&metrics)),
+            SamplerTiming {
+                min_refresh_ms: 20,
+                max_refresh_ms: 60_000,
+                cpu_refresh: Duration::from_millis(40),
+                manual_gap: Duration::from_millis(80),
+                service_refresh: Duration::from_secs(30),
+            },
+        );
+        let db = Some(PathBuf::from("test-shared-reuses.db"));
+        let hub1 = registry.get_or_create(db.clone());
+        let hub2 = registry.get_or_create(db.clone());
+        let hub3 = registry.get_or_create(db);
+        assert!(Arc::ptr_eq(&hub1, &hub2));
+        assert!(Arc::ptr_eq(&hub1, &hub3));
+
+        let (n1, cb1) = counting_notifier();
+        let (n2, cb2) = counting_notifier();
+        let (n3, cb3) = counting_notifier();
+        let s1 = hub1.subscribe(5_000, cb1).unwrap();
+        let s2 = hub2.subscribe(5_000, cb2).unwrap();
+        let s3 = hub3.subscribe(5_000, cb3).unwrap();
+
+        wait_until(
+            Duration::from_secs(2),
+            || {
+                metrics.sample_calls.load(Ordering::SeqCst) >= 1
+                    && metrics.cpu_calls.load(Ordering::SeqCst) >= 2
+                    && n1.load(Ordering::SeqCst) >= 2
+                    && n2.load(Ordering::SeqCst) >= 2
+                    && n3.load(Ordering::SeqCst) >= 2
+            },
+            "三个活跃订阅者都应收到共享线程发布的全量与 CPU 更新",
+        );
+
+        assert_eq!(hub1.worker_spawn_count(), 1, "只应启动 1 条后台采样线程");
+        assert_eq!(metrics.created.load(Ordering::SeqCst), 1, "只应创建 1 个采样器实例");
+        assert_eq!(metrics.live.load(Ordering::SeqCst), 1, "当前活跃采样器数应为 1");
+        assert_eq!(
+            metrics.sample_calls.load(Ordering::SeqCst),
+            1,
+            "5s 间隔下三个窗口不应把全量采样放大成 3 次"
+        );
+
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub1.worker_running() && metrics.live.load(Ordering::SeqCst) == 0,
+            "全部订阅者注销后应释放采样器并优雅退出线程",
+        );
+    }
+
+    /// 不同订阅者设置不同 `refresh_ms` 时按活跃窗口的最小值调度；
+    /// 短间隔窗口关闭或隐藏后自动回落到剩余窗口的间隔，动态调小则立刻生效。
+    #[test]
+    fn shared_sampler_uses_minimum_refresh_interval_of_active_subscribers() {
+        let metrics = Arc::new(FakeSourceMetrics::default());
+        let registry = SharedSamplerRegistry::new(
+            FakeProcessSnapshotSource::factory(Arc::clone(&metrics)),
+            SamplerTiming {
+                min_refresh_ms: 20,
+                max_refresh_ms: 60_000,
+                cpu_refresh: Duration::from_secs(10),
+                manual_gap: Duration::from_millis(80),
+                service_refresh: Duration::from_secs(30),
+            },
+        );
+        let hub = registry.get_or_create(Some(PathBuf::from("test-min-interval.db")));
+        let (_n_slow, cb_slow) = counting_notifier();
+        let (_n_fast, cb_fast) = counting_notifier();
+
+        let slow = hub.subscribe(10_000, cb_slow).unwrap();
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.sample_calls.load(Ordering::SeqCst) >= 1,
+            "首个订阅者应触发首轮全量采样",
+        );
+
+        // 加入短间隔（40ms）订阅者：共享线程立即按 40ms 节奏多次全量采样。
+        let fast = hub.subscribe(40, cb_fast).unwrap();
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.sample_calls.load(Ordering::SeqCst) >= 4,
+            "加入 40ms 订阅者后应按最小间隔连续采样",
+        );
+
+        // 关闭短间隔订阅者，仅剩 10s 慢窗口：后续短暂观察期内不应再高频全量采样。
+        drop(fast);
+        std::thread::sleep(Duration::from_millis(40));
+        let count_after_fast_dropped = metrics.sample_calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(160));
+        assert_eq!(
+            metrics.sample_calls.load(Ordering::SeqCst),
+            count_after_fast_dropped,
+            "短间隔窗口退出后应立即恢复为慢窗口的 10s 间隔"
+        );
+
+        // 慢窗口自己把下拉改小为 35ms：后台线程立刻被唤醒生效，不必傻等 10s。
+        slow.set_refresh_ms(35);
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.sample_calls.load(Ordering::SeqCst) >= count_after_fast_dropped + 2,
+            "动态调小刷新间隔应立即生效",
+        );
+
+        drop(slow);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub.worker_running(),
+            "注销后线程应退出",
+        );
+    }
+
+    /// 隐藏所有订阅者后自动释放采样器并停止采样；恢复活跃后重建采样器；
+    /// 全部注销后优雅退出线程，后续再打开按需重启。
+    #[test]
+    fn shared_sampler_releases_source_when_idle_and_restarts_after_all_dropped() {
+        let metrics = Arc::new(FakeSourceMetrics::default());
+        let registry = SharedSamplerRegistry::new(
+            FakeProcessSnapshotSource::factory(Arc::clone(&metrics)),
+            fast_timing(),
+        );
+        let db = Some(PathBuf::from("test-idle-release.db"));
+        let hub = registry.get_or_create(db.clone());
+        let (n1, cb1) = counting_notifier();
+        let (n2, cb2) = counting_notifier();
+        let s1 = hub.subscribe(50, cb1).unwrap();
+        let s2 = hub.subscribe(50, cb2).unwrap();
+
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.sample_calls.load(Ordering::SeqCst) >= 1 && metrics.live.load(Ordering::SeqCst) == 1,
+            "活跃时应持有 1 个采样器",
+        );
+
+        // 隐藏 s1：s2 仍活跃，采样器不释放，但 s1 不再收到通知。
+        s1.set_active(false).unwrap();
+        let n1_paused = n1.load(Ordering::SeqCst);
+        let n2_before = n2.load(Ordering::SeqCst);
+        wait_until(
+            Duration::from_secs(2),
+            || n2.load(Ordering::SeqCst) >= n2_before + 2,
+            "s2 应继续接收通知",
+        );
+        assert_eq!(metrics.live.load(Ordering::SeqCst), 1, "还有活跃窗口时不应释放采样器");
+        assert!(
+            n1.load(Ordering::SeqCst) <= n1_paused + 1,
+            "隐藏窗口不应继续接收后续周期通知"
+        );
+
+        // 再隐藏 s2：所有窗口均隐藏（活跃数 = 0），自动释放采样器并停止采样。
+        s2.set_active(false).unwrap();
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.live.load(Ordering::SeqCst) == 0 && metrics.dropped.load(Ordering::SeqCst) == 1,
+            "活跃数归零后应自动释放采样器",
+        );
+        let samples_at_idle = metrics.sample_calls.load(Ordering::SeqCst);
+        let cpus_at_idle = metrics.cpu_calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(metrics.sample_calls.load(Ordering::SeqCst), samples_at_idle, "空闲时不应继续全量采样");
+        assert_eq!(metrics.cpu_calls.load(Ordering::SeqCst), cpus_at_idle, "空闲时不应继续 CPU 刷新");
+
+        // 恢复 s1 活跃：复用现有线程重建采样器继续采样，且不会多建线程。
+        s1.set_active(true).unwrap();
+        wait_until(
+            Duration::from_secs(2),
+            || {
+                metrics.created.load(Ordering::SeqCst) == 2
+                    && metrics.live.load(Ordering::SeqCst) == 1
+                    && metrics.sample_calls.load(Ordering::SeqCst) > samples_at_idle
+            },
+            "恢复活跃后应重建采样器并恢复采样",
+        );
+        assert_eq!(hub.worker_spawn_count(), 1, "隐藏再恢复不应重复创建线程");
+
+        // 注销全部订阅者：释放采样器并优雅退出线程。
+        drop(s1);
+        drop(s2);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub.worker_running() && metrics.live.load(Ordering::SeqCst) == 0,
+            "所有订阅者 Drop 后线程应优雅退出并释放采样器",
+        );
+
+        // 后续再次打开新窗口：按需重启线程并正常工作。
+        let hub_reopen = registry.get_or_create(db);
+        let (n3, cb3) = counting_notifier();
+        let s3 = hub_reopen.subscribe(50, cb3).unwrap();
+        wait_until(
+            Duration::from_secs(2),
+            || n3.load(Ordering::SeqCst) >= 1 && metrics.live.load(Ordering::SeqCst) == 1,
+            "重新打开窗口后应按需重启采样线程",
+        );
+        assert_eq!(metrics.created.load(Ordering::SeqCst), 3);
+        drop(s3);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub_reopen.worker_running(),
+            "清理重启后的线程",
+        );
+    }
+
+    /// 单窗口关闭（Drop）不影响同一数据源的其他活跃窗口继续接收更新，且不重建采样器。
+    #[test]
+    fn shared_sampler_closing_one_subscriber_keeps_others_updating() {
+        let metrics = Arc::new(FakeSourceMetrics::default());
+        let registry = SharedSamplerRegistry::new(
+            FakeProcessSnapshotSource::factory(Arc::clone(&metrics)),
+            fast_timing(),
+        );
+        let hub = registry.get_or_create(Some(PathBuf::from("test-single-close.db")));
+        let (n1, cb1) = counting_notifier();
+        let (n2, cb2) = counting_notifier();
+        let s1 = hub.subscribe(40, cb1).unwrap();
+        let s2 = hub.subscribe(40, cb2).unwrap();
+
+        wait_until(
+            Duration::from_secs(2),
+            || n1.load(Ordering::SeqCst) >= 1 && n2.load(Ordering::SeqCst) >= 1,
+            "两个订阅者都应先收到初始更新",
+        );
+
+        drop(s1);
+        let n1_after_drop = n1.load(Ordering::SeqCst);
+        let n2_before = n2.load(Ordering::SeqCst);
+        wait_until(
+            Duration::from_secs(2),
+            || n2.load(Ordering::SeqCst) >= n2_before + 3,
+            "关闭一个窗口后另一个活跃窗口应持续收到更新",
+        );
+        assert_eq!(metrics.created.load(Ordering::SeqCst), 1, "不应因单个窗口关闭而重建采样器");
+        assert_eq!(metrics.dropped.load(Ordering::SeqCst), 0, "仍有活跃窗口时采样器不应被释放");
+        assert!(
+            n1.load(Ordering::SeqCst) <= n1_after_drop + 1,
+            "已注销窗口不应继续收到通知"
+        );
+
+        drop(s2);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub.worker_running() && metrics.live.load(Ordering::SeqCst) == 0,
+            "全部关闭后应退出",
+        );
+    }
+
+    /// 不同 `db_path`（含 `None`）分桶隔离：互不共享 hub、线程、缓存与生命周期。
+    #[test]
+    fn shared_sampler_isolates_different_db_paths() {
+        let metrics = Arc::new(FakeSourceMetrics::default());
+        let registry = SharedSamplerRegistry::new(
+            FakeProcessSnapshotSource::factory(Arc::clone(&metrics)),
+            fast_timing(),
+        );
+        let hub_a = registry.get_or_create(Some(PathBuf::from("isolated-a.db")));
+        let hub_b = registry.get_or_create(Some(PathBuf::from("isolated-b.db")));
+        let hub_none = registry.get_or_create(None);
+        assert!(!Arc::ptr_eq(&hub_a, &hub_b));
+        assert!(!Arc::ptr_eq(&hub_a, &hub_none));
+        assert!(!Arc::ptr_eq(&hub_b, &hub_none));
+
+        let (na, cba) = counting_notifier();
+        let (nb, cbb) = counting_notifier();
+        let sa = hub_a.subscribe(50, cba).unwrap();
+        let sb = hub_b.subscribe(50, cbb).unwrap();
+
+        wait_until(
+            Duration::from_secs(2),
+            || {
+                na.load(Ordering::SeqCst) >= 1
+                    && nb.load(Ordering::SeqCst) >= 1
+                    && hub_a.cache().lock().unwrap().rows.iter().any(|r| r.name.contains("isolated-a.db"))
+                    && hub_b.cache().lock().unwrap().rows.iter().any(|r| r.name.contains("isolated-b.db"))
+            },
+            "两个不同 db_path 应各自产生独立快照",
+        );
+
+        // 停掉 hub_a 不影响 hub_b 继续采样。
+        drop(sa);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub_a.worker_running(),
+            "hub_a 应独立退出",
+        );
+        let nb_before = nb.load(Ordering::SeqCst);
+        wait_until(
+            Duration::from_secs(2),
+            || nb.load(Ordering::SeqCst) >= nb_before + 2,
+            "hub_a 退出不应影响 hub_b 继续更新",
+        );
+        assert!(hub_b.worker_running());
+
+        drop(sb);
+        wait_until(
+            Duration::from_secs(2),
+            || !hub_b.worker_running() && metrics.live.load(Ordering::SeqCst) == 0,
+            "hub_b 应退出",
+        );
+    }
+
+    /// 任意活跃订阅者触发 `sample_now` 应唤醒共享线程做节流后的全量采样，
+    /// 且在回调内重新读缓存/改间隔或在采样阻塞期间关闭订阅者均不死锁、不阻塞。
+    #[test]
+    fn shared_sampler_manual_sample_throttles_and_avoids_lock_reentrancy() {
+        let metrics = Arc::new(FakeSourceMetrics::default());
+        let registry = SharedSamplerRegistry::new(
+            FakeProcessSnapshotSource::factory(Arc::clone(&metrics)),
+            SamplerTiming {
+                min_refresh_ms: 20,
+                max_refresh_ms: 60_000,
+                cpu_refresh: Duration::from_secs(10),
+                manual_gap: Duration::from_millis(80),
+                service_refresh: Duration::from_secs(30),
+            },
+        );
+        let hub = registry.get_or_create(Some(PathBuf::from("test-manual-lockfree.db")));
+
+        // 回调中故意反过来读共享缓存并修改自身 refresh_ms：验证回调在锁外执行，不会死锁。
+        let notify_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&notify_hits);
+        let cache_cb = hub.cache();
+        let hub_cb = Arc::clone(&hub);
+        let sub = hub
+            .subscribe(
+                10_000,
+                Arc::new(move || {
+                    let _snap = cache_cb.lock().unwrap().clone();
+                    hub_cb.set_refresh_ms(1, 10_000);
+                    hits_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.sample_calls.load(Ordering::SeqCst) >= 1 && notify_hits.load(Ordering::SeqCst) >= 1,
+            "首轮全量采样与回调应顺利完成且不死锁",
+        );
+
+        // 刚采完立刻连点两次 sample_now：在 80ms 节流窗内保留请求，满 80ms 后合并补采一次。
+        let before = metrics.sample_calls.load(Ordering::SeqCst);
+        sub.request_sample_now();
+        sub.request_sample_now();
+        wait_until(
+            Duration::from_secs(2),
+            || metrics.sample_calls.load(Ordering::SeqCst) >= before + 1,
+            "节流到期后应自动补采一次",
+        );
+
+        // 模拟下一次采样耗时 250ms，验证期间调用 set_active(false) 与 drop 立即返回不阻塞调用方。
+        *metrics.sample_delay.lock().unwrap() = Some(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(90));
+        sub.request_sample_now();
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        sub.set_active(false).unwrap();
+        drop(sub);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "停止与注销不应被后台采样阻塞: {:?}",
+            t0.elapsed()
+        );
+
+        wait_until(
+            Duration::from_secs(2),
+            || !hub.worker_running() && metrics.live.load(Ordering::SeqCst) == 0,
+            "耗时采样结束后线程应正常退出并释放采样器",
+        );
     }
 }
