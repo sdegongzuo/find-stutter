@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use slint::{Brush, Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use find_stutter_core::{DetectionConfig, Sample, StutterEvent};
 
 use crate::analytics::{
@@ -13,8 +13,8 @@ use crate::analytics::{
 };
 
 
-const ANALYSIS_LOGICAL_W: f32 = 880.0;
-const ANALYSIS_LOGICAL_H: f32 = 720.0;
+const ANALYSIS_LOGICAL_W: f32 = 1020.0;
+const ANALYSIS_LOGICAL_H: f32 = 700.0;
 
 
 pub struct AnalysisWindow {
@@ -53,32 +53,101 @@ impl AnalysisWindow {
         let refresh = Arc::new(AnalysisRefresh::new(db_path.clone()));
 
         let wi_sample: Arc<Mutex<Option<Sample>>> = Arc::new(Mutex::new(None));
-
         let rc_current: Arc<Mutex<Option<(i64, StutterEvent)>>> = Arc::new(Mutex::new(None));
-
         let rc_deviation_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
+        let pre_maximize_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>> =
+            Arc::new(Mutex::new(None));
 
-        apply_skin(&ui);
+        let toggle_maximize = {
+            let weak_max = ui.as_weak();
+            let pre_max = pre_maximize_rect.clone();
+            Arc::new(move || {
+                let Some(ui) = weak_max.upgrade() else {
+                    return;
+                };
+                if ui.get_is_maximized() {
+                    let target = pre_max
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .or_else(|| {
+                            crate::window::plan_centered_rect(ANALYSIS_LOGICAL_W, ANALYSIS_LOGICAL_H)
+                        });
+                    if let Some(rect) = target {
+                        crate::window::restore_window_rect(ui.window(), rect);
+                    }
+                    ui.set_is_maximized(false);
+                } else if let Some(prev) = crate::window::maximize_to_work_area(ui.window()) {
+                    *pre_max.lock().unwrap() = Some(prev);
+                    ui.set_is_maximized(true);
+                }
+            })
+        };
 
-
-        let weak_drag = ui.as_weak();
-        ui.on_drag_moved(move |dx, dy| {
-            use slint::PhysicalPosition;
-            if let Some(ui) = weak_drag.upgrade() {
-                let window = ui.window();
-                let scale = window.scale_factor();
-                let pos = window.position();
-                window.set_position(PhysicalPosition::new(
-                    pos.x + (dx as f32 * scale) as i32,
-                    pos.y + (dy as f32 * scale) as i32,
-                ));
+        let weak_min = ui.as_weak();
+        ui.on_minimize_requested(move || {
+            if let Some(ui) = weak_min.upgrade() {
+                crate::window::minimize_window(ui.window());
             }
         });
 
+        let toggle_max_btn = toggle_maximize.clone();
+        ui.on_maximize_requested(move || {
+            toggle_max_btn();
+        });
+
+        let weak_pin = ui.as_weak();
+        ui.on_toggle_pin(move || {
+            if let Some(ui) = weak_pin.upgrade() {
+                let next = !ui.get_pinned();
+                ui.set_pinned(next);
+                crate::window::set_always_on_top(ui.window(), next);
+            }
+        });
+
+        let last_title_down: Arc<Mutex<Instant>> =
+            Arc::new(Mutex::new(Instant::now() - Duration::from_secs(2)));
+        let weak_drag = ui.as_weak();
+        let pre_max_drag = pre_maximize_rect.clone();
+        let toggle_max_drag = toggle_maximize.clone();
+        ui.on_drag_started(move || {
+            let Some(ui) = weak_drag.upgrade() else {
+                return;
+            };
+            if !crate::window::cursor_in_title_bar(ui.window(), 52.0) {
+                return;
+            }
+            let now = Instant::now();
+            let is_double = {
+                let mut prev = last_title_down.lock().unwrap();
+                let dbl = now.duration_since(*prev) < Duration::from_millis(350);
+                *prev = if dbl {
+                    now - Duration::from_secs(2)
+                } else {
+                    now
+                };
+                dbl
+            };
+            if is_double {
+                toggle_max_drag();
+                return;
+            }
+            if ui.get_is_maximized() {
+                if let Some((_, _, rw, rh)) = pre_max_drag.lock().unwrap().take() {
+                    let (nx, ny) = if let Some((cx, cy)) = crate::window::cursor_screen_px() {
+                        (cx - rw / 2, cy - 20)
+                    } else {
+                        (100, 100)
+                    };
+                    crate::window::restore_window_rect(ui.window(), (nx, ny, rw, rh));
+                }
+                ui.set_is_maximized(false);
+            }
+            crate::window::start_native_drag(ui.window());
+        });
 
         let weak_close = ui.as_weak();
-
         let timer_for_close = auto_refresh_timer.clone();
         ui.on_close_requested(move || {
             timer_for_close.lock().unwrap().stop();
@@ -87,6 +156,16 @@ impl AnalysisWindow {
             }
         });
 
+        let weak_clear_sel = ui.as_weak();
+        ui.on_clear_selection(move || {
+            if let Some(ui) = weak_clear_sel.upgrade() {
+                ui.set_selected_event_key(SharedString::default());
+                ui.set_event_detail(SharedString::default());
+                ui.set_history_sample(SharedString::default());
+                ui.set_event_process_names(ModelRc::default());
+                ui.set_resource_marker(-1.0);
+            }
+        });
 
         let advanced_for_toggle = advanced.clone();
         let range_for_toggle = current_range.clone();
@@ -100,10 +179,6 @@ impl AnalysisWindow {
             let interval = *interval_for_toggle.lock().unwrap();
             timer_for_toggle.lock().unwrap().stop();
             if let Some(ui) = weak_toggle.upgrade() {
-                if !on {
-                    ui.set_period_filter(SharedString::default());
-                    ui.set_drill_name(SharedString::default());
-                }
                 if let Some(secs) = interval.filter(|_| on) {
                     start_auto_refresh(
                         &ui,
@@ -114,12 +189,11 @@ impl AnalysisWindow {
                         secs,
                     );
                 }
-                refresh_for_toggle.all(
-                    &ui,
-                    range_for_toggle.lock().unwrap().clone(),
-                    on,
-                    *bucket_for_toggle.lock().unwrap(),
-                );
+                if on {
+                    refresh_for_toggle.resource(&ui, range_for_toggle.lock().unwrap().clone());
+                } else {
+                    refresh_for_toggle.resource_queue.invalidate();
+                }
             }
         });
 
@@ -325,20 +399,20 @@ impl AnalysisWindow {
                         .map(|k| analytics::cause_kind_label(*k).to_string())
                         .collect();
                     rc_chain = if chain.is_empty() {
-                        "（无 cause）".to_string()
+                        "暂无因果链".to_string()
                     } else {
-                        chain.join(" → ")
+                        chain.join(" -> ")
                     };
 
                     let baseline = analytics::process_baseline(&all);
                     let flags = analytics::deviation_flags(ev, &baseline);
                     rc_deviation = if flags.is_empty() {
-                        "（无元凶数据）".to_string()
+                        "无异常基线数据".to_string()
                     } else {
                         flags
                             .iter()
                             .map(|(name, multiple, significant)| {
-                                let tag = if *significant { " ⚠显著偏离" } else { "" };
+                                let tag = if *significant { " [显著偏离]" } else { "" };
                                 format!("{}: 当前/典型 ≈ ×{:.1}{}", name, multiple, tag)
                             })
                             .collect::<Vec<_>>()
@@ -389,7 +463,7 @@ impl AnalysisWindow {
                         .map(|c| {
                             let mut parts = vec![format!("{} (PID {})", c.name, c.pid)];
                             if io_dominant && total_io(c) == max_io {
-                                parts.insert(0, "⚠️ 磁盘狂读写元凶".to_string());
+                                parts.insert(0, "[磁盘高负载]".to_string());
                             }
                             if let Some(exe) = &c.exe_path {
                                 parts.push(format!("路径 {}", exe));
@@ -457,7 +531,7 @@ impl AnalysisWindow {
                                 let is_system = lower.starts_with("c:\\windows\\system32")
                                     || lower.starts_with("c:\\windows\\syswow64")
                                     || lower.starts_with("c:\\windows\\microsoft.net");
-                                let warn = if is_system { "" } else { "⚠️ " };
+                                let warn = if is_system { "" } else { "[第三方] " };
                                 format!("{}{} (0x{:X} B)", warn, name, m.module_size)
                             })
                             .collect::<Vec<_>>()
@@ -598,7 +672,7 @@ impl AnalysisWindow {
                                     Ok(()) => {
                                         let label = format!("v{} @ {}", report.algorithm_version, report.computed_at);
                                         ui.set_rc_saved_version(SharedString::from(format!("已保存：{}", label)));
-                                        format!("✓ 已保存结论（{}）", label)
+                                        format!("已保存结论（{}）", label)
                                     }
                                     Err(e) => format!("保存失败：{}", e),
                                 }
@@ -642,7 +716,7 @@ impl AnalysisWindow {
                                         ui.set_rc_primary(SharedString::from(primary_label));
                                         ui.set_rc_confidence(rpt.confidence);
                                         ui.set_rc_confidence_label(SharedString::from(format!("{:.0}%", rpt.confidence * 100.0)));
-                                        ui.set_rc_chain(SharedString::from(chain_labels.join(" → ")));
+                                        ui.set_rc_chain(SharedString::from(chain_labels.join(" -> ")));
                                         if let Some(sw) = rpt
                                             .software_root_cause
                                             .get("software_cause")
@@ -655,7 +729,7 @@ impl AnalysisWindow {
                                             ui.set_rc_software_root(SharedString::from(sw_label));
                                         }
                                         ui.set_rc_saved_version(SharedString::from(format!("已保存：v{} @ {}", rpt.algorithm_version, rpt.computed_at)));
-                                        format!("✓ 已回溯：v{} @ {}", rpt.algorithm_version, rpt.computed_at)
+                                        format!("已读取：v{} @ {}", rpt.algorithm_version, rpt.computed_at)
                                     }
                                     None => "该事件尚无已保存结论".to_string(),
                                 },
@@ -700,9 +774,9 @@ impl AnalysisWindow {
                             .unwrap_or(95.0);
                         let causes = analytics::detect_core(&s, &cfg);
                         if causes.is_empty() {
-                            "未触发任何 cause（当前阈值下不卡顿）".to_string()
+                            "按此阈值不会触发卡顿报警".to_string()
                         } else {
-                            format!("若按此阈值，将触发：{}", causes.join("；"))
+                            format!("按此阈值将触发：{}", causes.join("；"))
                         }
                     }
                 };
@@ -770,14 +844,15 @@ impl AnalysisWindow {
 
         let current_for_click = current_range.clone();
         let refresh_for_click = refresh.clone();
-        let advanced_for_click = advanced.clone();
         let weak_click = ui.as_weak();
         ui.on_culprit_clicked(move |name: SharedString| {
-            if *advanced_for_click.lock().unwrap() {
-                if let Some(ui) = weak_click.upgrade() {
+            if let Some(ui) = weak_click.upgrade() {
+                if ui.get_drill_name() == name {
+                    ui.set_drill_name(SharedString::default());
+                } else {
                     ui.set_drill_name(name);
-                    refresh_for_click.table(&ui, current_for_click.lock().unwrap().clone(), true);
                 }
+                refresh_for_click.table(&ui, current_for_click.lock().unwrap().clone(), true);
             }
         });
 
@@ -786,13 +861,12 @@ impl AnalysisWindow {
         let refresh_period = refresh.clone();
         ui.on_period_clicked(move |period| {
             if let Some(ui) = weak_period.upgrade() {
-                ui.set_period_filter(period);
-                if ui.get_advanced_mode() {
-                    refresh_period.table(&ui, range_period.lock().unwrap().clone(), true);
+                if ui.get_period_filter() == period {
+                    ui.set_period_filter(SharedString::default());
                 } else {
-                    ui.set_advanced_mode(true);
-                    ui.invoke_toggle_mode_changed(true);
+                    ui.set_period_filter(period);
                 }
+                refresh_period.table(&ui, range_period.lock().unwrap().clone(), true);
             }
         });
 
@@ -868,19 +942,16 @@ impl AnalysisWindow {
         }
         ui.show()?;
 
-
         crate::window::fit_window_to_work(ui.window());
-
         crate::window::ensure_app_window_for(ui.window());
-
-        crate::window::bring_to_front(ui.window());
+        crate::window::install_native_resize(ui.window());
+        crate::window::bring_to_front_ex(ui.window(), ui.get_pinned());
 
         let weak_toolwin = ui.as_weak();
         slint::Timer::single_shot(Duration::from_millis(500), move || {
             if let Some(ui) = weak_toolwin.upgrade() {
                 crate::window::ensure_app_window_for(ui.window());
-
-
+                crate::window::install_native_resize(ui.window());
                 crate::window::fit_window_to_work(ui.window());
             }
         });
@@ -905,6 +976,7 @@ impl AnalysisWindow {
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
             crate::window::ensure_app_window_for(self.ui.window());
+            crate::window::install_native_resize(self.ui.window());
             let interval = *self.auto_interval.lock().unwrap();
             if let Some(secs) = interval.filter(|_| advanced) {
                 start_auto_refresh(
@@ -917,7 +989,7 @@ impl AnalysisWindow {
                 );
             }
         }
-        crate::window::bring_to_front(self.ui.window());
+        crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());
         self.refresh.all(
             &self.ui,
             self.current_range.lock().unwrap().clone(),
@@ -1146,18 +1218,15 @@ impl AnalysisRefresh {
             ui.set_culprit_conclusion(SharedString::from("加载中"));
         }
 
-        self.table(ui, range.clone(), advanced);
-        self.resource(ui, range);
+        self.table(ui, range.clone(), true);
+        if advanced {
+            self.resource(ui, range);
+        } else {
+            self.resource_queue.invalidate();
+        }
     }
 
-    fn table(&self, ui: &crate::Analysis, range: TimeRange, advanced: bool) {
-        if !advanced {
-            if self.table_queue.invalidate() {
-                set_event_rows(ui, &self.table_events, Vec::new(), "");
-            }
-            return;
-        }
-
+    fn table(&self, ui: &crate::Analysis, range: TimeRange, _advanced: bool) {
         let drill = ui.get_drill_name().to_string();
         let query = TableQuery {
             range,
@@ -1183,7 +1252,7 @@ impl AnalysisRefresh {
                         let text = match query.drill {
                             Some(_) => format!("已筛选 {total} 条"),
                             None if !query.period.is_empty() => format!("已筛选 {total} 条"),
-                            None => format!("全部 {total} 条（含构建事件）"),
+                            None => format!("{total} 条事件"),
                         };
                         (events, text)
                     }
@@ -1296,7 +1365,7 @@ fn load_overview(
     weak: Weak<crate::Analysis>,
     db: PathBuf,
     range: TimeRange,
-    advanced: bool,
+    _advanced: bool,
     bucket: TrendBucket,
     token: RefreshToken,
 ) {
@@ -1326,7 +1395,7 @@ fn load_overview(
     if !token.is_current() {
         return;
     }
-    let top_n = if advanced { 10 } else { 5 };
+    let top_n = 10;
     let culprits = analytics::load_culprits(&conn, &range, top_n).map_err(|err| {
         log::warn!("卡顿分析：元凶聚合失败 ({})", err);
     });
@@ -1357,7 +1426,7 @@ fn load_overview(
             ui.set_has_chart(has_chart);
         });
     };
-    super::render_trend_chart(&trend, 860, 300, apply_trend);
+    super::render_trend_chart(&trend, 860, 180, apply_trend);
 
     if !token.is_current() {
         return;
@@ -1454,7 +1523,7 @@ fn set_event_rows(
             id: event.id as i32,
             key: event.id.to_string().into(),
             time: SharedString::from(event.time_local.clone()),
-            duration: SharedString::from(event.duration_ms.to_string()),
+            duration: SharedString::from(analytics::format_duration(event.duration_ms)),
             duration_ms: event.duration_ms as i32,
             severity: SharedString::from(event.severity_cn.clone()),
             causes: SharedString::from(event.causes_text.clone()),
@@ -1587,36 +1656,4 @@ fn export_current_range(db_path: &PathBuf, range: &TimeRange) -> anyhow::Result<
     analytics::ensure_indexes(&conn).ok();
     analytics::export_events_csv(&conn, range, &path)?;
     Ok(path.to_string_lossy().to_string())
-}
-
-
-fn apply_skin(ui: &crate::Analysis) {
-    let config = find_stutter_core::Config::load("config.toml").unwrap_or_else(|_| {
-        find_stutter_core::Config::default()
-    });
-    let skin = crate::skin::SkinConfig::load(&config.ui.skin);
-    ui.set_skin_bg(Brush::SolidColor(
-        parse_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xff, 0xff, 0xff)),
-    ));
-    ui.set_skin_border_color(
-        parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0xc0, 0xc0, 0xc0)),
-    );
-    ui.set_skin_border_radius(skin.border_radius as f32);
-
-    ui.set_skin_text_color(Color::from_rgb_u8(0x1e, 0x1e, 0x2e));
-    ui.set_skin_subtext_color(Color::from_rgb_u8(0x60, 0x60, 0x66));
-    ui.set_skin_panel_bg(Color::from_rgb_u8(0xfa, 0xfb, 0xfc));
-    ui.set_skin_panel_border(Color::from_rgb_u8(0xe2, 0xe4, 0xea));
-}
-
-
-fn parse_color(s: &str) -> Option<Color> {
-    let s = s.trim_start_matches('#');
-    if s.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-    Some(Color::from_rgb_u8(r, g, b))
 }

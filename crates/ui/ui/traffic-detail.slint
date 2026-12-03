@@ -1,4 +1,4 @@
-import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 
 export struct TrafficProcessRow {
     name: string,
@@ -9,21 +9,145 @@ export struct TrafficProcessRow {
     ratio: float,
 }
 
+component DetailChevron inherits Rectangle {
+    in property <bool> left-dir: true;
+    in property <color> stroke-color: #475467;
+
+    width: 10px;
+    height: 10px;
+
+    if root.left-dir: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        MoveTo { x: 6.5; y: 2; }
+        LineTo { x: 3.2; y: 5; }
+        LineTo { x: 6.5; y: 8; }
+    }
+
+    if !root.left-dir: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        MoveTo { x: 3.5; y: 2; }
+        LineTo { x: 6.8; y: 5; }
+        LineTo { x: 3.5; y: 8; }
+    }
+}
+
+component DetailSortArrow inherits Rectangle {
+    in property <bool> ascending: false;
+    in property <color> stroke-color: #1668dc;
+
+    width: 10px;
+    height: 10px;
+
+    if !root.ascending: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        MoveTo { x: 2; y: 3.5; }
+        LineTo { x: 5; y: 6.8; }
+        LineTo { x: 8; y: 3.5; }
+    }
+
+    if root.ascending: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        MoveTo { x: 2; y: 6.8; }
+        LineTo { x: 5; y: 3.5; }
+        LineTo { x: 8; y: 6.8; }
+    }
+}
+
+component DetailChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> show-left-arrow: false;
+    in property <bool> show-right-arrow: false;
+    callback clicked();
+
+    height: 28px;
+    width: txt.preferred-width + 20px + (root.show-left-arrow || root.show-right-arrow ? 14px : 0px);
+    border-radius: 6px;
+    border-width: 1px;
+    background: !root.enabled ? #f3f5f8
+        : (ta.has-hover ? #eef2f6 : #ffffff);
+    border-color: !root.enabled ? #e5e9f0 : #d5dbe3;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 4px;
+
+        if root.show-left-arrow: DetailChevron {
+            y: (parent.height - self.height) / 2;
+            left-dir: true;
+            stroke-color: root.enabled ? #475467 : #a0aab8;
+        }
+
+        txt := Text {
+            text: root.label;
+            color: root.enabled ? #263140 : #9aa4b2;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+
+        if root.show-right-arrow: DetailChevron {
+            y: (parent.height - self.height) / 2;
+            left-dir: false;
+            stroke-color: root.enabled ? #475467 : #a0aab8;
+        }
+    }
+}
+
 component TrafficMetric inherits Rectangle {
     in property <string> label;
     in property <string> value;
     in property <color> value-color;
     in property <color> label-color;
+    in property <color> accent-bar: #e89a2e;
+
     height: 62px;
     horizontal-stretch: 1;
     border-width: 1px;
     border-radius: 8px;
+
+    Rectangle {
+        x: 0px;
+        y: 12px;
+        width: 3px;
+        height: parent.height - 24px;
+        border-radius: 1.5px;
+        background: root.accent-bar;
+    }
+
     VerticalLayout {
-        padding-left: 13px;
-        padding-right: 13px;
+        padding-left: 14px;
+        padding-right: 14px;
         alignment: center;
-        spacing: 2px;
-        Text { text: root.label; color: root.label-color; font-size: 11px; }
+        spacing: 3px;
+        Text { text: root.label; color: root.label-color; font-size: 11.5px; font-weight: 500; }
         Text { text: root.value; color: root.value-color; font-size: 20px; font-weight: 700; overflow: elide; }
     }
 }
@@ -41,23 +165,52 @@ component ProcessTrafficColumns inherits HorizontalLayout {
     callback sorted(int);
 
     padding-left: 12px;
-    padding-right: 12px;
+    padding-right: 14px;
     spacing: 8px;
 
-    function label(title: string, column: int) -> string {
-        return root.sort == column ? title + (root.descending ? " ↓" : " ↑") : title;
-    }
-
     for title[column] in ["进程", "上传", "下载", "总流量"] : Rectangle {
-        width: column == 0 ? max(0px, root.width - 506px) : 98px;
-
+        property <bool> is-active: root.sort == column;
+        min-width: column == 0 ? 120px : 98px;
+        max-width: column == 0 ? 9999px : 98px;
+        preferred-width: column == 0 ? 0px : 98px;
         horizontal-stretch: column == 0 ? 1 : 0;
-        if root.header : Button {
-            width: parent.width;
-            height: parent.height;
-            text: root.label(title, column);
+        height: 100%;
+        clip: true;
+        background: root.header && hdr-ta.has-hover ? #edf2f8 : transparent;
+
+        hdr-ta := TouchArea {
+            enabled: root.header;
+            mouse-cursor: pointer;
             clicked => { root.sorted(column); }
         }
+
+        if root.header : HorizontalLayout {
+            padding-left: column == 0 ? 2px : 4px;
+            padding-right: 4px;
+            spacing: 3px;
+
+            if column != 0: Rectangle { horizontal-stretch: 1; }
+
+            Text {
+                horizontal-stretch: 0;
+                height: 100%;
+                text: title;
+                color: is-active ? #1668dc : #526071;
+                font-size: 11px;
+                font-weight: is-active ? 700 : 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if is-active: DetailSortArrow {
+                y: (parent.height - self.height) / 2;
+                ascending: !root.descending;
+                stroke-color: #1668dc;
+            }
+
+            if column == 0: Rectangle { horizontal-stretch: 1; }
+        }
+
         if !root.header : Text {
             width: parent.width;
             height: parent.height;
@@ -70,16 +223,19 @@ component ProcessTrafficColumns inherits HorizontalLayout {
             overflow: elide;
         }
     }
+
     Rectangle {
         width: 156px;
+        height: 100%;
         if root.header : Text {
             width: parent.width;
             height: parent.height;
             text: "当日占比";
             horizontal-alignment: right;
             vertical-alignment: center;
-            font-size: 12px;
-            color: root.fg;
+            font-size: 11px;
+            font-weight: 600;
+            color: #526071;
         }
         if !root.header : HorizontalLayout {
             spacing: 8px;
@@ -88,26 +244,26 @@ component ProcessTrafficColumns inherits HorizontalLayout {
                 Rectangle {
                     y: (parent.height - self.height) / 2;
                     width: 100%;
-                    height: 5px;
+                    height: 6px;
                     border-radius: 3px;
-                    background: root.panel;
+                    background: #edf1f6;
                     Rectangle {
                         x: 0px;
                         y: 0px;
-                        width: parent.width * root.data.ratio;
+                        width: parent.width * clamp(root.data.ratio, 0.0, 1.0);
                         height: parent.height;
                         border-radius: 3px;
-                        background: root.accent;
+                        background: @linear-gradient(90deg, #f2c56b 0%, #e8912e 100%);
                     }
                 }
             }
             Text {
-                width: 62px;
+                width: 60px;
                 text: root.data.share;
-                color: root.fg;
+                color: #475467;
                 horizontal-alignment: right;
                 vertical-alignment: center;
-                font-size: 12px;
+                font-size: 11.5px;
             }
         }
     }
@@ -142,30 +298,69 @@ export component TrafficDailyDetail inherits VerticalLayout {
     callback sorted(int);
     callback searched();
 
-    spacing: 10px;
+    spacing: 8px;
+
+    HorizontalLayout {
+        height: 32px;
+        spacing: 8px;
+
+        DetailChip {
+            y: (parent.height - self.height) / 2;
+            label: "返回列表";
+            show-left-arrow: true;
+            clicked => { root.back(); }
+        }
+
+        Text {
+            text: root.date;
+            color: root.fg;
+            font-size: 18px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: "当日进程流量";
+            color: #526071;
+            font-size: 12.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+
+        if root.note != "": Text {
+            text: "· " + root.note;
+            color: root.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        DetailChip {
+            y: (parent.height - self.height) / 2;
+            label: "前一天";
+            show-left-arrow: true;
+            enabled: root.has-prev;
+            clicked => { root.step(-1); }
+        }
+        DetailChip {
+            y: (parent.height - self.height) / 2;
+            label: "后一天";
+            show-right-arrow: true;
+            enabled: root.has-next;
+            clicked => { root.step(1); }
+        }
+    }
+
     HorizontalLayout {
         spacing: 8px;
-        Button { text: "‹ 历史流量统计"; clicked => { root.back(); } }
-        Rectangle { horizontal-stretch: 1; }
-        Button { text: "‹ 前一天"; enabled: root.has-prev; clicked => { root.step(-1); } }
-        Button { text: "后一天 ›"; enabled: root.has-next; clicked => { root.step(1); } }
-    }
-
-    HorizontalLayout {
-        spacing: 12px;
-        Text { text: root.date; color: root.fg; font-size: 28px; font-weight: 700; vertical-alignment: center; }
-        Text { text: "当日进程流量"; color: root.fg; font-size: 14px; font-weight: 600; vertical-alignment: center; }
-        Text { text: root.note; color: root.muted; font-size: 11px; vertical-alignment: center; }
-        Rectangle { horizontal-stretch: 1; }
-    }
-
-    HorizontalLayout {
-        spacing: 9px;
         TrafficMetric {
             label: "当日总流量";
             value: root.total;
             label-color: root.muted;
             value-color: #a65308;
+            accent-bar: #e89a2e;
             border-color: #efd8ae;
             background: root.accent-soft;
         }
@@ -174,6 +369,7 @@ export component TrafficDailyDetail inherits VerticalLayout {
             value: root.up;
             label-color: root.muted;
             value-color: root.up-color;
+            accent-bar: root.up-color;
             border-color: root.edge;
             background: #ffffff;
         }
@@ -182,6 +378,7 @@ export component TrafficDailyDetail inherits VerticalLayout {
             value: root.down;
             label-color: root.muted;
             value-color: root.down-color;
+            accent-bar: root.down-color;
             border-color: root.edge;
             background: #ffffff;
         }
@@ -194,29 +391,116 @@ export component TrafficDailyDetail inherits VerticalLayout {
         border-radius: 8px;
         border-width: 1px;
         clip: true;
+
         VerticalLayout {
-            padding: 1px;
-            HorizontalLayout {
-                height: 45px;
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 7px;
-                padding-bottom: 7px;
-                spacing: 7px;
-                Text { text: "进程明细"; color: root.fg; font-size: 14px; font-weight: 700; vertical-alignment: center; }
-                Text { text: root.count; color: root.muted; font-size: 12px; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; }
-                LineEdit {
-                    width: 185px;
-                    text <=> root.search;
-                    placeholder-text: "搜索进程名";
-                    edited(_) => { root.searched(); }
+            padding: 0px;
+            spacing: 0px;
+
+            Rectangle {
+                height: 42px;
+                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #eef1f6; }
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 8px;
+
+                    Text { text: "进程明细"; color: root.fg; font-size: 13.5px; font-weight: 700; vertical-alignment: center; }
+
+                    if root.count != "": Rectangle {
+                        y: (parent.height - 20px) / 2;
+                        width: d-cnt.preferred-width + 14px;
+                        height: 20px;
+                        border-radius: 10px;
+                        background: #edf1f6;
+                        d-cnt := Text {
+                            width: 100%;
+                            height: 100%;
+                            text: root.count;
+                            color: #475467;
+                            font-size: 11px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        y: (parent.height - 26px) / 2;
+                        width: 200px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: #f8fafc;
+                        border-width: 1px;
+                        border-color: detail-search-in.has-focus ? #1668dc : #d5dbe3;
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 4px;
+                            spacing: 4px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 100%;
+                                clip: true;
+
+                                if root.search == "": Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "搜索进程名";
+                                    color: #98a2b3;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+
+                                detail-search-in := TextInput {
+                                    width: 100%;
+                                    height: 100%;
+                                    text <=> root.search;
+                                    color: #18202c;
+                                    font-size: 11.5px;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    selection-background-color: #cfe4ff;
+                                    selection-foreground-color: #18202c;
+                                    edited => { root.searched(); }
+                                }
+                            }
+
+                            if root.search != "": Rectangle {
+                                y: (parent.height - 18px) / 2;
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 4px;
+                                background: clr-ta.has-hover ? #e5e9f0 : transparent;
+                                clr-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.search = "";
+                                        root.searched();
+                                    }
+                                }
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "×";
+                                    color: #667085;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
             Rectangle {
-                height: 30px;
-                background: root.panel;
+                height: 28px;
+                background: #f8fafc;
+                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #e8edf3; }
                 ProcessTrafficColumns {
                     header: true;
                     fg: root.fg;
@@ -232,8 +516,19 @@ export component TrafficDailyDetail inherits VerticalLayout {
                     width: 100%;
                     height: 100%;
                     for row[index] in root.rows : Rectangle {
-                        height: 30px;
-                        background: Math.mod(index, 2) == 1 ? root.alternate : transparent;
+                        height: 32px;
+                        background: row-ta.has-hover ? #f3f6fb
+                            : (Math.mod(index, 2) == 1 ? #fafbfd : #ffffff);
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            width: 100%;
+                            height: 1px;
+                            background: #f0f3f7;
+                        }
+
+                        row-ta := TouchArea { }
+
                         ProcessTrafficColumns {
                             data: row;
                             fg: root.fg;
@@ -252,7 +547,7 @@ export component TrafficDailyDetail inherits VerticalLayout {
                     color: root.muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
-                    font-size: 13px;
+                    font-size: 12.5px;
                 }
             }
         }

@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use find_stutter_core::logger::{daily_network_traffic_detail, DailyTraffic, DailyTrafficDetail};
-use slint::{Brush, Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 mod process_detail;
 
 
-const TRAFFIC_LOGICAL_W: f32 = 880.0;
-const TRAFFIC_LOGICAL_H: f32 = 620.0;
+const TRAFFIC_LOGICAL_W: f32 = 920.0;
+const TRAFFIC_LOGICAL_H: f32 = 640.0;
 
 
 const LOOKBACK_DAYS: i64 = 60;
@@ -186,24 +186,98 @@ impl TrafficStatsWindow {
         let refresh_timer: Arc<Mutex<Timer>> = Arc::new(Mutex::new(Timer::default()));
 
 
-        apply_skin(&ui);
-
         recompute_from_cache(&ui, &history.daily, &stats_mode, &scale_mode, &month);
         history.connect_detail(&ui);
 
+        let pre_maximize_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>> =
+            Arc::new(Mutex::new(None));
 
-        let weak_drag = ui.as_weak();
-        ui.on_drag_moved(move |dx, dy| {
-            use slint::PhysicalPosition;
-            if let Some(ui) = weak_drag.upgrade() {
-                let window = ui.window();
-                let scale = window.scale_factor();
-                let pos = window.position();
-                window.set_position(PhysicalPosition::new(
-                    pos.x + (dx as f32 * scale) as i32,
-                    pos.y + (dy as f32 * scale) as i32,
-                ));
+        let toggle_maximize = {
+            let weak_max = ui.as_weak();
+            let pre_max = pre_maximize_rect.clone();
+            Arc::new(move || {
+                let Some(ui) = weak_max.upgrade() else {
+                    return;
+                };
+                if ui.get_is_maximized() {
+                    let target = pre_max
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .or_else(|| {
+                            crate::window::plan_centered_rect(TRAFFIC_LOGICAL_W, TRAFFIC_LOGICAL_H)
+                        });
+                    if let Some(rect) = target {
+                        crate::window::restore_window_rect(ui.window(), rect);
+                    }
+                    ui.set_is_maximized(false);
+                } else if let Some(prev) = crate::window::maximize_to_work_area(ui.window()) {
+                    *pre_max.lock().unwrap() = Some(prev);
+                    ui.set_is_maximized(true);
+                }
+            })
+        };
+
+        let weak_min = ui.as_weak();
+        ui.on_minimize_requested(move || {
+            if let Some(ui) = weak_min.upgrade() {
+                crate::window::minimize_window(ui.window());
             }
+        });
+
+        let toggle_max_btn = toggle_maximize.clone();
+        ui.on_maximize_requested(move || {
+            toggle_max_btn();
+        });
+
+        let weak_pin = ui.as_weak();
+        ui.on_toggle_pin(move || {
+            if let Some(ui) = weak_pin.upgrade() {
+                let next = !ui.get_pinned();
+                ui.set_pinned(next);
+                crate::window::set_always_on_top(ui.window(), next);
+            }
+        });
+
+        let last_title_down: Arc<Mutex<Instant>> =
+            Arc::new(Mutex::new(Instant::now() - Duration::from_secs(2)));
+        let weak_drag = ui.as_weak();
+        let pre_max_drag = pre_maximize_rect.clone();
+        let toggle_max_drag = toggle_maximize.clone();
+        ui.on_drag_started(move || {
+            let Some(ui) = weak_drag.upgrade() else {
+                return;
+            };
+            if !crate::window::cursor_in_title_bar(ui.window(), 52.0) {
+                return;
+            }
+            let now = Instant::now();
+            let is_double = {
+                let mut prev = last_title_down.lock().unwrap();
+                let dbl = now.duration_since(*prev) < Duration::from_millis(350);
+                *prev = if dbl {
+                    now - Duration::from_secs(2)
+                } else {
+                    now
+                };
+                dbl
+            };
+            if is_double {
+                toggle_max_drag();
+                return;
+            }
+            if ui.get_is_maximized() {
+                if let Some((_, _, rw, rh)) = pre_max_drag.lock().unwrap().take() {
+                    let (nx, ny) = if let Some((cx, cy)) = crate::window::cursor_screen_px() {
+                        (cx - rw / 2, cy - 20)
+                    } else {
+                        (100, 100)
+                    };
+                    crate::window::restore_window_rect(ui.window(), (nx, ny, rw, rh));
+                }
+                ui.set_is_maximized(false);
+            }
+            crate::window::start_native_drag(ui.window());
         });
 
 
@@ -329,12 +403,14 @@ impl TrafficStatsWindow {
         }
 
         crate::window::ensure_app_window_for(ui.window());
-        crate::window::bring_to_front(ui.window());
+        crate::window::install_native_resize(ui.window());
+        crate::window::bring_to_front_ex(ui.window(), ui.get_pinned());
 
         let weak_toolwin = ui.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
             if let Some(ui) = weak_toolwin.upgrade() {
                 crate::window::ensure_app_window_for(ui.window());
+                crate::window::install_native_resize(ui.window());
             }
         });
 
@@ -380,11 +456,12 @@ impl TrafficStatsWindow {
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
             crate::window::ensure_app_window_for(self.ui.window());
+            crate::window::install_native_resize(self.ui.window());
 
             self.start_auto_refresh();
         }
 
-        crate::window::bring_to_front(self.ui.window());
+        crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());
 
         self.history.load(LoadSource::Open);
     }
@@ -1022,35 +1099,4 @@ fn incomplete_period_note(
 
         _ => Some("今天数据仍在累计"),
     }
-}
-
-
-fn apply_skin(ui: &crate::TrafficStats) {
-    let config = find_stutter_core::Config::load("config.toml")
-        .unwrap_or_else(|_| find_stutter_core::Config::default());
-    let skin = crate::skin::SkinConfig::load(&config.ui.skin);
-    ui.set_skin_bg(Brush::SolidColor(
-        parse_skin_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xff, 0xff, 0xff)),
-    ));
-    ui.set_skin_border_color(
-        parse_skin_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0xc0, 0xc0, 0xc0)),
-    );
-    ui.set_skin_border_radius(skin.border_radius as f32);
-
-    ui.set_skin_text_color(Color::from_rgb_u8(0x1e, 0x1e, 0x2e));
-    ui.set_skin_subtext_color(Color::from_rgb_u8(0x60, 0x60, 0x66));
-    ui.set_skin_panel_bg(Color::from_rgb_u8(0xfa, 0xfb, 0xfc));
-    ui.set_skin_panel_border(Color::from_rgb_u8(0xe2, 0xe4, 0xea));
-}
-
-
-fn parse_skin_color(s: &str) -> Option<Color> {
-    let s = s.trim_start_matches('#');
-    if s.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-    Some(Color::from_rgb_u8(r, g, b))
 }

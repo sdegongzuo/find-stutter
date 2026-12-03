@@ -169,14 +169,14 @@ pub(crate) fn render_resource_chart<F>(
             .disable_x_mesh()
             .x_labels(8)
             .x_label_formatter(&|x| data.x_label(*x as i64))
-            .y_desc("CPU / 内存 %")
+            .y_desc("CPU / Mem %")
             .y_label_formatter(&|y| format!("{:.0}", y))
             .draw()
             .ok();
 
         chart
             .configure_secondary_axes()
-            .y_desc("磁盘 B/s")
+            .y_desc("Disk B/s")
             .y_label_formatter(&|v| fmt_bytes(*v / 100.0 * max_disk))
             .draw()
             .ok();
@@ -291,18 +291,18 @@ pub(crate) fn render_resource_chart<F>(
             legend.push((RGBColor(0xc4, 0x4c, 0x4c), "CPU%"));
         }
         if view.mem {
-            legend.push((RGBColor(0x4c, 0x9a, 0xc4), "内存%"));
+            legend.push((RGBColor(0x4c, 0x9a, 0xc4), "Mem%"));
         }
         if view.disk_read {
-            legend.push((RGBColor(0x6a, 0xb1, 0x4c), "磁盘读"));
+            legend.push((RGBColor(0x6a, 0xb1, 0x4c), "Disk R"));
         }
         if view.disk_write {
-            legend.push((RGBColor(0xb0, 0x7c, 0xc4), "磁盘写"));
+            legend.push((RGBColor(0xb0, 0x7c, 0xc4), "Disk W"));
         }
         if has_gpu {
             legend.push((RGBColor(0xe0, 0xa8, 0x30), "GPU%"));
         }
-        legend.push((RGBColor(0xe0, 0xa0, 0xa0), "卡顿"));
+        legend.push((RGBColor(0xe0, 0xa0, 0xa0), "Stutter"));
         let lx = (width as i32) - 150;
         let mut ly = 6i32;
         for (c, t) in legend {

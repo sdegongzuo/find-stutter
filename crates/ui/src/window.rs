@@ -284,6 +284,17 @@ pub fn start_native_drag(win: &slint::Window) {
     }
 }
 
+pub fn cursor_screen_px() -> Option<(i32, i32)> {
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
 pub fn cursor_in_title_bar(win: &slint::Window, max_logical_y: f32) -> bool {
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;

@@ -275,21 +275,30 @@ pub fn run() -> anyhow::Result<()> {
     ui.on_event_count_clicked(move || open_analysis_for_event());
 
 
-    ui.on_traffic_clicked(move || {
-        log::info!("今日流量点击: 打开历史流量统计");
-        let mut guard = traffic_win_for_event.lock().unwrap();
-        if guard.is_none() {
-            match traffic::TrafficStatsWindow::show_with_history(traffic_history_for_event.clone()) {
-                Ok(w) => *guard = Some(std::sync::Arc::new(w)),
-                Err(e) => {
-                    log::warn!("历史流量统计窗口打开失败: {}", e);
-                    return;
+    let open_traffic = {
+        let slot = traffic_win_for_event.clone();
+        let history = traffic_history_for_event.clone();
+        Rc::new(move || {
+            let mut guard = slot.lock().unwrap();
+            if guard.is_none() {
+                match traffic::TrafficStatsWindow::show_with_history(history.clone()) {
+                    Ok(w) => *guard = Some(std::sync::Arc::new(w)),
+                    Err(e) => {
+                        log::warn!("历史流量统计窗口打开失败: {}", e);
+                        return;
+                    }
                 }
             }
-        }
-        if let Some(w) = guard.as_ref() {
-            w.refresh();
-        }
+            if let Some(w) = guard.as_ref() {
+                w.refresh();
+            }
+        })
+    };
+
+    let open_traffic_for_click = open_traffic.clone();
+    ui.on_traffic_clicked(move || {
+        log::info!("今日流量点击: 打开历史流量统计");
+        open_traffic_for_click();
     });
 
     let open_analysis_for_menu = open_analysis.clone();
@@ -441,6 +450,18 @@ pub fn run() -> anyhow::Result<()> {
         let open_process_for_test = open_process.clone();
         slint::Timer::single_shot(Duration::from_millis(1000), move || {
             open_process_for_test(None, None)
+        });
+    }
+    if std::env::var("FIND_STUTTER_TEST_OPEN_ANALYSIS").as_deref() == Ok("1") {
+        let open_analysis_for_test = open_analysis.clone();
+        slint::Timer::single_shot(Duration::from_millis(1000), move || {
+            open_analysis_for_test()
+        });
+    }
+    if std::env::var("FIND_STUTTER_TEST_OPEN_TRAFFIC").as_deref() == Ok("1") {
+        let open_traffic_for_test = open_traffic.clone();
+        slint::Timer::single_shot(Duration::from_millis(1000), move || {
+            open_traffic_for_test()
         });
     }
 
