@@ -7,7 +7,7 @@
 
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
-use crate::analytics::{CauseTypeCount, ResourceData, ResourcePoint, ResourceView, TrendPoint};
+use crate::analytics::{ResourceData, ResourcePoint, ResourceView, TrendPoint};
 
 /// 把 plotters 的 RGB（3 字节/像素）缓冲转成 slint 可用的 RGBA8 缓冲（alpha=255 不透明）。
 ///
@@ -66,7 +66,6 @@ where
             .max(1.0);
 
         let mut chart = ChartBuilder::on(&root)
-            .caption("卡顿次数趋势（按本地时区）", ("sans-serif", 16))
             .margin(8)
             .x_label_area_size(38)
             .y_label_area_size(46)
@@ -76,7 +75,9 @@ where
         chart
             .configure_mesh()
             .disable_x_mesh()
-            .x_labels(n.min(12) as usize)
+            .max_light_lines(0)
+            .y_labels((max_count as usize + 1).min(6))
+            .x_labels(n.min(8))
             .x_label_formatter(&|x| {
                 let i = x.round() as usize;
                 trend
@@ -120,93 +121,6 @@ where
     on_done(Some(buffer));
 }
 
-/// 渲染卡顿类型占比饼图（PRD §6.4 / M3 F4）。
-///
-/// 与 `render_trend_chart` 同范式：后台线程把 plotters 饼图（含图例）画到内存
-/// RGBA 缓冲 → `SharedPixelBuffer` → 经回调推回 UI 线程转 `slint::Image`。
-/// 整个渲染不触碰 slint 窗口，可安全在后台线程执行。
-///
-/// - 成功：回调收到 `Some(SharedPixelBuffer<Rgba8Pixel>)`。
-/// - 失败/无数据（types 为空）：回调收到 `None`（UI 端保持占位文本）。
-pub(crate) fn render_cause_pie<F>(types: &[CauseTypeCount], w: u32, h: u32, on_done: F)
-where
-    F: FnOnce(Option<SharedPixelBuffer<Rgba8Pixel>>) + Send + 'static,
-{
-    // 空数据 → 无图（UI 端显示「暂无类型数据」占位）
-    if types.is_empty() {
-        on_done(None);
-        return;
-    }
-
-    let width = w.max(1);
-    let height = h.max(1);
-    let mut rgb: Vec<u8> = vec![0xFF; (width * height * 3) as usize];
-
-    {
-        use plotters::prelude::*;
-
-        let root = BitMapBackend::with_buffer(&mut rgb, (width, height)).into_drawing_area();
-        root.fill(&WHITE).ok();
-
-        // 调色板：固定 8 色，与 detector 文案种类无关（最多约 8 类）
-        let palette: [RGBColor; 8] = [
-            RGBColor(0xc4, 0x4c, 0x4c), // 红
-            RGBColor(0xf0, 0xa8, 0x30), // 橙
-            RGBColor(0x4c, 0x9a, 0xc4), // 蓝
-            RGBColor(0x6a, 0xb1, 0x4c), // 绿
-            RGBColor(0x9e, 0xc9, 0xe8), // 浅蓝
-            RGBColor(0xb0, 0x7c, 0xc4), // 紫
-            RGBColor(0xc4, 0x8a, 0x4c), // 棕
-            RGBColor(0x88, 0x88, 0x88), // 灰（其他）
-        ];
-
-        // 饼图居左，图例居右
-        let cx = (width as i32) * 3 / 8;
-        let cy = (height as i32) / 2;
-        let radius = ((height / 3).min(width / 6)).max(10) as f64;
-        let center = (cx, cy);
-
-        let sizes: Vec<f64> = types.iter().map(|t| t.count as f64).collect();
-        let colors: Vec<RGBColor> = types
-            .iter()
-            .enumerate()
-            .map(|(i, _)| palette[i % palette.len()])
-            .collect();
-        // 饼块内只画百分比，类型名 + 次数放到右侧图例（避免饼外标签拥挤重叠）
-        let labels: Vec<String> = vec![String::new(); types.len()];
-
-        let mut pie = Pie::new(&center, &radius, &sizes, &colors, &labels);
-        pie.percentages(("sans-serif", 12).into_font().color(&BLACK));
-        root.draw(&pie).ok();
-
-        // 图例：右侧逐行（色块 + 文案 + 次数）
-        let lx = (width as i32) * 5 / 8;
-        let line_h = 22i32;
-        let mut ly = (height as i32) / 2 - (types.len() as i32) * line_h / 2;
-        for (i, t) in types.iter().enumerate() {
-            let color = palette[i % palette.len()];
-            root.draw(&Rectangle::new(
-                [(lx, ly), (lx + 12, ly + 12)],
-                color.filled(),
-            ))
-            .ok();
-            root.draw_text(
-                &format!("{}  {}次", t.cause_type, t.count),
-                &("sans-serif", 13).into_text_style(&root).color(&BLACK),
-                (lx + 18, ly),
-            )
-            .ok();
-            ly += line_h;
-        }
-
-        root.present().ok();
-    }
-
-    // RGB → RGBA8（alpha=255 不透明）
-    let buffer = rgb_to_rgba8(&rgb, width, height);
-
-    on_done(Some(buffer));
-}
 
 /// 把分桶键缩成坐标轴短标签（兼容三种粒度，PRD §4 F1 / E11）：
 /// - 天粒度键 `YYYY-MM-DD`       → `MM-DD`

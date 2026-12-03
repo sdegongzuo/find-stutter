@@ -49,11 +49,6 @@ fn processlist_header_click() {
         s2.borrow_mut().push(col.to_string());
     });
 
-    // 点击 PID 列头（y≈45-50 列头行）
-    for y in [35.0, 40.0, 45.0, 50.0, 55.0] {
-        click(&window, 30.0, y);
-    }
-    let got = sorts.borrow().clone();
-    eprintln!("触发排序列: {:?}", got);
-    assert!(!got.is_empty(), "PID 列头点击应触发 sort-requested");
+    click(&window, 30.0, ui.get_list_top() - 15.0);
+    assert_eq!(&*sorts.borrow(), &["pid"], "PID 列头点击应触发排序");
 }

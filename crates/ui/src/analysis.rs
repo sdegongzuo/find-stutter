@@ -44,6 +44,11 @@ pub struct AnalysisWindow {
 }
 
 impl AnalysisWindow {
+    /// 按历史事件的可执行文件名称查看当前实例。
+    pub fn on_open_current_process(&self, callback: impl Fn(String) + 'static) {
+        self.ui.on_open_current_process(move |name| callback(name.to_string()));
+    }
+
     /// 创建并显示卡顿分析窗口（首次调用；之后复用 `refresh()`）。
     pub fn show() -> anyhow::Result<Self> {
         let config = find_stutter_core::Config::load("config.toml").unwrap_or_else(|e| {
@@ -112,6 +117,7 @@ impl AnalysisWindow {
             timer_for_toggle.lock().unwrap().stop();
             if let Some(ui) = weak_toggle.upgrade() {
                 if !on {
+                    ui.set_period_filter(SharedString::default());
                     ui.set_drill_name(SharedString::default());
                 }
                 if let Some(secs) = interval.filter(|_| on) {
@@ -154,6 +160,7 @@ impl AnalysisWindow {
             let range = resolve_range(TimeRange::from_index(idx), &custom_for_cb.lock().unwrap());
             *current_for_cb.lock().unwrap() = range.clone();
             if let Some(ui) = weak_range.upgrade() {
+                ui.set_period_filter(SharedString::default());
                 refresh_for_range.all(
                     &ui,
                     range,
@@ -172,6 +179,7 @@ impl AnalysisWindow {
             let bucket = TrendBucket::from(value.as_str());
             *bucket_for_cb.lock().unwrap() = bucket;
             if let Some(ui) = weak_bucket.upgrade() {
+                ui.set_period_filter(SharedString::default());
                 refresh_for_bucket.all(
                     &ui,
                     current_for_bucket.lock().unwrap().clone(),
@@ -228,7 +236,7 @@ impl AnalysisWindow {
                 return;
             };
             let mut info = format!(
-                "{} | {} | 原因：{} | 元凶：{}",
+                "{} | {} | 触发条件　{} | 关联进程　{}",
                 e.time_local, e.severity_cn, e.causes_text, e.culprits_text
             );
             // 追加该次 snapshot 资源全字段（与 hover_events 同序，PRD §4 F3）
@@ -258,17 +266,45 @@ impl AnalysisWindow {
         let wi_for_row = wi_sample.clone();
         let rc_current_for_row = rc_current.clone();
         let rc_deviation_for_row = rc_deviation_holder.clone();
-        ui.on_row_clicked(move |idx: i32| {
-            let events = te_for_row.lock().unwrap().clone();
-            if idx < 0 || idx as usize >= events.len() {
-                return;
+        let weak_select = ui.as_weak();
+        let refresh_select = refresh.clone();
+        ui.on_row_clicked(move |idx| {
+            let Some(ui) = weak_select.upgrade() else { return };
+            let Some(event) = usize::try_from(idx).ok().and_then(|i| {
+                refresh_select.table_events.lock().unwrap().get(i).cloned()
+            }) else { return };
+            ui.set_selected_event_key(event.id.to_string().into());
+            let mut names: Vec<SharedString> = Vec::new();
+            for name in &event.culprit_names {
+                if !name.is_empty() && !names.iter().any(|n| n.as_str().eq_ignore_ascii_case(name)) {
+                    names.push(name.as_str().into());
+                }
             }
-            let e = &events[idx as usize];
-            // 组装基础明细（时间/等级/时长/原因/元凶），有 snapshot 时追加采样行
-            let mut detail = format!(
-                "时间 {}\n严重 {} | 持续 {}ms\n原因 {}\n元凶 {}",
-                e.time_local, e.severity_cn, e.duration_ms, e.causes_text, e.culprits_text
-            );
+            ui.set_event_process_names(ModelRc::from(Rc::new(VecModel::from(names))));
+            ui.set_event_detail(format!("{} · {} · {}\n触发条件　{}",
+                event.time_local, event.severity_cn, analytics::format_duration(event.duration_ms),
+                if event.causes_text.is_empty() { "未记录" } else { &event.causes_text }).into());
+            ui.set_history_sample("正在读取事件快照…".into());
+            set_resource_marker(&ui, &refresh_select.hover.lock().unwrap());
+            let db = refresh_select.db.clone();
+            let weak = ui.as_weak();
+            refresh_select.evidence_queue.request(event.id, move |token| {
+                let evidence = event_evidence(&db, event.id);
+                token.post(weak, move |ui| {
+                    if ui.get_selected_event_key().as_str() == event.id.to_string() {
+                        ui.set_history_sample(evidence.into());
+                    }
+                });
+            });
+        });
+        ui.on_open_event_report(move || {
+            let Some(ui) = weak_row.upgrade() else { return };
+            let selected = ui.get_selected_event_key().parse::<i64>().ok();
+            let events = te_for_row.lock().unwrap().clone();
+            let Some(e) = events.iter().find(|ev| Some(ev.id) == selected) else { return };
+            *wi_for_row.lock().unwrap() = None;
+            *rc_current_for_row.lock().unwrap() = None;
+            let detail = ui.get_event_detail().to_string();
             // F-RC10/11/13：打开根因钻取卡（纯客户端计算，不改库）
             let mut rc_primary = String::from("未判定");
             let mut rc_confidence = 0.0f32;
@@ -283,18 +319,6 @@ impl AnalysisWindow {
             let mut rc_stack_hotspots = String::from("（无调用栈热点）");
             let mut rc_saved_version = String::from("尚未保存结论");
             if let Ok(conn) = analytics::open_readonly(&db_for_row) {
-                if let Some(snap) = analytics::load_event_snapshot(&conn, e.ts_secs) {
-                    detail.push_str(&format!(
-                        "\n采样 CPU {:.1}% / 内存 {:.1}% / 磁盘读 {} / 写 {}",
-                        snap.cpu,
-                        snap.mem,
-                        fmt_bytes(snap.disk_read),
-                        fmt_bytes(snap.disk_write)
-                    ));
-                    if let Some(g) = snap.gpu {
-                        detail.push_str(&format!(" / GPU {:.1}%", g));
-                    }
-                }
                 // 回读完整事件（含结构化 cause_kinds / 基线 / 画像所需全部字段）
                 let range = resolve_range(
                     current_for_row.lock().unwrap().clone(),
@@ -482,7 +506,7 @@ impl AnalysisWindow {
                 }
             }
             if let Some(ui) = weak_row.upgrade() {
-                ui.set_event_detail(SharedString::from(detail));
+                ui.set_report_summary(SharedString::from(detail));
                 // 钻取卡内容
                 ui.set_rc_primary(SharedString::from(rc_primary));
                 ui.set_rc_confidence(rc_confidence);
@@ -507,6 +531,8 @@ impl AnalysisWindow {
                 let weak_lead = ui.as_weak();
                 let db_lead = db_for_row.clone();
                 let ts = e.ts_secs;
+                let report_id = e.id;
+                ui.set_rc_has_leading(false);
                 std::thread::Builder::new()
                     .name("rc-leading-chart".into())
                     .spawn(move || {
@@ -522,6 +548,7 @@ impl AnalysisWindow {
                                     move |image| {
                                         slint::invoke_from_event_loop(move || {
                                             if let Some(ui) = weak_lead.upgrade() {
+                                                if ui.get_selected_event_key().parse::<i64>().ok() != Some(report_id) { return; }
                                                 if let Some(buf) = image {
                                                     ui.set_rc_leading_image(slint::Image::from_rgba8(
                                                         buf,
@@ -540,6 +567,7 @@ impl AnalysisWindow {
                         }
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak_lead.upgrade() {
+                                if ui.get_selected_event_key().parse::<i64>().ok() != Some(report_id) { return; }
                                 ui.set_rc_has_leading(false);
                             }
                         })
@@ -769,6 +797,21 @@ impl AnalysisWindow {
             }
         });
 
+        let weak_period = ui.as_weak();
+        let range_period = current_range.clone();
+        let refresh_period = refresh.clone();
+        ui.on_period_clicked(move |period| {
+            if let Some(ui) = weak_period.upgrade() {
+                ui.set_period_filter(period);
+                if ui.get_advanced_mode() {
+                    refresh_period.table(&ui, range_period.lock().unwrap().clone(), true);
+                } else {
+                    ui.set_advanced_mode(true);
+                    ui.invoke_toggle_mode_changed(true);
+                }
+            }
+        });
+
         let custom_for_apply = custom_range.clone();
         let current_for_apply = current_range.clone();
         let advanced_for_apply = advanced.clone();
@@ -780,6 +823,7 @@ impl AnalysisWindow {
             *custom_for_apply.lock().unwrap() = Some((from.to_string(), to.to_string()));
             *current_for_apply.lock().unwrap() = range.clone();
             if let Some(ui) = weak_apply.upgrade() {
+                ui.set_period_filter(SharedString::default());
                 refresh_for_apply.all(
                     &ui,
                     range,
@@ -794,6 +838,7 @@ impl AnalysisWindow {
         let weak_clear = ui.as_weak();
         ui.on_clear_drill_requested(move || {
             if let Some(ui) = weak_clear.upgrade() {
+                ui.set_period_filter(SharedString::default());
                 ui.set_drill_name(SharedString::default());
                 refresh_for_clear.table(&ui, current_for_clear.lock().unwrap().clone(), true);
             }
@@ -1081,6 +1126,8 @@ struct ResourceHover {
 struct TableQuery {
     range: TimeRange,
     drill: Option<String>,
+    period: String,
+    bucket_index: i32,
     sort: EventSort,
 }
 
@@ -1089,6 +1136,7 @@ struct AnalysisRefresh {
     overview_queue: Arc<RefreshQueue<(TimeRange, bool, TrendBucket)>>,
     resource_queue: Arc<RefreshQueue<(TimeRange, ResourceView)>>,
     table_queue: Arc<RefreshQueue<TableQuery>>,
+    evidence_queue: Arc<RefreshQueue<i64>>,
     resource_view: Mutex<ResourceView>,
     hover: Arc<Mutex<ResourceHover>>,
     table_events: Arc<Mutex<Vec<EventRow>>>,
@@ -1101,6 +1149,7 @@ impl AnalysisRefresh {
             overview_queue: RefreshQueue::new("analysis-overview"),
             resource_queue: RefreshQueue::new("analysis-resource"),
             table_queue: RefreshQueue::new("analysis-events"),
+            evidence_queue: RefreshQueue::new("analysis-event-evidence"),
             resource_view: Mutex::new(ResourceView::default()),
             hover: Arc::new(Mutex::new(ResourceHover::default())),
             table_events: Arc::new(Mutex::new(Vec::new())),
@@ -1139,6 +1188,8 @@ impl AnalysisRefresh {
         let query = TableQuery {
             range,
             drill: (!drill.is_empty()).then_some(drill),
+            period: ui.get_period_filter().to_string(),
+            bucket_index: ui.get_bucket_index(),
             sort: read_event_sort(ui),
         };
         let weak = ui.as_weak();
@@ -1151,10 +1202,14 @@ impl AnalysisRefresh {
                         if let Some(name) = &query.drill {
                             events.retain(|event| event.culprit_names.iter().any(|n| n == name));
                         }
+                        if !query.period.is_empty() {
+                            events.retain(|event| in_period(&event.time_local, &query.period, query.bucket_index));
+                        }
                         let total = events.len();
                         let text = match query.drill {
-                            Some(name) => format!("筛选「{name}」：共 {total} 条"),
-                            None => format!("共 {total} 条"),
+                            Some(_) => format!("已筛选 {total} 条"),
+                            None if !query.period.is_empty() => format!("已筛选 {total} 条"),
+                            None => format!("全部 {total} 条（含构建事件）"),
                         };
                         (events, text)
                     }
@@ -1203,7 +1258,14 @@ impl AnalysisRefresh {
                         .map(|event| {
                             let bucket = ((event.ts_secs - data.base_secs) / data.bucket_secs)
                                 .clamp(0, bucket_count - 1);
-                            let snapshot = analytics::load_event_snapshot(&read, event.ts_secs);
+                            let snapshot = read_event_json(&read, event.id, "SELECT snapshot FROM stutter_events WHERE id = ?1")
+                                .and_then(|sample| Some(EventSnapshot {
+                                    cpu: sample.get("cpu_usage")?.as_f64()? as f32,
+                                    mem: sample.get("mem_usage_percent")?.as_f64()? as f32,
+                                    disk_read: sample.get("disk_read_bps")?.as_f64()?,
+                                    disk_write: sample.get("disk_write_bps")?.as_f64()?,
+                                    gpu: sample.get("gpu_usage").and_then(|v| v.as_f64()).map(|v| v as f32),
+                                }));
                             (bucket, event, snapshot)
                         })
                         .collect();
@@ -1227,6 +1289,7 @@ impl AnalysisRefresh {
                                 } else {
                                     ResourceHover::default()
                                 };
+                                set_resource_marker(ui, &hover.lock().unwrap());
                                 ui.set_resource_hover_info(SharedString::default());
                                 let has_resource = image.is_some();
                                 if let Some(buf) = image {
@@ -1281,7 +1344,7 @@ fn load_overview(
         log::warn!("卡顿分析：检查索引失败 ({}), 大范围查询可能较慢", err);
     }
 
-    let kpi = analytics::load_kpi_today(&conn).map_err(|err| {
+    let kpi = analytics::load_kpi(&conn, &range).map_err(|err| {
         log::warn!("卡顿分析：KPI 查询失败 ({})", err);
     });
     token.post(weak.clone(), move |ui| set_kpi(ui, kpi.ok(), "—"));
@@ -1303,8 +1366,16 @@ fn load_overview(
     }
     let weak_trend = weak.clone();
     let trend_token = token.clone();
+    let trend = analytics::load_trend(&conn, &range, bucket).unwrap_or_else(|err| {
+        log::warn!("卡顿分析：趋势图查询失败 ({err})");
+        Vec::new()
+    });
+    let periods: Vec<String> = trend.iter().map(|p| p.bucket.clone()).collect();
     let apply_trend = move |image: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>| {
         trend_token.post(weak_trend, move |ui| {
+            ui.set_trend_buckets(ModelRc::from(Rc::new(VecModel::from(
+                periods.into_iter().map(SharedString::from).collect::<Vec<_>>()
+            ))));
             let has_chart = image.is_some();
             if let Some(buf) = image {
                 ui.set_trend_image(slint::Image::from_rgba8(buf));
@@ -1312,32 +1383,36 @@ fn load_overview(
             ui.set_has_chart(has_chart);
         });
     };
-    match analytics::load_trend(&conn, &range, bucket) {
-        Ok(trend) => super::render_trend_chart(&trend, 860, 300, apply_trend),
-        Err(err) => {
-            log::warn!("卡顿分析：趋势图查询失败 ({})", err);
-            apply_trend(None);
-        }
-    }
+    super::render_trend_chart(&trend, 860, 300, apply_trend);
 
     if !token.is_current() {
         return;
     }
-    let apply_cause = move |image: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>| {
-        token.post(weak, move |ui| {
-            let has_cause = image.is_some();
-            if let Some(buf) = image {
-                ui.set_cause_image(slint::Image::from_rgba8(buf));
-            }
-            ui.set_has_cause(has_cause);
-        });
-    };
-    match analytics::load_cause_types(&conn, &range) {
-        Ok(types) => super::render_cause_pie(&types, 420, 280, apply_cause),
-        Err(err) => {
-            log::warn!("卡顿分析：卡顿类型查询失败 ({})", err);
-            apply_cause(None);
+    let types = analytics::load_cause_types(&conn, &range).unwrap_or_else(|err| {
+        log::warn!("卡顿分析：原因分布查询失败 ({err})");
+        Vec::new()
+    });
+    token.post(weak, move |ui| {
+        let rows = types.into_iter().map(|item| crate::CauseBarRow {
+            label: item.cause_type.into(),
+            count: item.count.to_string().into(),
+            fraction: item.percent / 100.0,
+        }).collect::<Vec<_>>();
+        ui.set_has_cause(!rows.is_empty());
+        ui.set_cause_model(ModelRc::from(Rc::new(VecModel::from(rows))));
+    });
+}
+
+fn in_period(time: &str, period: &str, bucket_index: i32) -> bool {
+    match bucket_index {
+        2 => time.get(..10) == Some(period),
+        1 => {
+            let minute = time.get(14..16).and_then(|v| v.parse::<u8>().ok());
+            let start = period.get(14..16).and_then(|v| v.parse::<u8>().ok());
+            time.get(..13) == period.get(..13)
+                && minute.zip(start).is_some_and(|(m, s)| m / 15 * 15 == s)
         }
+        _ => time.get(..13).zip(period.get(..13)).is_some_and(|(a, b)| a == b),
     }
 }
 
@@ -1376,9 +1451,9 @@ fn set_culprits(ui: &crate::Analysis, culprits: Option<Vec<analytics::CulpritAgg
         })
         .collect();
     let conclusion = if let Some(top) = culprits.first() {
-        format!("{} 是{}最大的卡顿元凶", top.name, label)
+        format!("{}的关联进程记录中，{} 出现 {} 次。", label, top.name, top.count)
     } else {
-        format!("{}暂无卡顿元凶数据", label)
+        format!("{}暂无关联进程记录", label)
     };
     ui.set_culprit_model(ModelRc::from(Rc::new(VecModel::from(rows))));
     ui.set_has_culprits(!culprits.is_empty());
@@ -1391,10 +1466,19 @@ fn set_event_rows(
     events: Vec<EventRow>,
     text: &str,
 ) {
+    let selected = ui.get_selected_event_key().parse::<i64>().ok();
+    if !events.iter().any(|event| Some(event.id) == selected) {
+        ui.set_selected_event_key(SharedString::default());
+        ui.set_event_detail(SharedString::default());
+        ui.set_history_sample(SharedString::default());
+        ui.set_event_process_names(ModelRc::default());
+        ui.set_resource_marker(-1.0);
+    }
     let rows: Vec<_> = events
         .iter()
         .map(|event| crate::EventRow {
             id: event.id as i32,
+            key: event.id.to_string().into(),
             time: SharedString::from(event.time_local.clone()),
             duration: SharedString::from(event.duration_ms.to_string()),
             duration_ms: event.duration_ms as i32,
@@ -1406,6 +1490,44 @@ fn set_event_rows(
     *table_events.lock().unwrap() = events;
     ui.set_event_model(ModelRc::from(Rc::new(VecModel::from(rows))));
     ui.set_event_count_text(SharedString::from(text));
+}
+
+/// 按主键读取事件保存的字段。旧记录缺少的指标保留为未知。
+fn event_evidence(db: &std::path::Path, id: i64) -> String {
+    let Ok(conn) = analytics::open_readonly(db) else { return "事件快照读取失败".into() };
+    let snapshot = read_event_json(&conn, id, "SELECT snapshot FROM stutter_events WHERE id = ?1");
+    let culprits = read_event_json(&conn, id, "SELECT culprits FROM stutter_events WHERE id = ?1");
+    format_event_evidence(snapshot.as_ref(), culprits.as_ref())
+}
+
+fn read_event_json(conn: &rusqlite::Connection, id: i64, sql: &str) -> Option<serde_json::Value> {
+    let raw = conn.query_row(sql, [id], |row| row.get::<_, String>(0)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn format_event_evidence(snapshot: Option<&serde_json::Value>, culprits: Option<&serde_json::Value>) -> String {
+    let metric = |field: &str| snapshot.and_then(|s| s.get(field)).and_then(|v| v.as_f64());
+    let mut metrics = Vec::new();
+    for (field, label) in [("cpu_usage", "CPU"), ("mem_usage_percent", "内存"), ("gpu_usage", "GPU")] {
+        if let Some(value) = metric(field) { metrics.push(format!("{label} {value:.1}%")); }
+    }
+    for (field, label) in [("disk_read_bps", "磁盘读"), ("disk_write_bps", "磁盘写")] {
+        if let Some(value) = metric(field) { metrics.push(format!("{label} {}/s", fmt_bytes(value))); }
+    }
+    let handles = culprits.and_then(|c| c.as_array()).into_iter().flatten().filter_map(|p| {
+        Some(format!("{}（PID {}）{}", p.get("name")?.as_str()?, p.get("pid")?.as_u64()?,
+            p.get("handle_count")?.as_u64()?))
+    }).collect::<Vec<_>>();
+    format!("当时采样　{}\n内核池及全机句柄　当时未采集\n已记录的进程句柄　{}",
+        if metrics.is_empty() { "当时未采集".into() } else { metrics.join("  ") },
+        if handles.is_empty() { "当时未采集".into() } else { handles.join("、") })
+}
+
+fn set_resource_marker(ui: &crate::Analysis, hover: &ResourceHover) {
+    let selected = ui.get_selected_event_key().parse::<i64>().ok();
+    let marker = hover.events.iter().find(|(_, e, _)| Some(e.id) == selected)
+        .map(|(bucket, _, _)| *bucket as f32 / hover.bucket_count.max(1) as f32);
+    ui.set_resource_marker(marker.unwrap_or(-1.0));
 }
 
 fn start_auto_refresh(
@@ -1537,6 +1659,36 @@ mod tests {
     use super::RefreshQueue;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn selected_period_uses_the_local_bucket_boundaries() {
+        let time = "2026-12-03 12:29:59";
+        assert!(super::in_period(time, "2026-12-03 12:15", 1));
+        assert!(!super::in_period(time, "2026-12-03 12:30", 1));
+        assert!(super::in_period(time, "2026-12-03 12:00", 0));
+        assert!(!super::in_period(time, "2026-12-02 12:00", 0));
+        assert!(super::in_period(time, "2026-12-03", 2));
+        assert!(!super::in_period("", "2026-12-03", 2));
+    }
+
+    #[test]
+    fn historical_evidence_preserves_zero_and_missing_fields() {
+        let absent = super::format_event_evidence(None, None);
+        assert!(absent.contains("当时采样　当时未采集"));
+        assert!(absent.contains("进程句柄　当时未采集"));
+        let sample = serde_json::json!({"cpu_usage": 0, "mem_usage_percent": 94.8});
+        let processes = serde_json::json!([
+            {"name": "a.exe", "pid": 40, "handle_count": 0},
+            {"name": "a.exe", "pid": 41, "handle_count": 948000},
+            {"name": "other.exe", "pid": 42}
+        ]);
+        let text = super::format_event_evidence(Some(&sample), Some(&processes));
+        assert!(text.contains("CPU 0.0%"));
+        assert!(text.contains("内存 94.8%"));
+        assert!(text.contains("a.exe（PID 40）0"));
+        assert!(text.contains("a.exe（PID 41）948000"));
+        assert!(!text.contains("PID 42"));
+    }
 
     #[test]
     fn analysis_refresh_queue_coalesces_replaced_requests() {

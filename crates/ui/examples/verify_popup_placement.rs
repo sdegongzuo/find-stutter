@@ -38,7 +38,8 @@ fn main() {
     use std::time::Duration;
 
     // 锚点窗口（模拟悬浮窗）：无锚点开局 → 光标所在显示器居中
-    let anchor_win = match ProcessListWindow::show(70.0, 2000, false, true, "cpu", None, None) {
+    let handle_threshold = find_stutter_core::Config::default().detection.handle_leak_threshold;
+    let anchor_win = match ProcessListWindow::show(70.0, handle_threshold, 2000, false, true, "cpu", None, None) {
         Ok(w) => Arc::new(w),
         Err(e) => {
             eprintln!("锚点窗口创建失败: {}", e);
@@ -76,6 +77,7 @@ fn main() {
 
             let b = match ProcessListWindow::show(
                 70.0,
+                handle_threshold,
                 2000,
                 false,
                 true,

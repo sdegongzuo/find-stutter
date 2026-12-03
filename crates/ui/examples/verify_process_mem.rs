@@ -41,6 +41,7 @@ fn main() {
 
     let _win = find_stutter_ui::process_list::ProcessListWindow::show(
         80.0,   // highlight_pct：高亮阈值（与默认 config 相近）
+        find_stutter_core::Config::default().detection.handle_leak_threshold,
         1000,   // refresh_ms：1s 刷新，加快出数据
         false,  // 完整列模式（含专用工作集列）
         true,   // 临时弹窗：工具窗口样式（不占任务栏）

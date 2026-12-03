@@ -213,14 +213,11 @@ fn build_icon() -> anyhow::Result<tray_icon::Icon> {
 /// 把托盘命令应用到 UI。
 ///
 /// 在 UI 线程调用（通过 `slint::invoke_from_event_loop` 或直接主线程）。
-/// `analysis_win`：卡顿分析窗口复用槽（托盘「卡顿分析」与它共用一个实例）。
 pub fn apply_command(
     ui: &Overlay,
     state: &mut crate::overlay::OverlayState,
     cmd: TrayCommand,
-    analysis_win: &std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
-    >,
+    open_analysis: impl FnOnce(),
 ) {
     match cmd {
         TrayCommand::ShowHide => {
@@ -242,24 +239,7 @@ pub fn apply_command(
                 if state.paused { "暂停" } else { "恢复" }
             );
         }
-        TrayCommand::Analysis => {
-            // 复用「首次创建 + 复用」模式（与右键菜单一致）
-            let mut guard = analysis_win.lock().unwrap();
-            if guard.is_none() {
-                match crate::analysis::AnalysisWindow::show() {
-                    Ok(w) => {
-                        log::info!("托盘：卡顿分析窗口已打开");
-                        *guard = Some(std::sync::Arc::new(w));
-                    }
-                    Err(e) => {
-                        log::warn!("托盘：卡顿分析窗口打开失败: {}", e);
-                    }
-                }
-            }
-            if let Some(w) = guard.as_ref() {
-                w.refresh();
-            }
-        }
+        TrayCommand::Analysis => open_analysis(),
         TrayCommand::Quit => {
             // 这条路径此前完全不打日志，是「窗口突然消失」最可疑的无声出口之一
             log::info!("托盘：退出程序");

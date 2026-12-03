@@ -42,11 +42,10 @@ pub mod window;
 
 /// 趋势图渲染入口（chart.rs；M2 用 plotters 实现，M1 为桩）。
 pub(crate) use chart::render_trend_chart;
-/// F4 卡顿类型占比饼图渲染入口（chart.rs；M3）。
-pub(crate) use chart::render_cause_pie;
 /// F3 系统资源关联图渲染入口（chart.rs；M4，双轴：CPU%/内存% + 磁盘 B/s）。
 pub(crate) use chart::render_resource_chart;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -248,23 +247,74 @@ pub fn run() -> anyhow::Result<()> {
     let tray_ok_for_menu = tray_ok.clone();
     // 进程详情页配置（高亮阈值 + 刷新间隔；由菜单闭包捕获）
     let proc_highlight_pct = config.ui.process_highlight_pct;
+    let proc_handle_threshold = config.detection.handle_leak_threshold;
     let proc_refresh_ms = config.ui.process_refresh_ms;
     // 进程详情页的「网络」列数据来自 service 采集落库（ETW），需要 db 路径；
-    // 三个打开入口各持一份 clone（资源区点击 / 右键菜单 / 测试钩子）
     let proc_db_path_for_res = config.storage.db_path.clone();
-    let proc_db_path_for_menu = config.storage.db_path.clone();
-    let proc_db_path = config.storage.db_path.clone();
+    let proc_db_path = std::path::PathBuf::from(&config.storage.db_path);
     // 进程列表窗口：首次打开时创建，之后复用（每次打开都重新采集刷新）
     let process_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::process_list::ProcessListWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let process_win_for_menu = process_win.clone();
+    let open_process = {
+        let slot = process_win.clone();
+        let anchor = ui.as_weak();
+        Rc::new(move |current_name: Option<&str>| {
+            let mut slot = slot.lock().unwrap();
+            if let Some(window) = slot.as_ref() {
+                if let Some(name) = current_name {
+                    window.navigate_current_process(name);
+                } else {
+                    window.refresh();
+                }
+                return;
+            }
+            let anchor = anchor.upgrade();
+            match crate::process_list::ProcessListWindow::show(
+                proc_highlight_pct,
+                proc_handle_threshold,
+                proc_refresh_ms,
+                false,
+                false,
+                "cpu",
+                Some(proc_db_path.clone()),
+                anchor.as_ref().map(|ui| ui.window()),
+            ) {
+                Ok(window) => {
+                    if let Some(name) = current_name {
+                        window.navigate_current_process(name);
+                    }
+                    log::info!("进程详情窗口已打开");
+                    *slot = Some(Arc::new(window));
+                }
+                Err(e) => log::warn!("进程详情窗口打开失败: {}", e),
+            }
+        })
+    };
     // 卡顿分析窗口：复用进程详情页的「首次创建 + 复用 + refresh」模式（PRD M1 F6）
     let analysis_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let analysis_win_for_menu = analysis_win.clone();
-    let analysis_win_for_event = analysis_win.clone();
+    let open_analysis = {
+        let slot = analysis_win.clone();
+        let open_process = open_process.clone();
+        Rc::new(move || {
+            let mut slot = slot.lock().unwrap();
+            if let Some(window) = slot.as_ref() {
+                window.refresh();
+                return;
+            }
+            match crate::analysis::AnalysisWindow::show() {
+                Ok(window) => {
+                    let open_process = open_process.clone();
+                    window.on_open_current_process(move |name| open_process(Some(&name)));
+                    log::info!("卡顿分析窗口已打开");
+                    *slot = Some(Arc::new(window));
+                }
+                Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
+            }
+        })
+    };
     // 历史流量统计窗口：同款「首次创建 + 复用 + refresh」模式（悬浮窗列3 的今日累计流量入口）
     let traffic_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
@@ -317,6 +367,7 @@ pub fn run() -> anyhow::Result<()> {
         let anchor = weak_ui_for_res.upgrade();
         let w = match crate::process_list::ProcessListWindow::show(
             proc_highlight_pct,
+            proc_handle_threshold,
             proc_refresh_ms,
             compact,
             true, // 资源区临时弹窗：不占任务栏
@@ -341,18 +392,8 @@ pub fn run() -> anyhow::Result<()> {
 
     // 3a2c) 点悬浮窗「今日卡顿 N」→ 直接打开卡顿分析窗口（默认今日范围），
     // 与右键菜单复用同一个窗口句柄：已打开时只刷新并前置，避免重复建窗。
-    ui.on_event_count_clicked(move || {
-        log::info!("今日卡顿点击: 打开卡顿分析");
-        let mut guard = analysis_win_for_event.lock().unwrap();
-        if let Some(window) = guard.as_ref() {
-            window.refresh();
-        } else {
-            match crate::analysis::AnalysisWindow::show() {
-                Ok(window) => *guard = Some(std::sync::Arc::new(window)),
-                Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
-            }
-        }
-    });
+    let open_analysis_for_event = open_analysis.clone();
+    ui.on_event_count_clicked(move || open_analysis_for_event());
 
     // 3a2d) 点悬浮窗列3 行1 / 行2 的「↑今日累计上行 / ↓今日累计下行」→ 打开历史流量统计窗口（与「今日卡顿」同构：
     // 首次创窗，之后只 refresh + 前置，不重复建窗）。查库全在窗口内部的后台线程，
@@ -374,6 +415,8 @@ pub fn run() -> anyhow::Result<()> {
         }
     });
 
+    let open_analysis_for_menu = open_analysis.clone();
+    let open_process_for_menu = open_process.clone();
     ui.on_menu_requested(move |x: f32, y: f32| {
         let paused = state_for_menu.lock().paused;
         if let Some(ui) = weak_ui_for_menu.upgrade() {
@@ -402,48 +445,14 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 }
                 Some(crate::window::NativeMenuCmd::ProcessList) => {
-                    let mut guard = process_win_for_menu.lock().unwrap();
-                    if guard.is_none() {
-                        match crate::process_list::ProcessListWindow::show(
-                            proc_highlight_pct,
-                            proc_refresh_ms,
-                            false,
-                            false, // 主进程详情页：普通应用窗口
-                            "cpu",
-                            Some(std::path::PathBuf::from(proc_db_path_for_menu.clone())),
-                            Some(&ui.window()), // 贴悬浮窗打开（首个窗口才定位）
-                        ) {
-                            Ok(w) => {
-                                log::info!("进程详情窗口已打开");
-                                *guard = Some(std::sync::Arc::new(w));
-                            }
-                            Err(e) => {
-                                log::warn!("进程详情窗口打开失败: {}", e);
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(w) = guard.as_ref() {
-                        w.refresh(); // 立即重采样 + 重绘
-                    }
+                    open_process_for_menu(None);
                 }
                 Some(crate::window::NativeMenuCmd::Quit) => {
                     log::info!("右键菜单退出");
                     let _ = slint::quit_event_loop();
                 }
                 Some(crate::window::NativeMenuCmd::Analysis) => {
-                    let mut guard = analysis_win_for_menu.lock().unwrap();
-                    if let Some(window) = guard.as_ref() {
-                        window.refresh();
-                    } else {
-                        match crate::analysis::AnalysisWindow::show() {
-                            Ok(window) => {
-                                log::info!("卡顿分析窗口已打开");
-                                *guard = Some(std::sync::Arc::new(window));
-                            }
-                            Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
-                        }
-                    }
+                    open_analysis_for_menu();
                 }
                 Some(crate::window::NativeMenuCmd::HideOverlay) => {
                     // 隐藏悬浮窗：恢复入口是托盘（左键单击 / 托盘菜单）。
@@ -574,31 +583,7 @@ pub fn run() -> anyhow::Result<()> {
     // 这段空窗由用户操作耗时覆盖，测试必须模拟同样的时序，否则量到的是异常路径。
     if std::env::var("FIND_STUTTER_TEST_OPEN_PROCESS").as_deref() == Ok("1") {
         log::info!("[TEST] 环境变量命中：1s 后打开进程详情窗口");
-        let weak_for_test = ui.as_weak();
-        let process_win_test = process_win.clone();
-        slint::Timer::single_shot(Duration::from_millis(1000), move || {
-            let Some(ui) = weak_for_test.upgrade() else {
-                return;
-            };
-            let mut guard = process_win_test.lock().unwrap();
-            if guard.is_none() {
-                match crate::process_list::ProcessListWindow::show(
-                    proc_highlight_pct,
-                    proc_refresh_ms,
-                    false,
-                    false, // 主进程详情页：普通应用窗口
-                    "cpu",
-                    Some(std::path::PathBuf::from(proc_db_path.clone())),
-                    Some(&ui.window()),
-                ) {
-                    Ok(w) => {
-                        log::info!("[TEST] 进程详情窗口已打开");
-                        *guard = Some(std::sync::Arc::new(w));
-                    }
-                    Err(e) => log::warn!("[TEST] 进程详情窗口打开失败: {}", e),
-                }
-            }
-        });
+        slint::Timer::single_shot(Duration::from_millis(1000), move || open_process(None));
     }
     // 「连续拖放卡顿」排查探针：`FIND_STUTTER_PROF=1` 时每个 1Hz tick 打印
     // 各段耗时（DB 轮询 / 状态更新 / 推 Slint）。默认关闭且一次也不写日志。
@@ -666,7 +651,7 @@ pub fn run() -> anyhow::Result<()> {
                 while let Some(cmd) = tray.try_recv() {
                     if let Some(ui) = weak_ui.upgrade() {
                         let mut s = state_for_tick.lock();
-                        crate::tray::apply_command(&ui, &mut s, cmd, &analysis_win_for_tick);
+                        crate::tray::apply_command(&ui, &mut s, cmd, || open_analysis());
                     }
                 }
             }

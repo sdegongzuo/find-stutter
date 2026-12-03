@@ -68,6 +68,7 @@ fn row(pid: i32, name: &str) -> find_stutter_ui::ProcessRowData {
         port_full: "无监听端口".into(),
         is_group: false,
         child_count: 0,
+        ..Default::default()
     }
 }
 
@@ -90,10 +91,10 @@ fn processlist_row_right_click_name_follows_row() {
         g2.borrow_mut().push((pid, name.to_string()));
     });
 
-    // 列表区从标题栏(30) + 列头(22) + spacing/padding 之后开始 ≈ y=70，行高 26
-    // 第一行中心 ~83，第二行中心 ~109（列宽左半 x=30 保证落在名称列）
-    right_click(&window, 30.0, 83.0);
-    right_click(&window, 30.0, 109.0);
+    let top = ui.get_list_top();
+    let height = ui.get_list_row_height();
+    right_click(&window, 30.0, top + height * 0.5);
+    right_click(&window, 30.0, top + height * 1.5);
 
     let got = got.borrow().clone();
     eprintln!("右键回调收到: {:?}", got);
@@ -133,8 +134,10 @@ fn processlist_right_click_after_model_refresh_gets_new_data() {
     });
 
     // 右键刷新后的第一、二行
-    right_click(&window, 30.0, 83.0);
-    right_click(&window, 30.0, 109.0);
+    let top = ui.get_list_top();
+    let height = ui.get_list_row_height();
+    right_click(&window, 30.0, top + height * 0.5);
+    right_click(&window, 30.0, top + height * 1.5);
 
     let got = got.borrow().clone();
     eprintln!("model 刷新后右键收到: {:?}", got);
@@ -143,4 +146,35 @@ fn processlist_right_click_after_model_refresh_gets_new_data() {
     assert_eq!(got[0].1, "chrome.exe", "刷新后第一行名称应为 chrome.exe（不得是旧值 notepad.exe）");
     assert_eq!(got[1].0, 400, "刷新后第二行 PID 应为 400");
     assert_eq!(got[1].1, "qq.exe", "刷新后第二行名称应为 qq.exe");
+}
+
+#[test]
+fn processlist_narrow_summary_keeps_scrolled_target_clickable() {
+    let window = setup(500, 350);
+    let ui = find_stutter_ui::ProcessList::new().unwrap();
+    ui.set_compact_columns(true);
+    ui.set_system_physical_text("物理内存 29.9 / 31.5 GiB（95%）".into());
+    ui.set_system_pool_text("内核池 10.6 GiB（分页 6.4 / 非分页 4.2）".into());
+    ui.set_system_handles_text("总句柄 113.6 万".into());
+    let rows: Vec<_> = (1..=39).map(|pid| row(pid, "测试进程.exe")).collect();
+    ui.set_process_model(Rc::new(slint::VecModel::from(rows)).into());
+    ui.show().unwrap();
+    window.draw_if_needed(|_| {});
+    let initial_top = ui.get_list_top();
+    ui.set_handle_alert_text("句柄数偏高 · DoubaoWork.exe · PID 39 · 94.8 万".into());
+    window.draw_if_needed(|_| {});
+
+    let clicked = Rc::new(std::cell::Cell::new(0));
+    let received = clicked.clone();
+    ui.on_row_context_menu(move |pid, _| received.set(pid));
+    ui.invoke_scroll_to_row(38);
+    window.draw_if_needed(|_| {});
+
+    let top = ui.get_list_top();
+    let target_y = top + ui.get_list_scroll_y() + 38.5 * ui.get_list_row_height();
+    assert!(top > initial_top, "窄窗告警应换行");
+    assert!(ui.get_list_scroll_y() < 0.0, "应滚动到最后一行");
+    assert!(target_y >= top && target_y < top + ui.get_list_visible_height());
+    right_click(&window, 30.0, target_y);
+    assert_eq!(clicked.get(), 39, "滚动后应命中目标 PID");
 }

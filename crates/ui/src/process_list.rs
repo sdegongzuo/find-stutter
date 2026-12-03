@@ -60,6 +60,9 @@ use slint::{ComponentHandle, SharedString};
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRow {
     pub pid: u32,
+    /// Windows 内核记录的创建时刻，用于识别 PID 复用。
+    pub created_at: Option<u64>,
+    pub handle_count: Option<u32>,
     /// 父进程 PID（sysinfo parent()；用于树状聚合找主进程）
     pub parent_pid: u32,
     /// 进程名（exe 文件名，如 `chrome.exe`；用于分组/详情，稳定不变）
@@ -113,6 +116,8 @@ pub struct ProcessRow {
 /// 进程快照采集器：持有 sysinfo System 实例（CPU 基线）+ IO 计数器历史。
 pub struct ProcessSampler {
     sys: sysinfo::System,
+    /// 在全量刷新之间复用系统进程枚举缓冲区。
+    kernel_buffer: Vec<u8>,
     /// pid → 上次 IO_COUNTERS（差分算速率）
     prev_io: HashMap<u32, IoSnapshot>,
     /// 上次采样时刻
@@ -688,6 +693,7 @@ impl ProcessSampler {
         sys.refresh_memory();
         Self {
             total_mem: sys.total_memory().max(1),
+            kernel_buffer: Vec::new(),
             sys,
             prev_io: HashMap::new(),
             prev_time: None,
@@ -702,19 +708,22 @@ impl ProcessSampler {
     /// 从初始化快照发布可用字段，同时建立磁盘 I/O 的首轮差分基线。
     fn initial_rows(&mut self) -> Vec<ProcessRow> {
         self.prev_time = Some(Instant::now());
-        let mut mem_fallback = None;
+        let kernel = system_process_memory_snapshot(&mut self.kernel_buffer);
         self.sys
             .processes()
             .iter()
             .map(|(pid, process)| {
                 let pid = pid.as_u32();
                 let name = process.name().to_string_lossy().into_owned();
+                let native = kernel.get(&pid).filter(|p| p.belongs_to(process.start_time()));
                 let (io, detail) = process_io_and_memory(pid);
                 self.prev_io.insert(pid, io);
                 let (memory_bytes, physical_mem_bytes) =
-                    sample_memory(pid, process.memory(), detail, &mut mem_fallback);
+                    sample_memory(process.memory(), detail, native);
                 ProcessRow {
                     pid,
+                    created_at: native.and_then(|p| p.created_at),
+                    handle_count: native.map(|p| p.handles),
                     parent_pid: process.parent().map(|pid| pid.as_u32()).unwrap_or(0),
                     display_name: name.clone(),
                     name,
@@ -802,11 +811,8 @@ impl ProcessSampler {
         // Chromium 家族（WebView2/Edge/Chrome）pid → 角色（命令行 --type 解析，供展示名标注）
         let mut roles: HashMap<u32, ChromiumRole> = HashMap::new();
 
-        // 免句柄内存兜底（懒初始化，Option 区分「未拉过」与「拉了但为空」：
-        // 快照失败返回空表时不能每行都重拉一次 4MB 快照）：存在 OpenProcess
-        // 被拒的进程时才拉一次内核快照（受保护/SYSTEM 进程，
-        // 见 system_process_memory_snapshot 注释）
-        let mut mem_fallback: Option<HashMap<u32, (u64, u64, u64)>> = None;
+        // 同一份内核快照提供每个进程的句柄数以及受保护进程的内存兜底。
+        let kernel = system_process_memory_snapshot(&mut self.kernel_buffer);
 
         for (pid, p) in self.sys.processes() {
             let pid_u32 = pid.as_u32();
@@ -830,12 +836,15 @@ impl ProcessSampler {
                 roles.insert(pid_u32, chromium_role_from_args(p.cmd()));
             }
 
-            let (mem, pws) = sample_memory(pid_u32, p.memory(), detail, &mut mem_fallback);
+            let native = kernel.get(&pid_u32).filter(|entry| entry.belongs_to(p.start_time()));
+            let (mem, pws) = sample_memory(p.memory(), detail, native);
             // 监听/UDP 端口：port_map 里有就取，没有就是空（绝大多数进程无端口）
             let ports = self.port_cache.get(&pid_u32).cloned().unwrap_or_default();
             let net_stat = net_map.get(&pid_u32).copied().unwrap_or_default();
             rows.push(ProcessRow {
                 pid: pid_u32,
+                created_at: native.and_then(|p| p.created_at),
+                handle_count: native.map(|p| p.handles),
                 parent_pid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
                 name: p.name().to_string_lossy().into_owned(),
                 // 展示名（友好名）在循环结束后统一计算，避免与 self.sys 借用冲突
@@ -913,22 +922,16 @@ impl ProcessSampler {
 
 /// 保持首屏和全量采样采用同一提交大小与专用工作集口径。
 fn sample_memory(
-    pid: u32,
     working_set: u64,
     detail: Option<(u64, u64, u64)>,
-    fallback: &mut Option<HashMap<u32, (u64, u64, u64)>>,
+    fallback: Option<&KernelProcess>,
 ) -> (u64, u64) {
     if let Some((commit, private_working_set, _)) = detail {
         return (commit, private_working_set);
     }
     // 句柄受限时，用免句柄内核快照取提交大小和私有页。私有页含被换出的页，
     // 但不会误把共享页计作专用物理内存；同轮采样只枚举一次内核快照。
-    fallback
-        .get_or_insert_with(system_process_memory_snapshot)
-        .get(&pid)
-        .map_or((working_set, working_set), |&(commit, _, private_pages)| {
-            (commit, private_pages)
-        })
+    fallback.map_or((working_set, working_set), |p| (p.commit, p.private_pages))
 }
 
 /// 速率：差值 ÷ 时间（B/s）
@@ -1697,7 +1700,8 @@ fn set_clipboard_text(_text: &str) {}
 /// 按需查询进程详情（双击行时调用，中等成本）：返回多行文本。
 /// `row`：当前快照行（CPU/内存/磁盘/网络显示用；None 时跳过这些）。
 pub fn process_detail(pid: u32, name: &str, row: Option<&ProcessRow>, nb_cpus: usize) -> String {
-    process_detail_with_readiness(pid, name, row, nb_cpus, true)
+    process_detail_with_readiness(pid, name, row, nb_cpus, true,
+        find_stutter_core::types::DetectionConfig::default().handle_leak_threshold)
 }
 
 #[cfg(windows)]
@@ -1707,6 +1711,7 @@ fn process_detail_with_readiness(
     row: Option<&ProcessRow>,
     nb_cpus: usize,
     rates_ready: bool,
+    handle_threshold: u32,
 ) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("名称: {}", name));
@@ -1730,9 +1735,8 @@ fn process_detail_with_readiness(
         lines.push(format!("命令行: {}", cmdline));
     }
     lines.push(format!("线程数: {}", process_thread_count(pid)));
-    if let Some(h) = process_handle_count(pid) {
-        lines.push(format!("句柄数: {}", h));
-    }
+    let handles = row.and_then(|r| r.handle_count).or_else(|| process_handle_count(pid));
+    lines.push(detail_handle_text(handles, handle_threshold));
     if let Some(t) = process_start_time(pid) {
         lines.push(format!("启动时间: {}", t));
     }
@@ -1753,8 +1757,10 @@ fn process_detail_with_readiness(
     row: Option<&ProcessRow>,
     nb_cpus: usize,
     rates_ready: bool,
+    handle_threshold: u32,
 ) -> String {
     let mut lines = vec![format!("名称: {}\nPID: {}", name, pid)];
+    lines.push(detail_handle_text(row.and_then(|r| r.handle_count), handle_threshold));
     if let Some(r) = row {
         let cpu_pct = r.cpu_usage / nb_cpus.max(1) as f32;
         let cpu = if rates_ready { format!("{cpu_pct:.1}%") } else { "—".into() };
@@ -1775,6 +1781,7 @@ fn open_process_detail(
     pid: u32,
     cache: &ProcessSnapshotCache,
     detail_text: &Mutex<String>,
+    handle_threshold: u32,
 ) {
     let snapshot = cache.lock().unwrap().clone();
     let row = snapshot.rows.iter().find(|r| r.pid == pid);
@@ -1783,6 +1790,7 @@ fn open_process_detail(
         .unwrap_or_else(|| format!("PID {}", pid));
     let detail = process_detail_with_readiness(
         pid, &name, row, snapshot.nb_cpus, snapshot.full_at.is_some(),
+        handle_threshold,
     );
     *detail_text.lock().unwrap() = detail.clone(); // 供「复制」按钮使用
     ui.set_detail_title(SharedString::from(format!("{} (PID {})", name, pid)));
@@ -1854,14 +1862,13 @@ fn process_handle_count(pid: u32) -> Option<u32> {
     }
 }
 
-/// 进程启动时间（本地时区字符串；失败返回 None）。
+/// 读取进程创建时刻，保留 Windows 原始精度。
 #[cfg(windows)]
-fn process_start_time(pid: u32) -> Option<String> {
+fn process_creation_time(pid: u32) -> Option<windows::Win32::Foundation::FILETIME> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut creation: windows::Win32::Foundation::FILETIME = std::mem::zeroed();
@@ -1871,6 +1878,26 @@ fn process_start_time(pid: u32) -> Option<String> {
         let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
         let _ = CloseHandle(handle);
         ok.ok()?;
+        (exit.dwHighDateTime == 0 && exit.dwLowDateTime == 0).then_some(creation)
+    }
+}
+
+#[cfg(windows)]
+fn process_creation_ticks(pid: u32) -> Option<u64> {
+    let t = process_creation_time(pid)?;
+    Some((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime))
+}
+
+#[cfg(not(windows))]
+fn process_creation_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn process_start_time(pid: u32) -> Option<String> {
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let creation = process_creation_time(pid)?;
+    unsafe {
         let mut utc: windows::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
         FileTimeToSystemTime(&creation, &mut utc).ok()?;
         let mut local: windows::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
@@ -1961,19 +1988,20 @@ fn hit_test_row(ui: &crate::ProcessList, sx: i32, sy: i32) -> Option<(i32, Strin
     let scale = ui.window().scale_factor();
     let y_logical = client_pt.y as f32 / scale;
 
-    // 列表布局：常量见模块级 LIST_TOP / ROW_HEIGHT（与 overlay.slint 双源同步）
-    // 列表可滚动：鼠标 y 还需扣除 viewport-y 偏移（未滚动=0，向下滚动为负）
-    let rel = y_logical - LIST_TOP - ui.get_list_scroll_y();
-    if rel < 0.0 {
+    let x = client_pt.x as f32 / scale - ui.get_list_left();
+    let y = y_logical - ui.get_list_top();
+    if !(0.0..ui.get_list_visible_width()).contains(&x)
+        || !(0.0..ui.get_list_visible_height()).contains(&y)
+    {
         return None;
     }
-    let idx = (rel / ROW_HEIGHT) as usize;
+    let idx = ((y - ui.get_list_scroll_y()) / ui.get_list_row_height()) as usize;
     let model = ui.get_process_model();
     if idx >= model.row_count() {
         return None;
     }
     let row = model.row_data(idx)?;
-    Some((row.pid, row.name.to_string()))
+    (row.pid > 0).then(|| (row.pid, row.name.to_string()))
 }
 
 /// 按窗口角色设置扩展样式（winit 在 show / 状态变化时会重算，故需周期性重调）：
@@ -2569,7 +2597,26 @@ fn process_io_and_memory(_pid: u32) -> (IoSnapshot, Option<(u64, u64, u64)>) {
     (IoSnapshot { read: 0, write: 0 }, None)
 }
 
-/// 免句柄内存兜底：`NtQuerySystemInformation(SystemProcessInformation)` 全量快照。
+#[derive(Clone, Copy)]
+struct KernelProcess {
+    commit: u64,
+    private_pages: u64,
+    handles: u32,
+    created_at: Option<u64>,
+}
+
+impl KernelProcess {
+    /// 两次枚举间 PID 可能被复用。sysinfo 能读取创建时间时，核对同一 Unix 秒；
+    /// 受保护进程的 sysinfo 启动时刻为 0，定位时再以完整内核时刻核验。
+    fn belongs_to(&self, unix_start: u64) -> bool {
+        const WINDOWS_EPOCH_SECONDS: u64 = 11_644_473_600;
+        unix_start == 0 || self.created_at.is_some_and(|ticks| {
+            (ticks / 10_000_000).checked_sub(WINDOWS_EPOCH_SECONDS) == Some(unix_start)
+        })
+    }
+}
+
+/// 免句柄的内存与句柄快照。
 ///
 /// 背景（2026-11-03 实测）：部分 SYSTEM 服务进程（如 HONOR 预装的
 /// HnCloudService / HnRSMService 等）的 DACL 拒绝普通用户 OpenProcess，
@@ -2578,16 +2625,11 @@ fn process_io_and_memory(_pid: u32) -> (IoSnapshot, Option<(u64, u64, u64)>) {
 /// 双双失败后内存列错误显示 0（实测同 PID `Get-Process` 有 27~90MB）。
 ///
 /// 该快照走内核枚举，**不需要进程句柄、不受 DACL 限制**（任务管理器
-/// 非提权也能看到 SYSTEM 进程内存的同款路径）。仅在存在读不到内存的
-/// 进程时每 tick 调一次（几百进程约几 MB，`Get-Process` 同款成本）。
+/// 非提权也能看到 SYSTEM 进程内存的同款路径）。首屏和全量采样各查询一次。
 ///
-/// 返回 pid → (提交大小 `PagefileUsage`，工作集 `WorkingSetSize`，
-/// 专用页 `PrivatePageCount`)。用 crate 自带结构体，不手写布局。
-///
-/// 三个值中「专用页」是 DACL 拒绝场景下「专用工作集」列的兜底口径
-/// （见 [`ProcessSampler::sample`] 处注释）：只数私有页、不含共享页。
+/// 记录提交大小、私有页、句柄数和创建时刻。私有页用作受保护进程的内存兜底。
 #[cfg(windows)]
-fn system_process_memory_snapshot() -> HashMap<u32, (u64, u64, u64)> {
+fn system_process_memory_snapshot(buf: &mut Vec<u8>) -> HashMap<u32, KernelProcess> {
     use windows::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemProcessInformation,
     };
@@ -2595,11 +2637,11 @@ fn system_process_memory_snapshot() -> HashMap<u32, (u64, u64, u64)> {
 
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
     const ENTRY_SIZE: usize = std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
-    let mut out: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+    let mut out = HashMap::new();
     // 缓冲从 4MB 起步，INFO_LENGTH_MISMATCH 时按系统提示长度翻倍重试
-    let mut buf_len: u32 = 4 * 1024 * 1024;
+    let mut buf_len = (buf.len() as u32).max(4 * 1024 * 1024);
     for _ in 0..5 {
-        let mut buf = vec![0u8; buf_len as usize];
+        buf.resize(buf_len as usize, 0);
         let mut need: u32 = 0;
         let nt = unsafe {
             NtQuerySystemInformation(
@@ -2612,7 +2654,8 @@ fn system_process_memory_snapshot() -> HashMap<u32, (u64, u64, u64)> {
         if nt.is_ok() {
             // 链表逐项解析（NextEntryOffset=0 表示最后一项）
             let mut offset = 0usize;
-            while offset + ENTRY_SIZE <= buf.len() {
+            let returned = (need as usize).min(buf.len());
+            while offset + ENTRY_SIZE <= returned {
                 let entry = unsafe {
                     buf.as_ptr()
                         .add(offset)
@@ -2622,16 +2665,17 @@ fn system_process_memory_snapshot() -> HashMap<u32, (u64, u64, u64)> {
                 // UniqueProcessId 是 HANDLE 承载的 pid；0 是 System Idle Process，跳过
                 let pid = entry.UniqueProcessId.0 as u32;
                 if pid != 0 {
-                    out.insert(
-                        pid,
-                        (
-                            entry.PagefileUsage as u64,
-                            entry.WorkingSetSize as u64,
-                            entry.PrivatePageCount as u64,
-                        ),
-                    );
+                    // Win10/11 将 CreateTime、UserTime、KernelTime 放在该保留段末尾。
+                    // 以原始 100ns 精度识别同一秒内重启的同名进程。
+                    let created = u64::from_le_bytes(entry.Reserved1[24..32].try_into().unwrap());
+                    out.insert(pid, KernelProcess {
+                        commit: entry.PagefileUsage as u64,
+                        private_pages: entry.PrivatePageCount as u64,
+                        handles: entry.HandleCount,
+                        created_at: (created > 0).then_some(created),
+                    });
                 }
-                if entry.NextEntryOffset == 0 {
+                if (entry.NextEntryOffset as usize) < ENTRY_SIZE {
                     break;
                 }
                 offset += entry.NextEntryOffset as usize;
@@ -2646,6 +2690,81 @@ fn system_process_memory_snapshot() -> HashMap<u32, (u64, u64, u64)> {
         }
     }
     out
+}
+
+#[cfg(not(windows))]
+fn system_process_memory_snapshot(_buf: &mut Vec<u8>) -> HashMap<u32, KernelProcess> {
+    HashMap::new()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SystemMemSummary {
+    total: u64,
+    available: u64,
+    paged: u64,
+    nonpaged: u64,
+    handles: u32,
+}
+
+#[cfg(windows)]
+fn collect_system_mem_summary() -> Option<SystemMemSummary> {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    unsafe { GetPerformanceInfo(&mut info, size) }.ok()?;
+    let bytes = |pages: usize| (pages as u64).saturating_mul(info.PageSize as u64);
+    (info.PageSize > 0 && info.PhysicalTotal > 0).then(|| SystemMemSummary {
+        total: bytes(info.PhysicalTotal),
+        available: bytes(info.PhysicalAvailable),
+        paged: bytes(info.KernelPaged),
+        nonpaged: bytes(info.KernelNonpaged),
+        handles: info.HandleCount,
+    })
+}
+
+#[cfg(not(windows))]
+fn collect_system_mem_summary() -> Option<SystemMemSummary> {
+    None
+}
+
+const GIB: u64 = 1 << 30;
+
+impl SystemMemSummary {
+    fn pool_level(&self) -> i32 {
+        let pool = self.paged.saturating_add(self.nonpaged);
+        let relative = |percent: u64| self.total > 0
+            && u128::from(pool) * 100 >= u128::from(self.total) * u128::from(percent);
+        if pool >= 5 * GIB || self.nonpaged >= 5 * GIB / 2 || relative(18) {
+            2
+        } else if pool >= 3 * GIB || self.nonpaged >= 3 * GIB / 2 || relative(12) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn labels(&self) -> (String, String, String) {
+        let gib = |bytes: u64| bytes as f64 / GIB as f64;
+        let used = self.total.saturating_sub(self.available);
+        (
+            format!("物理内存 {:.1}/{:.1} GiB（{:.0}%）", gib(used), gib(self.total), mem_pct(used, self.total)),
+            format!("内核池 {:.1} GiB（分页 {:.1} / 非分页 {:.1}）",
+                gib(self.paged.saturating_add(self.nonpaged)), gib(self.paged), gib(self.nonpaged)),
+            format!("总句柄 {}", short_handles(self.handles)),
+        )
+    }
+}
+
+fn short_handles(count: u32) -> String {
+    if count < 10_000 { count.to_string() } else { format!("{:.1}万", count as f64 / 10_000.0) }
+}
+
+fn detail_handle_text(count: Option<u32>, threshold: u32) -> String {
+    match count {
+        Some(count) if count > threshold => format!("句柄数: {count}（超过提示阈值 {threshold}）"),
+        Some(count) => format!("句柄数: {count}"),
+        None => "句柄数: —".into(),
+    }
 }
 
 /// 枚举当前运行的 Windows 服务 → pid → 服务显示名列表。
@@ -2865,6 +2984,7 @@ pub fn row_to_slint(spec: RowSpec) -> crate::ProcessRowData {
         port_full: SharedString::from(spec.port_full),
         is_group: spec.is_group,
         child_count: spec.child_count,
+        ..Default::default()
     }
 }
 
@@ -3020,6 +3140,9 @@ static NEXT_WINDOW_ID: AtomicUsize = AtomicUsize::new(1);
 #[derive(Clone, Default)]
 struct ProcessSnapshot {
     rows: Vec<ProcessRow>,
+    summary: Option<SystemMemSummary>,
+    /// 用于确认定位请求之后确实重新枚举了进程实例。
+    sample_started: Option<Instant>,
     nb_cpus: usize,
     total_mem: u64,
     services: Arc<HashMap<u32, Vec<String>>>,
@@ -3126,6 +3249,7 @@ impl ProcessListWindow {
     /// 用户看到「先露一截再跳到完整位置」的闪动。
     pub fn show(
         highlight_pct: f32,
+        handle_leak_threshold: u32,
         refresh_ms: u64,
         compact_columns: bool,
         is_popup: bool,
@@ -3174,6 +3298,8 @@ impl ProcessListWindow {
         let cache_tick = cache.clone();
         let shared = Arc::new(RenderShared {
             highlight_pct,
+            handle_threshold: handle_leak_threshold,
+            navigation: Mutex::default(),
             render_pending: AtomicBool::new(false),
         });
         // 最近一次打开的详情文本（详情面板「复制」按钮用）
@@ -3229,10 +3355,12 @@ impl ProcessListWindow {
                 let sampler = sampler.get_or_insert_with(|| {
                     let mut sampler = ProcessSampler::new(sampling_db_path.as_deref());
                     let rows = sampler.initial_rows();
+                    let summary = collect_system_mem_summary();
                     let mut current = cache_thread.lock().unwrap();
                     if current.rows.is_empty() && !rows.is_empty() {
                         *current = Arc::new(ProcessSnapshot {
                             rows,
+                            summary,
                             nb_cpus: sampler.cpu_count(),
                             total_mem: sampler.total_memory(),
                             ..ProcessSnapshot::default()
@@ -3253,6 +3381,7 @@ impl ProcessListWindow {
                 let forced_ready = manual_sample_ready(forced, last_sample_at, now);
                 if now >= deadline || forced_ready {
                     sample_now_thread.swap(false, Ordering::AcqRel);
+                    let sample_started = Instant::now();
                     let rows = sampler.sample();
                     let full_at = Instant::now();
                     if stop_thread.load(Ordering::Acquire) || !active_thread.load(Ordering::Acquire) {
@@ -3268,6 +3397,8 @@ impl ProcessListWindow {
                     }
                     let snapshot = Arc::new(ProcessSnapshot {
                         rows,
+                        summary: collect_system_mem_summary(),
+                        sample_started: Some(sample_started),
                         nb_cpus: sampler.cpu_count(),
                         total_mem: sampler.total_memory(),
                         services,
@@ -3396,6 +3527,13 @@ impl ProcessListWindow {
         let expanded_search = expanded.clone();
         let shared_search = shared.clone();
         ui.on_search_changed(move |text: slint::SharedString| {
+            {
+                let mut nav = shared_search.navigation.lock().unwrap();
+                nav.filter = None;
+                nav.pending = None;
+                nav.notice.clear();
+                nav.scroll_to_target = false;
+            }
             *search_for_cb.lock().unwrap() = text.to_string();
             if let Some(ui) = weak_search.upgrade() {
                 render(&ui, &cache_search, &sort_search, &search_for_cb, &expanded_search, &shared_search);
@@ -3523,6 +3661,7 @@ impl ProcessListWindow {
                                 cur_pid as u32,
                                 &cache_rowmenu,
                                 &detail_text_rowmenu,
+                                handle_leak_threshold,
                             );
                             log::info!("右键菜单查看进程 {} 详情", cur_pid);
                             break;
@@ -3550,6 +3689,32 @@ impl ProcessListWindow {
                     }
                 }
             }
+        });
+
+        let weak_alert = ui.as_weak();
+        let (alert_cache, alert_sort) = (cache.clone(), sort.clone());
+        let (alert_search, alert_expanded) = (search.clone(), expanded.clone());
+        let (alert_shared, alert_refresh) = (shared.clone(), sample_now.clone());
+        ui.on_handle_alert_clicked(move || {
+            let Some(ui) = weak_alert.upgrade() else { return };
+            {
+                let mut nav = alert_shared.navigation.lock().unwrap();
+                let Some(target) = nav.displayed_alert.clone() else { return };
+                nav.notice.clear();
+                match process_creation_ticks(target.pid) {
+                    Some(ticks) if Some(ticks) == target.created_at => {
+                        nav.pending = Some((target, None));
+                    }
+                    Some(_) => nav.notice = "目标进程已退出或变化".into(),
+                    None => {
+                        // 受保护进程可能无法打开，后台快照仍能核对实例身份。
+                        nav.pending = Some((target, Some(Instant::now())));
+                        alert_refresh.store(true, Ordering::Release);
+                        nav.notice = "正在核对目标进程…".into();
+                    }
+                }
+            }
+            render(&ui, &alert_cache, &alert_sort, &alert_search, &alert_expanded, &alert_shared);
         });
 
         // 聚合父节点点击 → 展开/收起 + 用缓存重绘
@@ -3598,6 +3763,7 @@ impl ProcessListWindow {
                     pid_u32,
                     &cache_click,
                     &detail_text_click,
+                    handle_leak_threshold,
                 );
                 log::info!("双击进程 {} 打开详情", pid_u32);
             }
@@ -3803,9 +3969,24 @@ impl ProcessListWindow {
         })
     }
 
-    /// 立即刷新：用当前缓存重绘 + 通知采样线程尽快采样（若窗口已关闭则先显示）。
-    ///
-    /// 最新快照就绪后由采样线程通知界面。
+    /// 从历史事件进入当前列表时，仅按完整可执行文件名筛选。
+    pub fn navigate_current_process(&self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() { return; }
+        {
+            let mut nav = self.shared.navigation.lock().unwrap();
+            nav.filter = Some(ProcessFilter::CurrentName(name.into()));
+            nav.pending = None;
+            nav.notice.clear();
+            nav.scroll_to_target = true;
+        }
+        *self.search.lock().unwrap() = name.into();
+        self.ui.set_search_text(name.into());
+        self.ui.set_detail_visible(false);
+        self.refresh();
+    }
+
+    /// 显示缓存并请求后台立即采样；隐藏窗口会先恢复。
     pub fn refresh(&self) {
         if !self.ui.window().is_visible() {
             *self.cache.lock().unwrap() = recent_process_snapshot(self.db_path.as_deref());
@@ -4182,15 +4363,121 @@ fn manual_sample_ready(forced: bool, last: Option<Instant>, now: Instant) -> boo
     forced && last.is_none_or(|t| now.duration_since(t) >= MIN_MANUAL_SAMPLE_GAP)
 }
 
-/// 进程列表布局常量（逻辑像素）——与 overlay.slint `ProcessList` 布局**双源**：
-/// 列表从标题栏（~70px）下方开始，行高 29px。改动 slint 布局时需同步此处
-/// （hit_test_row 命中测试依赖）。
-const LIST_TOP: f32 = 70.0;
-const ROW_HEIGHT: f32 = 29.0;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessTarget {
+    pid: u32,
+    name: String,
+    created_at: Option<u64>,
+}
+
+impl ProcessTarget {
+    fn from_row(row: &ProcessRow) -> Self {
+        Self { pid: row.pid, name: row.name.clone(), created_at: row.created_at }
+    }
+
+    fn matches(&self, row: &ProcessRow) -> bool {
+        self.pid == row.pid && self.created_at.is_some() && self.created_at == row.created_at
+            && self.name.eq_ignore_ascii_case(&row.name)
+    }
+}
+
+#[derive(Clone)]
+enum ProcessFilter {
+    Instance(ProcessTarget),
+    CurrentName(String),
+}
+
+impl ProcessFilter {
+    fn matches(&self, row: &ProcessRow) -> bool {
+        match self {
+            Self::Instance(target) => target.matches(row),
+            Self::CurrentName(name) => row.name.eq_ignore_ascii_case(name),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProcessNavigation {
+    filter: Option<ProcessFilter>,
+    /// 保留用户点击时屏幕上显示的实例。
+    displayed_alert: Option<ProcessTarget>,
+    pending: Option<(ProcessTarget, Option<Instant>)>,
+    scroll_to_target: bool,
+    notice: String,
+}
+
+fn highest_handles<'a>(rows: impl Iterator<Item = &'a ProcessRow>, threshold: u32) -> Option<(&'a ProcessRow, u32)> {
+    rows.filter_map(|r| Some((r, r.handle_count?)))
+        .filter(|(_, count)| *count > threshold)
+        .max_by_key(|(row, count)| (*count, std::cmp::Reverse(row.pid)))
+}
+
+fn apply_handle_badge(item: &mut crate::ProcessRowData, count: Option<u32>, threshold: u32) {
+    if let Some(count) = count.filter(|count| *count > threshold) {
+        item.handle_high = true;
+        item.handle_badge = format!("⚠ {}句柄", short_handles(count)).into();
+    }
+}
+
+fn render_resource_summary(ui: &crate::ProcessList, snapshot: &ProcessSnapshot, shared: &RenderShared) {
+    let (physical, pool, handles) = snapshot.summary.map_or_else(
+        || ("物理内存 —".into(), "内核池 —".into(), "总句柄 —".into()),
+        |s| s.labels(),
+    );
+    ui.set_system_physical_text(physical.into());
+    ui.set_system_pool_text(pool.into());
+    ui.set_system_handles_text(handles.into());
+    ui.set_system_pool_level(snapshot.summary.map_or(0, |s| s.pool_level()));
+    let highest = highest_handles(snapshot.rows.iter(), shared.handle_threshold);
+    let alert = highest.map_or_else(String::new, |(r, n)| {
+        format!("句柄偏高 · PID {} · {} · {}", r.pid, short_handles(n), r.name)
+    });
+    ui.set_handle_alert_text(alert.into());
+    shared.navigation.lock().unwrap().displayed_alert = highest.map(|(r, _)| ProcessTarget::from_row(r));
+}
+
+/// 待定位请求核对通过后才更新搜索与展开状态。用户键入搜索会取消挂起请求。
+fn resolve_navigation(
+    nav: &mut ProcessNavigation,
+    groups: &[GroupedProcess],
+    snapshot: &ProcessSnapshot,
+    threshold: u32,
+) -> Option<(String, String)> {
+    let (target, requested) = nav.pending.as_ref()?;
+    if requested.is_some_and(|since| snapshot.sample_started.is_none_or(|t| t < since)) {
+        return None;
+    }
+    let target = target.clone();
+    nav.pending = None;
+    let matched = groups.iter().find_map(|g| {
+        std::iter::once(&g.root).chain(&g.children)
+            .find(|r| target.matches(r)).map(|r| (g, r))
+    });
+    match matched {
+        Some((g, r)) if r.handle_count.is_some_and(|h| h > threshold) => {
+            let key = group_key(g);
+            let name = target.name.clone();
+            nav.filter = Some(ProcessFilter::Instance(target));
+            nav.scroll_to_target = true;
+            nav.notice.clear();
+            Some((name, key))
+        }
+        _ => {
+            nav.notice = match snapshot.rows.iter().find(|r| r.pid == target.pid) {
+                Some(r) if r.created_at.is_none() || r.handle_count.is_none() => "当前采样无法核对目标进程",
+                Some(r) if target.matches(r) => "目标进程的句柄数已回落",
+                _ => "目标进程已退出或变化",
+            }.into();
+            None
+        }
+    }
+}
 
 /// 渲染回调共享的高亮阈值与待处理通知。
 struct RenderShared {
     highlight_pct: f32,
+    handle_threshold: u32,
+    navigation: Mutex<ProcessNavigation>,
     render_pending: AtomicBool,
 }
 
@@ -4246,6 +4533,7 @@ fn render(
     let total_mem = snapshot.total_mem;
     let rates_ready = snapshot.full_at.is_some();
     let highlight_pct = shared.highlight_pct;
+    render_resource_summary(ui, &snapshot, shared);
 
     // 分组 + 组排序
     let (column, ascending) = {
@@ -4258,8 +4546,17 @@ fn render(
     ui.set_sort_ascending(ascending);
 
     // 搜索过滤（按名称 / PID；端口号关键字 → 查占用进程；过滤发生在分组后，保留组结构）
+    let mut nav = shared.navigation.lock().unwrap();
+    if let Some((name, key)) = resolve_navigation(&mut nav, &groups, &snapshot, shared.handle_threshold) {
+        *search.lock().unwrap() = name.clone();
+        ui.set_search_text(name.into());
+        expanded.lock().unwrap().insert(key);
+    }
+    let filter = nav.filter.clone();
     let keyword = search.lock().unwrap().clone();
-    if !keyword.trim().is_empty() {
+    if let Some(filter) = &filter {
+        groups.retain(|g| std::iter::once(&g.root).chain(&g.children).any(|r| filter.matches(r)));
+    } else if !keyword.trim().is_empty() {
         // 纯数字关键字（如 8080）→ 先按端口号搜索；端口无命中时回退普通
         // 名称/PID 搜索（避免端口搜索覆盖 PID 搜索——例如输入 PID 135 而
         // 端口 135 空闲时，应仍能按 PID 匹配到进程）
@@ -4274,20 +4571,57 @@ fn render(
         groups = filter_groups(&groups, &keyword, &port_pids);
     }
 
+    let notice = if !nav.notice.is_empty() {
+        nav.notice.clone()
+    } else {
+        match &filter {
+            Some(ProcessFilter::CurrentName(name)) if snapshot.rows.is_empty() && snapshot.full_at.is_none() =>
+                format!("正在查看当前运行的 {name}…"),
+            Some(ProcessFilter::CurrentName(name)) if groups.is_empty() =>
+                format!("当前未发现 {name}"),
+            Some(ProcessFilter::CurrentName(name)) => format!("当前运行 · {name}"),
+            Some(ProcessFilter::Instance(_)) if groups.is_empty() => "目标进程已退出或变化".into(),
+            _ => String::new(),
+        }
+    };
+    ui.set_navigation_status(notice.into());
+    let target = match &filter {
+        Some(ProcessFilter::Instance(target)) => Some(target),
+        _ => None,
+    };
+    let scroll_requested = nav.scroll_to_target;
+    if !groups.is_empty() { nav.scroll_to_target = false; }
+    drop(nav);
+
     // 展开状态集合
     let expanded_set = expanded.lock().unwrap().clone();
 
     // 构建显示列表：父节点（聚合）+ 展开的子进程 / 服务
     let mut items: Vec<crate::ProcessRowData> = Vec::new();
+    let make_row = |r: &ProcessRow, indent| {
+        let mut item = row_display(r, nb_cpus, highlight_pct, indent, rates_ready);
+        apply_handle_badge(&mut item, r.handle_count, shared.handle_threshold);
+        item.located = target.is_some_and(|t| t.matches(r));
+        item
+    };
     for g in &groups {
         if g.children.is_empty() && g.services.is_empty() {
             // 单实例：普通行
-            items.push(row_display(&g.root, nb_cpus, highlight_pct, false, rates_ready));
+            items.push(make_row(&g.root, false));
         } else {
             // 多实例 / 服务宿主：父节点
             let agg = group_aggregate(g);
-            items.push(group_display(g, &agg, nb_cpus, highlight_pct, total_mem, rates_ready));
+            let mut group = group_display(g, &agg, nb_cpus, highlight_pct, total_mem, rates_ready);
+            let largest = highest_handles(std::iter::once(&g.root).chain(&g.children), shared.handle_threshold);
+            apply_handle_badge(&mut group, largest.map(|(_, count)| count), shared.handle_threshold);
+            group.show_pid = target.is_some_and(|t| t.matches(&g.root));
+            items.push(group);
             if expanded_set.contains(&group_key(g)) {
+                if g.root.handle_count.is_some_and(|n| n > shared.handle_threshold)
+                    || target.is_some_and(|t| t.matches(&g.root))
+                {
+                    items.push(make_row(&g.root, true));
+                }
                 // svchost：先展开服务列表（服务行只有名字，其余列全空 →
                 // 用 RowSpec::default()，pid 0 / 无高亮 / 非聚合行）
                 if !g.services.is_empty() {
@@ -4302,12 +4636,15 @@ fn render(
                 }
                 // 再展开子进程
                 for r in &g.children {
-                    items.push(row_display(r, nb_cpus, highlight_pct, true, rates_ready));
+                    items.push(make_row(r, true));
                 }
             }
         }
     }
     // 增量更新 model：行数一致 → 只 set_row_data 变化行；行数变化 → 全量重建
+    let scroll_to = scroll_requested.then(|| {
+        items.iter().position(|item| item.located).unwrap_or(0) as i32
+    }).filter(|_| !items.is_empty());
     let current = ui.get_process_model();
     match current.as_any().downcast_ref::<slint::VecModel<crate::ProcessRowData>>() {
         Some(model) if model.row_count() == items.len() => {
@@ -4324,6 +4661,7 @@ fn render(
             ui.set_process_model(slint::ModelRc::new(slint::VecModel::from(items)));
         }
     }
+    if let Some(index) = scroll_to { ui.invoke_scroll_to_row(index); }
 }
 
 /// 按关键字过滤聚合组（组内名称 / PID 匹配即保留；纯函数，可单测）。
@@ -4381,6 +4719,8 @@ mod tests {
         ProcessRow {
             pid,
             parent_pid: 0,
+            created_at: Some(u64::from(pid)),
+            handle_count: None,
             name: name.into(),
             display_name: name.into(),
             cpu_usage: cpu,
@@ -4516,14 +4856,106 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn memory_fallback_snapshot_contains_self_with_nonzero_mem() {
-        let snap = system_process_memory_snapshot();
+        let snap = system_process_memory_snapshot(&mut Vec::new());
         // 系统至少有几十个进程；拿不到说明快照本身失败
         assert!(snap.len() >= 10, "快照进程数异常少: {}", snap.len());
-        let (commit, ws, _private) = snap
+        let own = snap
             .get(&std::process::id())
             .copied()
             .expect("快照必须包含自身测试进程");
-        assert!(commit > 0 && ws > 0, "自身进程内存为 0: commit={commit} ws={ws}");
+        assert!(own.commit > 0 && own.private_pages > 0);
+        assert!(own.handles > 0);
+        assert_eq!(own.created_at, process_creation_ticks(std::process::id()));
+        let summary = collect_system_mem_summary().expect("应能读取系统性能计数");
+        assert!(summary.total >= summary.available && summary.handles > 0);
+    }
+
+    #[test]
+    fn pool_levels_cover_physical_sizes_and_exact_boundaries() {
+        let summary = |total, paged, nonpaged| SystemMemSummary {
+            total, available: total / 4, paged, nonpaged, handles: 188_000,
+        };
+        for gib in [16, 32, 64] {
+            assert_eq!(summary(gib * GIB, GIB / 2, GIB / 2).pool_level(), 0);
+        }
+        let total = 16 * GIB;
+        for (percent, below, at) in [(12, 0, 1), (18, 1, 2)] {
+            let boundary = (total * percent).div_ceil(100);
+            assert_eq!(summary(total, boundary - 1, 0).pool_level(), below);
+            assert_eq!(summary(total, boundary, 0).pool_level(), at);
+        }
+        for total in [32 * GIB, 64 * GIB] {
+            for (size, below, at) in [(3 * GIB, 0, 1), (5 * GIB, 1, 2)] {
+                assert_eq!(summary(total, size - 1, 0).pool_level(), below);
+                assert_eq!(summary(total, size, 0).pool_level(), at);
+            }
+            for (size, below, at) in [(3 * GIB / 2, 0, 1), (5 * GIB / 2, 1, 2)] {
+                assert_eq!(summary(total, 0, size - 1).pool_level(), below);
+                assert_eq!(summary(total, 0, size).pool_level(), at);
+            }
+        }
+        let (physical, pool, handles) = summary(32 * GIB, 6 * GIB, 4 * GIB).labels();
+        assert!(physical.contains("24.0/32.0") && physical.contains("75%"));
+        assert!(pool.contains("10.0 GiB") && pool.contains("分页 6.0 / 非分页 4.0"));
+        assert_eq!(handles, "总句柄 18.8万");
+    }
+
+    #[test]
+    fn handle_alerts_are_per_instance_and_only_badge_affected_rows() {
+        let mut services: Vec<_> = (1..=97).map(|pid| {
+            let mut r = row(pid, "svchost.exe", 0.0, 1);
+            r.handle_count = Some(433);
+            r
+        }).collect();
+        assert!(highest_handles(services.iter(), 10_000).is_none());
+        services[0].handle_count = Some(10_000);
+        assert!(highest_handles(services.iter(), 10_000).is_none());
+        services[0].handle_count = Some(10_001);
+        assert_eq!(highest_handles(services.iter(), 10_000).unwrap().1, 10_001);
+        let mut processes: Vec<_> = (1..=17).map(|pid| row_p(pid, 1, "DoubaoWork.exe", 0.0, 1)).collect();
+        processes[7].handle_count = Some(948_000);
+        let groups = group_processes(&processes, &HashMap::new());
+        let group = &groups[0];
+        let peak = highest_handles(std::iter::once(&group.root).chain(&group.children), 10_000).unwrap();
+        assert_eq!(peak.0.pid, 8);
+        let badge = |count| {
+            let mut item = row_to_slint(RowSpec::default());
+            apply_handle_badge(&mut item, count, 10_000);
+            item.handle_badge.to_string()
+        };
+        assert_eq!(badge(Some(peak.1)), "⚠ 94.8万句柄");
+        assert_eq!(processes.iter().filter(|r| !badge(r.handle_count).is_empty()).count(), 1);
+        assert!(badge(None).is_empty());
+        assert!(detail_handle_text(Some(10_001), 10_000).contains("超过提示阈值"));
+        assert!(!detail_handle_text(Some(10_000), 10_000).contains("超过"));
+    }
+
+    #[test]
+    fn locating_handle_owner_selects_exact_group_and_rejects_reused_pid() {
+        let mut child = row_p(12, 11, "app.exe", 0.0, 1);
+        child.handle_count = Some(948_000);
+        let target = ProcessTarget::from_row(&child);
+        let now = Instant::now();
+        let mut snapshot = ProcessSnapshot {
+            rows: vec![row_p(10, 0, "APP.exe", 0.0, 1), row_p(11, 0, "app.exe", 0.0, 1), child],
+            sample_started: Some(now - Duration::from_secs(1)), ..Default::default()
+        };
+        let groups = group_processes(&snapshot.rows, &HashMap::new());
+        let mut nav = ProcessNavigation {
+            pending: Some((target.clone(), Some(now))), ..Default::default()
+        };
+        assert!(resolve_navigation(&mut nav, &groups, &snapshot, 10_000).is_none());
+        assert!(nav.pending.is_some() && nav.filter.is_none());
+        snapshot.sample_started = Some(now);
+        let (keyword, key) = resolve_navigation(&mut nav, &groups, &snapshot, 10_000).unwrap();
+        assert_eq!((keyword.as_str(), key.as_str()), ("app.exe", "app.exe:11"));
+        assert!(nav.scroll_to_target && nav.filter.as_ref().unwrap().matches(&snapshot.rows[2]));
+        snapshot.rows[2].created_at = Some(999);
+        let groups = group_processes(&snapshot.rows, &HashMap::new());
+        nav.pending = Some((target, None));
+        assert!(resolve_navigation(&mut nav, &groups, &snapshot, 10_000).is_none());
+        assert!(nav.notice.contains("退出或变化"));
+        assert!(!nav.filter.as_ref().unwrap().matches(&snapshot.rows[2]));
     }
 
     // ===== 窗口边缘 resize 坐标计算 =====
@@ -5669,6 +6101,8 @@ mod tests {
         ProcessRow {
             pid,
             parent_pid: ppid,
+            created_at: Some(u64::from(pid)),
+            handle_count: None,
             name: name.clone(),
             display_name: name,
             cpu_usage: 0.0,

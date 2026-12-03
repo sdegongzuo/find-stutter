@@ -624,6 +624,10 @@ struct ProcessRowData {
     port-full: string,     // 端口完整列表（悬浮详情）
     is-group: bool,        // 是否为聚合父节点
     child-count: int,      // 聚合的子进程数（非聚合 = 0）
+    handle-high: bool,
+    handle-badge: string,
+    show-pid: bool,
+    located: bool,
 }
 
 component ProcessRow inherits Rectangle {
@@ -634,7 +638,7 @@ component ProcessRow inherits Rectangle {
     callback context-menu(int, string);
     // 非聚合行单击（Rust 端做双击检测 → 弹详情面板）
     callback row-clicked(int);
-    height: 29px;
+    background: root.data.located ? #e8f2fd : transparent;
 
     // 行分隔线
     Rectangle {
@@ -662,7 +666,7 @@ component ProcessRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        height: 29px;
+        height: 100%;
         padding-left: 6px;
         // 列间距 8px：PID-名称/数字-数字都让出空间，名字不会贴数字
         spacing: 8px;
@@ -672,7 +676,7 @@ component ProcessRow inherits Rectangle {
             min-width: 56px;
             max-width: 56px;
             height: 100%;
-            text: root.data.is-group ? "" : root.data.pid;
+            text: root.data.is-group && !root.data.show-pid ? "" : root.data.pid;
             color: #1e1e2e;
             font-size: 12px;
             overflow: elide;
@@ -703,8 +707,8 @@ component ProcessRow inherits Rectangle {
 
             // 进程名
             Text {
-                min-width: 168px;
-                max-width: 168px;
+                min-width: 0px;
+                horizontal-stretch: 1;
                 height: 100%;
                 text: root.data.name;
                 color: root.data.is-group ? #1e88e5 : #1e1e2e;
@@ -713,6 +717,23 @@ component ProcessRow inherits Rectangle {
                 horizontal-alignment: left;
                 vertical-alignment: center;
                 Tooltip { text: @markdown("\{root.data.name-full}"); }
+            }
+
+            if root.data.handle-high: Rectangle {
+                width: 74px;
+                height: 100%;
+                Text {
+                    x: 4px;
+                    width: parent.width - 4px;
+                    height: 100%;
+                    text: root.data.handle-badge;
+                    color: #b42318;
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    Tooltip { text: @markdown("\{root.data.handle-badge}"); }
+                }
             }
         }
 
@@ -821,6 +842,106 @@ component ProcessRow inherits Rectangle {
     }
 }
 
+component ProcessResourceSummary inherits Rectangle {
+    in property <string> physical-text;
+    in property <string> pool-text;
+    in property <string> handles-text;
+    in property <int> pool-level;
+    in property <string> alert-text;
+    in property <string> navigation-status;
+    callback locate();
+
+    property <bool> has-alert: root.alert-text != "";
+    property <bool> separate-alert: root.has-alert && root.width < 780px;
+    property <length> metrics-line-height: 26px;
+    property <length> alert-line-height: 24px;
+    height: root.metrics-line-height + (root.separate-alert ? root.alert-line-height : 0px)
+        + (root.navigation-status != "" ? root.alert-line-height : 0px);
+    background: #f6f7f9;
+    border-radius: 5px;
+
+    HorizontalLayout {
+        x: 8px;
+        y: 0px;
+        width: root.has-alert && !root.separate-alert ? root.width - 284px : root.width - 16px;
+        height: root.metrics-line-height;
+        spacing: 8px;
+
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 3;
+            text: root.physical-text;
+            color: #424b57;
+            font-size: 12px;
+            overflow: elide;
+            vertical-alignment: center;
+            Tooltip { text: @markdown("\{root.physical-text}"); }
+        }
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 4;
+            text: root.pool-text;
+            color: root.pool-level == 2 ? #b42318 : root.pool-level == 1 ? #965100 : #424b57;
+            font-size: 12px;
+            font-weight: root.pool-level > 0 ? 600 : 400;
+            overflow: elide;
+            vertical-alignment: center;
+            Tooltip {
+                text: @markdown("\{root.pool-text}\n\n分页池可被换出，非分页池驻留物理内存。内核池与进程专用工作集的统计口径不同。");
+            }
+        }
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 2;
+            text: root.handles-text;
+            color: #424b57;
+            font-size: 12px;
+            overflow: elide;
+            vertical-alignment: center;
+            Tooltip { text: @markdown("\{root.handles-text}"); }
+        }
+    }
+
+    if root.has-alert: HorizontalLayout {
+        x: root.separate-alert ? 8px : root.width - 272px;
+        y: root.separate-alert ? root.metrics-line-height : 0px;
+        width: root.separate-alert ? root.width - 16px : 264px;
+        height: root.separate-alert ? root.alert-line-height : root.metrics-line-height;
+        spacing: 6px;
+
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            text: root.alert-text;
+            color: #b42318;
+            font-size: 12px;
+            font-weight: 600;
+            overflow: elide;
+            vertical-alignment: center;
+            Tooltip { text: @markdown("\{root.alert-text}"); }
+        }
+        Button {
+            width: 48px;
+            height: 22px;
+            text: "定位";
+            clicked => { root.locate(); }
+        }
+    }
+
+    if root.navigation-status != "": Text {
+        x: 8px;
+        y: root.metrics-line-height + (root.separate-alert ? root.alert-line-height : 0px);
+        width: root.width - 16px;
+        height: root.alert-line-height;
+        text: root.navigation-status;
+        color: #37597b;
+        font-size: 12px;
+        overflow: elide;
+        vertical-alignment: center;
+        Tooltip { text: @markdown("\{root.navigation-status}"); }
+    }
+}
+
 // 边缘/角落 resize 热区（TouchArea 参数化封装）：
 // - 按下（pointer-event down）→ request-start：通知 Rust 锁定基准
 // - 拖动（moved）→ request-resize：只回报边缘方向；位移由 Rust 端取
@@ -875,7 +996,14 @@ export component ProcessList inherits Window {
     // 精简列模式：隐藏 专用工作集 / 磁盘 / 累计网络 / 端口（资源区点击弹出的窗口用）
     in property <bool> compact-columns: false;
     in property <string> header-text: "进程详情（30s 自动刷新）";
-    in property <string> search-text: "";
+    in-out property <string> search-text: "";
+    in property <string> system-physical-text: "物理内存 —";
+    in property <string> system-pool-text: "内核池 —";
+    in property <string> system-handles-text: "总句柄 —";
+    in property <int> system-pool-level: 0;
+    in property <string> handle-alert-text: "";
+    in property <string> navigation-status: "";
+    callback handle-alert-clicked();
     // 排序列 + 方向（Rust 端维护，用于列头箭头显示）
     in property <string> sort-column: "cpu";
     in property <bool> sort-ascending: false;
@@ -909,9 +1037,24 @@ export component ProcessList inherits Window {
     // 次数、热区是否随动均无关。
     callback resize-started();
 
-    // 列表滚动偏移（content-y，未滚动=0，向下滚动为负；Rust 端命中测试用：
-    // 连续右键切换时把鼠标 y 换算成列表行号需扣除滚动量）
+    // 原生命中测试使用界面实际几何，摘要换行时列表顶部会随布局变化。
+    out property <length> list-left: process-list-view.absolute-position.x;
+    out property <length> list-top: process-list-view.absolute-position.y;
+    out property <length> list-visible-width: process-list-view.visible-width;
+    out property <length> list-visible-height: process-list-view.visible-height;
     out property <length> list-scroll-y: process-list-view.content-y;
+    out property <length> list-row-height: 29px;
+
+    public function scroll-to-row(index: int) {
+        if index < 0 || index >= root.process-model.length {
+            return;
+        }
+        let row-top = index * root.list-row-height;
+        let current-top = -process-list-view.content-y;
+        let last-top = max(0px, root.process-model.length * root.list-row-height - root.list-visible-height);
+        let next-top = min(row-top, max(current-top, row-top + root.list-row-height - root.list-visible-height));
+        process-list-view.content-y = -clamp(next-top, 0px, last-top);
+    }
 
     // 标题栏拖动（仅标题栏区域接收拖动事件）
     callback drag-moved(length, length);
@@ -943,9 +1086,12 @@ export component ProcessList inherits Window {
                     spacing: 8px;
 
                     Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
                         text: root.header-text;
                         color: #1e1e2e;
                         font-size: 14px;
+                        overflow: elide;
                         vertical-alignment: center;
                     }
 
@@ -953,8 +1099,11 @@ export component ProcessList inherits Window {
 
                     // 搜索框
                     LineEdit {
-                        width: 200px;
-                        text: root.search-text;
+                        min-width: 120px;
+                        preferred-width: 180px;
+                        max-width: 200px;
+                        horizontal-stretch: 1;
+                        text <=> root.search-text;
                         placeholder-text: "搜索进程名 / PID...";
                         edited(text) => { root.search-changed(text); }
                     }
@@ -979,6 +1128,16 @@ export component ProcessList inherits Window {
                         clicked => { root.close-requested(); }
                     }
                 }
+            }
+
+            ProcessResourceSummary {
+                physical-text: root.system-physical-text;
+                pool-text: root.system-pool-text;
+                handles-text: root.system-handles-text;
+                pool-level: root.system-pool-level;
+                alert-text: root.handle-alert-text;
+                navigation-status: root.navigation-status;
+                locate => { root.handle-alert-clicked(); }
             }
 
             // 列头（点击排序；箭头显示当前排序列与方向）
@@ -1138,6 +1297,7 @@ export component ProcessList inherits Window {
             // 进程列表（自绘多列，超出截断 + Tooltip；聚合行点击展开/收起，右键弹菜单）
             process-list-view := ListView {
                 for row in root.process-model : ProcessRow {
+                    height: root.list-row-height;
                     data: row;
                     compact: root.compact-columns;
                     group-toggle(key) => { root.group-toggle(key); }
@@ -1346,7 +1506,7 @@ component KpiCard inherits Rectangle {
     in property <color> card-border: #e2e4ea;
     in property <color> text-color: #1e1e2e;
     in property <color> sub-color: #606066;
-    height: 84px;
+    height: 62px;
     background: root.card-bg;
     border-radius: 6px;
     border-width: 1px;
@@ -1369,7 +1529,9 @@ component KpiCard inherits Rectangle {
     }
 }
 
-// 元凶进程榜一行数据（Rust 端按此结构填充 culprit-model）
+struct CauseBarRow { label: string, count: string, fraction: float, }
+
+// 关联进程排行的同名记录计数。
 struct CulpritRow {
     name: string,          // 进程名（同名不同 PID 已合并）
     count: string,         // "12 次"
@@ -1381,6 +1543,7 @@ struct CulpritRow {
 
 // 原始事件表一行数据（Rust 端按此结构填充 event-model；高级模式 F5）
 struct EventRow {
+    key: string,
     id: int,               // 事件主键（stutter_events.id），供钻取卡关联（F-RC10）
     time: string,          // 本地时区时间 "YYYY-MM-DD HH:MM:SS"
     duration: string,      // "1500" 持续毫秒（数字串，便于排序显示）
@@ -1405,7 +1568,7 @@ component CulpritBar inherits Rectangle {
         padding-left: 6px;
         spacing: 6px;
         Text {
-            width: 130px;
+            width: 112px;
             text: data.name;
             color: #1e1e2e;
             font-size: 12px;
@@ -1415,11 +1578,12 @@ component CulpritBar inherits Rectangle {
         }
         // 条形槽 + 实际条形（宽度按比例）
         Rectangle {
-            width: 150px;
+            horizontal-stretch: 1;
             height: 12px;
             background: #eceef3;
             border-radius: 3px;
             Rectangle {
+                x: 0;
                 height: 100%;
                 width: parent.width * data.bar-fraction;
                 background: #4c9ac4;
@@ -1427,7 +1591,7 @@ component CulpritBar inherits Rectangle {
             }
         }
         Text {
-            width: 52px;
+            width: 40px;
             text: data.count;
             color: #1e1e2e;
             font-size: 12px;
@@ -1435,7 +1599,7 @@ component CulpritBar inherits Rectangle {
             horizontal-alignment: right;
         }
         Text {
-            width: 56px;
+            width: 46px;
             text: data.duration;
             color: #606066;
             font-size: 11px;
@@ -1494,7 +1658,9 @@ export component Analysis inherits Window {
     // F2：基础模式一句话结论（Rust 端生成，如「XX 是今日最大的卡顿元凶」）
     in property <string> culprit-conclusion: "";
     // F4：卡顿类型占比饼图位图（Rust 端后台线程渲染后 set_cause_image 写入）
-    in property <image> cause-image;
+    in property <[CauseBarRow]> cause-model;
+    in property <[string]> trend-buckets;
+    in property <string> period-filter;
     // F4：是否有类型占比图（无数据时保持占位文本）
     in property <bool> has-cause: false;
     // F3：系统资源关联图位图（Rust 端后台线程渲染后 set_resource_image 写入）
@@ -1522,6 +1688,11 @@ export component Analysis inherits Window {
     in-out property <string> resource-hover-info: "";
     // F3（高级）：点击原始事件表某行 → 该次卡顿的 snapshot 详情面板文本
     in-out property <string> event-detail: "";
+    in property <string> selected-event-key;
+    in property <[string]> event-process-names;
+    in property <string> history-sample;
+    in property <string> report-summary;
+    in property <float> resource-marker: -1;
 
     // === F-RC10/11/13：根因钻取卡（模态覆盖层）状态与内容 ===
     // 模态是否可见（点事件行 → Rust 端置 true 并填充下方属性；关闭回调置 false）
@@ -1577,6 +1748,9 @@ export component Analysis inherits Window {
     callback sort-requested(string);
     // F3（高级）：资源图 hover 触发（传鼠标 X 比例 0..1），Rust 端据此定位最近卡顿事件
     callback resource-hover(float);
+    callback open-current-process(string);
+    callback open-event-report();
+    callback period-clicked(string);
     // F3（高级）：点击原始事件表某行（传该行在模型中的序号），Rust 端加载 snapshot 详情
     callback row-clicked(int);
     // F-RC10/12/13：根因钻取卡「关闭」→ Rust 端隐藏模态
@@ -1661,7 +1835,7 @@ export component Analysis inherits Window {
                         visible: root.advanced-mode;
                         model: ["小时", "15 分钟", "天"];
                         current-index: root.bucket-index;
-                        selected(value) => { root.bucket-changed(value); }
+                        selected(value) => { root.bucket-index = self.current-index; root.bucket-changed(value); }
                     }
 
                     Button {
@@ -1678,17 +1852,16 @@ export component Analysis inherits Window {
 
             // KPI 卡片行（4 张）
             HorizontalLayout {
-                height: 96px;
+                height: 62px;
                 spacing: 6px;
-                KpiCard { label: "今日卡顿次数"; value: root.kpi-today; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
-                KpiCard { label: "最严重一次"; value: root.kpi-worst; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
-                KpiCard { label: "高峰时段"; value: root.kpi-peak; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
-                KpiCard { label: "头号元凶"; value: root.kpi-top; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
+                KpiCard { label: "区间卡顿（剔除构建）"; value: root.kpi-today; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
+                KpiCard { label: "最长卡顿（剔除构建）"; value: root.kpi-worst; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
+                KpiCard { label: "事件高峰时段"; value: root.kpi-peak; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
+                KpiCard { label: "关联记录最多的进程"; value: root.kpi-top; text-color: root.skin-text-color; sub-color: root.skin-subtext-color; card-bg: #f5f6fa; card-border: root.skin-panel-border; }
             }
 
-            // 自定义范围编辑区（仅高级模式 + 选中「自定义」时显示；F5 时间范围自定义）
-            Rectangle {
-                visible: root.advanced-mode && root.show-custom-editor;
+            // 自定义范围只在编辑时占据布局高度。
+            if root.advanced-mode && root.show-custom-editor : Rectangle {
                 height: 34px;
                 background: root.skin-panel-bg;
                 border-radius: 6px;
@@ -1718,140 +1891,42 @@ export component Analysis inherits Window {
                 }
             }
 
-            // 下部：左列（趋势图 + 元凶榜）｜ 右列（类型占比 + 结论/高级表）
             HorizontalLayout {
                 spacing: 6px;
                 vertical-stretch: 1;
-
-                // === 左列：趋势图 + 元凶进程 Top N 榜 ===
                 VerticalLayout {
                     spacing: 6px;
-                    // 趋势图区（占主要高度）
                     Rectangle {
-                        min-height: 150px;
-                        vertical-stretch: 1.3;
-                        background: root.skin-panel-bg;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: root.skin-panel-border;
-                        // 有图时显示位图，无数据时显示占位文本
-                        Image {
-                            visible: root.has-chart;
-                            source: root.trend-image;
-                            width: 100%;
-                            height: 100%;
-                            image-fit: contain;
-                        }
-                        Text {
-                            visible: !root.has-chart;
-                            text: "暂无趋势数据";
-                            color: #909098;
-                            font-size: 14px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    // 元凶进程 Top N 榜（基础 Top5 / 高级 Top10，由 Rust 端模型长度决定）
-                    Rectangle {
-                        min-height: 150px;
-                        vertical-stretch: 1;
-                        background: root.skin-panel-bg;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: root.skin-panel-border;
+                        min-height: 108px;
+                        vertical-stretch: root.advanced-mode ? 0 : 1;
+                        background: root.skin-panel-bg; border-radius: 6px; border-width: 1px; border-color: root.skin-panel-border;
                         VerticalLayout {
-                            padding: 6px;
-                            spacing: 4px;
-                            Text {
-                                text: "元凶进程 Top N";
-                                color: root.skin-text-color;
-                                font-size: 13px;
-                                font-weight: 700;
+                            padding: 6px; spacing: 3px;
+                            HorizontalLayout {
+                                height: 20px;
+                                Text { text: "卡顿时段"; color: root.skin-text-color; font-size: 13px; font-weight: 700; }
+                                Text { text: "轻微 · 严重 · 危急"; color: root.skin-subtext-color; horizontal-alignment: right; font-size: 11px; }
                             }
-                            ListView {
-                                for row in root.culprit-model : CulpritBar {
-                                    data: row;
-                                    culprit-clicked(name) => { root.culprit-clicked(name); }
+                            Rectangle {
+                                if root.has-chart : Image { source: root.trend-image; width: 100%; height: 100%; image-fit: fill; }
+                                if !root.has-chart : Text { text: "暂无趋势数据"; horizontal-alignment: center; vertical-alignment: center; color: root.skin-subtext-color; }
+                                TouchArea {
+                                    enabled: root.has-chart && root.trend-buckets.length > 0;
+                                    mouse-cursor: pointer;
+                                    // 位图横坐标扣除绘图区左边距、刻度宽度及右边距。
+                                    clicked => {
+                                        if self.mouse-x >= self.width * 54 / 860 && self.mouse-x < self.width * 852 / 860 {
+                                            root.period-clicked(root.trend-buckets[floor((self.mouse-x / self.width * 860 - 54) / 798 * root.trend-buckets.length)]);
+                                        }
+                                    }
                                 }
-                            }
-                            Text {
-                                visible: !root.has-culprits;
-                                text: "暂无元凶数据";
-                                color: #909098;
-                                font-size: 13px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-
-                // === 右列：卡顿类型占比 + 结论/高级表 ===
-                VerticalLayout {
-                    width: 360px;
-                    spacing: 6px;
-                    // 卡顿类型占比图（F4，plotters 饼图；注明粗糙归类）
-                    Rectangle {
-                        min-height: 150px;
-                        vertical-stretch: 1;
-                        background: root.skin-panel-bg;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: root.skin-panel-border;
-                        VerticalLayout {
-                            padding: 6px;
-                            spacing: 2px;
-                            Text {
-                                text: "卡顿类型占比";
-                                color: root.skin-text-color;
-                                font-size: 13px;
-                                font-weight: 700;
-                            }
-                            Image {
-                                visible: root.has-cause;
-                                source: root.cause-image;
-                                width: 100%;
-                                height: 230px;
-                                image-fit: contain;
-                            }
-                            Text {
-                                visible: !root.has-cause;
-                                text: "暂无类型数据";
-                                color: #909098;
-                                font-size: 13px;
-                                horizontal-alignment: center;
-                            }
-                            Text {
-                                text: "（粗糙归类，随检测器文案可能漂移）";
-                                color: #a0a0a8;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                                Tooltip { text: @markdown("卡顿原因由检测器自由文本产出，按关键词归类；文案变化可能导致归类漂移，详见 PRD §6.4。"); }
-                            }
-                        }
-                    }
-                    // 基础模式：一句话结论（隐藏原始表/钻取/导出）
-                    Rectangle {
-                        visible: !root.advanced-mode;
-                        background: #eef4f8;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: #cfe0ea;
-                        VerticalLayout {
-                            padding: 10px;
-                            Text {
-                                text: root.culprit-conclusion == "" ? "—" : root.culprit-conclusion;
-                                color: root.skin-text-color;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
                             }
                         }
                     }
                     // 高级模式：原始事件表（时间|时长|等级|原因|元凶）+ 导出 + 钻取筛选条
                     Rectangle {
                         visible: root.advanced-mode;
-                        min-height: 150px;
+                        min-height: 176px;
                         vertical-stretch: 1;
                         background: root.skin-panel-bg;
                         border-radius: 6px;
@@ -1864,7 +1939,7 @@ export component Analysis inherits Window {
                             HorizontalLayout {
                                 spacing: 6px;
                                 Text {
-                                    text: "原始事件表";
+                                    text: "卡顿事件";
                                     color: root.skin-text-color;
                                     font-size: 13px;
                                     font-weight: 700;
@@ -1880,7 +1955,7 @@ export component Analysis inherits Window {
                                         clicked => { root.export-csv-requested(); }
                                     }
                                     Button {
-                                        visible: root.drill-name != "";
+                                        visible: root.drill-name != "" || root.period-filter != "";
                                         text: "清除筛选";
                                         clicked => { root.clear-drill-requested(); }
                                     }
@@ -1888,8 +1963,8 @@ export component Analysis inherits Window {
                             }
                             // 钻取筛选条：点击元凶榜后显示「筛选：name」
                             Text {
-                                visible: root.drill-name != "";
-                                text: "筛选：" + root.drill-name;
+                                visible: root.drill-name != "" || root.period-filter != "";
+                                text: "筛选　" + root.period-filter + "  " + root.drill-name;
                                 color: root.skin-subtext-color;
                                 font-size: 12px;
                             }
@@ -1929,7 +2004,8 @@ export component Analysis inherits Window {
                                         }
                                     }
                                     Rectangle {
-                                        width: 200px;
+                                        horizontal-stretch: 3;
+                                        min-width: 25px;
                                         TouchArea { clicked => { root.sort-requested("causes"); } }
                                         Text {
                                             text: "原因" + (root.sort-column == "causes" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
@@ -1938,9 +2014,10 @@ export component Analysis inherits Window {
                                         }
                                     }
                                     Rectangle {
+                                        horizontal-stretch: 2;
                                         TouchArea { clicked => { root.sort-requested("culprits"); } }
                                         Text {
-                                            text: "元凶" + (root.sort-column == "culprits" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
+                                            text: "关联进程" + (root.sort-column == "culprits" ? (root.sort-ascending ? " ▲" : " ▼") : " ↕");
                                             color: #50505a; font-size: 11px; overflow: elide;
                                             vertical-alignment: center;
                                         }
@@ -1949,7 +2026,8 @@ export component Analysis inherits Window {
                             }
                             ListView {
                                 for row[index] in root.event-model : Rectangle {
-                                    height: 20px;
+                                    height: 22px;
+                                    background: row.key == root.selected-event-key ? #dcecf8 : transparent;
                                     // F3（高级）：点击整行 → 该次卡顿 snapshot 详情（index 为模型序号）
                                     TouchArea {
                                         clicked => { root.row-clicked(index); }
@@ -1960,8 +2038,9 @@ export component Analysis inherits Window {
                                         Text { width: 130px; text: row.time; color: root.skin-text-color; font-size: 11px; overflow: elide; }
                                         Text { width: 60px; text: row.duration; color: root.skin-text-color; font-size: 11px; }
                                         Text { width: 44px; text: row.severity; color: root.skin-text-color; font-size: 11px; }
-                                        Text { width: 200px; text: row.causes; color: root.skin-subtext-color; font-size: 11px; overflow: elide; }
-                                        Text { text: row.culprits; color: root.skin-subtext-color; font-size: 11px; overflow: elide; }
+                                        Text { horizontal-stretch: 3;
+                                        min-width: 25px; text: row.causes; color: root.skin-subtext-color; font-size: 11px; overflow: elide; }
+                                        Text { horizontal-stretch: 2; text: row.culprits; color: root.skin-subtext-color; font-size: 11px; overflow: elide; }
                                     }
                                 }
                             }
@@ -1977,14 +2056,83 @@ export component Analysis inherits Window {
                                 color: #2c7a3d;
                                 font-size: 11px;
                             }
-                            // F3（高级）：点击事件行后显示该次卡顿的 snapshot 资源详情
-                            Text {
-                                visible: root.advanced-mode && root.event-detail != "";
-                                text: root.event-detail;
-                                color: root.skin-text-color;
-                                font-size: 11px;
-                                wrap: word-wrap;
+                            if root.selected-event-key != "" : Rectangle {
+                                background: #edf4f9;
+                                border-radius: 4px;
+                                height: 128px;
+                                VerticalLayout {
+                                    padding: 5px; spacing: 3px;
+                                    HorizontalLayout {
+                                        height: 24px; spacing: 4px;
+                                        Text { text: "所选历史事件"; color: #294c67; font-weight: 700; font-size: 12px; vertical-alignment: center; }
+                                        Button { text: "根因报告"; clicked => { root.open-event-report(); } }
+                                    }
+                                    Flickable {
+                                        content-height: evidence.preferred-height;
+                                        evidence := Text {
+                                            width: parent.width; text: root.event-detail + "\n" + root.history-sample;
+                                            wrap: word-wrap; font-size: 11px; color: root.skin-text-color;
+                                        }
+                                    }
+                                    if root.event-process-names.length > 0 : HorizontalLayout {
+                                        height: 26px; spacing: 4px;
+                                        Text { text: "关联进程"; font-size: 11px; vertical-alignment: center; color: root.skin-subtext-color; }
+                                        process-picker := ComboBox { model: root.event-process-names; }
+                                        Button {
+                                            text: "查看当前进程";
+                                            enabled: process-picker.current-value != "";
+                                            clicked => { root.open-current-process(process-picker.current-value); }
+                                        }
+                                    }
+                                }
                             }
+                        }
+                    }
+                    if !root.advanced-mode : Text {
+                        text: root.culprit-conclusion; font-size: 12px; color: root.skin-subtext-color; wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    width: 292px;
+                    spacing: 6px;
+                    Rectangle {
+                        min-height: 120px; vertical-stretch: 1;
+                        background: root.skin-panel-bg; border-radius: 6px; border-width: 1px; border-color: root.skin-panel-border;
+                        VerticalLayout {
+                            padding: 7px; spacing: 4px;
+                            Text { text: "触发原因分布"; font-size: 13px; font-weight: 700; color: root.skin-text-color; }
+                            Text { text: "按触发条件计数，同次卡顿可命中多项"; font-size: 11px; color: root.skin-subtext-color; }
+                            if root.has-cause : ListView {
+                                for row in root.cause-model : HorizontalLayout {
+                                    height: 21px; spacing: 5px;
+                                    Text { width: 76px; text: row.label; color: root.skin-text-color; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                                    Rectangle {
+                                        height: 8px; background: #e5ecf2; border-radius: 3px;
+                                        Rectangle { x: 0; width: parent.width * row.fraction; height: 100%; background: #5486aa; border-radius: 3px; }
+                                    }
+                                    Text { width: 36px; text: row.count + " 次"; color: root.skin-text-color; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                                }
+                            }
+                            if !root.has-cause : Text { text: "暂无原因记录"; color: root.skin-subtext-color; horizontal-alignment: center; }
+                        }
+                    }
+                    Rectangle {
+                        min-height: 116px; vertical-stretch: 1;
+                        background: root.skin-panel-bg; border-radius: 6px; border-width: 1px; border-color: root.skin-panel-border;
+                        VerticalLayout {
+                            padding: 7px; spacing: 4px;
+                            Text { text: "关联进程排行"; font-size: 13px; font-weight: 700; color: root.skin-text-color; }
+                            Text { text: "同名记录次数 · 关联记录累计时长"; font-size: 11px; color: root.skin-subtext-color; }
+                            if root.has-culprits : ListView {
+                                for row in root.culprit-model : CulpritBar {
+                                    data: row;
+                                    culprit-clicked(name) => {
+                                        if !root.advanced-mode { root.advanced-mode = true; root.toggle-mode-changed(true); }
+                                        root.culprit-clicked(name);
+                                    }
+                                }
+                            }
+                            if !root.has-culprits : Text { text: "暂无关联进程记录"; color: root.skin-subtext-color; horizontal-alignment: center; }
                         }
                     }
                 }
@@ -1994,7 +2142,7 @@ export component Analysis inherits Window {
             // 基础模式整区（标题 + 图 + hover 信息 + 可选指标）一并隐藏（PRD F5「隐藏资源图」）
             Rectangle {
                 visible: root.advanced-mode;
-                min-height: 210px;
+                height: 164px;
                 vertical-stretch: 0;
                 background: #fafbfc;
                 border-radius: 6px;
@@ -2017,11 +2165,17 @@ export component Analysis inherits Window {
                             source: root.resource-image;
                             width: 100%;
                             height: 100%;
-                            image-fit: contain;
+                            image-fit: fill;
+                        }
+                        if root.resource-marker >= 0 : Rectangle {
+                            x: parent.width * (52 + 736 * root.resource-marker) / 860;
+                            y: parent.height * 8 / 220;
+                            width: 2px; height: parent.height * 170 / 220;
+                            background: #3445a4;
                         }
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.move) {
-                                root.resource-hover(self.mouse-x / self.width);
+                                root.resource-hover(clamp((self.mouse-x / self.width * 860 - 52) / 736, 0, 1));
                             } else if (ev.kind == PointerEventKind.cancel) {
                                 root.resource-hover-info = "";
                             }
@@ -2082,7 +2236,7 @@ export component Analysis inherits Window {
                         height: 28px;
                         HorizontalLayout {
                             spacing: 8px;
-                            Text { text: "根因钻取"; color: #1e1e2e; font-size: 14px; vertical-alignment: center; }
+                            Text { text: "历史根因报告"; color: #1e1e2e; font-size: 14px; vertical-alignment: center; Tooltip { text: @markdown("\{root.report-summary}"); } }
                             Rectangle { min-width: 4px; }
                             HorizontalLayout { horizontal-stretch: 0;
                                 Button { text: "关闭"; clicked => { root.root-cause-closed(); } }
