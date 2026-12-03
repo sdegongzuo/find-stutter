@@ -1,0 +1,266 @@
+import { Button, LineEdit, ListView } from "std-widgets.slint";
+
+export struct TrafficProcessRow {
+    name: string,
+    up: string,
+    down: string,
+    total: string,
+    share: string,
+    ratio: float,
+}
+
+component TrafficMetric inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color;
+    in property <color> label-color;
+    height: 62px;
+    horizontal-stretch: 1;
+    border-width: 1px;
+    border-radius: 8px;
+    VerticalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        alignment: center;
+        spacing: 2px;
+        Text { text: root.label; color: root.label-color; font-size: 11px; }
+        Text { text: root.value; color: root.value-color; font-size: 20px; font-weight: 700; overflow: elide; }
+    }
+}
+
+component ProcessTrafficColumns inherits HorizontalLayout {
+    in property <TrafficProcessRow> data;
+    in property <bool> header: false;
+    in property <int> sort;
+    in property <bool> descending;
+    in property <color> fg;
+    in property <color> up-color;
+    in property <color> down-color;
+    in property <color> accent;
+    in property <color> panel;
+    callback sorted(int);
+
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 8px;
+
+    function label(title: string, column: int) -> string {
+        return root.sort == column ? title + (root.descending ? " ↓" : " ↑") : title;
+    }
+
+    for title[column] in ["进程", "上传", "下载", "总流量"] : Rectangle {
+        width: column == 0 ? max(0px, root.width - 506px) : 98px;
+        // 第一列占据剩余宽度，表头与表体共用同一套列定义。
+        horizontal-stretch: column == 0 ? 1 : 0;
+        if root.header : Button {
+            width: parent.width;
+            height: parent.height;
+            text: root.label(title, column);
+            clicked => { root.sorted(column); }
+        }
+        if !root.header : Text {
+            width: parent.width;
+            height: parent.height;
+            text: column == 0 ? root.data.name : (column == 1 ? root.data.up : (column == 2 ? root.data.down : root.data.total));
+            horizontal-alignment: column == 0 ? left : right;
+            vertical-alignment: center;
+            color: column == 1 ? root.up-color : (column == 2 ? root.down-color : root.fg);
+            font-size: 12px;
+            font-weight: column == 0 || column == 3 ? 600 : 400;
+            overflow: elide;
+        }
+    }
+    Rectangle {
+        width: 156px;
+        if root.header : Text {
+            width: parent.width;
+            height: parent.height;
+            text: "当日占比";
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            font-size: 12px;
+            color: root.fg;
+        }
+        if !root.header : HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 100%;
+                    height: 5px;
+                    border-radius: 3px;
+                    background: root.panel;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * root.data.ratio;
+                        height: parent.height;
+                        border-radius: 3px;
+                        background: root.accent;
+                    }
+                }
+            }
+            Text {
+                width: 62px;
+                text: root.data.share;
+                color: root.fg;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                font-size: 12px;
+            }
+        }
+    }
+}
+
+export component TrafficDailyDetail inherits VerticalLayout {
+    in property <string> date;
+    in property <string> total;
+    in property <string> up;
+    in property <string> down;
+    in property <string> note;
+    in property <string> status;
+    in property <string> count;
+    in property <bool> has-prev;
+    in property <bool> has-next;
+    in property <int> sort;
+    in property <bool> descending;
+    in property <[TrafficProcessRow]> rows;
+    in-out property <string> search;
+    in property <color> fg;
+    in property <color> muted;
+    in property <color> edge;
+    in property <color> panel;
+    in property <color> alternate;
+    in property <color> accent;
+    in property <color> accent-soft;
+    in property <color> up-color;
+    in property <color> down-color;
+
+    callback back();
+    callback step(int);
+    callback sorted(int);
+    callback searched();
+
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 8px;
+        Button { text: "‹ 历史流量统计"; clicked => { root.back(); } }
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: "‹ 前一天"; enabled: root.has-prev; clicked => { root.step(-1); } }
+        Button { text: "后一天 ›"; enabled: root.has-next; clicked => { root.step(1); } }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        Text { text: root.date; color: root.fg; font-size: 28px; font-weight: 700; vertical-alignment: center; }
+        Text { text: "当日进程流量"; color: root.fg; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+        Text { text: root.note; color: root.muted; font-size: 11px; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    HorizontalLayout {
+        spacing: 9px;
+        TrafficMetric {
+            label: "当日总流量";
+            value: root.total;
+            label-color: root.muted;
+            value-color: #a65308;
+            border-color: #efd8ae;
+            background: root.accent-soft;
+        }
+        TrafficMetric {
+            label: "上传";
+            value: root.up;
+            label-color: root.muted;
+            value-color: root.up-color;
+            border-color: root.edge;
+            background: #ffffff;
+        }
+        TrafficMetric {
+            label: "下载";
+            value: root.down;
+            label-color: root.muted;
+            value-color: root.down-color;
+            border-color: root.edge;
+            background: #ffffff;
+        }
+    }
+
+    Rectangle {
+        vertical-stretch: 1;
+        background: #ffffff;
+        border-color: root.edge;
+        border-radius: 8px;
+        border-width: 1px;
+        clip: true;
+        VerticalLayout {
+            padding: 1px;
+            HorizontalLayout {
+                height: 45px;
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 7px;
+                Text { text: "进程明细"; color: root.fg; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                Text { text: root.count; color: root.muted; font-size: 12px; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                LineEdit {
+                    width: 185px;
+                    text <=> root.search;
+                    placeholder-text: "搜索进程名";
+                    edited(_) => { root.searched(); }
+                }
+            }
+
+            Rectangle {
+                height: 30px;
+                background: root.panel;
+                ProcessTrafficColumns {
+                    header: true;
+                    fg: root.fg;
+                    sort: root.sort;
+                    descending: root.descending;
+                    sorted(column) => { root.sorted(column); }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                ListView {
+                    width: 100%;
+                    height: 100%;
+                    for row[index] in root.rows : Rectangle {
+                        height: 30px;
+                        background: Math.mod(index, 2) == 1 ? root.alternate : transparent;
+                        ProcessTrafficColumns {
+                            data: row;
+                            fg: root.fg;
+                            up-color: root.up-color;
+                            down-color: root.down-color;
+                            accent: root.accent;
+                            panel: root.panel;
+                        }
+                    }
+                }
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.status;
+                    visible: root.status != "";
+                    color: root.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    font-size: 13px;
+                }
+            }
+        }
+    }
+
+    Text {
+        text: "占比按整机当日总流量计算 · 进程仅统计已采集的流量";
+        color: root.muted;
+        font-size: 11px;
+    }
+}

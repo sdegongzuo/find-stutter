@@ -5,6 +5,7 @@ use crate::types::{
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use log::warn;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,7 @@ pub struct Logger {
     heartbeat_last_ms: AtomicU64,
     /// 进程级网络流量缓冲：`(unix 秒, 速率与累计)`，随 flush 批量落库。
     net_buffer: Vec<(i64, ProcessNetRow)>,
+    daily_process_net: HashMap<(NaiveDate, String), (u64, u64)>,
 }
 
 /// 进程网络明细保留时长（秒）：UI 只读最近几秒算速率、最近一分钟取累计，
@@ -43,6 +45,40 @@ pub struct ProcessNetRow {
     pub recv_bps: u64,
     pub sent_total: u64,
     pub recv_total: u64,
+}
+
+/// 一个本地日期内同名进程的网络字节总量。空名称表示无法确认进程名。
+#[derive(Debug, PartialEq, Eq)]
+pub struct DailyProcessTraffic {
+    pub name: String,
+    pub sent: u64,
+    pub recv: u64,
+}
+
+/// 读取一个本地日期的进程流量。旧版数据库没有汇总表时返回空结果。
+pub fn daily_process_traffic(
+    conn: &Connection,
+    day: NaiveDate,
+) -> anyhow::Result<Vec<DailyProcessTraffic>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_process_net')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT process_name, sent, recv FROM daily_process_net WHERE day = ?1",
+    )?;
+    let rows = stmt.query_map([day.to_string()], |row| {
+        Ok(DailyProcessTraffic {
+            name: row.get(0)?,
+            sent: row.get::<_, i64>(1)?.max(0) as u64,
+            recv: row.get::<_, i64>(2)?.max(0) as u64,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// 心跳最小落库间隔
@@ -212,6 +248,13 @@ impl Logger {
                 recv_total INTEGER NOT NULL,
                 PRIMARY KEY (ts, pid)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS daily_process_net (
+                day TEXT NOT NULL,
+                process_name TEXT COLLATE NOCASE NOT NULL,
+                sent INTEGER NOT NULL,
+                recv INTEGER NOT NULL,
+                PRIMARY KEY (day, process_name)
+            ) WITHOUT ROWID;
             -- 采集器状态（单行）：enabled=0 表示 ETW 不可用（无权限/被占用），
             -- UI 据此把网络列显示为「—」而不是 0——不能把「采不到」伪装成「没流量」。
             CREATE TABLE IF NOT EXISTS net_tracer_status (
@@ -305,6 +348,7 @@ impl Logger {
             last_flush: Instant::now(),
             heartbeat_last_ms: AtomicU64::new(0),
             net_buffer: Vec::new(),
+            daily_process_net: HashMap::new(),
         })
     }
 
@@ -326,6 +370,19 @@ impl Logger {
         for r in rows {
             self.net_buffer.push((ts, *r));
         }
+    }
+
+    /// 将采样窗口的原始增量加入本地日期汇总，随样本一起提交。
+    pub fn record_daily_process_traffic(&mut self, day: NaiveDate, name: &str, sent: u64, recv: u64) {
+        if sent == 0 && recv == 0 {
+            return;
+        }
+        let totals = self
+            .daily_process_net
+            .entry((day, name.to_owned()))
+            .or_default();
+        totals.0 = totals.0.saturating_add(sent);
+        totals.1 = totals.1.saturating_add(recv);
     }
 
     /// 记录采集器可用状态（每次服务启动写一次，供 GUI 区分「没流量」与「采不到」）。
@@ -357,7 +414,7 @@ impl Logger {
     }
 
     pub fn flush(&mut self) -> anyhow::Result<()> {
-        if self.buffer.is_empty() && self.net_buffer.is_empty() {
+        if self.buffer.is_empty() && self.net_buffer.is_empty() && self.daily_process_net.is_empty() {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
@@ -435,6 +492,22 @@ impl Logger {
                 ])?;
             }
         }
+        if !self.daily_process_net.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO daily_process_net (day, process_name, sent, recv) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(day, process_name) DO UPDATE SET
+                     sent = sent + MIN(excluded.sent, 9223372036854775807 - sent),
+                     recv = recv + MIN(excluded.recv, 9223372036854775807 - recv)",
+            )?;
+            for ((day, name), (sent, recv)) in &self.daily_process_net {
+                stmt.execute(params![
+                    day.to_string(),
+                    name,
+                    i64::try_from(*sent).unwrap_or(i64::MAX),
+                    i64::try_from(*recv).unwrap_or(i64::MAX),
+                ])?;
+            }
+        }
         // 过期行**无条件**清：明细只服务最近几秒的速率计算与最近一分钟的累计读数。
         // 不能跟「本批有 net 行」绑在一起——采集关闭（ETW 不可用）后 net_buffer 恒空，
         // 旧行就会永远留在库里，GUI 读到的 max(ts) 也永远是那个过期时刻。
@@ -443,6 +516,7 @@ impl Logger {
         tx.commit()?;
         self.buffer.clear();
         self.net_buffer.clear();
+        self.daily_process_net.clear();
         self.last_flush = Instant::now();
         Ok(())
     }
@@ -750,6 +824,11 @@ impl Logger {
     fn cleanup_inner(&self, sample_days: i64, event_days: i64) -> anyhow::Result<()> {
         let samples_cutoff = Utc::now() - ChronoDuration::days(sample_days);
         let events_cutoff = Utc::now() - ChronoDuration::days(event_days);
+        // 与整机流量使用同一保留期。汇总只能按整天过期，保留截止日的部分数据。
+        self.conn.execute(
+            "DELETE FROM daily_process_net WHERE day < ?1",
+            [samples_cutoff.with_timezone(&Local).date_naive().to_string()],
+        )?;
         self.conn.execute(
             "DELETE FROM samples WHERE timestamp < ?1",
             params![samples_cutoff.to_rfc3339()],
@@ -1334,6 +1413,34 @@ mod tests {
     }
 
     /// 进程网络：写入 → 回读一致（含实例标识两列），且过期行在 flush 时被裁掉。
+    #[test]
+    fn daily_process_traffic_adds_flushes_and_keeps_dates_separate() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let previous = day.pred_opt().unwrap();
+        let legacy = Connection::open_in_memory().unwrap();
+        assert!(daily_process_traffic(&legacy, day).unwrap().is_empty());
+
+        let mut logger = Logger::new(&StorageConfig {
+            db_path: ":memory:".into(),
+            ..StorageConfig::default()
+        })
+        .unwrap();
+        logger.record_daily_process_traffic(previous, "browser.exe", 90, 5);
+        logger.record_daily_process_traffic(day, "browser.exe", 10, 20);
+        logger.record_daily_process_traffic(day, "idle.exe", 0, 0);
+        logger.flush().unwrap();
+        logger.record_daily_process_traffic(day, "Browser.EXE", 30, 15);
+        logger.flush().unwrap();
+        logger.flush().unwrap();
+
+        let rows = daily_process_traffic(&logger.conn, day).unwrap();
+        assert_eq!(
+            rows,
+            [DailyProcessTraffic { name: "browser.exe".into(), sent: 40, recv: 35 }]
+        );
+        assert_eq!(daily_process_traffic(&logger.conn, previous).unwrap()[0].sent, 90);
+    }
+
     #[test]
     fn process_net_roundtrip_and_retention() {
         let dir = temp_dir();

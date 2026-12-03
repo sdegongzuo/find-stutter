@@ -61,6 +61,9 @@ pub struct NetRate {
     pub sent_bps: u64,
     /// 本窗口平均接收速率（B/s）
     pub recv_bps: u64,
+    /// 本窗口发送和接收的原始字节增量，供每日汇总使用。
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
     /// 自 ETW 会话开始以来的累计发送字节数
     pub sent_total: u64,
     /// 自 ETW 会话开始以来的累计接收字节数
@@ -427,13 +430,14 @@ impl NetTracer {
             // 4) 窗口时长为 0（同一时刻取了两次）。
             // 这几种情况下若拿 `unwrap_or_default()` 当 0 去减，进程「自建进程以来」
             // 的累计字节会被整块算成一个窗口的速率，冒出一个巨大的假尖峰。
-            let (sent_bps, recv_bps) = match self.last.get(pid) {
-                Some(prev) if dt > 0.0 => {
-                    let sent_bytes = now.sent.saturating_sub(prev.sent);
-                    let recv_bytes = now.recv.saturating_sub(prev.recv);
-                    ((sent_bytes as f64 / dt) as u64, (recv_bytes as f64 / dt) as u64)
-                }
-                _ => (0, 0),
+            // 新进程首拍的累计本身就是已采集的字节，只有速率需要等下一拍。
+            let prev = self.last.get(pid);
+            let sent_bytes = now.sent.saturating_sub(prev.map_or(0, |p| p.sent));
+            let recv_bytes = now.recv.saturating_sub(prev.map_or(0, |p| p.recv));
+            let (sent_bps, recv_bps) = if prev.is_some() && dt > 0.0 {
+                ((sent_bytes as f64 / dt) as u64, (recv_bytes as f64 / dt) as u64)
+            } else {
+                (0, 0)
             };
             out.push(NetRate {
                 pid: *pid,
@@ -442,6 +446,8 @@ impl NetTracer {
                 pid_start: self.instances.get(pid).copied().unwrap_or(0),
                 sent_bps,
                 recv_bps,
+                sent_bytes,
+                recv_bytes,
                 sent_total: now.sent,
                 recv_total: now.recv,
             });
@@ -914,13 +920,30 @@ pub fn alive_instances() -> HashMap<u32, u64> {
 ///
 /// 非 Windows 平台同样走 sysinfo（测试里只断言「查不到返回空」，不依赖具体平台）。
 pub fn start_times_for(pids: &[u32]) -> HashMap<u32, u64> {
-    if pids.is_empty() {
-        return HashMap::new();
-    }
-    let wanted: Vec<sysinfo::Pid> = pids.iter().map(|pid| sysinfo::Pid::from_u32(*pid)).collect();
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&wanted[..]), true);
+    let (sys, wanted) = refresh_selected_processes(pids);
     start_times_of(&sys, wanted)
+}
+
+/// 定向读取进程名，并返回启动时间供调用方校验 PID 是否仍属于原实例。
+pub fn process_names_for(pids: &[u32]) -> HashMap<(u32, u64), String> {
+    let (sys, wanted) = refresh_selected_processes(pids);
+    wanted
+        .into_iter()
+        .filter_map(|pid| {
+            let process = sys.process(pid)?;
+            let name = process.name().to_string_lossy();
+            (!name.is_empty()).then(|| ((pid.as_u32(), process.start_time()), name.into_owned()))
+        })
+        .collect()
+}
+
+fn refresh_selected_processes(pids: &[u32]) -> (sysinfo::System, Vec<sysinfo::Pid>) {
+    let wanted: Vec<_> = pids.iter().map(|pid| sysinfo::Pid::from_u32(*pid)).collect();
+    let mut sys = sysinfo::System::new();
+    if !wanted.is_empty() {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&wanted), true);
+    }
+    (sys, wanted)
 }
 
 /// 从已刷新的 `System` 里取出这些 pid 的启动时间（缺失即跳过）。
@@ -1104,6 +1127,7 @@ mod tests {
         let out = t.compute_rates(cur, 1.0, 1);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].sent_bps, out[0].recv_bps), (0, 0), "首次无基线 → 速率 0");
+        assert_eq!((out[0].sent_bytes, out[0].recv_bytes), (4_000, 6_000));
         assert_eq!(out[0].sent_total, 4_000);
         assert_eq!(out[0].recv_total, 6_000, "累计值必须是真实值，不能跟着速率一起归零");
         std::mem::forget(t);
@@ -1122,6 +1146,7 @@ mod tests {
         let out = t.compute_rates(second, 2.0, 1);
         assert_eq!(out[0].sent_bps, 1_000);
         assert_eq!(out[0].recv_bps, 2_000);
+        assert_eq!((out[0].sent_bytes, out[0].recv_bytes), (2_000, 4_000));
         std::mem::forget(t);
     }
 

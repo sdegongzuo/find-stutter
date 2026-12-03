@@ -22,6 +22,7 @@ use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
 use find_stutter_core::types::{ProcessBrief, ProcessModule, WindowsEventRecord};
 use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(windows)]
@@ -191,6 +192,8 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         warn!("persist net session before start failed: {}", e);
     }
     let mut net_tracer = find_stutter_core::NetTracer::start_with_session(next_net_session);
+    // 名称按实例缓存，避免每个采样周期重新枚举进程。
+    let mut net_process_names = HashMap::new();
     // 采集可用性是运行期可变的（消费线程退出会把 enabled 翻成 false，见
     // `NetTracer` 注释），所以 `net_enabled` 只是「上一拍看到的值」，用来在
     // **状态翻转的那一刻**补写一次 status，让 GUI 立刻从「有数」切到「—」，
@@ -312,13 +315,6 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             handle_history.clear();
         }
 
-        if let Err(e) = logger.write_sample(&sample) {
-            warn!("write_sample failed: {}", e);
-            if count <= 3 {
-                diag_log(&format!("run_foreground: tick={} write_sample failed: {}", count, e));
-            }
-        }
-
         // 进程级网络：每 tick 写**全部**有累计记录的 pid（含 0 速率的静默行）。
         // 必须写 0 行，否则 UI 用「窗口内行数」求平均时，缺行会让静默 pid 的
         // 累计值过期、速率窗口失真。
@@ -370,11 +366,33 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             if !net_tick.rates.is_empty() {
                 let rows = net_rows(&net_tick.rates);
                 logger.write_process_net(sample.timestamp.timestamp(), &rows);
+                let active: Vec<_> = net_tick
+                    .rates
+                    .iter()
+                    .filter(|rate| rate.sent_bytes != 0 || rate.recv_bytes != 0)
+                    .collect();
+                let unnamed: Vec<_> = active
+                    .iter()
+                    .filter(|rate| {
+                        rate.pid_start != 0
+                            && !net_process_names.contains_key(&(rate.pid, rate.pid_start))
+                    })
+                    .map(|rate| rate.pid)
+                    .collect();
+                net_process_names.extend(find_stutter_core::net_tracer::process_names_for(&unnamed));
+                let day = sample.timestamp.with_timezone(&chrono::Local).date_naive();
+                for rate in active {
+                    let name = net_process_names
+                        .get(&(rate.pid, rate.pid_start))
+                        .map_or("", String::as_str);
+                    logger.record_daily_process_traffic(day, name, rate.sent_bytes, rate.recv_bytes);
+                }
             }
             if let Some(alive) = instance_snapshot.as_ref() {
                 // 存活清理放在取数之后：先 sync 已经处理了「换了实例」的 pid，这里再剔掉
                 // 彻底退出的 pid（含其 ETW 侧累计值），避免表随运行时长无限增长。
                 net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
+                net_process_names.retain(|(pid, start), _| alive.get(pid) == Some(start));
             }
             if count % net_status_every == 0 {
                 if let Err(e) = logger.write_net_tracer_status(net_enabled) {
@@ -385,6 +403,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             // 采集不可用期间也要清理本地表：否则断流期间旧基线一直占内存。
             let alive = find_stutter_core::net_tracer::alive_instances();
             net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
+            net_process_names.retain(|(pid, start), _| alive.get(pid) == Some(start));
+        }
+
+        // write_sample 可能触发自动刷盘，先收齐同一拍的整机和进程数据。
+        if let Err(e) = logger.write_sample(&sample) {
+            warn!("write_sample failed: {}", e);
+            if count <= 3 {
+                diag_log(&format!("run_foreground: tick={} write_sample failed: {}", count, e));
+            }
         }
 
         if count % 10 == 0 {
@@ -649,6 +676,8 @@ mod tests {
                 pid_start: 1_650_000_000,
                 sent_bps: 100,
                 recv_bps: 200,
+                sent_bytes: 100,
+                recv_bytes: 200,
                 sent_total: 300,
                 recv_total: 400,
             },
@@ -659,6 +688,8 @@ mod tests {
                 pid_start: 0,
                 sent_bps: 0,
                 recv_bps: 0,
+                sent_bytes: 0,
+                recv_bytes: 0,
                 sent_total: 0,
                 recv_total: 0,
             },

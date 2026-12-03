@@ -4,8 +4,8 @@
 //! 会拿到全黑，回退 BitBlt 又会抓到遮挡物（实测踩坑）；离屏渲染走同一条渲染管线，
 //! 结果即用户看到的像素，且不受桌面遮挡影响。
 //!
-//! 用法：`rtk cargo run -p find-stutter-ui --example traffic_snapshot -- 0|1|2`
-//!       0=列表视图 1=日历视图 2=空状态
+//! 用法：`rtk cargo run -p find-stutter-ui --example traffic_snapshot -- 0|1|2|3`
+//!       0=列表视图 1=日历视图 2=空状态 3=当日进程明细
 //! 产物：`target/traffic-snapshot-<view>.bmp`
 //!
 //! 数据为手工构造的固定样本（真实数据链路已由 python 独立计算 + 单测覆盖）。
@@ -77,6 +77,7 @@ fn row(label: &str, up: &str, down: &str, total: &str, ratio: f32) -> find_stutt
 
 fn cell(day: i32, level: i32, in_month: bool, is_today: bool, total: &str) -> find_stutter_ui::CalCell {
     find_stutter_ui::CalCell {
+        drill_date: Default::default(),
         day,
         level,
         in_month,
@@ -96,7 +97,31 @@ fn main() -> anyhow::Result<()> {
 
     let ui = find_stutter_ui::TrafficStats::new()?;
 
-    if view == 2 {
+    if view == 3 {
+        ui.set_skin_bg(slint::Color::from_rgb_u8(232, 244, 230).into());
+        ui.set_detail_date("2026-12-02".into());
+        ui.set_detail_total("33.28 GB".into());
+        ui.set_detail_up("2.46 GB".into());
+        ui.set_detail_down("30.81 GB".into());
+        ui.set_detail_has_prev(true);
+        ui.set_detail_count("4 项".into());
+        ui.set_detail_sort(3);
+        ui.set_detail_descending(true);
+        let rows = [
+            ("chrome.exe", "480 MB", "11.12 GB", "11.60 GB", "34.9%", 0.349),
+            ("steam.exe", "120 MB", "8.23 GB", "8.35 GB", "25.1%", 0.251),
+            ("msedge.exe", "250 MB", "5.45 GB", "5.70 GB", "17.1%", 0.171),
+            ("OneDrive.exe", "980 MB", "2.17 GB", "3.15 GB", "9.5%", 0.095),
+        ].map(|(name, up, down, total, share, ratio)| find_stutter_ui::TrafficProcessRow {
+            name: name.into(),
+            up: up.into(),
+            down: down.into(),
+            total: total.into(),
+            share: share.into(),
+            ratio,
+        });
+        ui.set_detail_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows.to_vec()))));
+    } else if view == 2 {
         ui.set_has_data(false);
         ui.set_view_index(0);
     } else {

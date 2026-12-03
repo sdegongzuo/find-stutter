@@ -6,11 +6,12 @@
 //!
 //! ## 线程模型（硬约束：UI 线程绝不碰 sqlite）
 //!
-//! - 查库统一走 [`TrafficHistory::load`]：后台线程查 [`daily_network_traffic_detail`]
+//! - 日汇总走 [`TrafficHistory::load`]：后台线程查 [`daily_network_traffic_detail`]
 //!   → `slint::invoke_from_event_loop` 把结果推回 UI 线程。
 //!   上一次查询的回调处理完前，后续请求复用该查询。
 //! - 视图内一切切换（日/周/月、对数/线性、翻月）**只读内存缓存重算**，
 //!   不重新查库：聚合与日历生成都是几十行的纯函数，UI 线程做无感知。
+//! - 日期详情按需在后台读取，搜索和排序只使用已加载的进程数据。
 //!
 //! ## 刷新时机
 //!
@@ -47,6 +48,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use find_stutter_core::logger::{daily_network_traffic_detail, DailyTraffic, DailyTrafficDetail};
 use slint::{Brush, Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+
+mod process_detail;
 
 /// 窗口初始尺寸（逻辑像素，与 `overlay.slint` 的 `TrafficStats` 声明同源）。
 ///
@@ -192,6 +195,7 @@ impl Drop for LoadInFlight {
 pub struct TrafficHistory {
     db_path: PathBuf,
     daily: Mutex<CacheState>,
+    detail: Mutex<process_detail::DetailState>,
     gate: Arc<Mutex<LoadGate>>,
     view: Mutex<Option<TrafficView>>,
 }
@@ -252,6 +256,7 @@ impl TrafficStatsWindow {
         apply_skin(&ui);
 
         recompute_from_cache(&ui, &history.daily, &stats_mode, &scale_mode, &month);
+        history.connect_detail(&ui);
 
         // 拖动：标题栏 TouchArea 传 dx/dy → window.set_position()
         let weak_drag = ui.as_weak();
@@ -273,10 +278,12 @@ impl TrafficStatsWindow {
         // 是纯粹的浪费，用户也看不到任何变化。
         let weak_close = ui.as_weak();
         let timer_for_close = refresh_timer.clone();
+        let history_for_close = Arc::clone(&history);
         ui.on_close_requested(move || {
             timer_for_close.lock().unwrap().stop();
             log::info!("历史流量统计：窗口隐藏，停止低频刷新");
             if let Some(ui) = weak_close.upgrade() {
+                history_for_close.close_detail(&ui);
                 let _ = ui.hide();
             }
         });
@@ -303,6 +310,7 @@ impl TrafficStatsWindow {
                 }
             );
             if let Some(ui) = weak_mode.upgrade() {
+                ui.set_stats_mode(idx);
                 // 统计方式已存进 stats_mode，这里统一从缓存重算（不再手抄参数）
                 recompute_from_cache(
                     &ui,
@@ -434,6 +442,7 @@ impl TrafficStatsWindow {
                     return;
                 }
                 history.load(LoadSource::Auto);
+                history.refresh_detail();
             },
         );
     }
@@ -466,6 +475,7 @@ impl TrafficHistory {
         Self {
             db_path,
             daily: Mutex::new(CacheState::default()),
+            detail: Mutex::default(),
             gate: Arc::new(Mutex::new(LoadGate::default())),
             view: Mutex::new(None),
         }
@@ -541,6 +551,7 @@ impl TrafficHistory {
                     &view.scale_mode,
                     &view.month,
                 );
+                self.render_detail(&ui);
             }
         }
     }
@@ -846,6 +857,11 @@ fn build_calendar(
         };
         let level = if in_month { traffic_level(total) } else { -1 };
         cells.push(crate::CalCell {
+            drill_date: if in_month && by_day.contains_key(&date) {
+                date.to_string().into()
+            } else {
+                SharedString::new()
+            },
             day: date.day() as i32,
             level,
             in_month,

@@ -59,6 +59,51 @@ fn click(win: &Rc<MinimalSoftwareWindow>, x: f32, y: f32) {
     win.draw_if_needed(|_| {});
 }
 
+#[test]
+fn historical_daily_list_and_calendar_emit_the_selected_date() {
+    let window = setup();
+    let ui = find_stutter_ui::TrafficStats::new().unwrap();
+    window.set_size(slint::PhysicalSize::new(880, 620));
+    ui.set_has_data(true);
+    ui.set_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(vec![
+        find_stutter_ui::TrafficRow {
+            label: "2026-12-02".into(),
+            ..Default::default()
+        },
+    ]))));
+    let mut cells = vec![find_stutter_ui::CalCell::default(); 42];
+    cells[0] = find_stutter_ui::CalCell {
+        day: 29,
+        in_month: true,
+        drill_date: "2026-11-29".into(),
+        ..Default::default()
+    };
+    ui.set_cells(slint::ModelRc::from(Rc::new(slint::VecModel::from(cells))));
+    let selected = Rc::new(RefCell::new(SharedString::new()));
+    let captured = selected.clone();
+    ui.on_open_date(move |date| *captured.borrow_mut() = date);
+    ui.show().unwrap();
+    window.draw_if_needed(|_| {});
+
+    let select = || {
+        for y in (162..241).step_by(6) {
+            click(&window, 78.0, y as f32);
+            if !selected.borrow().is_empty() {
+                return;
+            }
+        }
+    };
+    select();
+    assert_eq!(selected.borrow().as_str(), "2026-12-02");
+    *selected.borrow_mut() = SharedString::new();
+    ui.set_stats_mode(1);
+    select();
+    assert!(selected.borrow().is_empty(), "周视图不能打开一天的详情");
+    ui.set_view_index(1);
+    select();
+    assert_eq!(selected.borrow().as_str(), "2026-11-29");
+}
+
 /// 各入口的触发计数（由测试注册的回调填充）。
 struct Counters {
     traffic: Rc<RefCell<u32>>,

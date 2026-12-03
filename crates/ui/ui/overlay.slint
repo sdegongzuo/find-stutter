@@ -28,6 +28,7 @@
 // 皮肤：颜色/字号/尺寸均由 Rust 端按 skin.toml 注入。
 
 import { Button, CheckBox, ComboBox, LineEdit, ListView, StandardListView } from "std-widgets.slint";
+import { TrafficDailyDetail, TrafficProcessRow } from "traffic-detail.slint";
 // 卡顿分析页面组件（PRD M1）：直接作为顶层组件定义在本文件末尾（export component
 // Analysis）。原因：slint 1.17 的 `include_modules!()` 只导出「传给 slint_build::compile
 // 的根文件」的顶层组件，被 `import` 的子文件组件不会进入 Rust 侧生成代码；若拆成独立
@@ -2188,6 +2189,7 @@ struct TrafficRow {
 
 // 日历一格（42 格；day 为 0 表示尚未填充的占位格）
 struct CalCell {
+    drill-date: string, // 有数据的本月日期为 ISO 日期
     day: int,           // 日号（1..31）
     level: int,         // -1 = 当日无样本；0..4 = 流量档位
     in-month: bool,     // 是否属于当前显示的月份
@@ -2204,6 +2206,7 @@ struct CalCell {
 // 日历单格：左上角日号 + 右上角当日流量 + 按档位着色的底色
 component CalDayCell inherits Rectangle {
     in property <CalCell> data;
+    callback picked(string);
     // 5 档填充色（由根组件注入，与右侧图例同源）
     in property <color> lv0;
     in property <color> lv1;
@@ -2222,7 +2225,7 @@ component CalDayCell inherits Rectangle {
     horizontal-stretch: 1;
     border-radius: 6px;
     border-width: data.is-today ? 2px : 1px;
-    border-color: data.is-today ? ring-color : (data.in-month ? edge-color : transparent);
+    border-color: data.is-today || cal-date-touch.has-hover ? ring-color : (data.in-month ? edge-color : transparent);
     background: !data.in-month ? transparent : (data.level == -1 ? empty-bg : self.level-bg());
 
     function level-bg() -> color {
@@ -2256,6 +2259,11 @@ component CalDayCell inherits Rectangle {
         text: data.total-text;
         color: root.text-color().with-alpha(0.7);
         font-size: 11px;
+    }
+    cal-date-touch := TouchArea {
+        enabled: root.data.drill-date != "";
+        mouse-cursor: pointer;
+        clicked => { root.picked(root.data.drill-date); }
     }
 }
 
@@ -2327,6 +2335,8 @@ component NavButton inherits Rectangle {
 // 列表视图一行：日期左对齐、三个数值右对齐、末列「基线 + 渐变条」
 component TrafficListRow inherits Rectangle {
     in property <TrafficRow> data;
+    in property <bool> clickable: false;
+    callback picked(string);
     in property <bool> alternate: false;
     in property <color> strong;
     in property <color> fg-color;
@@ -2336,8 +2346,6 @@ component TrafficListRow inherits Rectangle {
     in property <color> alt-bg;
 
     height: 26px;
-    // 斑马纹只做底色差，不加 hover：ListView 里的 TouchArea 会吃掉按下事件，
-    // 使「按住拖动滚动」失效。桌面端虽有滚轮，仍按「先保滚动」取舍。
     background: root.alternate ? root.alt-bg : transparent;
 
     HorizontalLayout {
@@ -2346,14 +2354,24 @@ component TrafficListRow inherits Rectangle {
         padding-right: 16px;
         spacing: 8px;
 
-        Text {
+        Rectangle {
             width: 132px;
-            text: data.label;
-            color: root.fg-color;
-            font-size: 12px;
-            vertical-alignment: center;
-            horizontal-alignment: left;
-            overflow: elide;
+            height: 100%;
+            Text {
+                width: 100%;
+                height: 100%;
+                text: root.clickable ? root.data.label + "  ›" : root.data.label;
+                color: root.clickable ? root.up-color : root.fg-color;
+                font-size: 12px;
+                font-weight: date-touch.has-hover ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            date-touch := TouchArea {
+                enabled: root.clickable;
+                mouse-cursor: pointer;
+                clicked => { root.picked(root.data.label); }
+            }
         }
         // 上传/下载用柔和语义色（绿/蓝低饱和），扫读时三个数字不再粘连；
         // 饱和度压低到与整体灰白版式协调
@@ -2474,6 +2492,25 @@ export component TrafficStats inherits Window {
     in property <bool> has-data: false;
     in property <string> empty-title: "暂无流量数据";
     in property <string> empty-description: "服务未采集或数据库为空";
+    in property <string> detail-date;
+    in property <string> detail-total;
+    in property <string> detail-up;
+    in property <string> detail-down;
+    in property <string> detail-note;
+    in property <string> detail-status;
+    in property <string> detail-count;
+    in property <bool> detail-has-prev;
+    in property <bool> detail-has-next;
+    in property <int> detail-sort;
+    in property <bool> detail-descending;
+    in property <[TrafficProcessRow]> detail-rows;
+    in-out property <string> detail-search;
+
+    callback open-date(string);
+    callback detail-back();
+    callback detail-step(int);
+    callback detail-search-changed();
+    callback detail-sort-changed(int);
 
     callback close-requested();
     callback drag-moved(length, length);
@@ -2570,7 +2607,40 @@ export component TrafficStats inherits Window {
             // ===== 内容区 =====
             Rectangle {
                 vertical-stretch: 1;
+                if root.detail-date != "" : TrafficDailyDetail {
+                    x: root.m-pad;
+                    y: root.m-pad;
+                    width: parent.width - 2 * root.m-pad;
+                    height: parent.height - 2 * root.m-pad;
+                    date: root.detail-date;
+                    total: root.detail-total;
+                    up: root.detail-up;
+                    down: root.detail-down;
+                    note: root.detail-note;
+                    status: root.detail-status;
+                    count: root.detail-count;
+                    has-prev: root.detail-has-prev;
+                    has-next: root.detail-has-next;
+                    sort: root.detail-sort;
+                    descending: root.detail-descending;
+                    rows: root.detail-rows;
+                    search <=> root.detail-search;
+                    fg: root.c-text-strong;
+                    muted: root.skin-subtext-color;
+                    edge: root.c-panel-border;
+                    panel: root.c-panel;
+                    alternate: root.c-row-alt;
+                    accent: root.c-accent;
+                    accent-soft: root.c-accent-soft;
+                    up-color: root.c-up;
+                    down-color: root.c-down;
+                    back => { root.detail-back(); }
+                    step(direction) => { root.detail-step(direction); }
+                    searched => { root.detail-search-changed(); }
+                    sorted(column) => { root.detail-sort-changed(column); }
+                }
                 VerticalLayout {
+                    visible: root.detail-date == "";
                     padding: root.m-pad;
                     spacing: root.m-gap;
 
@@ -2698,6 +2768,8 @@ export component TrafficStats inherits Window {
                                     height: 100%;
                                     for row[idx] in root.rows : TrafficListRow {
                                         data: row;
+                                        clickable: root.stats-mode == 0;
+                                        picked(date) => { root.open-date(date); }
                                         alternate: Math.mod(idx, 2) == 1;
                                         strong: root.c-text-strong;
                                         fg-color: root.c-text;
@@ -2845,6 +2917,7 @@ export component TrafficStats inherits Window {
                                         spacing: 4px;
                                         for c in 7 : CalDayCell {
                                             data: root.cells[r * 7 + c];
+                                            picked(date) => { root.open-date(date); }
                                             lv0: root.c-cal-0;
                                             lv1: root.c-cal-1;
                                             lv2: root.c-cal-2;
