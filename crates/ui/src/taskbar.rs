@@ -122,13 +122,13 @@ pub fn apply_taskbar_metrics(ui: &crate::Taskbar, state: &OverlayState) {
 
 
     if let Some(s) = &state.last_summary {
-        ui.set_cpu_text(SharedString::from(format!("CPU {:5.1}%", s.cpu_usage)));
+        ui.set_cpu_text(SharedString::from(format!("CPU {:5.1}%", s.cpu_usage_percent)));
         ui.set_mem_text(SharedString::from(format!(
             "内存 {:4.1}%",
             s.mem_usage_percent
         )));
         ui.set_gpu_text(SharedString::from(
-            s.gpu_usage
+            s.gpu_usage_percent
                 .map(|g| format!("GPU {:5.1}%", g))
                 .unwrap_or_else(|| "GPU --".into()),
         ));

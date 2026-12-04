@@ -669,8 +669,8 @@ fn aggregate(daily: &[DailyTraffic], mode: i32, estimated_dates: &HashSet<NaiveD
             down: 0,
             estimated: false,
         });
-        slot.up = slot.up.saturating_add(d.sent);
-        slot.down = slot.down.saturating_add(d.recv);
+        slot.up = slot.up.saturating_add(d.sent_bytes);
+        slot.down = slot.down.saturating_add(d.recv_bytes);
         slot.estimated |= est;
     }
 
@@ -802,7 +802,7 @@ fn build_calendar(
     for d in daily {
         if d.date.year() == year && d.date.month() == month {
             let slot = by_day.entry(d.date).or_insert(0);
-            *slot = slot.saturating_add(d.sent.saturating_add(d.recv));
+            *slot = slot.saturating_add(d.sent_bytes.saturating_add(d.recv_bytes));
         }
     }
 
@@ -863,8 +863,8 @@ fn month_totals(
     for d in daily {
         if d.date.year() == year && d.date.month() == month {
             has = true;
-            up = up.saturating_add(d.sent);
-            down = down.saturating_add(d.recv);
+            up = up.saturating_add(d.sent_bytes);
+            down = down.saturating_add(d.recv_bytes);
             estimated |= estimated_dates.contains(&d.date);
         }
     }

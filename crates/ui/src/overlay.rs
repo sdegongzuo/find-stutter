@@ -411,9 +411,9 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
 
     match &state.last_summary {
         Some(s) => {
-            ui.set_cpu_value(SharedString::from(format_percent(s.cpu_usage)));
+            ui.set_cpu_value(SharedString::from(format_percent(s.cpu_usage_percent)));
             ui.set_mem_value(SharedString::from(format_percent(s.mem_usage_percent)));
-            ui.set_cpu_color(cpu_usage_color(s.cpu_usage, text_color));
+            ui.set_cpu_color(cpu_usage_color(s.cpu_usage_percent, text_color));
             ui.set_mem_color(memory_usage_color(s.mem_usage_percent, text_color));
             ui.set_net_send_value(SharedString::from(
                 format_bps(s.net_sent_bps).trim().to_string(),
@@ -421,8 +421,8 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
             ui.set_net_recv_value(SharedString::from(
                 format_bps(s.net_recv_bps).trim().to_string(),
             ));
-            ui.set_gpu_value(SharedString::from(format_gpu_value(s.gpu_usage)));
-            ui.set_gpu_color(if s.gpu_usage.is_some_and(f32::is_finite) {
+            ui.set_gpu_value(SharedString::from(format_gpu_value(s.gpu_usage_percent)));
+            ui.set_gpu_color(if s.gpu_usage_percent.is_some_and(f32::is_finite) {
                 text_color
             } else {
                 hb_gray

@@ -10,10 +10,15 @@ pub const SERVICE_CONTROL_PIPE: &str = r"\\.\pipe\find-stutter-service-ctrl";
 // C3: 当后台服务不可用时，单次 UAC 拉起的会话级常驻提权助手标识参数
 pub const ELEVATED_HELPER_ARG: &str = "--elevated-kill-helper";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct KillRequest {
+    #[serde(default)]
     pub pids: Vec<u32>,
+    #[serde(default)]
     pub tree: bool,
+    // C7: 支持通过同一提权控制通道一键重启指定 Windows 后台服务
+    #[serde(default)]
+    pub restart_services: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +548,9 @@ pub fn serve_control_pipe(
             if read_ok && read_n > 0 {
                 let slice = &buf[..read_n as usize];
                 let resp = match serde_json::from_slice::<KillRequest>(slice) {
+                    Ok(req) if !req.restart_services.is_empty() => {
+                        execute_restart_services_privileged(&req.restart_services)
+                    }
                     Ok(req) => execute_kill_privileged(&req),
                     Err(e) => KillResponse {
                         status: KillStatus::Error,
@@ -821,6 +829,7 @@ pub fn kill_processes_smart(pids: &[u32], tree: bool) -> KillResponse {
     let priv_req = KillRequest {
         pids: denied.clone(),
         tree: false,
+        restart_services: Vec::new(),
     };
 
     if let Some(resp) = send_kill_via_pipe(SERVICE_CONTROL_PIPE, &priv_req, 400) {
@@ -877,6 +886,360 @@ pub fn kill_processes_smart(_pids: &[u32], _tree: bool) -> KillResponse {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SingleServiceRestartErr {
+    NotFound,
+    AccessDenied,
+    Failed(String),
+}
+
+#[cfg(windows)]
+fn wait_service_state(
+    svc: windows::Win32::System::Services::SC_HANDLE,
+    target: u32,
+    timeout: Duration,
+) -> bool {
+    use windows::Win32::System::Services::{QueryServiceStatus, SERVICE_STATUS};
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut st = SERVICE_STATUS::default();
+        if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok() && st.dwCurrentState.0 == target {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+#[cfg(windows)]
+fn restart_single_service(name: &str) -> Result<(), SingleServiceRestartErr> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_NOT_ACTIVE,
+    };
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ControlService, EnumDependentServicesW, OpenSCManagerW, OpenServiceW,
+        QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUSW, SC_MANAGER_CONNECT,
+        SERVICE_ACTIVE, SERVICE_CONTROL_STOP, SERVICE_ENUMERATE_DEPENDENTS, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    };
+
+    let scm = match unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) } {
+        Ok(h) => h,
+        Err(e) => {
+            let code = hresult_to_win32(e.code().0);
+            if code == ERROR_ACCESS_DENIED.0 {
+                return Err(SingleServiceRestartErr::AccessDenied);
+            }
+            return Err(SingleServiceRestartErr::Failed(format!("无法连接服务管理器 ({code})")));
+        }
+    };
+
+    let name_w = wide(name);
+    let access = SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
+    let svc = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), access) } {
+        Ok(h) => h,
+        Err(e) => {
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            let code = hresult_to_win32(e.code().0);
+            if code == ERROR_ACCESS_DENIED.0 {
+                return Err(SingleServiceRestartErr::AccessDenied);
+            }
+            if code == ERROR_SERVICE_DOES_NOT_EXIST.0 {
+                return Err(SingleServiceRestartErr::NotFound);
+            }
+            return Err(SingleServiceRestartErr::Failed(format!("打开服务失败 ({code})")));
+        }
+    };
+
+    let mut stopped_dependents: Vec<String> = Vec::new();
+    let mut bytes_needed = 0u32;
+    let mut deps_returned = 0u32;
+    let _ = unsafe {
+        EnumDependentServicesW(
+            svc,
+            SERVICE_ACTIVE,
+            None,
+            0,
+            &mut bytes_needed,
+            &mut deps_returned,
+        )
+    };
+    if bytes_needed > 0 {
+        let mut buf = vec![0u8; bytes_needed as usize];
+        if unsafe {
+            EnumDependentServicesW(
+                svc,
+                SERVICE_ACTIVE,
+                Some(buf.as_mut_ptr() as *mut ENUM_SERVICE_STATUSW),
+                bytes_needed,
+                &mut bytes_needed,
+                &mut deps_returned,
+            )
+        }
+        .is_ok()
+        {
+            let base = buf.as_ptr() as usize;
+            let stride = std::mem::size_of::<ENUM_SERVICE_STATUSW>();
+            for i in 0..deps_returned as usize {
+                let dep = unsafe { &*((base + i * stride) as *const ENUM_SERVICE_STATUSW) };
+                if let Ok(dep_name) = unsafe { dep.lpServiceName.to_string() } {
+                    let dep_w = wide(&dep_name);
+                    if let Ok(dh) = unsafe {
+                        OpenServiceW(
+                            scm,
+                            PCWSTR(dep_w.as_ptr()),
+                            SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+                        )
+                    } {
+                        let mut dst = SERVICE_STATUS::default();
+                        let _ = unsafe { ControlService(dh, SERVICE_CONTROL_STOP, &mut dst) };
+                        let _ = wait_service_state(dh, SERVICE_STOPPED.0, Duration::from_secs(8));
+                        unsafe {
+                            let _ = CloseServiceHandle(dh);
+                        }
+                        stopped_dependents.push(dep_name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut st = SERVICE_STATUS::default();
+    let mut need_stop = true;
+    if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok() && st.dwCurrentState == SERVICE_STOPPED {
+        need_stop = false;
+    }
+
+    if need_stop {
+        let stop_res = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
+        if let Err(e) = stop_res {
+            let code = hresult_to_win32(e.code().0);
+            if code != ERROR_SERVICE_NOT_ACTIVE.0 {
+                unsafe {
+                    let _ = CloseServiceHandle(svc);
+                    let _ = CloseServiceHandle(scm);
+                }
+                if code == ERROR_ACCESS_DENIED.0 {
+                    return Err(SingleServiceRestartErr::AccessDenied);
+                }
+                return Err(SingleServiceRestartErr::Failed(format!("停止服务失败 ({code})")));
+            }
+        }
+        if !wait_service_state(svc, SERVICE_STOPPED.0, Duration::from_secs(12)) {
+            unsafe {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(SingleServiceRestartErr::Failed("等待服务停止超时".into()));
+        }
+    }
+
+    let start_res = unsafe { StartServiceW(svc, None) };
+    if let Err(e) = start_res {
+        let code = hresult_to_win32(e.code().0);
+        if code != ERROR_SERVICE_ALREADY_RUNNING.0 {
+            unsafe {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+            }
+            if code == ERROR_ACCESS_DENIED.0 {
+                return Err(SingleServiceRestartErr::AccessDenied);
+            }
+            return Err(SingleServiceRestartErr::Failed(format!("重新启动服务失败 ({code})")));
+        }
+    }
+    let started = wait_service_state(svc, SERVICE_RUNNING.0, Duration::from_secs(12));
+
+    for dep_name in stopped_dependents.into_iter().rev() {
+        let dep_w = wide(&dep_name);
+        if let Ok(dh) =
+            unsafe { OpenServiceW(scm, PCWSTR(dep_w.as_ptr()), SERVICE_START | SERVICE_QUERY_STATUS) }
+        {
+            let _ = unsafe { StartServiceW(dh, None) };
+            let _ = wait_service_state(dh, SERVICE_RUNNING.0, Duration::from_secs(6));
+            unsafe {
+                let _ = CloseServiceHandle(dh);
+            }
+        }
+    }
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+
+    if started {
+        Ok(())
+    } else {
+        Err(SingleServiceRestartErr::Failed("等待服务恢复运行超时".into()))
+    }
+}
+
+#[cfg(windows)]
+fn execute_restart_services_privileged(names: &[String]) -> KillResponse {
+    let mut restarted = Vec::new();
+    let mut not_found = Vec::new();
+    let mut failed = Vec::new();
+    let mut denied = Vec::new();
+
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match restart_single_service(trimmed) {
+            Ok(()) => restarted.push(trimmed.to_string()),
+            Err(SingleServiceRestartErr::NotFound) => not_found.push(trimmed.to_string()),
+            Err(SingleServiceRestartErr::AccessDenied) => denied.push(trimmed.to_string()),
+            Err(SingleServiceRestartErr::Failed(msg)) => failed.push(format!("{trimmed}: {msg}")),
+        }
+    }
+
+    if !restarted.is_empty() && failed.is_empty() && denied.is_empty() {
+        KillResponse {
+            status: KillStatus::Killed,
+            killed_count: restarted.len(),
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: format!("已重启服务：{}", restarted.join("、")),
+        }
+    } else if !restarted.is_empty() {
+        let mut detail = Vec::new();
+        if !denied.is_empty() {
+            detail.push(format!("权限不足：{}", denied.join("、")));
+        }
+        if !failed.is_empty() {
+            detail.push(failed.join("；"));
+        }
+        KillResponse {
+            status: KillStatus::Partial,
+            killed_count: restarted.len(),
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: format!("已重启 {}，部分失败（{}）", restarted.join("、"), detail.join("；")),
+        }
+    } else if !denied.is_empty() {
+        KillResponse {
+            status: KillStatus::Protected,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: format!("需要管理员权限才能重启：{}", denied.join("、")),
+        }
+    } else if !failed.is_empty() {
+        KillResponse {
+            status: KillStatus::Error,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: format!("重启服务失败：{}", failed.join("；")),
+        }
+    } else {
+        KillResponse {
+            status: KillStatus::NotFound,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: if not_found.is_empty() {
+                "未指定需要重启的服务".to_string()
+            } else {
+                format!("未找到对应服务：{}", not_found.join("、"))
+            },
+        }
+    }
+}
+
+// C3 / C7: 优先通过后台 LocalSystem 服务管道一键重启服务，若未就绪则复用单次 UAC 会话常驻助手
+#[cfg(windows)]
+pub fn restart_services_smart(names: &[String]) -> KillResponse {
+    let clean: Vec<String> = names
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return KillResponse {
+            status: KillStatus::NotFound,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "未指定需要重启的服务".to_string(),
+        };
+    }
+
+    let req = KillRequest {
+        pids: Vec::new(),
+        tree: false,
+        restart_services: clean.clone(),
+    };
+
+    if let Some(resp) = send_kill_via_pipe(SERVICE_CONTROL_PIPE, &req, 400) {
+        let legacy_service_ignored =
+            resp.status == KillStatus::NotFound && resp.message.contains("目标进程");
+        if !legacy_service_ignored {
+            return resp;
+        }
+    }
+
+    let direct = execute_restart_services_privileged(&clean);
+    if direct.status != KillStatus::Protected {
+        return direct;
+    }
+
+    let helper_pipe = session_helper_pipe_name();
+    let lock = HELPER_LOCK.get_or_init(|| Mutex::new(false));
+    let mut guard = lock.lock().unwrap();
+    if let Some(resp) = send_kill_via_pipe(&helper_pipe, &req, 150) {
+        return resp;
+    }
+
+    match spawn_elevated_helper(&helper_pipe) {
+        Ok(()) => {
+            *guard = true;
+            send_kill_via_pipe(&helper_pipe, &req, 1500).unwrap_or(KillResponse {
+                status: KillStatus::Error,
+                killed_count: 0,
+                protected_pids: Vec::new(),
+                error_pids: Vec::new(),
+                message: "提权助手未响应，未能重启服务".to_string(),
+            })
+        }
+        Err(KillStatus::UacDenied) => KillResponse {
+            status: KillStatus::UacDenied,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "已取消管理员授权，服务未被重启".to_string(),
+        },
+        Err(_) => KillResponse {
+            status: KillStatus::Error,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "启动管理员助手失败，未能重启服务".to_string(),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restart_services_smart(_names: &[String]) -> KillResponse {
+    KillResponse {
+        status: KillStatus::Error,
+        killed_count: 0,
+        protected_pids: Vec::new(),
+        error_pids: Vec::new(),
+        message: "当前系统不支持".to_string(),
+    }
+}
+
+#[cfg(windows)]
 pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
     if args.len() >= 3 && args[0] == ELEVATED_HELPER_ARG {
         let pipe_name = args[1].to_string_lossy().into_owned();
@@ -918,6 +1281,7 @@ mod tests {
             &KillRequest {
                 pids: vec![pid],
                 tree: true,
+                restart_services: Vec::new(),
             },
             2000,
         )

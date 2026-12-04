@@ -13,6 +13,7 @@ pub struct ProcessRow {
 
     pub created_at: Option<u64>,
     pub handle_count: Option<u32>,
+    pub thread_count: Option<u32>,
 
     pub parent_pid: u32,
 
@@ -480,6 +481,7 @@ impl ProcessSampler {
                     pid,
                     created_at: native.and_then(|p| p.created_at),
                     handle_count: native.map(|p| p.handles),
+                    thread_count: native.map(|p| p.threads),
                     parent_pid: process.parent().map(|pid| pid.as_u32()).unwrap_or(0),
                     display_name: name.clone(),
                     exe_path: None,
@@ -584,6 +586,7 @@ impl ProcessSampler {
                 pid: pid_u32,
                 created_at: native.and_then(|p| p.created_at),
                 handle_count: native.map(|p| p.handles),
+                thread_count: native.map(|p| p.threads),
                 parent_pid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
                 name: p.name().to_string_lossy().into_owned(),
 
@@ -1260,7 +1263,7 @@ fn process_detail_with_readiness(
     }
     lines.push(format!("线程数: {}", process_thread_count(pid)));
     let handles = row.and_then(|r| r.handle_count).or_else(|| process_handle_count(pid));
-    lines.push(detail_handle_text(handles, handle_threshold));
+    lines.push(detail_handle_text(pid, name, handles, handle_threshold, 0, None));
     if let Some(t) = process_start_time(pid) {
         lines.push(format!("启动时间: {}", t));
     }
@@ -1284,7 +1287,7 @@ fn process_detail_with_readiness(
     handle_threshold: u32,
 ) -> String {
     let mut lines = vec![format!("名称: {}\nPID: {}", name, pid)];
-    lines.push(detail_handle_text(row.and_then(|r| r.handle_count), handle_threshold));
+    lines.push(detail_handle_text(pid, name, row.and_then(|r| r.handle_count), handle_threshold, 0, None));
     if let Some(r) = row {
         let cpu_pct = r.cpu_usage / nb_cpus.max(1) as f32;
         let cpu = if rates_ready { format!("{cpu_pct:.1}%") } else { "—".into() };
@@ -1316,12 +1319,17 @@ fn open_process_detail(
         .and_then(|r| r.exe_path.clone())
         .or_else(|| process_exe_path(pid));
     let icon_img = resolve_ui_icon(exe_path.as_deref());
-    let detail = process_detail_with_readiness(
+    let is_sys = crate::kernel_diag::is_system_kernel_process(pid, &name);
+    let mut detail = process_detail_with_readiness(
         pid, &name, row, snapshot.nb_cpus, snapshot.full_at.is_some(),
         handle_threshold,
     );
+    if is_sys {
+        detail.push_str("\n\n说明: System (PID 4) 是 Windows 内核宿主进程，不能直接结束任务；多进程日常运行时常驻上万句柄属于正常基线。点击上方「系统诊断」可查看内核池与驱动占用归因及处理建议。");
+    }
     *detail_text.lock().unwrap() = detail.clone();
     ui.set_detail_pid(pid as i32);
+    ui.set_detail_is_system(is_sys);
     ui.set_detail_title(SharedString::from(format!("{}  ·  PID {}", name, pid)));
     ui.set_detail_text(SharedString::from(detail));
     if let Some(img) = icon_img {
@@ -2066,6 +2074,7 @@ struct KernelProcess {
     commit: u64,
     private_pages: u64,
     handles: u32,
+    threads: u32,
     created_at: Option<u64>,
 }
 
@@ -2125,6 +2134,7 @@ fn system_process_memory_snapshot(buf: &mut Vec<u8>) -> HashMap<u32, KernelProce
                         commit: entry.PagefileUsage as u64,
                         private_pages: entry.PrivatePageCount as u64,
                         handles: entry.HandleCount,
+                        threads: entry.NumberOfThreads,
                         created_at: (created > 0).then_some(created),
                     });
                 }
@@ -2151,12 +2161,12 @@ fn system_process_memory_snapshot(_buf: &mut Vec<u8>) -> HashMap<u32, KernelProc
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SystemMemSummary {
-    total: u64,
-    available: u64,
-    paged: u64,
-    nonpaged: u64,
-    handles: u32,
+pub struct SystemMemSummary {
+    pub total: u64,
+    pub available: u64,
+    pub paged: u64,
+    pub nonpaged: u64,
+    pub handles: u32,
 }
 
 #[cfg(windows)]
@@ -2183,7 +2193,7 @@ fn collect_system_mem_summary() -> Option<SystemMemSummary> {
 const GIB: u64 = 1 << 30;
 
 impl SystemMemSummary {
-    fn pool_level(&self) -> i32 {
+    pub fn pool_level(&self) -> i32 {
         let pool = self.paged.saturating_add(self.nonpaged);
         let relative = |percent: u64| self.total > 0
             && u128::from(pool) * 100 >= u128::from(self.total) * u128::from(percent);
@@ -2206,7 +2216,7 @@ impl SystemMemSummary {
             ratio,
             format!("内核池 {:.1} GiB", gib(pool_total)),
             format!(
-                "内核池 {:.1} GiB（分页 {:.1} / 非分页 {:.1}）\n\n分页池可被换出，非分页池常驻物理内存。",
+                "内核池 {:.1} GiB（分页 {:.1} / 非分页 {:.1}）\n\n点击查看具体驱动/服务归因与处理建议（可关软件、一键重启服务或是否需要重启电脑）。",
                 gib(pool_total),
                 gib(self.paged),
                 gib(self.nonpaged)
@@ -2220,8 +2230,22 @@ fn short_handles(count: u32) -> String {
     if count < 10_000 { count.to_string() } else { format!("{:.1}万", count as f64 / 10_000.0) }
 }
 
-fn detail_handle_text(count: Option<u32>, threshold: u32) -> String {
+fn detail_handle_text(
+    pid: u32,
+    name: &str,
+    count: Option<u32>,
+    threshold: u32,
+    process_count: usize,
+    sys_status: Option<&crate::kernel_diag::SystemHandleStatus>,
+) -> String {
     match count {
+        Some(count) if crate::kernel_diag::is_system_kernel_process(pid, name) => {
+            if crate::kernel_diag::is_process_handle_high(pid, name, count, threshold, process_count, sys_status) {
+                format!("句柄数: {count}（系统内核句柄偏高，建议查看「系统诊断」）")
+            } else {
+                format!("句柄数: {count}（Windows 内核多进程正常基线）")
+            }
+        }
         Some(count) if count > threshold => format!("句柄数: {count}（超过提示阈值 {threshold}）"),
         Some(count) => format!("句柄数: {count}"),
         None => "句柄数: —".into(),
@@ -3774,10 +3798,12 @@ impl ProcessListWindow {
             highlight_pct,
             handle_threshold: handle_leak_threshold,
             navigation: Mutex::default(),
+            system_handle_trend: Mutex::default(),
             render_pending: AtomicBool::new(false),
         });
 
         let detail_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let diag_plain_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let on_closed: Arc<Mutex<Option<Box<dyn Fn() + Send>>>> = Arc::new(Mutex::new(None));
 
         let weak_render = ui.as_weak();
@@ -4528,6 +4554,191 @@ impl ProcessListWindow {
             }
         });
 
+        // C7: 系统资源诊断弹窗回调（实时内核归因、复制报告、定位进程、弹窗内一键重启服务）
+        let run_kernel_diag: Arc<dyn Fn(&crate::ProcessList, bool) + Send + Sync> = {
+            let cache_diag = cache_tick.clone();
+            let shared_diag = shared.clone();
+            let plain_diag = diag_plain_text.clone();
+            Arc::new(move |ui: &crate::ProcessList, clear_feedback: bool| {
+                ui.set_diag_visible(true);
+                ui.set_diag_busy(true);
+                if clear_feedback {
+                    ui.set_diag_feedback_text(SharedString::new());
+                    ui.set_diag_feedback_kind(0);
+                }
+                let snapshot = cache_diag.lock().unwrap().clone();
+                let sys_status = assess_system_handles(&snapshot, &shared_diag);
+                let threshold = shared_diag.handle_threshold;
+                let weak = ui.as_weak();
+                let plain_slot = plain_diag.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kernel-diag".into())
+                    .spawn(move || {
+                        let report = crate::kernel_diag::collect_live_diagnosis(
+                            snapshot.summary,
+                            &snapshot.rows,
+                            sys_status.as_ref(),
+                            threshold,
+                        );
+                        *plain_slot.lock().unwrap() = report.plain_text.clone();
+                        let rows_ui: Vec<crate::DiagFindingRow> = report
+                            .findings
+                            .into_iter()
+                            .map(|f| crate::DiagFindingRow {
+                                title: f.title.into(),
+                                metric: f.metric.into(),
+                                category_code: f.category.code(),
+                                category_badge: f.category.badge().into(),
+                                action_text: f.action_text.into(),
+                                locate_filter: f.locate_filter.unwrap_or_default().into(),
+                                restart_services: f.restart_services.join(",").into(),
+                                restart_label: f.restart_label.into(),
+                            })
+                            .collect();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.set_diag_busy(false);
+                                ui.set_diag_summary(report.summary_line.into());
+                                ui.set_diag_verdict_level(report.verdict.level);
+                                ui.set_diag_verdict_headline(report.verdict.headline.into());
+                                ui.set_diag_verdict_detail(report.verdict.detail.into());
+                                ui.set_diag_findings(slint::ModelRc::new(slint::VecModel::from(
+                                    rows_ui,
+                                )));
+                                ui.set_diag_handle_breakdown(report.handle_breakdown.into());
+                            }
+                        });
+                    });
+            })
+        };
+
+        {
+            let weak_diag = ui.as_weak();
+            let runner = run_kernel_diag.clone();
+            ui.on_kernel_diag_requested(move || {
+                if let Some(ui) = weak_diag.upgrade() {
+                    runner(&ui, true);
+                }
+            });
+        }
+        {
+            let weak_diag = ui.as_weak();
+            let runner = run_kernel_diag.clone();
+            let sub_diag = sub_handle.clone();
+            ui.on_diag_refresh(move || {
+                sub_diag.request_sample_now();
+                if let Some(ui) = weak_diag.upgrade() {
+                    runner(&ui, false);
+                }
+            });
+        }
+        {
+            let weak_diag = ui.as_weak();
+            ui.on_diag_close(move || {
+                if let Some(ui) = weak_diag.upgrade() {
+                    ui.set_diag_visible(false);
+                }
+            });
+        }
+        {
+            let weak_diag = ui.as_weak();
+            let plain_copy = diag_plain_text.clone();
+            ui.on_diag_copy(move || {
+                let text = plain_copy.lock().unwrap().clone();
+                if text.is_empty() {
+                    return;
+                }
+                set_clipboard_text(&text);
+                if let Some(ui) = weak_diag.upgrade() {
+                    ui.set_diag_feedback_kind(2);
+                    ui.set_diag_feedback_text("已复制系统诊断报告到剪贴板".into());
+                }
+            });
+        }
+        {
+            let weak_diag = ui.as_weak();
+            let cache_loc = cache_tick.clone();
+            let sort_loc = sort.clone();
+            let search_loc = search.clone();
+            let expanded_loc = expanded.clone();
+            let selection_loc = selection.clone();
+            let shared_loc = shared.clone();
+            ui.on_diag_locate(move |filter: slint::SharedString| {
+                let Some(ui) = weak_diag.upgrade() else {
+                    return;
+                };
+                ui.set_diag_visible(false);
+                let raw = filter.trim().to_string();
+                let keyword = raw
+                    .strip_suffix(".exe")
+                    .or_else(|| raw.strip_suffix(".EXE"))
+                    .unwrap_or(&raw)
+                    .to_string();
+                {
+                    let mut nav = shared_loc.navigation.lock().unwrap();
+                    nav.filter = None;
+                    nav.pending = None;
+                    nav.notice.clear();
+                }
+                *search_loc.lock().unwrap() = keyword.clone();
+                ui.set_search_text(keyword.into());
+                render(
+                    &ui,
+                    &cache_loc,
+                    &sort_loc,
+                    &search_loc,
+                    &expanded_loc,
+                    &selection_loc,
+                    &shared_loc,
+                );
+            });
+        }
+        {
+            let weak_diag = ui.as_weak();
+            let runner = run_kernel_diag.clone();
+            let sub_diag = sub_handle.clone();
+            ui.on_diag_restart_service(move |services_csv: slint::SharedString, title: slint::SharedString| {
+                let Some(ui) = weak_diag.upgrade() else {
+                    return;
+                };
+                let services: Vec<String> = services_csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if services.is_empty() {
+                    return;
+                }
+                ui.set_diag_action_busy(true);
+                ui.set_diag_feedback_kind(1);
+                ui.set_diag_feedback_text(format!("正在重启服务：{}（{}）…", services.join("、"), title).into());
+                let weak_done = weak_diag.clone();
+                let runner_done = runner.clone();
+                let sub_done = sub_diag.clone();
+                let _ = std::thread::Builder::new()
+                    .name("diag-restart-service".into())
+                    .spawn(move || {
+                        let resp = find_stutter_core::process_control::restart_services_smart(&services);
+                        let ok = resp.is_ok();
+                        let msg = resp.message.clone();
+                        if ok {
+                            sub_done.request_sample_now();
+                            std::thread::sleep(Duration::from_millis(650));
+                        }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_done.upgrade() {
+                                ui.set_diag_action_busy(false);
+                                ui.set_diag_feedback_kind(if ok { 2 } else { 3 });
+                                ui.set_diag_feedback_text(msg.into());
+                                if ok && ui.get_diag_visible() {
+                                    runner_done(&ui, false);
+                                }
+                            }
+                        });
+                    });
+            });
+        }
+
         let resize_session =
             std::rc::Rc::new(std::cell::RefCell::new(ResizeSession::default()));
 
@@ -5082,20 +5293,71 @@ struct ProcessNavigation {
     notice: String,
 }
 
-fn highest_handles<'a>(rows: impl Iterator<Item = &'a ProcessRow>, threshold: u32) -> Option<(&'a ProcessRow, u32)> {
+// C6: 更新并评估 System (PID 4) 的句柄基线与上涨趋势
+fn assess_system_handles(
+    snapshot: &ProcessSnapshot,
+    shared: &RenderShared,
+) -> Option<crate::kernel_diag::SystemHandleStatus> {
+    let sys_handles = snapshot
+        .rows
+        .iter()
+        .find(|r| crate::kernel_diag::is_system_kernel_process(r.pid, &r.name))
+        .and_then(|r| r.handle_count)?;
+    let mut trend = shared.system_handle_trend.lock().unwrap();
+    let sample_at = snapshot.sample_started.unwrap_or_else(Instant::now);
+    trend.record(sample_at, sys_handles);
+    Some(trend.assess(sys_handles, snapshot.rows.len(), shared.handle_threshold))
+}
+
+fn highest_handles<'a>(
+    rows: impl Iterator<Item = &'a ProcessRow>,
+    threshold: u32,
+    process_count: usize,
+    sys_status: Option<&crate::kernel_diag::SystemHandleStatus>,
+) -> Option<(&'a ProcessRow, u32)> {
     rows.filter_map(|r| Some((r, r.handle_count?)))
-        .filter(|(_, count)| *count > threshold)
+        .filter(|(r, count)| {
+            crate::kernel_diag::is_process_handle_high(
+                r.pid,
+                &r.name,
+                *count,
+                threshold,
+                process_count,
+                sys_status,
+            )
+        })
         .max_by_key(|(row, count)| (*count, std::cmp::Reverse(row.pid)))
 }
 
-fn apply_handle_badge(item: &mut crate::ProcessRowData, count: Option<u32>, threshold: u32) {
-    if let Some(count) = count.filter(|count| *count > threshold) {
+fn apply_handle_badge(
+    item: &mut crate::ProcessRowData,
+    pid: u32,
+    name: &str,
+    count: Option<u32>,
+    threshold: u32,
+    process_count: usize,
+    sys_status: Option<&crate::kernel_diag::SystemHandleStatus>,
+) {
+    if let Some(count) = count.filter(|count| {
+        crate::kernel_diag::is_process_handle_high(
+            pid,
+            name,
+            *count,
+            threshold,
+            process_count,
+            sys_status,
+        )
+    }) {
         item.handle_high = true;
         item.handle_badge = format!("⚠ {}句柄", short_handles(count)).into();
     }
 }
 
-fn render_resource_summary(ui: &crate::ProcessList, snapshot: &ProcessSnapshot, shared: &RenderShared) {
+fn render_resource_summary(
+    ui: &crate::ProcessList,
+    snapshot: &ProcessSnapshot,
+    shared: &RenderShared,
+) -> Option<crate::kernel_diag::SystemHandleStatus> {
     let (physical, ratio, pool, pool_tip, handles) = snapshot.summary.map_or_else(
         || ("内存 —".into(), 0.0, "内核池 —".into(), String::new(), "句柄 —".into()),
         |s| s.labels_compact(),
@@ -5106,13 +5368,33 @@ fn render_resource_summary(ui: &crate::ProcessList, snapshot: &ProcessSnapshot, 
     ui.set_system_pool_tip(pool_tip.into());
     ui.set_system_handles_text(handles.into());
     ui.set_system_pool_level(snapshot.summary.map_or(0, |s| s.pool_level()));
-    let highest = highest_handles(snapshot.rows.iter(), shared.handle_threshold);
-    let alert = highest.map_or_else(String::new, |(r, n)| {
-        format!("句柄偏高 · {} ({})", r.name, short_handles(n))
-    });
+
+    let sys_status = assess_system_handles(snapshot, shared);
+    let highest = highest_handles(
+        snapshot.rows.iter(),
+        shared.handle_threshold,
+        snapshot.rows.len(),
+        sys_status.as_ref(),
+    );
+    let (alert, is_sys_alert) = match highest {
+        Some((r, n)) if crate::kernel_diag::is_system_kernel_process(r.pid, &r.name) => {
+            let reason = match &sys_status {
+                Some(crate::kernel_diag::SystemHandleStatus::Growing { per_min, .. }) => {
+                    format!("系统句柄上涨 · {} ({} · +{}/分)", r.name, short_handles(n), per_min)
+                }
+                _ => format!("系统句柄异常 · {} ({})", r.name, short_handles(n)),
+            };
+            (reason, true)
+        }
+        Some((r, n)) => (format!("句柄偏高 · {} ({})", r.name, short_handles(n)), false),
+        None => (String::new(), false),
+    };
     ui.set_handle_alert_text(alert.into());
+    ui.set_handle_alert_is_system(is_sys_alert);
     shared.navigation.lock().unwrap().displayed_alert =
-        highest.map(|(r, _)| ProcessTarget::from_row(r));
+        highest.filter(|(r, _)| !crate::kernel_diag::is_system_kernel_process(r.pid, &r.name))
+            .map(|(r, _)| ProcessTarget::from_row(r));
+    sys_status
 }
 
 
@@ -5121,6 +5403,7 @@ fn resolve_navigation(
     groups: &[GroupedProcess],
     snapshot: &ProcessSnapshot,
     threshold: u32,
+    sys_status: Option<&crate::kernel_diag::SystemHandleStatus>,
 ) -> Option<(String, String)> {
     let (target, requested) = nav.pending.as_ref()?;
     if requested.is_some_and(|since| snapshot.sample_started.is_none_or(|t| t < since)) {
@@ -5135,7 +5418,18 @@ fn resolve_navigation(
             .map(|r| (g, r))
     });
     match matched {
-        Some((g, r)) if r.handle_count.is_some_and(|h| h > threshold) => {
+        Some((g, r))
+            if r.handle_count.is_some_and(|h| {
+                crate::kernel_diag::is_process_handle_high(
+                    r.pid,
+                    &r.name,
+                    h,
+                    threshold,
+                    snapshot.rows.len(),
+                    sys_status,
+                )
+            }) =>
+        {
             let key = group_key(g);
             let name = target.name.clone();
             nav.filter = Some(ProcessFilter::Instance(target));
@@ -5162,6 +5456,7 @@ struct RenderShared {
     highlight_pct: f32,
     handle_threshold: u32,
     navigation: Mutex<ProcessNavigation>,
+    system_handle_trend: Mutex<crate::kernel_diag::SystemHandleTrend>,
     render_pending: AtomicBool,
 }
 
@@ -5242,7 +5537,7 @@ fn render(
     let total_mem = snapshot.total_mem;
     let rates_ready = snapshot.full_at.is_some();
     let highlight_pct = shared.highlight_pct;
-    render_resource_summary(ui, &snapshot, shared);
+    let sys_status = render_resource_summary(ui, &snapshot, shared);
 
     let (column, ascending) = {
         let s = sort.lock().unwrap();
@@ -5262,9 +5557,13 @@ fn render(
     ui.set_sort_ascending(ascending);
 
     let mut nav = shared.navigation.lock().unwrap();
-    if let Some((name, key)) =
-        resolve_navigation(&mut nav, &groups, &snapshot, shared.handle_threshold)
-    {
+    if let Some((name, key)) = resolve_navigation(
+        &mut nav,
+        &groups,
+        &snapshot,
+        shared.handle_threshold,
+        sys_status.as_ref(),
+    ) {
         *search.lock().unwrap() = name.clone();
         ui.set_search_text(name.into());
         expanded.lock().unwrap().insert(key);
@@ -5328,7 +5627,15 @@ fn render(
     let mut items: Vec<crate::ProcessRowData> = Vec::new();
     let make_row = |r: &ProcessRow, is_child: bool, is_main_child: bool| {
         let mut item = row_display(r, nb_cpus, highlight_pct, is_child, is_main_child, rates_ready);
-        apply_handle_badge(&mut item, r.handle_count, shared.handle_threshold);
+        apply_handle_badge(
+            &mut item,
+            r.pid,
+            &r.name,
+            r.handle_count,
+            shared.handle_threshold,
+            total_procs,
+            sys_status.as_ref(),
+        );
         item.located = target.is_some_and(|t| t.matches(r));
         item
     };
@@ -5351,12 +5658,20 @@ fn render(
             let largest = highest_handles(
                 std::iter::once(&g.root).chain(&g.children),
                 shared.handle_threshold,
+                total_procs,
+                sys_status.as_ref(),
             );
-            apply_handle_badge(
-                &mut group,
-                largest.map(|(_, count)| count),
-                shared.handle_threshold,
-            );
+            if let Some((row, count)) = largest {
+                apply_handle_badge(
+                    &mut group,
+                    row.pid,
+                    &row.name,
+                    Some(count),
+                    shared.handle_threshold,
+                    total_procs,
+                    sys_status.as_ref(),
+                );
+            }
             items.push(group);
             if is_expanded {
                 for w in &g.windows {
@@ -5525,6 +5840,7 @@ mod tests {
             pid: 4242,
             created_at: None,
             handle_count: Some(120),
+            thread_count: Some(8),
             parent_pid: 0,
             name: "node.exe".into(),
             display_name: "Node.js".into(),

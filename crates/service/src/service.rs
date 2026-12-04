@@ -179,7 +179,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let net_session = net_tracer.session();
     diag_log(&format!(
         "run_foreground: NetTracer enabled={} session={} started_at={}",
-        net_enabled, net_session.id, net_session.started_at
+        net_enabled, net_session.id, net_session.started_at_unix_secs
     ));
 
 

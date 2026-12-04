@@ -1020,7 +1020,7 @@ pub fn sum_network_traffic(
     end: &str,
 ) -> anyhow::Result<(u64, u64)> {
     let t = sum_network_traffic_detail(conn, start, end)?;
-    Ok((t.sent, t.recv))
+    Ok((t.sent_bytes, t.recv_bytes))
 }
 
 

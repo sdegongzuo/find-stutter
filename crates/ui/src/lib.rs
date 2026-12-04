@@ -4,6 +4,7 @@ pub mod auto_start;
 pub mod chart;
 pub mod elevate;
 pub mod hotreload;
+pub mod kernel_diag;
 pub mod logging;
 pub mod notify;
 pub mod overlay;

@@ -51,7 +51,7 @@ pub fn show_stutter_notification(event: &StutterEvent) {
             .iter()
             .take(3)
 
-            .map(|p| format!("{} ({:.0}%, {}MB)", p.name, p.cpu_usage, p.mem_used_mb))
+            .map(|p| format!("{} ({:.0}%, {}MB)", p.name, p.cpu_usage_percent, p.mem_used_mb))
             .collect();
         culprit_lines = format!("\n元凶进程: {}", top.join("; "));
     }

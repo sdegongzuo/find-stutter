@@ -171,7 +171,7 @@ impl TrafficHistory {
         };
         let daily = self.daily.lock().unwrap();
         let summary = daily.rows.iter().find(|row| row.traffic.date == date);
-        let total = summary.map_or(0, |row| row.traffic.sent.saturating_add(row.traffic.recv));
+        let total = summary.map_or(0, |row| row.traffic.sent_bytes.saturating_add(row.traffic.recv_bytes));
         let estimated = summary.is_some_and(|row| row.estimated);
         let format_summary = |bytes| -> SharedString {
             if summary.is_none() {
@@ -182,8 +182,8 @@ impl TrafficHistory {
         };
         ui.set_detail_date(date.to_string().into());
         ui.set_detail_total(format_summary(total));
-        ui.set_detail_up(format_summary(summary.map_or(0, |row| row.traffic.sent)));
-        ui.set_detail_down(format_summary(summary.map_or(0, |row| row.traffic.recv)));
+        ui.set_detail_up(format_summary(summary.map_or(0, |row| row.traffic.sent_bytes)));
+        ui.set_detail_down(format_summary(summary.map_or(0, |row| row.traffic.recv_bytes)));
         ui.set_detail_has_prev(neighbor(&daily, date, -1).is_some());
         ui.set_detail_has_next(neighbor(&daily, date, 1).is_some());
         ui.set_detail_sort(state.sort);
@@ -251,7 +251,7 @@ fn display_rows(
         }
     }
     let query = query.trim().to_lowercase();
-    let total = |row: &DailyProcessTraffic| row.sent.saturating_add(row.recv);
+    let total = |row: &DailyProcessTraffic| row.sent_bytes.saturating_add(row.recv_bytes);
     let mut rows: Vec<_> = state
         .rows
         .iter()
@@ -265,8 +265,8 @@ fn display_rows(
         let by_name = name_a.cmp(name_b);
         let primary = match state.sort {
             0 => by_name,
-            1 => a.sent.cmp(&b.sent),
-            2 => a.recv.cmp(&b.recv),
+            1 => a.sent_bytes.cmp(&b.sent_bytes),
+            2 => a.recv_bytes.cmp(&b.recv_bytes),
             _ => total(a).cmp(&total(b)),
         };
         (if state.descending {
@@ -291,8 +291,8 @@ fn display_rows(
             };
             crate::TrafficProcessRow {
                 name: name(row).into(),
-                up: format_traffic_bytes(row.sent).into(),
-                down: format_traffic_bytes(row.recv).into(),
+                up: format_traffic_bytes(row.sent_bytes).into(),
+                down: format_traffic_bytes(row.recv_bytes).into(),
                 total: format_traffic_bytes(total(row)).into(),
                 share: share.into(),
                 ratio: ratio.min(1.0) as f32,

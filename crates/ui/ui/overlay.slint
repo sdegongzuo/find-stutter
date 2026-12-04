@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView, StandardListView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, StandardListView } from "std-widgets.slint";
 import { TrafficDailyDetail, TrafficProcessRow } from "traffic-detail.slint";
 
 
@@ -867,7 +867,8 @@ component ProcessRow inherits Rectangle {
     callback context-menu(string, int, string, bool, int);
     callback row-clicked(string, int, string, bool, int);
 
-    property <bool> row-hovered: row-ta.has-hover || chevron-ta.has-hover;
+    property <bool> chevron-hovered: false;
+    property <bool> row-hovered: row-ta.has-hover || (root.data.is-group && root.chevron-hovered);
 
     background: root.selected ? #e6f2ff
         : root.data.located ? #edf6ff
@@ -894,7 +895,7 @@ component ProcessRow inherits Rectangle {
     }
 
     row-ta := TouchArea {
-        z: 1;
+        z: 0;
         clicked => {
             root.row-clicked(
                 root.data.row-key,
@@ -918,6 +919,7 @@ component ProcessRow inherits Rectangle {
     }
 
     HorizontalLayout {
+        z: 1;
         height: 100%;
         padding-left: 6px;
         padding-right: 12px;
@@ -937,29 +939,51 @@ component ProcessRow inherits Rectangle {
             }
 
             HorizontalLayout {
-                x: root.data.is-child ? 22px : 4px;
-                width: parent.width - (root.data.is-child ? 26px : 8px);
+                x: root.data.is-child ? 22px : 2px;
+                width: parent.width - (root.data.is-child ? 26px : 6px);
                 height: 100%;
                 spacing: 6px;
 
                 Rectangle {
-                    width: 18px;
+                    width: 20px;
                     height: 100%;
 
-                    if root.data.is-group: ChevronIcon {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        expanded: root.data.is-expanded;
-                        stroke-color: root.data.is-expanded ? #1668dc : (chevron-ta.has-hover ? #18202c : #64748b);
-                    }
+                    if root.data.is-group: Rectangle {
+                        width: 100%;
+                        height: 100%;
 
-                    chevron-ta := TouchArea {
-                        z: 4;
-                        enabled: root.data.is-group;
-                        mouse-cursor: root.data.is-group ? pointer : default;
-                        clicked => {
-                            if (root.data.is-group) {
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - 22px) / 2;
+                            width: 20px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: chevron-ta.has-hover ? #e2e8f0 : transparent;
+                        }
+
+                        ChevronIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            expanded: root.data.is-expanded;
+                            stroke-color: root.data.is-expanded ? #1668dc : (chevron-ta.has-hover ? #18202c : #64748b);
+                        }
+
+                        chevron-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => { root.chevron-hovered = self.has-hover; }
+                            clicked => {
                                 root.group-toggle(root.data.group-key);
+                            }
+                            pointer-event(event) => {
+                                if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                                    root.context-menu(
+                                        root.data.row-key,
+                                        root.data.pid,
+                                        root.data.name,
+                                        root.data.is-group,
+                                        root.data.child-count,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1233,6 +1257,17 @@ component ResizeZone inherits TouchArea {
     }
 }
 
+export struct DiagFindingRow {
+    title: string,
+    metric: string,
+    category-code: int,
+    category-badge: string,
+    action-text: string,
+    locate-filter: string,
+    restart-services: string,
+    restart-label: string,
+}
+
 export component ProcessList inherits Window {
     preferred-width: 880px;
     preferred-height: 580px;
@@ -1259,8 +1294,22 @@ export component ProcessList inherits Window {
     in property <string> system-handles-text: "句柄 —";
     in property <int> system-pool-level: 0;
     in property <string> handle-alert-text: "";
+    in property <bool> handle-alert-is-system: false;
     in property <string> navigation-status: "";
     in property <bool> has-active-filter: false;
+
+    // C7: 系统资源诊断与处理建议弹窗状态
+    in property <bool> diag-visible: false;
+    in property <bool> diag-busy: false;
+    in property <bool> diag-action-busy: false;
+    in property <string> diag-summary: "";
+    in property <int> diag-verdict-level: 0;
+    in property <string> diag-verdict-headline: "";
+    in property <string> diag-verdict-detail: "";
+    in property <[DiagFindingRow]> diag-findings: [];
+    in property <string> diag-handle-breakdown: "";
+    in property <string> diag-feedback-text: "";
+    in property <int> diag-feedback-kind: 0;
 
     // C3: 进程终止及操作的即时反馈条状态（0=无, 1=进行中, 2=成功, 3=警告/失败）
     in property <string> feedback-text: "";
@@ -1283,6 +1332,7 @@ export component ProcessList inherits Window {
     in property <image> detail-icon;
     in property <bool> detail-has-icon: false;
     in property <int> detail-pid: 0;
+    in property <bool> detail-is-system: false;
 
     callback close-requested();
     callback minimize-requested();
@@ -1300,6 +1350,12 @@ export component ProcessList inherits Window {
     callback row-context-menu(string, int, string, bool, int);
     callback row-clicked(string, int, string, bool, int);
     callback handle-alert-clicked();
+    callback kernel-diag-requested();
+    callback diag-close();
+    callback diag-refresh();
+    callback diag-copy();
+    callback diag-locate(string);
+    callback diag-restart-service(string, string);
 
     callback end-selected-requested();
     callback detail-selected-requested();
@@ -1336,7 +1392,9 @@ export component ProcessList inherits Window {
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.detail-visible) {
+                if (root.diag-visible) {
+                    root.diag-close();
+                } else if (root.detail-visible) {
                     root.detail-close();
                 } else if (root.has-active-filter) {
                     root.clear-filter();
@@ -1348,14 +1406,18 @@ export component ProcessList inherits Window {
                 return accept;
             }
             if (event.text == Key.F5) {
-                root.refresh-requested();
+                if (root.diag-visible) {
+                    root.diag-refresh();
+                } else {
+                    root.refresh-requested();
+                }
                 return accept;
             }
-            if (event.text == Key.Delete && !root.detail-visible && !search-input.has-focus && root.selected-pid > 0 && !root.kill-busy) {
+            if (event.text == Key.Delete && !root.detail-visible && !root.diag-visible && !search-input.has-focus && root.selected-pid > 0 && !root.kill-busy) {
                 root.end-selected-requested();
                 return accept;
             }
-            if (event.text == Key.Return && !root.detail-visible && !search-input.has-focus && root.selected-pid > 0) {
+            if (event.text == Key.Return && !root.detail-visible && !root.diag-visible && !search-input.has-focus && root.selected-pid > 0) {
                 root.detail-selected-requested();
                 return accept;
             }
@@ -1644,12 +1706,14 @@ export component ProcessList inherits Window {
 
                         Rectangle {
                             y: (parent.height - 22px) / 2;
-                            width: pool-lbl.preferred-width + (root.system-pool-level > 0 ? 14px : 2px);
+                            width: pool-lbl.preferred-width + (root.system-pool-level > 0 ? 14px : 8px);
                             height: 22px;
                             border-radius: 6px;
-                            background: root.system-pool-level == 2 ? #fef3f2
-                                : root.system-pool-level == 1 ? #fffaeb
-                                : transparent;
+                            background: root.system-pool-level == 2
+                                ? (pool-ta.has-hover ? #fee4e2 : #fef3f2)
+                                : root.system-pool-level == 1
+                                ? (pool-ta.has-hover ? #fef0c7 : #fffaeb)
+                                : (pool-ta.has-hover ? #e8edf3 : transparent);
                             pool-lbl := Text {
                                 width: 100%;
                                 height: 100%;
@@ -1663,7 +1727,21 @@ export component ProcessList inherits Window {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
+                            pool-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.kernel-diag-requested(); }
+                            }
                             if root.system-pool-tip != "": Tooltip { text: @markdown("\{root.system-pool-tip}"); }
+                        }
+
+                        if root.system-pool-level > 0 && !root.handle-alert-is-system: ToolbarChip {
+                            y: (parent.height - self.height) / 2;
+                            height: 22px;
+                            label: "排查建议";
+                            tip: "查看内核池占用归因与处理建议（关软件 / 重启服务 / 是否需要重启电脑）";
+                            danger: root.system-pool-level == 2;
+                            active: root.system-pool-level == 1;
+                            clicked => { root.kernel-diag-requested(); }
                         }
 
                         Text {
@@ -1686,9 +1764,15 @@ export component ProcessList inherits Window {
                             }
                             ToolbarChip {
                                 y: (parent.height - self.height) / 2;
-                                label: "定位";
+                                label: root.handle-alert-is-system ? "排查建议" : "定位";
                                 danger: true;
-                                clicked => { root.handle-alert-clicked(); }
+                                clicked => {
+                                    if (root.handle-alert-is-system) {
+                                        root.kernel-diag-requested();
+                                    } else {
+                                        root.handle-alert-clicked();
+                                    }
+                                }
                             }
                         }
 
@@ -2110,14 +2194,24 @@ export component ProcessList inherits Window {
                         horizontal-stretch: 1;
                     }
 
-                    ToolbarChip {
+                    if root.detail-is-system: ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "系统诊断";
+                        active: true;
+                        clicked => {
+                            root.detail-close();
+                            root.kernel-diag-requested();
+                        }
+                    }
+
+                    if !root.detail-is-system: ToolbarChip {
                         y: (parent.height - self.height) / 2;
                         label: "打开位置";
                         enabled: root.detail-pid > 0;
                         clicked => { root.detail-open-location(); }
                     }
 
-                    ToolbarChip {
+                    if !root.detail-is-system: ToolbarChip {
                         y: (parent.height - self.height) / 2;
                         label: "结束进程";
                         danger: true;
@@ -2168,6 +2262,292 @@ export component ProcessList inherits Window {
                         vertical-alignment: top;
                         selection-background-color: #cfe4ff;
                         selection-foreground-color: #18202c;
+                    }
+                }
+            }
+        }
+    }
+
+    // C7: 系统资源诊断与处理建议弹窗（明确区分关软件、一键重启服务、重载驱动与仅重启释放）
+    Rectangle {
+        visible: root.diag-visible;
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #0f172a55;
+        z: 60;
+
+        TouchArea {
+            clicked => { root.diag-close(); }
+        }
+
+        Rectangle {
+            x: max(20px, (parent.width - min(760px, parent.width - 40px)) / 2);
+            y: max(20px, (parent.height - min(510px, parent.height - 40px)) / 2);
+            width: min(760px, parent.width - 40px);
+            height: min(510px, parent.height - 40px);
+            background: #ffffff;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: #d0d7e2;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: "系统资源诊断与处理建议";
+                            color: #18202c;
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.diag-busy ? "正在实时分析内核池与系统句柄…" : root.diag-summary;
+                            color: #526071;
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+                    }
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: root.diag-busy ? "诊断中…" : "刷新诊断";
+                        enabled: !root.diag-busy && !root.diag-action-busy;
+                        clicked => { root.diag-refresh(); }
+                    }
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        label: "复制报告";
+                        enabled: !root.diag-busy;
+                        clicked => { root.diag-copy(); }
+                    }
+
+                    WinCaptionButton {
+                        y: (parent.height - self.height) / 2;
+                        symbol: "×";
+                        tip: "关闭 (Esc)";
+                        is-close: true;
+                        clicked => { root.diag-close(); }
+                    }
+                }
+
+                Rectangle {
+                    width: 100%;
+                    height: 1px;
+                    background: #e5e9f0;
+                }
+
+                if root.diag-feedback-text != "": Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    background: root.diag-feedback-kind == 2 ? #ecfdf3
+                        : root.diag-feedback-kind == 3 ? #fef3f2
+                        : #eff6ff;
+                    border-color: root.diag-feedback-kind == 2 ? #abefc6
+                        : root.diag-feedback-kind == 3 ? #fecdca
+                        : #bfdbfe;
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: root.diag-feedback-text;
+                        color: root.diag-feedback-kind == 2 ? #067647
+                            : root.diag-feedback-kind == 3 ? #b42318
+                            : #1d4ed8;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if root.diag-verdict-headline != "": Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    background: root.diag-verdict-level == 2 ? #fef3f2
+                        : root.diag-verdict-level == 1 ? #fffaeb
+                        : #ecfdf3;
+                    border-color: root.diag-verdict-level == 2 ? #fecdca
+                        : root.diag-verdict-level == 1 ? #fedf89
+                        : #abefc6;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+
+                        Text {
+                            text: root.diag-verdict-headline;
+                            color: root.diag-verdict-level == 2 ? #b42318
+                                : root.diag-verdict-level == 1 ? #b54708
+                                : #067647;
+                            font-size: 13px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: root.diag-verdict-detail;
+                            color: #344054;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        padding-right: 4px;
+
+                        if root.diag-findings.length == 0 && !root.diag-busy: Rectangle {
+                            height: 64px;
+                            border-radius: 8px;
+                            background: #f8fafc;
+                            border-width: 1px;
+                            border-color: #e5e9f0;
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "当前未检出异常的内核驱动或高占用后台项。";
+                                color: #667085;
+                                font-size: 12.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        for item in root.diag-findings: Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #e5e9f0;
+                            background: #f8fafc;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Rectangle {
+                                        y: (parent.height - 20px) / 2;
+                                        height: 20px;
+                                        width: badge-txt.preferred-width + 12px;
+                                        border-radius: 4px;
+                                        background: item.category-code == 1 ? #ecfdf3
+                                            : item.category-code == 2 ? #eff6ff
+                                            : item.category-code == 3 ? #fffaeb
+                                            : item.category-code == 4 ? #fef3f2
+                                            : #eef2f6;
+                                        border-width: 1px;
+                                        border-color: item.category-code == 1 ? #abefc6
+                                            : item.category-code == 2 ? #bfdbfe
+                                            : item.category-code == 3 ? #fedf89
+                                            : item.category-code == 4 ? #fecdca
+                                            : #d0d7e2;
+
+                                        badge-txt := Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: item.category-badge;
+                                            color: item.category-code == 1 ? #067647
+                                                : item.category-code == 2 ? #1d4ed8
+                                                : item.category-code == 3 ? #b54708
+                                                : item.category-code == 4 ? #b42318
+                                                : #475467;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: item.title;
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: item.metric;
+                                        color: #475467;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: item.action-text;
+                                        color: #475467;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if item.restart-services != "": ToolbarChip {
+                                        y: (parent.height - self.height) / 2;
+                                        height: 24px;
+                                        label: root.diag-action-busy ? "重启中…" : item.restart-label;
+                                        active: true;
+                                        enabled: !root.diag-action-busy && !root.diag-busy;
+                                        clicked => { root.diag-restart-service(item.restart-services, item.title); }
+                                    }
+
+                                    if item.locate-filter != "": ToolbarChip {
+                                        y: (parent.height - self.height) / 2;
+                                        height: 24px;
+                                        label: "定位";
+                                        enabled: !root.diag-action-busy;
+                                        clicked => { root.diag-locate(item.locate-filter); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.diag-handle-breakdown != "": Rectangle {
+                    height: 26px;
+                    border-radius: 6px;
+                    background: #f1f5f9;
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: root.diag-handle-breakdown;
+                        color: #475467;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
             }

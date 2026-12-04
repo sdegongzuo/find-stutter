@@ -77,9 +77,9 @@ where
         for (i, p) in trend.iter().enumerate() {
             let x0 = i as f64;
             let x1 = x0 + 0.7;
-            let y_minor = p.minor as f64;
-            let y_major = y_minor + p.major as f64;
-            let y_crit = y_major + p.critical as f64;
+            let y_minor = p.minor_count as f64;
+            let y_major = y_minor + p.major_count as f64;
+            let y_crit = y_major + p.critical_count as f64;
 
             let _ = chart.draw_series(std::iter::once(Rectangle::new(
                 [(x0, 0.0), (x1, y_minor)],
@@ -152,7 +152,7 @@ pub(crate) fn render_resource_chart<F>(
         let bucket_count: f64 =
             (((data.span_secs + data.bucket_secs - 1) / data.bucket_secs) as f64) + 1.0;
         let max_disk = data.max_disk();
-        let has_gpu = view.gpu && data.points.iter().any(|p| p.gpu_avg.is_some());
+        let has_gpu = view.gpu && data.points.iter().any(|p| p.gpu_avg_pct.is_some());
 
 
         let mut chart = ChartBuilder::on(&root)
@@ -182,7 +182,7 @@ pub(crate) fn render_resource_chart<F>(
             .ok();
 
 
-        for ex in &data.event_x {
+        for ex in &data.event_bucket_indices {
             let x = *ex as f64;
             chart
                 .draw_series(std::iter::once(PathElement::new(
@@ -196,14 +196,14 @@ pub(crate) fn render_resource_chart<F>(
         if view.cpu {
             chart
                 .draw_series(std::iter::once(Polygon::new(
-                    band_polygon(&data.points, |p| p.cpu_min as f64, |p| p.cpu_max as f64),
+                    band_polygon(&data.points, |p| p.cpu_min_pct as f64, |p| p.cpu_max_pct as f64),
                     RGBColor(0xc4, 0x4c, 0x4c).mix(0.15).filled(),
                 )))
                 .ok();
 
             chart
                 .draw_series(LineSeries::new(
-                    data.points.iter().map(|p| (p.x as f64, p.cpu_avg as f64)),
+                    data.points.iter().map(|p| (p.bucket_index as f64, p.cpu_avg_pct as f64)),
                     RGBColor(0xc4, 0x4c, 0x4c),
                 ))
                 .ok();
@@ -211,14 +211,14 @@ pub(crate) fn render_resource_chart<F>(
         if view.mem {
             chart
                 .draw_series(std::iter::once(Polygon::new(
-                    band_polygon(&data.points, |p| p.mem_min as f64, |p| p.mem_max as f64),
+                    band_polygon(&data.points, |p| p.mem_min_pct as f64, |p| p.mem_max_pct as f64),
                     RGBColor(0x4c, 0x9a, 0xc4).mix(0.15).filled(),
                 )))
                 .ok();
 
             chart
                 .draw_series(LineSeries::new(
-                    data.points.iter().map(|p| (p.x as f64, p.mem_avg as f64)),
+                    data.points.iter().map(|p| (p.bucket_index as f64, p.mem_avg_pct as f64)),
                     RGBColor(0x4c, 0x9a, 0xc4),
                 ))
                 .ok();
@@ -229,7 +229,7 @@ pub(crate) fn render_resource_chart<F>(
                 .draw_series(LineSeries::new(
                     data.points
                         .iter()
-                        .filter_map(|p| p.gpu_avg.map(|g| (p.x as f64, g as f64))),
+                        .filter_map(|p| p.gpu_avg_pct.map(|g| (p.bucket_index as f64, g as f64))),
                     RGBColor(0xe0, 0xa8, 0x30),
                 ))
                 .ok();
@@ -253,15 +253,15 @@ pub(crate) fn render_resource_chart<F>(
                 .draw_series(std::iter::once(Polygon::new(
                     band_polygon(
                         &data.points,
-                        |p| norm(p.disk_read_min),
-                        |p| norm(p.disk_read_max),
+                        |p| norm(p.disk_read_min_bps),
+                        |p| norm(p.disk_read_max_bps),
                     ),
                     RGBColor(0x6a, 0xb1, 0x4c).mix(0.15).filled(),
                 )))
                 .ok();
             chart
                 .draw_series(LineSeries::new(
-                    data.points.iter().map(|p| (p.x as f64, norm(p.disk_read_avg))),
+                    data.points.iter().map(|p| (p.bucket_index as f64, norm(p.disk_read_avg_bps))),
                     RGBColor(0x6a, 0xb1, 0x4c),
                 ))
                 .ok();
@@ -271,15 +271,15 @@ pub(crate) fn render_resource_chart<F>(
                 .draw_series(std::iter::once(Polygon::new(
                     band_polygon(
                         &data.points,
-                        |p| norm(p.disk_write_min),
-                        |p| norm(p.disk_write_max),
+                        |p| norm(p.disk_write_min_bps),
+                        |p| norm(p.disk_write_max_bps),
                     ),
                     RGBColor(0xb0, 0x7c, 0xc4).mix(0.15).filled(),
                 )))
                 .ok();
             chart
                 .draw_series(LineSeries::new(
-                    data.points.iter().map(|p| (p.x as f64, norm(p.disk_write_avg))),
+                    data.points.iter().map(|p| (p.bucket_index as f64, norm(p.disk_write_avg_bps))),
                     RGBColor(0xb0, 0x7c, 0xc4),
                 ))
                 .ok();
@@ -345,7 +345,7 @@ fn band_polygon(
     min: impl Fn(&ResourcePoint) -> f64,
     max: impl Fn(&ResourcePoint) -> f64,
 ) -> Vec<(f64, f64)> {
-    let fwd: Vec<(f64, f64)> = points.iter().map(|p| (p.x as f64, min(p))).collect();
-    let rev: Vec<(f64, f64)> = points.iter().rev().map(|p| (p.x as f64, max(p))).collect();
+    let fwd: Vec<(f64, f64)> = points.iter().map(|p| (p.bucket_index as f64, min(p))).collect();
+    let rev: Vec<(f64, f64)> = points.iter().rev().map(|p| (p.bucket_index as f64, max(p))).collect();
     fwd.into_iter().chain(rev).collect()
 }

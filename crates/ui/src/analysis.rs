@@ -301,12 +301,12 @@ impl AnalysisWindow {
             if let Some(snap) = snapshot {
                 info.push_str(&format!(
                     " | 采样 CPU {:.1}% 内存 {:.1}% 磁盘读 {} 写 {}",
-                    snap.cpu,
-                    snap.mem,
-                    fmt_bytes(snap.disk_read),
-                    fmt_bytes(snap.disk_write)
+                    snap.cpu_usage_percent,
+                    snap.mem_usage_percent,
+                    fmt_bytes(snap.disk_read_bps),
+                    fmt_bytes(snap.disk_write_bps)
                 ));
-                if let Some(g) = snap.gpu {
+                if let Some(g) = snap.gpu_usage_percent {
                     info.push_str(&format!(" GPU {:.1}%", g));
                 }
             }
@@ -1299,15 +1299,15 @@ impl AnalysisRefresh {
                         .into_iter()
                         .take_while(|_| token.is_current())
                         .map(|event| {
-                            let bucket = ((event.ts_secs - data.base_secs) / data.bucket_secs)
+                            let bucket = ((event.ts_secs - data.start_unix_secs) / data.bucket_secs)
                                 .clamp(0, bucket_count - 1);
                             let snapshot = read_event_json(&read, event.id, "SELECT snapshot FROM stutter_events WHERE id = ?1")
                                 .and_then(|sample| Some(EventSnapshot {
-                                    cpu: sample.get("cpu_usage")?.as_f64()? as f32,
-                                    mem: sample.get("mem_usage_percent")?.as_f64()? as f32,
-                                    disk_read: sample.get("disk_read_bps")?.as_f64()?,
-                                    disk_write: sample.get("disk_write_bps")?.as_f64()?,
-                                    gpu: sample.get("gpu_usage").and_then(|v| v.as_f64()).map(|v| v as f32),
+                                    cpu_usage_percent: sample.get("cpu_usage")?.as_f64()? as f32,
+                                    mem_usage_percent: sample.get("mem_usage_percent")?.as_f64()? as f32,
+                                    disk_read_bps: sample.get("disk_read_bps")?.as_f64()?,
+                                    disk_write_bps: sample.get("disk_write_bps")?.as_f64()?,
+                                    gpu_usage_percent: sample.get("gpu_usage").and_then(|v| v.as_f64()).map(|v| v as f32),
                                 }));
                             (bucket, event, snapshot)
                         })
@@ -1461,11 +1461,11 @@ fn in_period(time: &str, period: &str, bucket_index: i32) -> bool {
 
 fn set_kpi(ui: &crate::Analysis, kpi: Option<analytics::KpiSummary>, fallback: &str) {
     if let Some(kpi) = kpi {
-        ui.set_kpi_today(SharedString::from(kpi.today_count.to_string()));
+        ui.set_kpi_today(SharedString::from(kpi.event_count.to_string()));
         ui.set_kpi_worst(SharedString::from(analytics::format_duration(
             kpi.worst_duration_ms,
         )));
-        ui.set_kpi_peak(SharedString::from(kpi.peak_hour));
+        ui.set_kpi_peak(SharedString::from(kpi.peak_period));
         ui.set_kpi_top(SharedString::from(kpi.top_culprit));
     } else {
         ui.set_kpi_today(SharedString::from(fallback));
@@ -1475,7 +1475,7 @@ fn set_kpi(ui: &crate::Analysis, kpi: Option<analytics::KpiSummary>, fallback: &
     }
 }
 
-fn set_culprits(ui: &crate::Analysis, culprits: Option<Vec<analytics::CulpritAgg>>, label: &str) {
+fn set_culprits(ui: &crate::Analysis, culprits: Option<Vec<analytics::CulpritSummary>>, label: &str) {
     let Some(culprits) = culprits else {
         ui.set_has_culprits(false);
         ui.set_culprit_conclusion(SharedString::from("—"));
@@ -1488,7 +1488,7 @@ fn set_culprits(ui: &crate::Analysis, culprits: Option<Vec<analytics::CulpritAgg
             name: SharedString::from(c.name.clone()),
             count: SharedString::from(format!("{} 次", c.count)),
             duration: SharedString::from(analytics::format_duration(c.total_duration_ms)),
-            max_cpu: SharedString::from(format!("{:.1}%", c.max_cpu)),
+            max_cpu: SharedString::from(format!("{:.1}%", c.max_cpu_percent)),
             max_mem: SharedString::from(format!("{} MB", c.max_mem_mb)),
             bar_fraction: c.count as f32 / max_count as f32,
         })

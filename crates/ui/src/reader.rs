@@ -443,16 +443,16 @@ impl DbReader {
                 &now.to_rfc3339(),
             )?;
             let today_estimated = snap.today_estimated;
-            let week_estimated = snap.before_estimated || snap.today_estimated;
+            let week_estimated = snap.week_before_today_estimated || snap.today_estimated;
             *cursor = Some(TrafficCursor {
                 week_start,
                 today_start,
-                last_id: snap.max_id,
-                before_sent: snap.before_sent,
-                before_recv: snap.before_recv,
-                before_estimated: snap.before_estimated,
-                today_sent: snap.today_sent,
-                today_recv: snap.today_recv,
+                last_id: snap.max_sample_id,
+                before_sent: snap.week_before_today_sent_bytes,
+                before_recv: snap.week_before_today_recv_bytes,
+                before_estimated: snap.week_before_today_estimated,
+                today_sent: snap.today_sent_bytes,
+                today_recv: snap.today_recv_bytes,
                 today_estimated,
                 last_full: std::time::Instant::now(),
             });
@@ -466,10 +466,10 @@ impl DbReader {
                 &now.to_rfc3339(),
                 c.last_id,
             )?;
-            c.today_sent = c.today_sent.saturating_add(delta.sent);
-            c.today_recv = c.today_recv.saturating_add(delta.recv);
+            c.today_sent = c.today_sent.saturating_add(delta.sent_bytes);
+            c.today_recv = c.today_recv.saturating_add(delta.recv_bytes);
             c.today_estimated |= delta.estimated;
-            c.last_id = delta.max_id;
+            c.last_id = delta.max_sample_id;
             let today_estimated = c.today_estimated;
             let week_estimated = c.before_estimated || c.today_estimated;
             drop(cursor);
