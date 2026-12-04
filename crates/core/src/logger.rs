@@ -31,19 +31,19 @@ pub const PROCESS_NET_RETENTION_SECS: i64 = 180;
 pub struct ProcessNetRow {
     pub pid: u32,
     pub session_id: u64,
-    pub pid_start: u64,
+    pub process_start_100ns: u64,
     pub sent_bps: u64,
     pub recv_bps: u64,
-    pub sent_total: u64,
-    pub recv_total: u64,
+    pub sent_session_total_bytes: u64,
+    pub recv_session_total_bytes: u64,
 }
 
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct DailyProcessTraffic {
     pub name: String,
-    pub sent: u64,
-    pub recv: u64,
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
 }
 
 
@@ -65,8 +65,8 @@ pub fn daily_process_traffic(
     let rows = stmt.query_map([day.to_string()], |row| {
         Ok(DailyProcessTraffic {
             name: row.get(0)?,
-            sent: row.get::<_, i64>(1)?.max(0) as u64,
-            recv: row.get::<_, i64>(2)?.max(0) as u64,
+            sent_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+            recv_bytes: row.get::<_, i64>(2)?.max(0) as u64,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -392,14 +392,14 @@ impl Logger {
             )?;
             for s in &self.buffer {
                 let core_str: String = s
-                    .cpu_per_core
+                    .cpu_per_core_percent
                     .iter()
                     .map(|v| v.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
                 stmt.execute(params![
                     s.timestamp.to_rfc3339(),
-                    s.cpu_usage,
+                    s.cpu_usage_percent,
                     core_str,
                     s.cpu_freq_mhz,
                     s.mem_usage_percent,
@@ -411,17 +411,17 @@ impl Logger {
                     s.disk_write_bps as i64,
                     s.net_sent_bps as i64,
                     s.net_recv_bps as i64,
-                    s.net_sent_total as i64,
-                    s.net_recv_total as i64,
-                    s.net_sent_bytes as i64,
-                    s.net_recv_bytes as i64,
-                    s.gpu_usage,
-                    s.cpu_temp,
-                    s.gpu_temp,
+                    s.net_sent_cumulative_bytes as i64,
+                    s.net_recv_cumulative_bytes as i64,
+                    s.net_sent_delta_bytes as i64,
+                    s.net_recv_delta_bytes as i64,
+                    s.gpu_usage_percent,
+                    s.cpu_temp_celsius,
+                    s.gpu_temp_celsius,
                     s.process_count as i64,
                     s.thread_count as i64,
                     s.commit_bytes as i64,
-                    s.commit_limit as i64,
+                    s.commit_limit_bytes as i64,
                     s.page_reads_per_sec,
                     s.disk_busy_percent,
                     s.disk_avg_io_ms,
@@ -442,11 +442,11 @@ impl Logger {
                     ts,
                     d.pid as i64,
                     d.session_id as i64,
-                    d.pid_start as i64,
+                    d.process_start_100ns as i64,
                     d.sent_bps as i64,
                     d.recv_bps as i64,
-                    d.sent_total as i64,
-                    d.recv_total as i64,
+                    d.sent_session_total_bytes as i64,
+                    d.recv_session_total_bytes as i64,
                 ])?;
             }
         }
@@ -859,15 +859,15 @@ pub fn read_latest_sample_summary(
         |row| {
             Ok(LatestSampleSummary {
                 timestamp: row.get(0)?,
-                cpu_usage: row.get::<_, Option<f32>>(1)?.unwrap_or(0.0),
+                cpu_usage_percent: row.get::<_, Option<f32>>(1)?.unwrap_or(0.0),
                 mem_usage_percent: row.get::<_, Option<f32>>(2)?.unwrap_or(0.0),
                 mem_available_mb: row.get::<_, Option<i64>>(3)?.unwrap_or(0) as u64,
                 net_sent_bps: row.get::<_, Option<i64>>(4)?.unwrap_or(0) as u64,
                 net_recv_bps: row.get::<_, Option<i64>>(5)?.unwrap_or(0) as u64,
                 disk_read_bps: row.get::<_, Option<i64>>(6)?.unwrap_or(0) as u64,
                 disk_write_bps: row.get::<_, Option<i64>>(7)?.unwrap_or(0) as u64,
-                gpu_usage: row.get::<_, Option<f32>>(8)?,
-                cpu_temp: row.get::<_, Option<f32>>(9)?,
+                gpu_usage_percent: row.get::<_, Option<f32>>(8)?,
+                cpu_temp_celsius: row.get::<_, Option<f32>>(9)?,
             })
         },
     )
@@ -878,16 +878,15 @@ pub fn read_latest_sample_summary(
 #[derive(Debug, Clone)]
 pub struct LatestSampleSummary {
     pub timestamp: String,
-    pub cpu_usage: f32,
-
+    pub cpu_usage_percent: f32,
     pub mem_usage_percent: f32,
     pub mem_available_mb: u64,
     pub net_sent_bps: u64,
     pub net_recv_bps: u64,
     pub disk_read_bps: u64,
     pub disk_write_bps: u64,
-    pub gpu_usage: Option<f32>,
-    pub cpu_temp: Option<f32>,
+    pub gpu_usage_percent: Option<f32>,
+    pub cpu_temp_celsius: Option<f32>,
 }
 
 
@@ -976,11 +975,8 @@ fn row_estimated(has_bytes_col: bool) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TrafficEstimate {
-
-    pub sent: u64,
-
-    pub recv: u64,
-
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
     pub estimated: bool,
 }
 
@@ -1045,8 +1041,8 @@ pub fn sum_network_traffic_detail(
 
 
 struct RawTraffic {
-    sent: i64,
-    recv: i64,
+    sent_bytes: i64,
+    recv_bytes: i64,
     estimated: bool,
 }
 
@@ -1063,22 +1059,21 @@ fn sum_traffic_half_open(
         row_recv_bytes(has_bytes),
         row_estimated(has_bytes),
     );
-    let (sent, recv, estimated): (i64, i64, i64) =
+    let (sent_bytes, recv_bytes, estimated): (i64, i64, i64) =
         conn.query_row(&sql, params![start_incl, end_excl], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     Ok(RawTraffic {
-        sent,
-        recv,
+        sent_bytes,
+        recv_bytes,
         estimated: estimated > 0,
     })
 }
 
 fn publish_traffic(raw: RawTraffic) -> TrafficEstimate {
     TrafficEstimate {
-
-        sent: raw.sent.max(0) as u64,
-        recv: raw.recv.max(0) as u64,
+        sent_bytes: raw.sent_bytes.max(0) as u64,
+        recv_bytes: raw.recv_bytes.max(0) as u64,
         estimated: raw.estimated,
     }
 }
@@ -1086,14 +1081,10 @@ fn publish_traffic(raw: RawTraffic) -> TrafficEstimate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrafficDelta {
-
-    pub sent: i64,
-
-    pub recv: i64,
-
+    pub sent_bytes: i64,
+    pub recv_bytes: i64,
     pub estimated: bool,
-
-    pub max_id: i64,
+    pub max_sample_id: i64,
 }
 
 
@@ -1106,16 +1097,16 @@ pub fn sum_network_traffic_after_id(
     let start = normalize_bound(start);
     let end_excl = bound_exclusive_end(end);
     let has_bytes = samples_has_column(conn, "net_sent_bytes");
-    let (sent, recv, estimated, max_id): (i64, i64, i64, i64) = conn.query_row(
+    let (sent_bytes, recv_bytes, estimated, max_sample_id): (i64, i64, i64, i64) = conn.query_row(
         &traffic_after_id_sql(has_bytes),
         params![start, end_excl, after_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     Ok(TrafficDelta {
-        sent,
-        recv,
+        sent_bytes,
+        recv_bytes,
         estimated: estimated > 0,
-        max_id,
+        max_sample_id,
     })
 }
 
@@ -1137,20 +1128,13 @@ fn traffic_after_id_sql(has_bytes: bool) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrafficWindowSnapshot {
-
-    pub before_sent: i64,
-
-    pub before_recv: i64,
-
-    pub before_estimated: bool,
-
-    pub today_sent: i64,
-
-    pub today_recv: i64,
-
+    pub week_before_today_sent_bytes: i64,
+    pub week_before_today_recv_bytes: i64,
+    pub week_before_today_estimated: bool,
+    pub today_sent_bytes: i64,
+    pub today_recv_bytes: i64,
     pub today_estimated: bool,
-
-    pub max_id: i64,
+    pub max_sample_id: i64,
 }
 
 
@@ -1169,36 +1153,33 @@ pub fn snapshot_week_and_today_traffic(
         sum_traffic_half_open(&tx, &week_norm, &today_norm, has_bytes)?
     } else {
         RawTraffic {
-            sent: 0,
-            recv: 0,
+            sent_bytes: 0,
+            recv_bytes: 0,
             estimated: false,
         }
     };
     let today = sum_traffic_half_open(&tx, &today_norm, &now_excl, has_bytes)?;
-    let max_id: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM samples", [], |row| {
+    let max_sample_id: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM samples", [], |row| {
         row.get(0)
     })?;
     tx.commit()?;
     Ok(TrafficWindowSnapshot {
-        before_sent: before.sent,
-        before_recv: before.recv,
-        before_estimated: before.estimated,
-        today_sent: today.sent,
-        today_recv: today.recv,
+        week_before_today_sent_bytes: before.sent_bytes,
+        week_before_today_recv_bytes: before.recv_bytes,
+        week_before_today_estimated: before.estimated,
+        today_sent_bytes: today.sent_bytes,
+        today_recv_bytes: today.recv_bytes,
         today_estimated: today.estimated,
-        max_id,
+        max_sample_id,
     })
 }
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DailyTraffic {
-
     pub date: NaiveDate,
-
-    pub sent: u64,
-
-    pub recv: u64,
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
 }
 
 
@@ -1289,8 +1270,8 @@ pub fn daily_network_traffic_detail(
                 by_date.push(DailyTrafficDetail {
                     traffic: DailyTraffic {
                         date: day,
-                        sent: sent.max(0) as u64,
-                        recv: recv.max(0) as u64,
+                        sent_bytes: sent.max(0) as u64,
+                        recv_bytes: recv.max(0) as u64,
                     },
                     estimated: est > 0,
                 });

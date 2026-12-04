@@ -6,37 +6,28 @@ use log::{info, warn};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PidBytes {
-    pub sent: u64,
-    pub recv: u64,
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
 }
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetRate {
     pub pid: u32,
-
     pub session_id: u64,
-
-    pub pid_start: u64,
-
+    pub process_start_100ns: u64,
     pub sent_bps: u64,
-
     pub recv_bps: u64,
-
-    pub sent_bytes: u64,
-    pub recv_bytes: u64,
-
-    pub sent_total: u64,
-
-    pub recv_total: u64,
+    pub sent_delta_bytes: u64,
+    pub recv_delta_bytes: u64,
+    pub sent_session_total_bytes: u64,
+    pub recv_session_total_bytes: u64,
 }
 
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetTick {
-
     pub rates: Vec<NetRate>,
-
     pub reused_pids: Vec<u32>,
 }
 
@@ -47,10 +38,8 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NetSession {
-
     pub id: u64,
-
-    pub started_at: i64,
+    pub started_at_unix_secs: i64,
 }
 
 impl NetSession {
@@ -72,12 +61,12 @@ impl NetSession {
                 Err(_) => continue,
             }
         };
-        Self { id, started_at: chrono::Utc::now().timestamp() }
+        Self { id, started_at_unix_secs: chrono::Utc::now().timestamp() }
     }
 
 
     pub fn with_id(id: u64) -> Self {
-        Self { id, started_at: chrono::Utc::now().timestamp() }
+        Self { id, started_at_unix_secs: chrono::Utc::now().timestamp() }
     }
 
 
@@ -85,30 +74,22 @@ impl NetSession {
     fn start_new() -> Self {
         Self {
             id: NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst),
-            started_at: chrono::Utc::now().timestamp(),
+            started_at_unix_secs: chrono::Utc::now().timestamp(),
         }
     }
 }
 
 
 pub struct NetTracer {
-
     enabled: Arc<AtomicBool>,
-
     session: NetSession,
-
-    last: HashMap<u32, PidBytes>,
-
-
-    instances: HashMap<u32, u64>,
-
-    last_at: Option<std::time::Instant>,
+    last_cumulative_by_pid: HashMap<u32, PidBytes>,
+    process_start_100ns_by_pid: HashMap<u32, u64>,
+    last_tick_at: Option<std::time::Instant>,
     #[cfg(windows)]
     control: Option<windows::Win32::System::Diagnostics::Etw::CONTROLTRACE_HANDLE>,
     #[cfg(windows)]
     consumer: Option<std::thread::JoinHandle<()>>,
-
-
     #[cfg(windows)]
     done: Option<std::sync::mpsc::Receiver<()>>,
 }
@@ -123,21 +104,19 @@ impl NetTracer {
     pub fn start_with_session(session: NetSession) -> Self {
         #[cfg(windows)]
         {
-
-
             match backtrace_impl::start(Arc::new(AtomicBool::new(false))) {
                 Ok((control, consumer, done, enabled)) => {
                     info!(
                         "进程网络采集已启动（Kernel-Network ETW 实时会话, session={}, started_at={}）",
                         session.id,
-                        session.started_at
+                        session.started_at_unix_secs
                     );
                     Self {
                         enabled,
                         session,
-                        last: HashMap::new(),
-                        instances: HashMap::new(),
-                        last_at: None,
+                        last_cumulative_by_pid: HashMap::new(),
+                        process_start_100ns_by_pid: HashMap::new(),
+                        last_tick_at: None,
                         control: Some(control),
                         consumer: Some(consumer),
                         done: Some(done),
@@ -147,12 +126,10 @@ impl NetTracer {
                     warn!("进程网络采集初始化失败，该能力静默关闭: {e}");
                     Self {
                         enabled: Arc::new(AtomicBool::new(false)),
-
-
                         session,
-                        last: HashMap::new(),
-                        instances: HashMap::new(),
-                        last_at: None,
+                        last_cumulative_by_pid: HashMap::new(),
+                        process_start_100ns_by_pid: HashMap::new(),
+                        last_tick_at: None,
                         control: None,
                         consumer: None,
                         done: None,
@@ -166,9 +143,9 @@ impl NetTracer {
             Self {
                 enabled: Arc::new(AtomicBool::new(false)),
                 session,
-                last: HashMap::new(),
-                instances: HashMap::new(),
-                last_at: None,
+                last_cumulative_by_pid: HashMap::new(),
+                process_start_100ns_by_pid: HashMap::new(),
+                last_tick_at: None,
             }
         }
     }
@@ -186,18 +163,16 @@ impl NetTracer {
 
     pub fn take_rates(&mut self, start_times: Option<&HashMap<u32, u64>>) -> NetTick {
         if !self.enabled() {
-
-
-            self.last.clear();
-            self.last_at = None;
+            self.last_cumulative_by_pid.clear();
+            self.last_tick_at = None;
             return NetTick::default();
         }
         let now_at = std::time::Instant::now();
         let dt = self
-            .last_at
+            .last_tick_at
             .map(|t| now_at.duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
-        self.last_at = Some(now_at);
+        self.last_tick_at = Some(now_at);
 
         let session_id = self.session.id;
         self.collect_tick(dt, start_times, session_id)
@@ -232,23 +207,18 @@ impl NetTracer {
         F: FnOnce() -> HashMap<u32, PidBytes>,
         R: FnOnce(&[u32]) -> HashMap<u32, u64>,
     {
-
-
         let reused_pids = match start_times {
             Some(t) => self.sync_instances(t),
             None => Vec::new(),
         };
 
-
         let cur = snapshot();
         self.fill_unknown_start_times(&cur, start_times, resolve_start_times);
         let mut rates = self.compute_rates(cur, dt, session_id);
         if !reused_pids.is_empty() {
-
-
             rates.retain(|r| !reused_pids.contains(&r.pid));
             for pid in &reused_pids {
-                self.last.remove(pid);
+                self.last_cumulative_by_pid.remove(pid);
             }
         }
         NetTick {
@@ -269,19 +239,18 @@ impl NetTracer {
         let mut unknown: Vec<u32> = cur
             .keys()
             .copied()
-            .filter(|pid| !self.instances.contains_key(pid))
+            .filter(|pid| !self.process_start_100ns_by_pid.contains_key(pid))
             .collect();
         if unknown.is_empty() {
             return;
         }
-
 
         if let Some(all) = synced {
             let mut still_unknown = Vec::new();
             for pid in unknown.iter().copied() {
                 match all.get(&pid) {
                     Some(started) => {
-                        self.instances.insert(pid, *started);
+                        self.process_start_100ns_by_pid.insert(pid, *started);
                     }
                     None => still_unknown.push(pid),
                 }
@@ -292,9 +261,8 @@ impl NetTracer {
             return;
         }
 
-
         for (pid, started) in resolve(&unknown) {
-            self.instances.insert(pid, started);
+            self.process_start_100ns_by_pid.insert(pid, started);
         }
     }
 
@@ -307,39 +275,37 @@ impl NetTracer {
     ) -> Vec<NetRate> {
         let mut out = Vec::with_capacity(cur.len());
         for (pid, now) in cur.iter() {
-
-
-            let prev = self.last.get(pid);
-            let sent_bytes = now.sent.saturating_sub(prev.map_or(0, |p| p.sent));
-            let recv_bytes = now.recv.saturating_sub(prev.map_or(0, |p| p.recv));
+            let prev = self.last_cumulative_by_pid.get(pid);
+            let sent_delta_bytes = now.sent_bytes.saturating_sub(prev.map_or(0, |p| p.sent_bytes));
+            let recv_delta_bytes = now.recv_bytes.saturating_sub(prev.map_or(0, |p| p.recv_bytes));
             let (sent_bps, recv_bps) = if prev.is_some() && dt > 0.0 {
-                ((sent_bytes as f64 / dt) as u64, (recv_bytes as f64 / dt) as u64)
+                (
+                    (sent_delta_bytes as f64 / dt) as u64,
+                    (recv_delta_bytes as f64 / dt) as u64,
+                )
             } else {
                 (0, 0)
             };
             out.push(NetRate {
                 pid: *pid,
                 session_id,
-
-                pid_start: self.instances.get(pid).copied().unwrap_or(0),
+                process_start_100ns: self.process_start_100ns_by_pid.get(pid).copied().unwrap_or(0),
                 sent_bps,
                 recv_bps,
-                sent_bytes,
-                recv_bytes,
-                sent_total: now.sent,
-                recv_total: now.recv,
+                sent_delta_bytes,
+                recv_delta_bytes,
+                sent_session_total_bytes: now.sent_bytes,
+                recv_session_total_bytes: now.recv_bytes,
             });
         }
-        self.last = cur;
+        self.last_cumulative_by_pid = cur;
         out
     }
 
 
     pub fn retain_alive(&mut self, alive: &impl Fn(u32) -> bool) {
-
-
-        self.last.retain(|pid, _| alive(*pid));
-        self.instances.retain(|pid, _| alive(*pid));
+        self.last_cumulative_by_pid.retain(|pid, _| alive(*pid));
+        self.process_start_100ns_by_pid.retain(|pid, _| alive(*pid));
         if !self.enabled() {
             return;
         }
@@ -351,15 +317,15 @@ impl NetTracer {
     pub fn sync_instances(&mut self, start_times: &HashMap<u32, u64>) -> Vec<u32> {
         let mut reused = Vec::new();
         for (pid, started) in start_times.iter() {
-            if !self.last.contains_key(pid) && !self.instances.contains_key(pid) {
+            if !self.last_cumulative_by_pid.contains_key(pid)
+                && !self.process_start_100ns_by_pid.contains_key(pid)
+            {
                 continue;
             }
-            match self.instances.insert(*pid, *started) {
+            match self.process_start_100ns_by_pid.insert(*pid, *started) {
                 Some(prev) if prev != *started => {
                     reused.push(*pid);
-
-
-                    self.last.remove(pid);
+                    self.last_cumulative_by_pid.remove(pid);
                 }
                 _ => {}
             }
@@ -480,9 +446,9 @@ mod backtrace_impl {
             };
             let entry = guard.entry(pid).or_default();
             if is_sent {
-                entry.sent = entry.sent.saturating_add(size);
+                entry.sent_bytes = entry.sent_bytes.saturating_add(size);
             } else {
-                entry.recv = entry.recv.saturating_add(size);
+                entry.recv_bytes = entry.recv_bytes.saturating_add(size);
             }
         }
     }

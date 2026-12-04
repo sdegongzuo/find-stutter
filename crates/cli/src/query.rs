@@ -147,7 +147,7 @@ fn culprits_json(culprits: &[find_stutter_core::ProcessBrief]) -> Value {
                 json!({
                     "pid": c.pid,
                     "name": c.name,
-                    "cpu_usage": c.cpu_usage,
+                    "cpu_usage": c.cpu_usage_percent,
                     "mem_used_mb": c.mem_used_mb,
                 })
             })
@@ -221,9 +221,9 @@ pub fn analysis_json(
     let kpi = {
         let k = analytics::load_kpi(conn, &range)?;
         json!({
-            "count": k.today_count,
+            "count": k.event_count,
             "worst_duration_ms": k.worst_duration_ms,
-            "peak_hour": k.peak_hour,
+            "peak_hour": k.peak_period,
             "top_culprit": k.top_culprit,
         })
     };
@@ -236,10 +236,10 @@ pub fn analysis_json(
             json!({
                 "bucket": p.bucket,
                 "count": p.count,
-                "total_ms": p.total_ms,
-                "critical": p.critical,
-                "major": p.major,
-                "minor": p.minor,
+                "total_ms": p.total_duration_ms,
+                "critical": p.critical_count,
+                "major": p.major_count,
+                "minor": p.minor_count,
             })
         })
         .collect();
@@ -253,7 +253,7 @@ pub fn analysis_json(
                 "name": c.name,
                 "count": c.count,
                 "total_duration_ms": c.total_duration_ms,
-                "max_cpu": c.max_cpu,
+                "max_cpu": c.max_cpu_percent,
                 "max_mem_mb": c.max_mem_mb,
             })
         })

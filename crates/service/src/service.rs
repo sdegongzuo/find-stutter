@@ -48,13 +48,12 @@ fn net_rows(
         .iter()
         .map(|r| find_stutter_core::logger::ProcessNetRow {
             pid: r.pid,
-
             session_id: r.session_id,
-            pid_start: r.pid_start,
+            process_start_100ns: r.process_start_100ns,
             sent_bps: r.sent_bps,
             recv_bps: r.recv_bps,
-            sent_total: r.sent_total,
-            recv_total: r.recv_total,
+            sent_session_total_bytes: r.sent_session_total_bytes,
+            recv_session_total_bytes: r.recv_session_total_bytes,
         })
         .collect()
 }
@@ -322,13 +321,13 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 let active: Vec<_> = net_tick
                     .rates
                     .iter()
-                    .filter(|rate| rate.sent_bytes != 0 || rate.recv_bytes != 0)
+                    .filter(|rate| rate.sent_delta_bytes != 0 || rate.recv_delta_bytes != 0)
                     .collect();
                 let unnamed: Vec<_> = active
                     .iter()
                     .filter(|rate| {
-                        rate.pid_start != 0
-                            && !net_process_names.contains_key(&(rate.pid, rate.pid_start))
+                        rate.process_start_100ns != 0
+                            && !net_process_names.contains_key(&(rate.pid, rate.process_start_100ns))
                     })
                     .map(|rate| rate.pid)
                     .collect();
@@ -336,9 +335,9 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 let day = sample.timestamp.with_timezone(&chrono::Local).date_naive();
                 for rate in active {
                     let name = net_process_names
-                        .get(&(rate.pid, rate.pid_start))
+                        .get(&(rate.pid, rate.process_start_100ns))
                         .map_or("", String::as_str);
-                    logger.record_daily_process_traffic(day, name, rate.sent_bytes, rate.recv_bytes);
+                    logger.record_daily_process_traffic(day, name, rate.sent_delta_bytes, rate.recv_delta_bytes);
                 }
             }
             if let Some(alive) = instance_snapshot.as_ref() {

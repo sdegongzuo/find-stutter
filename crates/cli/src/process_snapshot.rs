@@ -27,7 +27,7 @@ pub fn sample_to_json(s: &Sample, limit: usize) -> Value {
             json!({
                 "pid": p.pid,
                 "name": p.name,
-                "cpu_usage": p.cpu_usage,
+                "cpu_usage": p.cpu_usage_percent,
                 "mem_used_mb": p.mem_used_mb,
                 "exe_path": p.exe_path,
                 "handle_count": p.handle_count,
@@ -41,7 +41,7 @@ pub fn sample_to_json(s: &Sample, limit: usize) -> Value {
     json!({
         "timestamp": s.timestamp.to_rfc3339(),
         "summary": {
-            "cpu_usage": s.cpu_usage,
+            "cpu_usage": s.cpu_usage_percent,
             "cpu_freq_mhz": s.cpu_freq_mhz,
             "mem_usage_percent": s.mem_usage_percent,
             "mem_available_mb": s.mem_available_mb,
@@ -49,8 +49,8 @@ pub fn sample_to_json(s: &Sample, limit: usize) -> Value {
             "disk_write_bps": s.disk_write_bps,
             "net_sent_bps": s.net_sent_bps,
             "net_recv_bps": s.net_recv_bps,
-            "gpu_usage": s.gpu_usage,
-            "cpu_temp": s.cpu_temp,
+            "gpu_usage": s.gpu_usage_percent,
+            "cpu_temp": s.cpu_temp_celsius,
             "process_count": s.process_count,
             "thread_count": s.thread_count,
         },

@@ -7,9 +7,11 @@ use std::collections::HashMap;
 pub struct Sample {
     pub timestamp: DateTime<Utc>,
 
-
-    pub cpu_usage: f32,
-    pub cpu_per_core: Vec<f32>,
+    // C2: 保留原有 JSON 字段名以兼容既有 stutter.db 快照与 Agent 直接读取
+    #[serde(rename = "cpu_usage")]
+    pub cpu_usage_percent: f32,
+    #[serde(rename = "cpu_per_core")]
+    pub cpu_per_core_percent: Vec<f32>,
     pub cpu_freq_mhz: Option<f32>,
 
 
@@ -21,7 +23,8 @@ pub struct Sample {
 
 
     pub commit_bytes: u64,
-    pub commit_limit: u64,
+    #[serde(rename = "commit_limit")]
+    pub commit_limit_bytes: u64,
 
 
     pub page_reads_per_sec: f32,
@@ -56,18 +59,25 @@ pub struct Sample {
     pub net_recv_bps: u64,
 
 
-    pub net_sent_bytes: u64,
+    #[serde(rename = "net_sent_bytes")]
+    pub net_sent_delta_bytes: u64,
 
-    pub net_recv_bytes: u64,
-    pub net_sent_total: u64,
-    pub net_recv_total: u64,
+    #[serde(rename = "net_recv_bytes")]
+    pub net_recv_delta_bytes: u64,
+    #[serde(rename = "net_sent_total")]
+    pub net_sent_cumulative_bytes: u64,
+    #[serde(rename = "net_recv_total")]
+    pub net_recv_cumulative_bytes: u64,
 
 
-    pub gpu_usage: Option<f32>,
+    #[serde(rename = "gpu_usage")]
+    pub gpu_usage_percent: Option<f32>,
 
 
-    pub cpu_temp: Option<f32>,
-    pub gpu_temp: Option<f32>,
+    #[serde(rename = "cpu_temp")]
+    pub cpu_temp_celsius: Option<f32>,
+    #[serde(rename = "gpu_temp")]
+    pub gpu_temp_celsius: Option<f32>,
 
 
     pub process_count: usize,
@@ -82,8 +92,8 @@ impl Default for Sample {
     fn default() -> Self {
         Self {
             timestamp: Utc::now(),
-            cpu_usage: 0.0,
-            cpu_per_core: Vec::new(),
+            cpu_usage_percent: 0.0,
+            cpu_per_core_percent: Vec::new(),
             cpu_freq_mhz: None,
             mem_usage_percent: 0.0,
             mem_used_mb: 0,
@@ -91,7 +101,7 @@ impl Default for Sample {
             mem_available_mb: 0,
             swap_usage_percent: 0.0,
             commit_bytes: 0,
-            commit_limit: 0,
+            commit_limit_bytes: 0,
             page_reads_per_sec: 0.0,
             disk_read_bps: 0,
             disk_write_bps: 0,
@@ -102,13 +112,13 @@ impl Default for Sample {
             context_switches_per_sec: 0.0,
             net_sent_bps: 0,
             net_recv_bps: 0,
-            net_sent_bytes: 0,
-            net_recv_bytes: 0,
-            net_sent_total: 0,
-            net_recv_total: 0,
-            gpu_usage: None,
-            cpu_temp: None,
-            gpu_temp: None,
+            net_sent_delta_bytes: 0,
+            net_recv_delta_bytes: 0,
+            net_sent_cumulative_bytes: 0,
+            net_recv_cumulative_bytes: 0,
+            gpu_usage_percent: None,
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
             process_count: 0,
             thread_count: 0,
             top_processes: Vec::new(),
@@ -122,7 +132,8 @@ pub struct ProcessBrief {
     pub pid: u32,
     pub name: String,
 
-    pub cpu_usage: f32,
+    #[serde(rename = "cpu_usage")]
+    pub cpu_usage_percent: f32,
 
     pub mem_used_mb: u64,
 
@@ -157,8 +168,8 @@ impl ProcessBrief {
     ) -> Vec<ProcessBrief> {
 
         all.sort_by(|a, b| {
-            b.cpu_usage
-                .partial_cmp(&a.cpu_usage)
+            b.cpu_usage_percent
+                .partial_cmp(&a.cpu_usage_percent)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let cpu_top: Vec<ProcessBrief> = all.iter().take(cpu_take).cloned().collect();
@@ -212,7 +223,7 @@ impl ProcessBrief {
 
 
     pub fn is_build_significant(&self) -> bool {
-        self.cpu_usage >= 100.0 || self.mem_used_mb >= 300
+        self.cpu_usage_percent >= 100.0 || self.mem_used_mb >= 300
     }
 }
 
@@ -588,7 +599,7 @@ impl DetectionConfig {
 
 
     pub fn ctx_switch_has_pressure_evidence(&self, sample: &Sample) -> bool {
-        sample.cpu_usage > self.context_switch_min_cpu_percent
+        sample.cpu_usage_percent > self.context_switch_min_cpu_percent
             || sample.dpc_percent > self.dpc_threshold_percent
             || sample.interrupt_percent > self.interrupt_threshold_percent
     }
@@ -596,7 +607,7 @@ impl DetectionConfig {
 
 
 pub fn logical_core_count(sample: &Sample) -> u32 {
-    let n = sample.cpu_per_core.len() as u32;
+    let n = sample.cpu_per_core_percent.len() as u32;
     if n > 0 {
         n
     } else {

@@ -70,30 +70,20 @@ impl TimeRange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrendPoint {
-
     pub bucket: String,
-
     pub count: u32,
-
-    pub total_ms: u64,
-
-    pub critical: u32,
-
-    pub major: u32,
-
-    pub minor: u32,
+    pub total_duration_ms: u64,
+    pub critical_count: u32,
+    pub major_count: u32,
+    pub minor_count: u32,
 }
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KpiSummary {
-
-    pub today_count: u32,
-
+    pub event_count: u32,
     pub worst_duration_ms: u64,
-
-    pub peak_hour: String,
-
+    pub peak_period: String,
     pub top_culprit: String,
 }
 
@@ -275,10 +265,10 @@ pub fn load_trend(
         Ok(TrendPoint {
             bucket: row.get(0)?,
             count: row.get::<_, i64>(1)? as u32,
-            total_ms: row.get::<_, i64>(2)? as u64,
-            critical: row.get::<_, i64>(3)? as u32,
-            major: row.get::<_, i64>(4)? as u32,
-            minor: row.get::<_, i64>(5)? as u32,
+            total_duration_ms: row.get::<_, i64>(2)? as u64,
+            critical_count: row.get::<_, i64>(3)? as u32,
+            major_count: row.get::<_, i64>(4)? as u32,
+            minor_count: row.get::<_, i64>(5)? as u32,
         })
     })?;
     let mut out = Vec::new();
@@ -290,27 +280,19 @@ pub fn load_trend(
 
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CulpritAgg {
-
+pub struct CulpritSummary {
     pub name: String,
-
     pub count: u32,
-
     pub total_duration_ms: u64,
-
-    pub max_cpu: f32,
-
+    pub max_cpu_percent: f32,
     pub max_mem_mb: u64,
 }
 
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CauseTypeCount {
-
     pub cause_type: String,
-
     pub count: u32,
-
     pub percent: f32,
 }
 
@@ -331,7 +313,7 @@ pub fn load_culprits(
     conn: &Connection,
     range: &TimeRange,
     limit: usize,
-) -> anyhow::Result<Vec<CulpritAgg>> {
+) -> anyhow::Result<Vec<CulpritSummary>> {
     if !has_column(conn, "stutter_events", "culprits") {
         return Ok(Vec::new());
     }
@@ -346,26 +328,26 @@ pub fn load_culprits(
 
     use std::collections::HashMap;
 
-    let mut agg: HashMap<String, CulpritAgg> = HashMap::new();
+    let mut agg: HashMap<String, CulpritSummary> = HashMap::new();
     for r in rows {
         let (json, dur) = r?;
         let culprits: Vec<ProcessBrief> = serde_json::from_str(&json).unwrap_or_default();
         for c in culprits {
-            let entry = agg.entry(c.name.clone()).or_insert_with(|| CulpritAgg {
+            let entry = agg.entry(c.name.clone()).or_insert_with(|| CulpritSummary {
                 name: c.name.clone(),
                 count: 0,
                 total_duration_ms: 0,
-                max_cpu: 0.0,
+                max_cpu_percent: 0.0,
                 max_mem_mb: 0,
             });
             entry.count += 1;
             entry.total_duration_ms += dur;
-            entry.max_cpu = entry.max_cpu.max(c.cpu_usage);
+            entry.max_cpu_percent = entry.max_cpu_percent.max(c.cpu_usage_percent);
             entry.max_mem_mb = entry.max_mem_mb.max(c.mem_used_mb);
         }
     }
 
-    let mut out: Vec<CulpritAgg> = agg.into_values().collect();
+    let mut out: Vec<CulpritSummary> = agg.into_values().collect();
 
     out.sort_by(|a, b| {
         b.count
@@ -459,7 +441,7 @@ pub fn load_kpi(conn: &Connection, range: &TimeRange) -> anyhow::Result<KpiSumma
     };
 
 
-    let today_count: u32 = conn
+    let event_count: u32 = conn
         .query_row(
             &format!(
                 "SELECT COUNT(*) FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2{not_build}"
@@ -482,7 +464,7 @@ pub fn load_kpi(conn: &Connection, range: &TimeRange) -> anyhow::Result<KpiSumma
         .unwrap_or(0);
 
 
-    let peak_hour = {
+    let peak_period = {
         let trend = load_trend(conn, range, TrendBucket::Hour).unwrap_or_default();
         trend
             .iter()
@@ -502,9 +484,9 @@ pub fn load_kpi(conn: &Connection, range: &TimeRange) -> anyhow::Result<KpiSumma
         .unwrap_or_else(|| "—".to_string());
 
     Ok(KpiSummary {
-        today_count,
+        event_count,
         worst_duration_ms,
-        peak_hour,
+        peak_period,
         top_culprit,
     })
 }
@@ -623,36 +605,30 @@ pub fn format_duration(ms: u64) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourcePoint {
-
-    pub x: i64,
-
-    pub ts_secs: i64,
-    pub cpu_avg: f32,
-    pub cpu_min: f32,
-    pub cpu_max: f32,
-    pub mem_avg: f32,
-    pub mem_min: f32,
-    pub mem_max: f32,
-    pub disk_read_avg: f64,
-    pub disk_read_min: f64,
-    pub disk_read_max: f64,
-    pub disk_write_avg: f64,
-    pub disk_write_min: f64,
-    pub disk_write_max: f64,
-    pub gpu_avg: Option<f32>,
+    pub bucket_index: i64,
+    pub bucket_unix_secs: i64,
+    pub cpu_avg_pct: f32,
+    pub cpu_min_pct: f32,
+    pub cpu_max_pct: f32,
+    pub mem_avg_pct: f32,
+    pub mem_min_pct: f32,
+    pub mem_max_pct: f32,
+    pub disk_read_avg_bps: f64,
+    pub disk_read_min_bps: f64,
+    pub disk_read_max_bps: f64,
+    pub disk_write_avg_bps: f64,
+    pub disk_write_min_bps: f64,
+    pub disk_write_max_bps: f64,
+    pub gpu_avg_pct: Option<f32>,
 }
 
 
 #[derive(Debug, Clone)]
 pub struct ResourceData {
     pub points: Vec<ResourcePoint>,
-
-    pub event_x: Vec<i64>,
-
-    pub base_secs: i64,
-
+    pub event_bucket_indices: Vec<i64>,
+    pub start_unix_secs: i64,
     pub bucket_secs: i64,
-
     pub span_secs: i64,
 }
 
@@ -661,14 +637,14 @@ impl ResourceData {
     pub fn max_disk(&self) -> f64 {
         self.points
             .iter()
-            .map(|p| p.disk_read_avg.max(p.disk_write_avg))
+            .map(|p| p.disk_read_avg_bps.max(p.disk_write_avg_bps))
             .fold(0.0f64, f64::max)
             .max(1.0)
     }
 
-    pub fn x_label(&self, x: i64) -> String {
+    pub fn x_label(&self, bucket_index: i64) -> String {
         use chrono::TimeZone;
-        let secs = self.base_secs + x * self.bucket_secs;
+        let secs = self.start_unix_secs + bucket_index * self.bucket_secs;
         let dt = Utc.timestamp_opt(secs, 0).single().unwrap_or_else(Utc::now);
         let local = dt.with_timezone(&Local);
         if self.span_secs <= 2 * 86400 {
@@ -682,16 +658,11 @@ impl ResourceData {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventSnapshot {
-
-    pub cpu: f32,
-
-    pub mem: f32,
-
-    pub disk_read: f64,
-
-    pub disk_write: f64,
-
-    pub gpu: Option<f32>,
+    pub cpu_usage_percent: f32,
+    pub mem_usage_percent: f32,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
+    pub gpu_usage_percent: Option<f32>,
 }
 
 
@@ -719,11 +690,11 @@ pub fn load_event_snapshot(conn: &Connection, ts_secs: i64) -> Option<EventSnaps
         .ok();
     if let Some((Some(c), Some(m), Some(dr), Some(dw), gpu)) = avg {
         return Some(EventSnapshot {
-            cpu: c as f32,
-            mem: m as f32,
-            disk_read: dr,
-            disk_write: dw,
-            gpu: gpu.map(|v| v as f32),
+            cpu_usage_percent: c as f32,
+            mem_usage_percent: m as f32,
+            disk_read_bps: dr,
+            disk_write_bps: dw,
+            gpu_usage_percent: gpu.map(|v| v as f32),
         });
     }
 
@@ -746,11 +717,11 @@ pub fn load_event_snapshot(conn: &Connection, ts_secs: i64) -> Option<EventSnaps
         )
         .ok();
     nearest.map(|(c, m, dr, dw, gpu)| EventSnapshot {
-        cpu: c as f32,
-        mem: m as f32,
-        disk_read: dr,
-        disk_write: dw,
-        gpu: gpu.map(|v| v as f32),
+        cpu_usage_percent: c as f32,
+        mem_usage_percent: m as f32,
+        disk_read_bps: dr,
+        disk_write_bps: dw,
+        gpu_usage_percent: gpu.map(|v| v as f32),
     })
 }
 
@@ -841,23 +812,23 @@ fn downsample_samples(
     let mut points: Vec<ResourcePoint> = Vec::new();
     for r in rows {
         let (b, ca, cmi, cma, ma, mmi, mma, dr, dr_min, dr_max, dw, dw_min, dw_max, ga) = r?;
-        let x = b.clamp(0, n - 1);
+        let bucket_index = b.clamp(0, n - 1);
         points.push(ResourcePoint {
-            x,
-            ts_secs: base_secs + x * bucket_secs,
-            cpu_avg: ca.unwrap_or(0.0) as f32,
-            cpu_min: cmi.unwrap_or(0.0) as f32,
-            cpu_max: cma.unwrap_or(0.0) as f32,
-            mem_avg: ma.unwrap_or(0.0) as f32,
-            mem_min: mmi.unwrap_or(0.0) as f32,
-            mem_max: mma.unwrap_or(0.0) as f32,
-            disk_read_avg: dr.unwrap_or(0.0),
-            disk_read_min: dr_min.unwrap_or(0.0),
-            disk_read_max: dr_max.unwrap_or(0.0),
-            disk_write_avg: dw.unwrap_or(0.0),
-            disk_write_min: dw_min.unwrap_or(0.0),
-            disk_write_max: dw_max.unwrap_or(0.0),
-            gpu_avg: ga.map(|v| v as f32),
+            bucket_index,
+            bucket_unix_secs: base_secs + bucket_index * bucket_secs,
+            cpu_avg_pct: ca.unwrap_or(0.0) as f32,
+            cpu_min_pct: cmi.unwrap_or(0.0) as f32,
+            cpu_max_pct: cma.unwrap_or(0.0) as f32,
+            mem_avg_pct: ma.unwrap_or(0.0) as f32,
+            mem_min_pct: mmi.unwrap_or(0.0) as f32,
+            mem_max_pct: mma.unwrap_or(0.0) as f32,
+            disk_read_avg_bps: dr.unwrap_or(0.0),
+            disk_read_min_bps: dr_min.unwrap_or(0.0),
+            disk_read_max_bps: dr_max.unwrap_or(0.0),
+            disk_write_avg_bps: dw.unwrap_or(0.0),
+            disk_write_min_bps: dw_min.unwrap_or(0.0),
+            disk_write_max_bps: dw_max.unwrap_or(0.0),
+            gpu_avg_pct: ga.map(|v| v as f32),
         });
     }
 
@@ -867,17 +838,17 @@ fn downsample_samples(
          FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2",
     )?;
     let ev_rows = ev_stmt.query_map(params![start, end], |row| row.get::<_, i64>(0))?;
-    let mut event_x: Vec<i64> = Vec::new();
+    let mut event_bucket_indices: Vec<i64> = Vec::new();
     for r in ev_rows {
         let t = r?;
         let bx = ((t - base_secs) / bucket_secs).clamp(0, n - 1);
-        event_x.push(bx);
+        event_bucket_indices.push(bx);
     }
 
     Ok(ResourceData {
         points,
-        event_x,
-        base_secs,
+        event_bucket_indices,
+        start_unix_secs: base_secs,
         bucket_secs,
         span_secs,
     })
@@ -941,13 +912,13 @@ pub struct WeightedCulprit {
 fn cause_strength(event: &StutterEvent, kind: CauseKind) -> f64 {
     let s = &event.snapshot;
     match kind {
-        CauseKind::CpuHigh | CauseKind::CpuSpike => (s.cpu_usage / 100.0) as f64,
+        CauseKind::CpuHigh | CauseKind::CpuSpike => (s.cpu_usage_percent / 100.0) as f64,
         CauseKind::MemLow => (s.mem_usage_percent / 100.0) as f64,
         CauseKind::DiskBusy => (s.disk_busy_percent / 100.0) as f64,
         CauseKind::DpcInterrupt | CauseKind::InterruptStorm => {
             (s.dpc_percent.max(s.interrupt_percent) / 100.0) as f64
         }
-        CauseKind::ThermalThrottle => s.cpu_temp.map_or(0.5, |t| (t / 100.0) as f64),
+        CauseKind::ThermalThrottle => s.cpu_temp_celsius.map_or(0.5, |t| (t / 100.0) as f64),
 
         _ => 0.5,
     }
@@ -1024,13 +995,9 @@ pub fn causal_direction(event: &StutterEvent) -> (Option<CauseKind>, Vec<CauseKi
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessBaseline {
-
     pub name: String,
-
-    pub typical_cpu: f32,
-
+    pub typical_cpu_percent: f32,
     pub typical_mem_mb: f64,
-
     pub appearances: u32,
 }
 
@@ -1041,7 +1008,7 @@ pub fn process_baseline(events: &[StutterEvent]) -> HashMap<String, ProcessBasel
     for e in events {
         for c in &e.culprits {
             let entry = agg.entry(c.name.clone()).or_insert((0.0, 0.0, 0));
-            entry.0 += c.cpu_usage;
+            entry.0 += c.cpu_usage_percent;
             entry.1 += c.mem_used_mb as f64;
             entry.2 += 1;
         }
@@ -1052,7 +1019,7 @@ pub fn process_baseline(events: &[StutterEvent]) -> HashMap<String, ProcessBasel
                 name.clone(),
                 ProcessBaseline {
                     name,
-                    typical_cpu: if count > 0 { sum_cpu / count as f32 } else { 0.0 },
+                    typical_cpu_percent: if count > 0 { sum_cpu / count as f32 } else { 0.0 },
                     typical_mem_mb: if count > 0 { sum_mem / count as f64 } else { 0.0 },
                     appearances: count,
                 },
@@ -1070,10 +1037,10 @@ pub fn deviation_flags(
     for c in &event.culprits {
         let (multiple, significant) = match baseline.get(&c.name) {
             Some(b) => {
-                let multiple = if b.typical_cpu > 0.0 {
-                    c.cpu_usage / b.typical_cpu
+                let multiple = if b.typical_cpu_percent > 0.0 {
+                    c.cpu_usage_percent / b.typical_cpu_percent
                 } else {
-                    c.cpu_usage
+                    c.cpu_usage_percent
                 };
 
                 let significant = b.appearances >= MIN_BASELINE_APPEARANCES && multiple > DEVIATION_FACTOR;
@@ -1170,10 +1137,10 @@ pub fn detect_core(sample: &Sample, cfg: &DetectionConfig) -> Vec<String> {
     let mut causes = Vec::new();
 
 
-    if sample.cpu_usage > cfg.cpu_threshold {
+    if sample.cpu_usage_percent > cfg.cpu_threshold {
         causes.push(format!(
             "CPU usage {:.1}% > {}%",
-            sample.cpu_usage, cfg.cpu_threshold
+            sample.cpu_usage_percent, cfg.cpu_threshold
         ));
     }
 
@@ -1237,10 +1204,10 @@ pub fn detect_core(sample: &Sample, cfg: &DetectionConfig) -> Vec<String> {
         ));
     }
 
-    if let Some(t) = sample.cpu_temp {
+    if let Some(t) = sample.cpu_temp_celsius {
         if t > cfg.thermal_threshold_celsius
             && sample.cpu_freq_mhz.is_some()
-            && sample.cpu_usage > WHATIF_THERMAL_LOAD_MIN_USAGE
+            && sample.cpu_usage_percent > WHATIF_THERMAL_LOAD_MIN_USAGE
         {
             causes.push(format!(
                 "Thermal throttle: CPU {:.0}°C, freq {:.0}MHz",

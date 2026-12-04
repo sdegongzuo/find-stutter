@@ -230,7 +230,7 @@ impl Detector {
                     .current_culprits
                     .entry(p.pid)
                     .or_insert_with(|| p.clone());
-                entry.cpu_usage = entry.cpu_usage.max(p.cpu_usage);
+                entry.cpu_usage_percent = entry.cpu_usage_percent.max(p.cpu_usage_percent);
                 entry.mem_used_mb = entry.mem_used_mb.max(p.mem_used_mb);
             }
             if self.stutter_start.is_none() {
@@ -438,9 +438,9 @@ impl Detector {
         let mut causes = Vec::new();
 
 
-        if sample.cpu_usage > self.config.cpu_threshold {
+        if sample.cpu_usage_percent > self.config.cpu_threshold {
             self.cpu_active = true;
-        } else if sample.cpu_usage <= self.config.cpu_threshold - self.config.cpu_hysteresis {
+        } else if sample.cpu_usage_percent <= self.config.cpu_threshold - self.config.cpu_hysteresis {
             self.cpu_active = false;
         }
 
@@ -448,21 +448,21 @@ impl Detector {
         band_hold_step(
             &mut self.cpu_active,
             &mut self.cpu_band_since,
-            sample.cpu_usage > self.config.cpu_threshold,
+            sample.cpu_usage_percent > self.config.cpu_threshold,
             self.config.hysteresis_hold_max_secs,
         );
         if self.cpu_active {
-            if sample.cpu_usage > self.config.cpu_threshold {
+            if sample.cpu_usage_percent > self.config.cpu_threshold {
                 causes.push(format!(
                     "CPU usage {:.1}% > {}%",
-                    sample.cpu_usage, self.config.cpu_threshold
+                    sample.cpu_usage_percent, self.config.cpu_threshold
                 ));
             } else {
 
 
                 causes.push(format!(
                     "CPU usage {:.1}%（滞回保持，阈值 {}%）",
-                    sample.cpu_usage, self.config.cpu_threshold
+                    sample.cpu_usage_percent, self.config.cpu_threshold
                 ));
             }
         }
@@ -712,12 +712,12 @@ impl Detector {
         }
 
 
-        let has_thermal = sample.cpu_temp.is_some() && sample.cpu_freq_mhz.is_some();
+        let has_thermal = sample.cpu_temp_celsius.is_some() && sample.cpu_freq_mhz.is_some();
         if has_thermal {
-            let t = sample.cpu_temp.unwrap();
+            let t = sample.cpu_temp_celsius.unwrap();
             let f = sample.cpu_freq_mhz.unwrap();
 
-            let load = sample.cpu_usage > THERMAL_LOAD_MIN_USAGE;
+            let load = sample.cpu_usage_percent > THERMAL_LOAD_MIN_USAGE;
             let hot = t > self.config.thermal_threshold_celsius;
             let dropped = self
                 .freq_peak
@@ -726,8 +726,8 @@ impl Detector {
 
             self.thermal_active = hot && dropped && load;
         }
-        if self.thermal_active && sample.cpu_temp.is_some() {
-            let t = sample.cpu_temp.unwrap();
+        if self.thermal_active && sample.cpu_temp_celsius.is_some() {
+            let t = sample.cpu_temp_celsius.unwrap();
             let f = sample.cpu_freq_mhz.unwrap_or(0.0);
             let peak = self.freq_peak.unwrap_or(f);
             let drop = if peak > 0.0 {
@@ -768,8 +768,8 @@ impl Detector {
         let baseline = &self.history[len - 70..len - 10];
 
 
-        let cpu_r: Vec<f32> = recent.iter().map(|s| s.cpu_usage).collect();
-        let cpu_b: Vec<f32> = baseline.iter().map(|s| s.cpu_usage).collect();
+        let cpu_r: Vec<f32> = recent.iter().map(|s| s.cpu_usage_percent).collect();
+        let cpu_b: Vec<f32> = baseline.iter().map(|s| s.cpu_usage_percent).collect();
         Self::spike_check(
             &mut causes,
             "CPU",
