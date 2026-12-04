@@ -658,15 +658,32 @@ component WinCaptionButton inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
-    if !root.is-max-box && !root.is-restore-box: Text {
+    if !root.is-max-box && !root.is-restore-box && !root.is-close: Text {
         width: 100%;
         height: 100%;
         text: root.symbol;
         font-size: 13px;
         font-weight: 500;
-        color: ta.has-hover && root.is-close ? #ffffff : #475467;
+        color: #475467;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+
+    if root.is-close: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke: ta.has-hover ? #ffffff : #475467;
+            stroke-width: 1.3px;
+            commands: "M 0.65 0.65 L 9.35 9.35 M 9.35 0.65 L 0.65 9.35";
+        }
     }
 
     if root.is-max-box: Rectangle {
