@@ -48,7 +48,7 @@ pub fn sql_json(conn: &Connection, sql: &str) -> anyhow::Result<Value> {
     if !stmt.readonly() {
         anyhow::bail!("只允许只读语句（SELECT / WITH / PRAGMA），写操作被拒绝");
     }
-    let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows = stmt.query([])?;
     let mut arr = Vec::new();
     while let Some(row) = rows.next()? {

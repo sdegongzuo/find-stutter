@@ -600,7 +600,7 @@ impl NetRateBaseline {
 
     fn sample<'a, I>(&mut self, now: std::time::Instant, cur: I) -> (u64, u64, u64, u64)
     where
-        I: IntoIterator<Item = (&'a str, u64, u64)>,
+        I: IntoIterator<Item = (String, u64, u64)>,
     {
         let mut sent = 0u64;
         let mut recv = 0u64;
@@ -608,12 +608,12 @@ impl NetRateBaseline {
 
         let mut next: HashMap<String, (u64, u64)> = HashMap::new();
         for (name, cur_sent, cur_recv) in cur {
-            if let Some(&(prev_sent, prev_recv)) = self.prev.get(name) {
+            if let Some(&(prev_sent, prev_recv)) = self.prev.get(&name) {
 
                 sent = sent.saturating_add(cur_sent.saturating_sub(prev_sent));
                 recv = recv.saturating_add(cur_recv.saturating_sub(prev_recv));
             }
-            next.insert(name.to_owned(), (cur_sent, cur_recv));
+            next.insert(name, (cur_sent, cur_recv));
         }
         self.prev = next;
 
@@ -656,12 +656,12 @@ pub struct Collector {
 
 impl Collector {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().expect("System 初始化失败");
         sys.refresh_all();
 
 
         let net_baseline_at = std::time::Instant::now();
-        let networks = Networks::new_with_refreshed_list();
+        let networks = Networks::new_with_refreshed_list().expect("Networks 初始化失败");
 
 
         let mut net_baseline = NetRateBaseline::new();
@@ -670,7 +670,7 @@ impl Collector {
             net_baseline_at,
             networks.iter().map(|(name, data)| {
                 (
-                    name.as_str(),
+                    name.to_string_lossy().into_owned(),
                     data.total_transmitted(),
                     data.total_received(),
                 )
@@ -728,7 +728,7 @@ impl Collector {
         }
 
         let cpu_usage = self.sys.global_cpu_usage();
-        let cpu_per_core: Vec<f32> = self.sys.cpus().iter().map(|c| c.cpu_usage()).collect();
+        let cpu_per_core: Vec<f32> = self.sys.cpus().iter().map(|c| c.usage()).collect();
 
         let mem_total = self.sys.total_memory();
         let mem_used = self.sys.used_memory();
@@ -764,7 +764,7 @@ impl Collector {
             net_sampled_at,
             self.networks.iter().map(|(name, data)| {
                 (
-                    name.as_str(),
+                    name.to_string_lossy().into_owned(),
                     data.total_transmitted(),
                     data.total_received(),
                 )

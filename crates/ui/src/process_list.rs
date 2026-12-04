@@ -440,7 +440,7 @@ impl ProcessSampler {
 
 
     pub fn new(db_path: Option<&std::path::Path>) -> Self {
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("System 初始化失败");
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
@@ -1344,7 +1344,7 @@ fn open_process_detail(
 
 #[cfg(windows)]
 fn process_cmdline(pid: u32) -> Option<String> {
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("System 初始化失败");
     sys.refresh_processes(
         sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
         true,
