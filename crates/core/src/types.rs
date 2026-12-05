@@ -813,7 +813,7 @@ fn default_snap_threshold() -> f32 { 16.0 }
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            skin: "default".to_string(),
+            skin: "bubble".to_string(),
             always_on_top: true,
             show_upload: true,
             show_download: true,

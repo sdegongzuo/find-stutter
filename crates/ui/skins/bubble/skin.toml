@@ -1,3 +1,5 @@
+name = "浅草绿"
+description = "清新浅绿，白底软件上清爽可辨，日常最耐看"
 layout = "card"
 
 width = 246.0
@@ -7,5 +9,27 @@ border_color = "#B5DCB0"
 border_radius = 11.0
 font_size = 15.0
 label_color = "#647A61"
+
+text_color = "#263524"
+muted_color = "#7C9179"
+card_top = "#F3FBF1"
+card_mid = "#E7F5E4"
+card_bottom = "#DFF1DC"
+inner_border_color = "#B8FFFFFF"
+divider_color = "#C9E4C4"
+uplink_arrow_color = "#2E8540"
+downlink_arrow_color = "#3B78B5"
+
+flash_top = "#FEF6DF"
+flash_bottom = "#FBE7B5"
+flash_border = "#E0A33A"
+divider_flash_color = "#66E0A33A"
+badge_bg = "#18D97706"
+badge_fg = "#A85D0A"
+badge_idle_fg = "#6C8269"
+badge_active_bg = "#C96A0A"
+badge_active_border = "#B45309"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#FEF08A"
 
 mascot = ""

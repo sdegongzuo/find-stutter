@@ -9,6 +9,7 @@
 stutter.db
 process_window_state.json
 process_split_state.json
+ui_preferences.json
 .workbuddy/
 
 # OS / editor noise

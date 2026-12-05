@@ -4,6 +4,14 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkinConfig {
+    #[serde(skip)]
+    pub id: String,
+
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+
     #[serde(default = "default_width")]
     pub width: f32,
     #[serde(default = "default_height")]
@@ -31,6 +39,47 @@ pub struct SkinConfig {
     #[serde(default = "default_label_color")]
     pub label_color: String,
 
+    #[serde(default = "default_card_top")]
+    pub card_top: String,
+    #[serde(default = "default_card_mid")]
+    pub card_mid: String,
+    #[serde(default = "default_card_bottom")]
+    pub card_bottom: String,
+    #[serde(default = "default_inner_border")]
+    pub inner_border_color: String,
+    #[serde(default = "default_divider")]
+    pub divider_color: String,
+    #[serde(default = "default_text_color")]
+    pub text_color: String,
+    #[serde(default = "default_muted_color")]
+    pub muted_color: String,
+    #[serde(default = "default_uplink_color")]
+    pub uplink_arrow_color: String,
+    #[serde(default = "default_downlink_color")]
+    pub downlink_arrow_color: String,
+    #[serde(default = "default_flash_top")]
+    pub flash_top: String,
+    #[serde(default = "default_flash_bottom")]
+    pub flash_bottom: String,
+    #[serde(default = "default_flash_border")]
+    pub flash_border: String,
+    #[serde(default = "default_divider_flash")]
+    pub divider_flash_color: String,
+    #[serde(default = "default_badge_bg")]
+    pub badge_bg: String,
+    #[serde(default = "default_badge_fg")]
+    pub badge_fg: String,
+    #[serde(default = "default_badge_idle_fg")]
+    pub badge_idle_fg: String,
+    #[serde(default = "default_badge_active_bg")]
+    pub badge_active_bg: String,
+    #[serde(default = "default_badge_active_border")]
+    pub badge_active_border: String,
+    #[serde(default = "default_badge_active_fg")]
+    pub badge_active_fg: String,
+    #[serde(default = "default_badge_active_dot")]
+    pub badge_active_dot: String,
+
     #[serde(default = "default_layout")]
     pub layout: String,
 
@@ -55,10 +104,33 @@ fn default_memory_color() -> String { "#263524".into() }
 fn default_gpu_color() -> String { "#2E6F5E".into() }
 fn default_disk_color() -> String { "#9C3D63".into() }
 fn default_label_color() -> String { "#647A61".into() }
+fn default_card_top() -> String { "#F3FBF1".into() }
+fn default_card_mid() -> String { "#E7F5E4".into() }
+fn default_card_bottom() -> String { "#DFF1DC".into() }
+fn default_inner_border() -> String { "#B8FFFFFF".into() }
+fn default_divider() -> String { "#C9E4C4".into() }
+fn default_text_color() -> String { "#263524".into() }
+fn default_muted_color() -> String { "#7C9179".into() }
+fn default_uplink_color() -> String { "#2E8540".into() }
+fn default_downlink_color() -> String { "#3B78B5".into() }
+fn default_flash_top() -> String { "#FEF6DF".into() }
+fn default_flash_bottom() -> String { "#FBE7B5".into() }
+fn default_flash_border() -> String { "#E0A33A".into() }
+fn default_divider_flash() -> String { "#66E0A33A".into() }
+fn default_badge_bg() -> String { "#18D97706".into() }
+fn default_badge_fg() -> String { "#A85D0A".into() }
+fn default_badge_idle_fg() -> String { "#6C8269".into() }
+fn default_badge_active_bg() -> String { "#C96A0A".into() }
+fn default_badge_active_border() -> String { "#B45309".into() }
+fn default_badge_active_fg() -> String { "#FFFFFF".into() }
+fn default_badge_active_dot() -> String { "#FEF08A".into() }
 
 impl Default for SkinConfig {
     fn default() -> Self {
         Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
             width: 246.0,
             height: 48.0,
             background_color: "#EAF6E8".into(),
@@ -72,6 +144,26 @@ impl Default for SkinConfig {
             gpu_color: "#2E6F5E".into(),
             disk_color: "#9C3D63".into(),
             label_color: "#647A61".into(),
+            card_top: default_card_top(),
+            card_mid: default_card_mid(),
+            card_bottom: default_card_bottom(),
+            inner_border_color: default_inner_border(),
+            divider_color: default_divider(),
+            text_color: default_text_color(),
+            muted_color: default_muted_color(),
+            uplink_arrow_color: default_uplink_color(),
+            downlink_arrow_color: default_downlink_color(),
+            flash_top: default_flash_top(),
+            flash_bottom: default_flash_bottom(),
+            flash_border: default_flash_border(),
+            divider_flash_color: default_divider_flash(),
+            badge_bg: default_badge_bg(),
+            badge_fg: default_badge_fg(),
+            badge_idle_fg: default_badge_idle_fg(),
+            badge_active_bg: default_badge_active_bg(),
+            badge_active_border: default_badge_active_border(),
+            badge_active_fg: default_badge_active_fg(),
+            badge_active_dot: default_badge_active_dot(),
             layout: "card".into(),
             mascot: String::new(),
             mascot_file: None,
@@ -79,22 +171,28 @@ impl Default for SkinConfig {
     }
 }
 
-
-fn find_skin_dir(name: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-
-    candidates.push(std::path::Path::new("skins").join(name));
-
+fn skin_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    roots.push(PathBuf::from("skins"));
     if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            candidates.push(dir.join("skins").join(name));
+        let mut dir = me.parent().map(|p| p.to_path_buf());
+        // 从 exe 所在目录逐级向上找，双击启动（cwd 在 targetelease）时也能找到仓库里的皮肤
+        for _ in 0..5 {
+            let Some(d) = dir else { break };
+            roots.push(d.join("skins"));
+            roots.push(d.join("crates").join("ui").join("skins"));
+            dir = d.parent().map(|p| p.to_path_buf());
         }
     }
+    roots.push(std::path::Path::new("crates").join("ui").join("skins"));
+    roots
+}
 
-
-    candidates.push(std::path::Path::new("crates").join("ui").join("skins").join(name));
-
-    candidates.into_iter().find(|p| p.exists())
+fn find_skin_dir(name: &str) -> Option<PathBuf> {
+    skin_roots()
+        .into_iter()
+        .map(|root| root.join(name))
+        .find(|p| p.exists())
 }
 
 fn find_skin_path(name: &str) -> Option<PathBuf> {
@@ -102,12 +200,11 @@ fn find_skin_path(name: &str) -> Option<PathBuf> {
 }
 
 impl SkinConfig {
-
-
     pub fn load(name: &str) -> Self {
         if let Some(path) = find_skin_path(name) {
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let mut skin: SkinConfig = toml::from_str(&content).unwrap_or_default();
+                skin.id = name.to_string();
                 if !skin.mascot.is_empty() {
                     if let Some(dir) = find_skin_dir(name) {
                         let p = dir.join(&skin.mascot);
@@ -119,6 +216,70 @@ impl SkinConfig {
                 return skin;
             }
         }
-        Self::default()
+        let mut skin = Self::default();
+        skin.id = name.to_string();
+        skin
     }
+
+    // 设置页列出磁盘上真实存在的皮肤目录，添加新皮肤后无需再改代码
+    pub fn catalog() -> Vec<SkinConfig> {
+        let mut names: Vec<String> = Vec::new();
+        for root in skin_roots() {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.join("skin.toml").is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names.sort();
+        // 一个皮肤目录都找不到时，至少把内置默认主题列出来，设置页不会空着
+        if names.is_empty() {
+            return vec![Self::default()];
+        }
+        names.iter().map(|n| Self::load(n)).collect()
+    }
+}
+
+// 用户在设置页选定的主题单独保存在小 json 里，不重写 config.toml（避免丢掉注释与手工配置）
+const PREF_FILE: &str = "ui_preferences.json";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Preferences {
+    #[serde(default)]
+    skin: String,
+}
+
+fn pref_path() -> PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(PREF_FILE)
+}
+
+pub fn saved_skin() -> Option<String> {
+    let raw = std::fs::read_to_string(pref_path()).ok()?;
+    let prefs: Preferences = serde_json::from_str(&raw).ok()?;
+    find_skin_dir(&prefs.skin)?;
+    (!prefs.skin.is_empty()).then_some(prefs.skin)
+}
+
+pub fn save_skin(name: &str) -> bool {
+    let Ok(json) = serde_json::to_string_pretty(&Preferences { skin: name.to_string() }) else {
+        return false;
+    };
+    let path = pref_path();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, &path).is_ok()
 }

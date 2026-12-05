@@ -1066,6 +1066,8 @@ pub enum NativeMenuCmd {
     Analysis = 5,
 
     HideOverlay = 6,
+
+    Settings = 7,
 }
 
 
@@ -1113,6 +1115,12 @@ pub fn show_context_menu(
             NativeMenuCmd::Analysis as usize,
             wide("卡顿分析"),
         );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            NativeMenuCmd::Settings as usize,
+            wide("设置…"),
+        );
 
 
         if allow_hide {
@@ -1151,6 +1159,7 @@ pub fn show_context_menu(
             4 => Some(NativeMenuCmd::ProcessList),
             5 => Some(NativeMenuCmd::Analysis),
             6 => Some(NativeMenuCmd::HideOverlay),
+            7 => Some(NativeMenuCmd::Settings),
             _ => None,
         }
     }

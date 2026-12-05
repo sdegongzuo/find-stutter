@@ -10,6 +10,7 @@ pub mod menu_id {
     pub const TOGGLE_PAUSE: &str = "toggle_pause";
     pub const PROCESS_LIST: &str = "process_list";
     pub const ANALYSIS: &str = "analysis";
+    pub const SETTINGS: &str = "settings";
     pub const QUIT: &str = "quit";
 }
 
@@ -24,6 +25,8 @@ pub enum TrayCommand {
     ProcessList,
 
     Analysis,
+
+    Settings,
 
     Quit,
 }
@@ -106,6 +109,7 @@ fn run_tray_loop(tx: Sender<TrayCommand>) -> anyhow::Result<()> {
                         menu_id::TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
                         menu_id::PROCESS_LIST => Some(TrayCommand::ProcessList),
                         menu_id::ANALYSIS => Some(TrayCommand::Analysis),
+                        menu_id::SETTINGS => Some(TrayCommand::Settings),
                         menu_id::QUIT => Some(TrayCommand::Quit),
                         _ => None,
                     };
@@ -149,9 +153,18 @@ fn build_menu() -> anyhow::Result<tray_icon::menu::Menu> {
     let toggle_pause = MenuItem::with_id(menu_id::TOGGLE_PAUSE, "暂停/恢复监控", true, None);
     let process_list = MenuItem::with_id(menu_id::PROCESS_LIST, "进程详情", true, None);
     let analysis = MenuItem::with_id(menu_id::ANALYSIS, "卡顿分析", true, None);
+    let settings = MenuItem::with_id(menu_id::SETTINGS, "设置…", true, None);
     let sep = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id(menu_id::QUIT, "退出", true, None);
-    menu.append_items(&[&show_hide, &toggle_pause, &process_list, &analysis, &sep, &quit])?;
+    menu.append_items(&[
+        &show_hide,
+        &toggle_pause,
+        &process_list,
+        &analysis,
+        &settings,
+        &sep,
+        &quit,
+    ])?;
     Ok(menu)
 }
 
@@ -175,6 +188,8 @@ pub fn apply_command(
     cmd: TrayCommand,
     open_process: impl FnOnce(),
     open_analysis: impl FnOnce(),
+    // 传入当前皮肤 id 而不是让回调自己读 state，避免在持有锁时重入
+    open_settings: impl FnOnce(String),
 ) {
     match cmd {
         TrayCommand::ShowHide => {
@@ -196,6 +211,7 @@ pub fn apply_command(
         }
         TrayCommand::ProcessList => open_process(),
         TrayCommand::Analysis => open_analysis(),
+        TrayCommand::Settings => open_settings(state.skin.id.clone()),
         TrayCommand::Quit => {
 
             log::info!("托盘：退出程序");

@@ -3308,6 +3308,15 @@ impl SharedProcessSampler {
         self.state.lock().unwrap().has_active()
     }
 
+    fn is_active(&self, id: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .subscribers
+            .get(&id)
+            .is_some_and(|e| e.active)
+    }
+
     fn ensure_worker_started(
         self: &Arc<Self>,
         st: &mut SharedSamplerState,
@@ -3381,6 +3390,20 @@ impl SamplerSubscriptionHandle {
     fn set_active(&self, active: bool) {
         if let Err(e) = self.hub.set_active(self.id, active) {
             log::warn!("切换进程共享采样状态失败 (active={active}): {e}");
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.hub.is_active(self.id)
+    }
+
+    fn prepare_if_idle(&self) {
+        self.hub.prepare_snapshot_if_idle();
+    }
+
+    fn activate_and_sample_now(&self) {
+        if let Err(e) = self.hub.activate_and_sample_now(self.id) {
+            log::warn!("恢复进程共享采样线程失败: {e}");
         }
     }
 
@@ -4639,8 +4662,16 @@ impl ProcessListWindow {
                 let back: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let weak = weak_back.clone();
                     let _ = slint::invoke_from_event_loop(move || {
+                        // 统一走唤起点：主窗口被关掉时能重新创建，而不是对隐藏窗口做原生显示
+                        if reveal_process_list() {
+                            return;
+                        }
                         if let Some(ui) = weak.upgrade() {
-                            ui.set_detail_visible(false);
+                            if !ui.window().is_visible() {
+                                let _ = ui.show();
+                                crate::window::ensure_app_window_for(ui.window());
+                                crate::window::fit_window_to_work(ui.window());
+                            }
                             crate::window::bring_to_front_ex(ui.window(), false);
                         }
                     });
@@ -5656,59 +5687,14 @@ impl ProcessListWindow {
 
     pub fn refresh_with_anchor(&self, avoid_overlay: Option<&slint::Window>) {
         let keep_topmost = self.pinned.load(Ordering::Relaxed);
-        let is_maximized = self.ui.get_is_maximized();
-        if !self.ui.window().is_visible() {
-            self.subscription.prepare_if_idle();
-            // 先取出快照再释放锁：块内还要写回 saved_rect，持锁进入会自死锁
-            let saved_rect_now = *self.saved_rect.lock().unwrap();
-            if let Some((x, y, w, h)) = saved_rect_now {
-                // C15: 从隐藏状态重新唤起时先计算避开当前悬浮窗的落点
-                let target = if is_maximized {
-                    crate::window::clamp_rect_to_nearest_monitor(x, y, w, h)
-                } else {
-                    crate::window::plan_secondary_rect(
-                        WINDOW_LOGICAL_W,
-                        WINDOW_LOGICAL_H,
-                        avoid_overlay,
-                        Some((x, y, w, h)),
-                    )
-                    .unwrap_or_else(|| crate::window::clamp_rect_to_nearest_monitor(x, y, w, h))
-                };
-                crate::window::set_window_rect(
-                    self.ui.window(),
-                    target.0,
-                    target.1,
-                    target.2,
-                    target.3,
-                );
-                *self.saved_rect.lock().unwrap() = Some(target);
-            } else {
-                crate::window::clamp_position_before_show(self.ui.window());
-            }
-            let _ = self.ui.show();
-            crate::window::ensure_app_window_for(self.ui.window());
-            if !is_maximized {
-                if let Some(ov) = avoid_overlay {
-                    if let Some(moved) =
-                        crate::window::ensure_window_avoids_overlay(self.ui.window(), ov)
-                    {
-                        *self.saved_rect.lock().unwrap() = Some(moved);
-                    }
-                }
-            }
-            let weak_refresh = self.ui.as_weak();
-            let pin_flag = self.pinned.clone();
-            slint::Timer::single_shot(Duration::from_millis(50), move || {
-                if let Some(ui) = weak_refresh.upgrade() {
-                    crate::window::reconcile_geometry(ui.window());
-                    crate::window::fit_window_to_work(ui.window());
-                    crate::window::bring_to_front_ex(
-                        ui.window(),
-                        pin_flag.load(Ordering::Relaxed),
-                    );
-                }
-            });
-        } else if !is_maximized {
+        let sub = self.subscription.handle();
+        // 采样已停或 Slint 认为窗口隐藏，都说明窗口需要重新走一次正规 show()：
+        // 窗口隐藏后被 Win32 强显示过时，Slint 侧仍停在不可见状态，不会重绘，
+        // 于是窗口在但一片空白，之后任何唤起都只会把它再拉到前面，永远空白。
+        let need_reveal = !self.ui.window().is_visible() || !sub.is_active();
+        if need_reveal {
+            reveal_process_list_window(&self.ui, &sub, &self.saved_rect, &self.pinned, avoid_overlay);
+        } else if !self.ui.get_is_maximized() {
             if let Some(ov) = avoid_overlay {
                 if let Some(moved) =
                     crate::window::ensure_window_avoids_overlay(self.ui.window(), ov)
@@ -5760,6 +5746,64 @@ impl ProcessListWindow {
 
 impl Drop for ProcessListWindow {
     fn drop(&mut self) {}
+}
+
+
+/// 把「进程详情」主窗口从关闭状态重新带回屏幕。
+/// 关键点：只能走 Slint 的 hide()/show()。窗口隐藏期间一旦被 Win32 直接显示，
+/// Slint 侧仍认为窗口不可见，既不重绘也不恢复采样，留下一个标题存在、内容全白的僵尸窗口，
+/// 之后所有唤起都只是把它再拉到前面，所以必须先正规隐藏再正规显示。
+fn reveal_process_list_window(
+    ui: &crate::ProcessList,
+    sub: &SamplerSubscriptionHandle,
+    saved_rect: &Mutex<Option<(i32, i32, i32, i32)>>,
+    pinned: &Arc<AtomicBool>,
+    avoid_overlay: Option<&slint::Window>,
+) {
+    let is_maximized = ui.get_is_maximized();
+    if ui.window().is_visible() {
+        let _ = ui.hide();
+    }
+    sub.prepare_if_idle();
+    // 先取出快照再释放锁：块内还要写回 saved_rect，持锁进入会自死锁
+    let saved_rect_now = *saved_rect.lock().unwrap();
+    if let Some((x, y, w, h)) = saved_rect_now {
+        // C15: 从隐藏状态重新唤起时先计算避开当前悬浮窗的落点
+        let target = if is_maximized {
+            crate::window::clamp_rect_to_nearest_monitor(x, y, w, h)
+        } else {
+            crate::window::plan_secondary_rect(
+                WINDOW_LOGICAL_W,
+                WINDOW_LOGICAL_H,
+                avoid_overlay,
+                Some((x, y, w, h)),
+            )
+            .unwrap_or_else(|| crate::window::clamp_rect_to_nearest_monitor(x, y, w, h))
+        };
+        crate::window::set_window_rect(ui.window(), target.0, target.1, target.2, target.3);
+        *saved_rect.lock().unwrap() = Some(target);
+    } else {
+        crate::window::clamp_position_before_show(ui.window());
+    }
+    let _ = ui.show();
+    crate::window::ensure_app_window_for(ui.window());
+    if !is_maximized {
+        if let Some(ov) = avoid_overlay {
+            if let Some(moved) = crate::window::ensure_window_avoids_overlay(ui.window(), ov) {
+                *saved_rect.lock().unwrap() = Some(moved);
+            }
+        }
+    }
+    let weak_refresh = ui.as_weak();
+    let pin_flag = pinned.clone();
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        if let Some(ui) = weak_refresh.upgrade() {
+            crate::window::reconcile_geometry(ui.window());
+            crate::window::fit_window_to_work(ui.window());
+            crate::window::bring_to_front_ex(ui.window(), pin_flag.load(Ordering::Relaxed));
+        }
+    });
+    sub.activate_and_sample_now();
 }
 
 
@@ -6256,6 +6300,27 @@ thread_local! {
 
 fn compare_float_alive() -> bool {
     COMPARE_FLOAT.with(|slot| slot.borrow().as_ref().is_some_and(|w| w.is_alive()))
+}
+
+// 返回「进程详情」时统一走主入口（可复用窗口，也可在窗口已关闭后重建）
+thread_local! {
+    static REVEAL_PROCESS_LIST: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_reveal_process_list_hook(f: std::rc::Rc<dyn Fn()>) {
+    REVEAL_PROCESS_LIST.with(|slot| *slot.borrow_mut() = Some(f));
+}
+
+fn reveal_process_list() -> bool {
+    let hook = REVEAL_PROCESS_LIST.with(|slot| slot.borrow().clone());
+    match hook {
+        Some(f) => {
+            f();
+            true
+        }
+        None => false,
+    }
 }
 
 

@@ -458,6 +458,18 @@ pub fn parse_color(s: &str) -> Option<Color> {
     }
 }
 
+const fn color_u8(r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgb_u8(r, g, b)
+}
+
+const fn color_rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color::from_argb_u8(a, r, g, b)
+}
+
+fn color_of(raw: &str, fallback: Color) -> Color {
+    parse_color(raw).unwrap_or(fallback)
+}
+
 pub fn format_bubble_tip(state: &OverlayState) -> String {
     if state.paused {
         return "界面已暂停刷新；后台服务仍持续采集，可在右键菜单恢复".to_string();
@@ -475,24 +487,39 @@ pub fn format_bubble_tip(state: &OverlayState) -> String {
 
 pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     let skin = &state.skin;
-    // C16: 轻盈原版浅草绿底面配细腻白边与清晰外描边，在白底窗口上清新可辨而不沉重
-    let text_color = Color::from_rgb_u8(0x26, 0x35, 0x24);
-    let muted_color = Color::from_rgb_u8(0x7c, 0x91, 0x79);
-    let label_color =
-        parse_color(&skin.label_color).unwrap_or(Color::from_rgb_u8(0x64, 0x7a, 0x61));
-    let up_arrow_active = Color::from_rgb_u8(0x2e, 0x85, 0x40);
-    let down_arrow_active = Color::from_rgb_u8(0x3b, 0x78, 0xb5);
+    // C16: 皮肤决定底色渐变、描边、文字与告警配色，换主题只换色不动布局
+    let text_color = color_of(&skin.text_color, color_u8(0x26, 0x35, 0x24));
+    let muted_color = color_of(&skin.muted_color, color_u8(0x7c, 0x91, 0x79));
+    let label_color = color_of(&skin.label_color, color_u8(0x64, 0x7a, 0x61));
+    let up_arrow_active = color_of(&skin.uplink_arrow_color, color_u8(0x2e, 0x85, 0x40));
+    let down_arrow_active = color_of(&skin.downlink_arrow_color, color_u8(0x3b, 0x78, 0xb5));
 
     ui.set_skin_width(skin.width);
     ui.set_skin_height(skin.height);
     ui.set_text_size(skin.font_size);
-    ui.set_skin_bg(Brush::SolidColor(
-        parse_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xea, 0xf6, 0xe8)),
-    ));
-    ui.set_skin_border_color(
-        parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0xb5, 0xdc, 0xb0)),
-    );
+    ui.set_skin_bg(Brush::SolidColor(color_of(&skin.background_color, color_u8(0xea, 0xf6, 0xe8))));
+    ui.set_skin_border_color(color_of(&skin.border_color, color_u8(0xb5, 0xdc, 0xb0)));
     ui.set_skin_border_radius(skin.border_radius);
+
+    ui.set_card_top(color_of(&skin.card_top, color_u8(0xf3, 0xfb, 0xf1)));
+    ui.set_card_mid(color_of(&skin.card_mid, color_u8(0xe7, 0xf5, 0xe4)));
+    ui.set_card_bottom(color_of(&skin.card_bottom, color_u8(0xdf, 0xf1, 0xdc)));
+    ui.set_inner_border_color(color_of(&skin.inner_border_color, color_rgba_u8(0xff, 0xff, 0xff, 0xb8)));
+    ui.set_divider_color(color_of(&skin.divider_color, color_u8(0xc9, 0xe4, 0xc4)));
+    ui.set_flash_top(color_of(&skin.flash_top, color_u8(0xfe, 0xf6, 0xdf)));
+    ui.set_flash_bottom(color_of(&skin.flash_bottom, color_u8(0xfb, 0xe7, 0xb5)));
+    ui.set_flash_border(color_of(&skin.flash_border, color_u8(0xe0, 0xa3, 0x3a)));
+    ui.set_divider_flash_color(color_of(&skin.divider_flash_color, color_rgba_u8(0xe0, 0xa3, 0x3a, 0x66)));
+    ui.set_badge_bg(color_of(&skin.badge_bg, color_rgba_u8(0xd9, 0x77, 0x06, 0x18)));
+    ui.set_badge_fg(color_of(&skin.badge_fg, color_u8(0xa8, 0x5d, 0x0a)));
+    ui.set_badge_idle_fg(color_of(&skin.badge_idle_fg, color_u8(0x6c, 0x82, 0x69)));
+    ui.set_badge_active_bg(color_of(&skin.badge_active_bg, color_u8(0xc9, 0x6a, 0x0a)));
+    ui.set_badge_active_border(color_of(&skin.badge_active_border, color_u8(0xb4, 0x53, 0x09)));
+    ui.set_badge_active_fg(color_of(&skin.badge_active_fg, color_u8(0xff, 0xff, 0xff)));
+    ui.set_badge_active_dot(color_of(&skin.badge_active_dot, color_u8(0xfe, 0xf0, 0x8a)));
+    ui.set_uplink_arrow_color(up_arrow_active);
+    ui.set_downlink_arrow_color(down_arrow_active);
+
     ui.set_label_color(label_color);
     ui.set_cpu_color(text_color);
     ui.set_mem_color(text_color);

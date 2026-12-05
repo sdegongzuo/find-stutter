@@ -94,6 +94,26 @@ export component Overlay inherits Window {
     in property <color> paused-color: #536651;
     in property <length> text-size: 15px;
 
+    // 主题外观：卡片底色、分隔线、角标与告警闪动配色均由皮肤 skin.toml 注入，默认值保持浅草绿原样
+    in property <color> card-top: #f3fbf1;
+    in property <color> card-mid: #e7f5e4;
+    in property <color> card-bottom: #dff1dc;
+    in property <color> divider-color: #c9e4c4;
+    in property <color> divider-flash-color: #66e0a33a;
+    in property <color> flash-top: #fef6df;
+    in property <color> flash-bottom: #fbe7b5;
+    in property <color> flash-border: #e0a33a;
+    in property <color> inner-border-color: #b8ffffff;
+    in property <color> uplink-arrow-color: #2e8540;
+    in property <color> downlink-arrow-color: #3b78b5;
+    in property <color> badge-bg: #18d97706;
+    in property <color> badge-fg: #a85d0a;
+    in property <color> badge-idle-fg: #6c8269;
+    in property <color> badge-active-bg: #c96a0a;
+    in property <color> badge-active-border: #b45309;
+    in property <color> badge-active-fg: #ffffff;
+    in property <color> badge-active-dot: #fef08a;
+
     in property <string> service-status: "● 检测中";
     in property <brush> service-status-color: #647a61;
     in property <color> alert-bar-bg: #fee2e2;
@@ -274,10 +294,10 @@ export component Overlay inherits Window {
         height: 100%;
         clip: true;
         background: root.stutter-alert-active
-            ? @linear-gradient(180deg, #fef6df 0%, #fbe7b5 100%)
-            : @linear-gradient(180deg, #f3fbf1 0%, #e7f5e4 55%, #dff1dc 100%);
+            ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
+            : @linear-gradient(180deg, root.card-top 0%, root.card-mid 55%, root.card-bottom 100%);
         border-width: root.stutter-alert-active ? 1.5px : 1px;
-        border-color: root.stutter-alert-active ? #e0a33a : root.skin-border-color;
+        border-color: root.stutter-alert-active ? root.flash-border : root.skin-border-color;
         border-radius: root.skin-border-radius;
 
         // 内侧一圈轻盈细腻白边，保留通透清新层次感而不显厚重
@@ -288,7 +308,7 @@ export component Overlay inherits Window {
             height: parent.height - 2px;
             border-radius: max(0px, root.skin-border-radius - 1px);
             border-width: 1px;
-            border-color: root.stutter-alert-active ? #ffffffaa : #ffffffb8;
+            border-color: root.inner-border-color;
         }
 
         core-area := Rectangle {
@@ -343,7 +363,7 @@ export component Overlay inherits Window {
                 y: 11px;
                 width: 1px;
                 height: parent.height - 22px;
-                background: root.stutter-alert-active ? #e0a33a66 : #c9e4c4;
+                background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // Col 2: 今日累计流量
@@ -358,7 +378,7 @@ export component Overlay inherits Window {
                     y: 0px;
                     width: parent.width;
                     prefix: "↑";
-                    prefix-color: #2e8540;
+                    prefix-color: root.uplink-arrow-color;
                     prefix-weight: 700;
                     value: root.net-today-up-value;
                     unit: root.net-today-up-unit;
@@ -375,7 +395,7 @@ export component Overlay inherits Window {
                     y: 21px;
                     width: parent.width;
                     prefix: "↓";
-                    prefix-color: #3b78b5;
+                    prefix-color: root.downlink-arrow-color;
                     prefix-weight: 700;
                     value: root.net-today-down-value;
                     unit: root.net-today-down-unit;
@@ -394,7 +414,7 @@ export component Overlay inherits Window {
                 y: 11px;
                 width: 1px;
                 height: parent.height - 22px;
-                background: root.stutter-alert-active ? #e0a33a66 : #c9e4c4;
+                background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // Col 3: 实时网速
@@ -445,7 +465,7 @@ export component Overlay inherits Window {
                 y: 11px;
                 width: 1px;
                 height: parent.height - 22px;
-                background: root.stutter-alert-active ? #e0a33a66 : #c9e4c4;
+                background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // C14: 平时保留柔和克制的数字入口，新卡顿刚发生时短暂亮起提醒
@@ -456,13 +476,13 @@ export component Overlay inherits Window {
                 height: parent.height - 16px;
                 border-radius: 7px;
                 border-width: root.stutter-alert-active ? 1px : 0px;
-                border-color: root.stutter-alert-active ? #b45309 : transparent;
+                border-color: root.stutter-alert-active ? root.badge-active-border : transparent;
                 background: root.stutter-alert-active
-                    ? #c96a0a
+                    ? root.badge-active-bg
                     : root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height)
-                        ? (root.event-count-num > 0 ? #d9770633 : #ffffff88)
+                        ? (root.event-count-num > 0 ? #33d97706 : #88ffffff)
                         : root.event-count-num > 0
-                            ? #d9770618
+                            ? root.badge-bg
                             : transparent;
 
                 if root.stutter-alert-active : Rectangle {
@@ -471,7 +491,7 @@ export component Overlay inherits Window {
                     width: 4px;
                     height: 4px;
                     border-radius: 2px;
-                    background: #fef08a;
+                    background: root.badge-active-dot;
                 }
 
                 Text {
@@ -481,10 +501,10 @@ export component Overlay inherits Window {
                     horizontal-alignment: center;
                     text: root.event-badge-text;
                     color: root.stutter-alert-active
-                        ? #ffffff
+                        ? root.badge-active-fg
                         : root.event-count-num > 0
-                            ? #a85d0a
-                            : #6c8269;
+                            ? root.badge-fg
+                            : root.badge-idle-fg;
                     font-size: root.event-count-num >= 100 ? 11px : 13px;
                     font-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
                 }
@@ -5401,6 +5421,229 @@ export component TrafficStats inherits Window {
                                 Rectangle { vertical-stretch: 1; }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// 设置页：一列主题卡片，色块当场预览、点一下即切换悬浮窗配色
+export struct ThemeOption {
+    id: string,
+    name: string,
+    description: string,
+    card-top: color,
+    card-mid: color,
+    card-bottom: color,
+    border: color,
+    text: color,
+    label: color,
+}
+
+export component Settings inherits Window {
+    preferred-width: 520px;
+    preferred-height: 252px;
+    min-width: 480px;
+    min-height: 200px;
+
+    always-on-top: false;
+    title: "find-stutter - 设置";
+    icon: @image-url("../assets/find-stutter.svg");
+    no-frame: true;
+    background: transparent;
+
+    in property <[ThemeOption]> themes: [];
+    in property <int> current: 0;
+    in property <string> version-text: "";
+
+    callback theme-picked(string);
+    callback close-requested();
+    callback drag-started();
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #f4f6f9;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #d0d7e2;
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            // 标题栏：可拖动，右侧仅保留关闭
+            Rectangle {
+                height: 36px;
+
+                TouchArea {
+                    z: 0;
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                            root.drag-started();
+                        }
+                    }
+                }
+
+                Text {
+                    x: 2px;
+                    width: 44px;
+                    height: 36px;
+                    text: "设置";
+                    color: #18202c;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    x: 46px;
+                    width: max(0px, parent.width - 46px - 40px);
+                    height: 36px;
+                    text: "悬浮窗主题";
+                    color: #667085;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                WinCaptionButton {
+                    x: parent.width - self.width - 2px;
+                    y: (parent.height - self.height) / 2;
+                    is-close: true;
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            // 主题清单：色块预览 + 中文名 + 一句话说明，选中项加蓝边
+            ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    // 钉住内容宽度：ScrollView 会按子项理想宽度撑开，不约束就会被窗口右边缘裁掉
+                    width: root.width - 50px;
+                    spacing: 6px;
+                    padding-right: 4px;
+
+                    if root.themes.length == 0: Rectangle {
+                        height: 64px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #e5e9f0;
+                        background: #ffffff;
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "未在 skins 目录找到任何主题";
+                            color: #667085;
+                            font-size: 12.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    for theme[idx] in root.themes : Rectangle {
+                        height: 56px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.current == idx ? #1668dc : #e5e9f0;
+                        background: root.current == idx ? #e8f2ff : #ffffff;
+                        width: 100%;
+
+                        // 62x34 的悬浮窗缩略色块：真实三段渐变 + 主题描边 + 主题数值色
+                        Rectangle {
+                            x: 8px;
+                            y: (parent.height - self.height) / 2;
+                            width: 62px;
+                            height: 34px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: theme.border;
+                            background: @linear-gradient(180deg, theme.card-top 0%, theme.card-mid 55%, theme.card-bottom 100%);
+
+                            // 缩略色块里放一个示例数值，一眼看出这套主题的底色与字色
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "26%";
+                                color: theme.text;
+                                font-size: 13px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            x: 80px;
+                            y: 8px;
+                            width: parent.width - 80px - 12px;
+                            height: 18px;
+                            text: theme.name;
+                            color: #18202c;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            x: 80px;
+                            y: 27px;
+                            width: parent.width - 80px - 12px;
+                            height: 16px;
+                            text: theme.description;
+                            color: #667085;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        card-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.theme-picked(theme.id); }
+                        }
+                    }
+                }
+            }
+
+            // 底部：版本号 + 生效说明
+            Rectangle {
+                height: 18px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: root.version-text;
+                        color: #98a2b3;
+                        font-size: 10.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Text {
+                        text: "主题切换后立即生效并记住";
+                        color: #98a2b3;
+                        font-size: 10.5px;
+                        vertical-alignment: center;
                     }
                 }
             }

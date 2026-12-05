@@ -1,0 +1,35 @@
+name = "落日"
+description = "暖橙到珊瑚的晚霞渐变，白底上更抢眼，夜里看着不刺目"
+layout = "card"
+
+width = 246.0
+height = 48.0
+background_color = "#F7C79A"
+border_color = "#D98F58"
+border_radius = 11.0
+font_size = 15.0
+label_color = "#9A5B2C"
+
+text_color = "#5A2F10"
+muted_color = "#B07C4E"
+card_top = "#FDE3B4"
+card_mid = "#F9CC98"
+card_bottom = "#F2AE83"
+inner_border_color = "#CCFFF4E4"
+divider_color = "#8CE0A172"
+uplink_arrow_color = "#C2410C"
+downlink_arrow_color = "#A32E4E"
+
+flash_top = "#FFF0C2"
+flash_bottom = "#FFCA7A"
+flash_border = "#E07A1F"
+divider_flash_color = "#73C2410C"
+badge_bg = "#22C2410C"
+badge_fg = "#7A2E06"
+badge_idle_fg = "#A9764C"
+badge_active_bg = "#D9531E"
+badge_active_border = "#A8380A"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#FFE9A8"
+
+mascot = ""

@@ -13,6 +13,7 @@ pub mod overlay;
 pub mod process_icons;
 pub mod process_list;
 pub mod reader;
+pub mod settings;
 pub mod skin;
 pub mod taskbar;
 pub mod traffic;
@@ -125,6 +126,12 @@ pub fn run() -> anyhow::Result<()> {
     });
 
 
+    // 设置页选定的主题优先于 config.toml 里的默认值，换主题后重启仍沿用
+    if let Some(saved) = skin::saved_skin() {
+        if saved != config.ui.skin {
+            config.ui.skin = saved;
+        }
+    }
     let skin_cfg = skin::SkinConfig::load(&config.ui.skin);
     let state = Arc::new(Mutex::new(OverlayState::new(skin_cfg)));
 
@@ -237,6 +244,12 @@ pub fn run() -> anyhow::Result<()> {
         })
     };
 
+    // 二级页面「返回详情」统一回到这个入口：复用已在的窗口，窗口被关掉时重新创建
+    crate::process_list::set_reveal_process_list_hook({
+        let open_process = open_process.clone();
+        Rc::new(move || open_process(None, None))
+    });
+
     let analysis_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -260,6 +273,54 @@ pub fn run() -> anyhow::Result<()> {
                     *slot = Some(Arc::new(window));
                 }
                 Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
+            }
+        })
+    };
+
+
+    let settings_win: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::settings::SettingsWindow>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // 主题清单在窗口打开时从 skins 目录现读，新增皮肤不用改这里
+    let open_settings = {
+        let slot = settings_win.clone();
+        let state_holder = state.clone();
+        let anchor = ui.as_weak();
+        // 当前主题由调用方带进来，避免在这里抢 OverlayState 的锁与调用方互相等待
+        Rc::new(move |active: String| {
+            let anchor_ui = anchor.upgrade();
+            let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
+            let mut slot = slot.lock().unwrap();
+            if let Some(window) = slot.as_ref() {
+                window.set_current(&active);
+                window.focus_with_anchor(anchor_win);
+                return;
+            }
+            match crate::settings::SettingsWindow::show(anchor_win, &active) {
+                Ok(window) => {
+                    let state_for_pick = state_holder.clone();
+                    let weak_ui = anchor.clone();
+                    let win_for_pick = window.ui_weak();
+                    window.on_theme_picked(move |id: String| {
+                        if !skin::save_skin(&id) {
+                            log::warn!("主题选择保存失败: {}", id);
+                        }
+                        if let Some(ui) = weak_ui.upgrade() {
+                            {
+                                let mut s = state_for_pick.lock();
+                                s.skin = skin::SkinConfig::load(&id);
+                                log::info!("切换悬浮窗主题: {}", id);
+                                overlay::apply_metrics(&ui, &mut s);
+                            }
+                            if let Some(win) = win_for_pick.upgrade() {
+                                crate::settings::highlight(&win, &id);
+                            }
+                        }
+                    });
+                    log::info!("设置窗口已打开");
+                    *slot = Some(std::sync::Arc::new(window));
+                }
+                Err(e) => log::warn!("设置窗口打开失败: {}", e),
             }
         })
     };
@@ -328,6 +389,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let open_analysis_for_menu = open_analysis.clone();
     let open_process_for_menu = open_process.clone();
+    let open_settings_for_menu = open_settings.clone();
     ui.on_menu_requested(move |x: f32, y: f32| {
         let paused = state_for_menu.lock().paused;
         if let Some(ui) = weak_ui_for_menu.upgrade() {
@@ -363,6 +425,10 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 Some(crate::window::NativeMenuCmd::Analysis) => {
                     open_analysis_for_menu();
+                }
+                Some(crate::window::NativeMenuCmd::Settings) => {
+                    let active = state_for_menu.lock().skin.id.clone();
+                    open_settings_for_menu(active);
                 }
                 Some(crate::window::NativeMenuCmd::HideOverlay) => {
 
@@ -467,6 +533,8 @@ pub fn run() -> anyhow::Result<()> {
     let taskbar_for_tick = taskbar.clone();
     let process_win_for_tick = process_win.clone();
     let analysis_win_for_tick = analysis_win.clone();
+    let settings_win_for_tick = settings_win.clone();
+    let open_settings_for_tray = open_settings.clone();
     let traffic_win_for_tick = traffic_win.clone();
     let open_process_for_tray = open_process.clone();
 
@@ -480,6 +548,14 @@ pub fn run() -> anyhow::Result<()> {
         let open_analysis_for_test = open_analysis.clone();
         slint::Timer::single_shot(Duration::from_millis(1000), move || {
             open_analysis_for_test()
+        });
+    }
+    if std::env::var("FIND_STUTTER_TEST_OPEN_SETTINGS").as_deref() == Ok("1") {
+        let open_settings_for_test = open_settings.clone();
+        let state_for_test = state.clone();
+        slint::Timer::single_shot(Duration::from_millis(1000), move || {
+            let active = state_for_test.lock().skin.id.clone();
+            open_settings_for_test(active)
         });
     }
     if std::env::var("FIND_STUTTER_TEST_OPEN_TRAFFIC").as_deref() == Ok("1") {
@@ -518,6 +594,10 @@ pub fn run() -> anyhow::Result<()> {
                     crate::window::ensure_app_window_for(aw.window());
                 }
 
+                if let Some(sw) = settings_win_for_tick.lock().unwrap().as_ref() {
+                    crate::window::ensure_app_window_for(sw.window());
+                }
+
                 if let Some(tw) = traffic_win_for_tick.lock().unwrap().as_ref() {
                     crate::window::ensure_app_window_for(tw.window());
                 }
@@ -533,6 +613,7 @@ pub fn run() -> anyhow::Result<()> {
                             cmd,
                             || open_process_for_tray(None, None),
                             || open_analysis(),
+                            |id| open_settings_for_tray(id),
                         );
                     }
                 }
@@ -547,16 +628,19 @@ pub fn run() -> anyhow::Result<()> {
                         {
                             log::info!("config.toml 热更新: db={}", new_config.storage.db_path);
 
+                            // 手改 config.toml 的 [ui] skin 即视为最新选择，顺手把设置页记住的选择同步过去
                             if new_config.ui.skin != config.ui.skin {
                                 let new_skin = skin::SkinConfig::load(&new_config.ui.skin);
                                 state_for_tick.lock().skin = new_skin;
+                                skin::save_skin(&new_config.ui.skin);
                             }
                             config = new_config;
                         }
                     }
                     hotreload::HotReloadEvent::SkinChanged { skin_name, .. } => {
 
-                        if skin_name == &config.ui.skin {
+                        let active = state_for_tick.lock().skin.id.clone();
+                        if skin_name == &active {
                             log::info!("skin.toml 热更新: {}", skin_name);
                             let new_skin = skin::SkinConfig::load(skin_name);
                             state_for_tick.lock().skin = new_skin;
