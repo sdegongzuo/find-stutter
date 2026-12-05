@@ -171,6 +171,8 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
     let mut net_process_names = HashMap::new();
 
+    let mut net_pid_names: HashMap<u32, String> = HashMap::new();
+
 
     let mut net_enabled = net_tracer.enabled();
     if let Err(e) = logger.write_net_tracer_status_with_session(net_enabled, Some(net_tracer.session().id)) {
@@ -321,30 +323,44 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 let active: Vec<_> = net_tick
                     .rates
                     .iter()
-                    .filter(|rate| rate.sent_delta_bytes != 0 || rate.recv_delta_bytes != 0)
+                    .filter(|rate| {
+                        rate.sent_delta_bytes != 0
+                            || rate.recv_delta_bytes != 0
+                            || rate.local_sent_delta_bytes != 0
+                            || rate.local_recv_delta_bytes != 0
+                    })
                     .collect();
                 let unnamed: Vec<_> = active
                     .iter()
                     .filter(|rate| {
-                        rate.process_start_100ns != 0
-                            && !net_process_names.contains_key(&(rate.pid, rate.process_start_100ns))
+                        !net_process_names.contains_key(&(rate.pid, rate.process_start_100ns))
+                            && !net_pid_names.contains_key(&rate.pid)
                     })
                     .map(|rate| rate.pid)
                     .collect();
-                net_process_names.extend(find_stutter_core::net_tracer::process_names_for(&unnamed));
+                let resolved = find_stutter_core::net_tracer::process_names_for(&unnamed);
+                for ((pid, _), name) in resolved.iter() {
+                    net_pid_names.insert(*pid, name.clone());
+                }
+                net_process_names.extend(resolved);
                 let day = sample.timestamp.with_timezone(&chrono::Local).date_naive();
+                let local_sent: u64 = active.iter().map(|r| r.local_sent_delta_bytes).sum();
+                let local_recv: u64 = active.iter().map(|r| r.local_recv_delta_bytes).sum();
                 for rate in active {
                     let name = net_process_names
                         .get(&(rate.pid, rate.process_start_100ns))
+                        .or_else(|| net_pid_names.get(&rate.pid))
                         .map_or("", String::as_str);
                     logger.record_daily_process_traffic(day, name, rate.sent_delta_bytes, rate.recv_delta_bytes);
                 }
+                logger.record_daily_local_traffic(day, local_sent, local_recv);
             }
             if let Some(alive) = instance_snapshot.as_ref() {
 
 
                 net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
                 net_process_names.retain(|(pid, start), _| alive.get(pid) == Some(start));
+                net_pid_names.retain(|pid, _| alive.contains_key(pid));
             }
             if count % net_status_every == 0 {
                 if let Err(e) = logger.write_net_tracer_status(net_enabled) {

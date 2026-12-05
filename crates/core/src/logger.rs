@@ -21,6 +21,7 @@ pub struct Logger {
 
     net_buffer: Vec<(i64, ProcessNetRow)>,
     daily_process_net: HashMap<(NaiveDate, String), (u64, u64)>,
+    daily_local_net: HashMap<NaiveDate, (u64, u64)>,
 }
 
 
@@ -44,6 +45,26 @@ pub struct DailyProcessTraffic {
     pub name: String,
     pub sent_bytes: u64,
     pub recv_bytes: u64,
+}
+
+
+pub fn daily_local_traffic(conn: &Connection, day: NaiveDate) -> anyhow::Result<(u64, u64)> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_local_net')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok((0, 0));
+    }
+    let total = conn
+        .query_row(
+            "SELECT sent, recv FROM daily_local_net WHERE day = ?1",
+            [day.to_string()],
+            |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, i64>(1)?.max(0) as u64)),
+        )
+        .optional()?;
+    Ok(total.unwrap_or((0, 0)))
 }
 
 
@@ -241,6 +262,12 @@ impl Logger {
                 recv INTEGER NOT NULL,
                 PRIMARY KEY (day, process_name)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS daily_local_net (
+                day TEXT NOT NULL,
+                sent INTEGER NOT NULL,
+                recv INTEGER NOT NULL,
+                PRIMARY KEY (day)
+            ) WITHOUT ROWID;
             -- 采集器状态（单行）：enabled=0 表示 ETW 不可用（无权限/被占用），
             -- UI 据此把网络列显示为「—」而不是 0——不能把「采不到」伪装成「没流量」。
             CREATE TABLE IF NOT EXISTS net_tracer_status (
@@ -312,6 +339,7 @@ impl Logger {
             heartbeat_last_ms: AtomicU64::new(0),
             net_buffer: Vec::new(),
             daily_process_net: HashMap::new(),
+            daily_local_net: HashMap::new(),
         })
     }
 
@@ -328,6 +356,16 @@ impl Logger {
         for r in rows {
             self.net_buffer.push((ts, *r));
         }
+    }
+
+
+    pub fn record_daily_local_traffic(&mut self, day: NaiveDate, sent: u64, recv: u64) {
+        if sent == 0 && recv == 0 {
+            return;
+        }
+        let totals = self.daily_local_net.entry(day).or_default();
+        totals.0 = totals.0.saturating_add(sent);
+        totals.1 = totals.1.saturating_add(recv);
     }
 
 
@@ -372,7 +410,11 @@ impl Logger {
     }
 
     pub fn flush(&mut self) -> anyhow::Result<()> {
-        if self.buffer.is_empty() && self.net_buffer.is_empty() && self.daily_process_net.is_empty() {
+        if self.buffer.is_empty()
+            && self.net_buffer.is_empty()
+            && self.daily_process_net.is_empty()
+            && self.daily_local_net.is_empty()
+        {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
@@ -466,6 +508,21 @@ impl Logger {
                 ])?;
             }
         }
+        if !self.daily_local_net.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO daily_local_net (day, sent, recv) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(day) DO UPDATE SET
+                     sent = sent + MIN(excluded.sent, 9223372036854775807 - sent),
+                     recv = recv + MIN(excluded.recv, 9223372036854775807 - recv)",
+            )?;
+            for (day, (sent, recv)) in &self.daily_local_net {
+                stmt.execute(params![
+                    day.to_string(),
+                    i64::try_from(*sent).unwrap_or(i64::MAX),
+                    i64::try_from(*recv).unwrap_or(i64::MAX),
+                ])?;
+            }
+        }
 
 
         let cutoff = Utc::now().timestamp() - PROCESS_NET_RETENTION_SECS;
@@ -474,6 +531,7 @@ impl Logger {
         self.buffer.clear();
         self.net_buffer.clear();
         self.daily_process_net.clear();
+        self.daily_local_net.clear();
         self.last_flush = Instant::now();
         Ok(())
     }
@@ -759,6 +817,10 @@ impl Logger {
 
         self.conn.execute(
             "DELETE FROM daily_process_net WHERE day < ?1",
+            [samples_cutoff.with_timezone(&Local).date_naive().to_string()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM daily_local_net WHERE day < ?1",
             [samples_cutoff.with_timezone(&Local).date_naive().to_string()],
         )?;
         self.conn.execute(

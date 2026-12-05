@@ -1,10 +1,16 @@
 use super::{format_traffic_bytes, CacheState, TrafficHistory, EST_MARK};
 use chrono::{Local, NaiveDate};
-use find_stutter_core::logger::{daily_process_traffic, DailyProcessTraffic};
+use find_stutter_core::logger::{daily_local_traffic, daily_process_traffic, DailyProcessTraffic};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{rc::Rc, sync::Arc};
 
 const SORT_TOTAL: i32 = 3;
+
+
+const LOCAL_SPLIT_SINCE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 12, 5) {
+    Some(date) => date,
+    None => unreachable!(),
+};
 
 #[derive(Default)]
 pub(super) struct DetailState {
@@ -13,6 +19,7 @@ pub(super) struct DetailState {
     request: u64,
     pending: bool,
     rows: Option<Vec<DailyProcessTraffic>>,
+    local: (u64, u64),
     error: bool,
     sort: i32,
     descending: bool,
@@ -124,8 +131,12 @@ impl TrafficHistory {
         let spawned = std::thread::Builder::new()
             .name("traffic-process-day".into())
             .spawn(move || {
-                let result = crate::analytics::open_readonly(&history.db_path)
-                    .and_then(|conn| daily_process_traffic(&conn, date));
+                let result = crate::analytics::open_readonly(&history.db_path).and_then(|conn| {
+                    Ok((
+                        daily_process_traffic(&conn, date)?,
+                        daily_local_traffic(&conn, date)?,
+                    ))
+                });
                 let _ =
                     slint::invoke_from_event_loop(move || history.finish_detail(request, result));
             });
@@ -137,7 +148,7 @@ impl TrafficHistory {
     fn finish_detail(
         self: &Arc<Self>,
         request: u64,
-        result: anyhow::Result<Vec<DailyProcessTraffic>>,
+        result: anyhow::Result<(Vec<DailyProcessTraffic>, (u64, u64))>,
     ) {
         let obsolete = {
             let mut state = self.detail.lock().unwrap();
@@ -145,7 +156,10 @@ impl TrafficHistory {
             if request == state.request {
                 state.error = result.is_err();
                 match result {
-                    Ok(rows) => state.rows = Some(rows),
+                    Ok((rows, local)) => {
+                        state.rows = Some(rows);
+                        state.local = local;
+                    }
                     Err(error) => log::warn!("进程流量明细读取失败：{error:#}"),
                 }
             }
@@ -188,6 +202,12 @@ impl TrafficHistory {
         ui.set_detail_has_next(neighbor(&daily, date, 1).is_some());
         ui.set_detail_sort(state.sort);
         ui.set_detail_descending(state.descending);
+        let local_total = state.local.0.saturating_add(state.local.1);
+        ui.set_detail_local(if local_total == 0 {
+            SharedString::new()
+        } else {
+            format_traffic_bytes(local_total).into()
+        });
 
         let has_records = state.rows.as_ref().is_some_and(|rows| !rows.is_empty());
         let mut notes = Vec::new();
@@ -199,6 +219,14 @@ impl TrafficHistory {
         }
         if state.error && has_records {
             notes.push("刷新失败，已保留上次记录");
+        }
+        let has_local = state.local.0 != 0 || state.local.1 != 0;
+        if date < LOCAL_SPLIT_SINCE {
+            notes.push("该日为旧口径，进程流量含本机内部");
+        } else if date == LOCAL_SPLIT_SINCE {
+            notes.push("本机内部流量自今日起单独统计，此前时段仍计入排行");
+        } else if has_local {
+            notes.push("本机内部流量已单独统计，不计入排行与占比");
         }
         ui.set_detail_note(notes.join(" · ").into());
         let rows = display_rows(&state, ui.get_detail_search().as_str(), total, estimated);

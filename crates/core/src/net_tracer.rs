@@ -8,6 +8,8 @@ use log::{info, warn};
 pub struct PidBytes {
     pub sent_bytes: u64,
     pub recv_bytes: u64,
+    pub local_sent_bytes: u64,
+    pub local_recv_bytes: u64,
 }
 
 
@@ -20,6 +22,8 @@ pub struct NetRate {
     pub recv_bps: u64,
     pub sent_delta_bytes: u64,
     pub recv_delta_bytes: u64,
+    pub local_sent_delta_bytes: u64,
+    pub local_recv_delta_bytes: u64,
     pub sent_session_total_bytes: u64,
     pub recv_session_total_bytes: u64,
 }
@@ -276,8 +280,14 @@ impl NetTracer {
         let mut out = Vec::with_capacity(cur.len());
         for (pid, now) in cur.iter() {
             let prev = self.last_cumulative_by_pid.get(pid);
-            let sent_delta_bytes = now.sent_bytes.saturating_sub(prev.map_or(0, |p| p.sent_bytes));
-            let recv_delta_bytes = now.recv_bytes.saturating_sub(prev.map_or(0, |p| p.recv_bytes));
+            let raw_sent_delta = now.sent_bytes.saturating_sub(prev.map_or(0, |p| p.sent_bytes));
+            let raw_recv_delta = now.recv_bytes.saturating_sub(prev.map_or(0, |p| p.recv_bytes));
+            let local_sent_delta_bytes =
+                now.local_sent_bytes.saturating_sub(prev.map_or(0, |p| p.local_sent_bytes));
+            let local_recv_delta_bytes =
+                now.local_recv_bytes.saturating_sub(prev.map_or(0, |p| p.local_recv_bytes));
+            let sent_delta_bytes = raw_sent_delta.saturating_sub(local_sent_delta_bytes);
+            let recv_delta_bytes = raw_recv_delta.saturating_sub(local_recv_delta_bytes);
             let (sent_bps, recv_bps) = if prev.is_some() && dt > 0.0 {
                 (
                     (sent_delta_bytes as f64 / dt) as u64,
@@ -294,8 +304,10 @@ impl NetTracer {
                 recv_bps,
                 sent_delta_bytes,
                 recv_delta_bytes,
-                sent_session_total_bytes: now.sent_bytes,
-                recv_session_total_bytes: now.recv_bytes,
+                local_sent_delta_bytes,
+                local_recv_delta_bytes,
+                sent_session_total_bytes: now.sent_bytes.saturating_sub(now.local_sent_bytes),
+                recv_session_total_bytes: now.recv_bytes.saturating_sub(now.local_recv_bytes),
             });
         }
         self.last_cumulative_by_pid = cur;
@@ -409,10 +421,38 @@ mod backtrace_impl {
 
     const RECV_IDS: [u16; 4] = [11, 27, 43, 59];
 
+    const IPV6_IDS: [u16; 4] = [26, 27, 58, 59];
+
     static STATE: OnceLock<Arc<Mutex<HashMap<u32, PidBytes>>>> = OnceLock::new();
 
     fn state() -> Arc<Mutex<HashMap<u32, PidBytes>>> {
         STATE.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))).clone()
+    }
+
+
+    fn is_ipv4_loopback(addr: u32) -> bool {
+        addr.to_le_bytes()[0] == 127
+    }
+
+
+    fn ipv4_peer_is_loopback(data: &[u8], _is_sent: bool) -> bool {
+        if data.len() < 16 {
+            return false;
+        }
+        let daddr = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+        let saddr = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+        is_ipv4_loopback(daddr) && is_ipv4_loopback(saddr)
+    }
+
+
+    fn ipv6_peer_is_loopback(data: &[u8], _is_sent: bool) -> bool {
+        if data.len() < 40 {
+            return false;
+        }
+        let daddr = &data[8..24];
+        let saddr = &data[24..40];
+        let is_loopback = |addr: &[u8]| addr[..15].iter().all(|b| *b == 0) && addr[15] == 1;
+        is_loopback(daddr) && is_loopback(saddr)
     }
 
 
@@ -432,12 +472,18 @@ mod backtrace_impl {
             if rec.UserData.is_null() || (rec.UserDataLength as usize) < 8 {
                 return;
             }
-            let data = std::slice::from_raw_parts(rec.UserData as *const u8, 8);
+            let available = rec.UserDataLength as usize;
+            let data = std::slice::from_raw_parts(rec.UserData as *const u8, available);
             let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             let size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as u64;
             if pid == 0 || size == 0 {
                 return;
             }
+            let stays_local = if IPV6_IDS.contains(&id) {
+                ipv6_peer_is_loopback(data, is_sent)
+            } else {
+                ipv4_peer_is_loopback(data, is_sent)
+            };
             let st = state();
 
             let mut guard = match st.lock() {
@@ -447,8 +493,14 @@ mod backtrace_impl {
             let entry = guard.entry(pid).or_default();
             if is_sent {
                 entry.sent_bytes = entry.sent_bytes.saturating_add(size);
+                if stays_local {
+                    entry.local_sent_bytes = entry.local_sent_bytes.saturating_add(size);
+                }
             } else {
                 entry.recv_bytes = entry.recv_bytes.saturating_add(size);
+                if stays_local {
+                    entry.local_recv_bytes = entry.local_recv_bytes.saturating_add(size);
+                }
             }
         }
     }

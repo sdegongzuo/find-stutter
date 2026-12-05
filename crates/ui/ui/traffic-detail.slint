@@ -274,6 +274,7 @@ export component TrafficDailyDetail inherits VerticalLayout {
     in property <string> total;
     in property <string> up;
     in property <string> down;
+    in property <string> local;
     in property <string> note;
     in property <string> status;
     in property <string> count;
@@ -381,6 +382,15 @@ export component TrafficDailyDetail inherits VerticalLayout {
             accent-bar: root.down-color;
             border-color: root.edge;
             background: #ffffff;
+        }
+        if root.local != "" : TrafficMetric {
+            label: "本机内部（不计入排行）";
+            value: root.local;
+            label-color: root.muted;
+            value-color: #526071;
+            accent-bar: #98a2b3;
+            border-color: root.edge;
+            background: #f8fafc;
         }
     }
 
@@ -554,7 +564,7 @@ export component TrafficDailyDetail inherits VerticalLayout {
     }
 
     Text {
-        text: "占比按整机当日总流量计算 · 进程仅统计已采集的流量";
+        text: "占比按整机当日总流量计算 · 本机内部流量单独统计，不进排行与占比";
         color: root.muted;
         font-size: 11px;
     }
