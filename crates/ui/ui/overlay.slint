@@ -75,25 +75,25 @@ export component Overlay inherits Window {
     no-frame: true;
     background: transparent;
 
-    in property <brush> skin-bg: #d9f0d4;
-    in property <color> skin-border-color: #90c488;
+    in property <brush> skin-bg: #eaf6e8;
+    in property <color> skin-border-color: #b5dcb0;
     in property <length> skin-border-radius: 11px;
-    in property <color> cpu-color: #1b2a19;
-    in property <color> mem-color: #1b2a19;
-    in property <color> event-color: #9e5506;
-    in property <color> gpu-color: #1b2a19;
-    in property <color> net-color: #20301e;
-    in property <color> net-send-color: #20301e;
-    in property <color> net-recv-color: #20301e;
-    in property <color> net-send-arrow-color: #267a38;
-    in property <color> net-recv-arrow-color: #2e6ea8;
-    in property <color> hb-color: #4f664c;
-    in property <color> label-color: #4f664c;
-    in property <color> paused-color: #425440;
+    in property <color> cpu-color: #263524;
+    in property <color> mem-color: #263524;
+    in property <color> event-color: #a85d0a;
+    in property <color> gpu-color: #263524;
+    in property <color> net-color: #2b3b29;
+    in property <color> net-send-color: #2b3b29;
+    in property <color> net-recv-color: #2b3b29;
+    in property <color> net-send-arrow-color: #2e8540;
+    in property <color> net-recv-arrow-color: #3b78b5;
+    in property <color> hb-color: #647a61;
+    in property <color> label-color: #647a61;
+    in property <color> paused-color: #536651;
     in property <length> text-size: 15px;
 
     in property <string> service-status: "● 检测中";
-    in property <brush> service-status-color: #4f664c;
+    in property <brush> service-status-color: #647a61;
     in property <color> alert-bar-bg: #fee2e2;
     in property <color> alert-bar-fg: #b91c1c;
     in property <string> alert-bar-text: "";
@@ -273,18 +273,20 @@ export component Overlay inherits Window {
         clip: true;
         background: root.stutter-alert-active
             ? @linear-gradient(180deg, #fef6df 0%, #fbe7b5 100%)
-            : @linear-gradient(180deg, #e9f6e6 0%, #cbeac5 100%);
-        border-width: root.stutter-alert-active ? 1.5px : 1.25px;
+            : @linear-gradient(180deg, #f3fbf1 0%, #e7f5e4 55%, #dff1dc 100%);
+        border-width: root.stutter-alert-active ? 1.5px : 1px;
         border-color: root.stutter-alert-active ? #e0a33a : root.skin-border-color;
         border-radius: root.skin-border-radius;
 
-        // 顶部极轻浅白微光，保持绿意为主
+        // 内侧一圈轻盈细腻白边，保留通透清新层次感而不显厚重
         Rectangle {
-            x: 10px;
-            y: 1.5px;
-            width: parent.width - 20px;
-            height: 1px;
-            background: root.stutter-alert-active ? #ffffff99 : #ffffff55;
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: max(0px, root.skin-border-radius - 1px);
+            border-width: 1px;
+            border-color: root.stutter-alert-active ? #ffffffaa : #ffffffb8;
         }
 
         core-area := Rectangle {
@@ -339,7 +341,7 @@ export component Overlay inherits Window {
                 y: 11px;
                 width: 1px;
                 height: parent.height - 22px;
-                background: root.stutter-alert-active ? #e0a33a66 : #add2a6;
+                background: root.stutter-alert-active ? #e0a33a66 : #c9e4c4;
             }
 
             // Col 2: 今日累计流量
@@ -354,7 +356,7 @@ export component Overlay inherits Window {
                     y: 0px;
                     width: parent.width;
                     prefix: "↑";
-                    prefix-color: #267a38;
+                    prefix-color: #2e8540;
                     prefix-weight: 700;
                     value: root.net-today-up-value;
                     unit: root.net-today-up-unit;
@@ -371,7 +373,7 @@ export component Overlay inherits Window {
                     y: 21px;
                     width: parent.width;
                     prefix: "↓";
-                    prefix-color: #2e6ea8;
+                    prefix-color: #3b78b5;
                     prefix-weight: 700;
                     value: root.net-today-down-value;
                     unit: root.net-today-down-unit;
@@ -390,7 +392,7 @@ export component Overlay inherits Window {
                 y: 11px;
                 width: 1px;
                 height: parent.height - 22px;
-                background: root.stutter-alert-active ? #e0a33a66 : #add2a6;
+                background: root.stutter-alert-active ? #e0a33a66 : #c9e4c4;
             }
 
             // Col 3: 实时网速
@@ -441,7 +443,7 @@ export component Overlay inherits Window {
                 y: 11px;
                 width: 1px;
                 height: parent.height - 22px;
-                background: root.stutter-alert-active ? #e0a33a66 : #add2a6;
+                background: root.stutter-alert-active ? #e0a33a66 : #c9e4c4;
             }
 
             // C14: 平时保留柔和克制的数字入口，新卡顿刚发生时短暂亮起提醒
@@ -458,7 +460,7 @@ export component Overlay inherits Window {
                     : root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height)
                         ? (root.event-count-num > 0 ? #d9770633 : #ffffff88)
                         : root.event-count-num > 0
-                            ? #d9770622
+                            ? #d9770618
                             : transparent;
 
                 if root.stutter-alert-active : Rectangle {
@@ -479,8 +481,8 @@ export component Overlay inherits Window {
                     color: root.stutter-alert-active
                         ? #ffffff
                         : root.event-count-num > 0
-                            ? #9e5506
-                            : #5c7559;
+                            ? #a85d0a
+                            : #6c8269;
                     font-size: root.event-count-num >= 100 ? 11px : 13px;
                     font-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
                 }

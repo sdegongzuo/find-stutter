@@ -2,10 +2,10 @@ layout = "card"
 
 width = 246.0
 height = 48.0
-background_color = "#D9F0D4"
-border_color = "#90C488"
+background_color = "#EAF6E8"
+border_color = "#B5DCB0"
 border_radius = 11.0
 font_size = 15.0
-label_color = "#4F664C"
+label_color = "#647A61"
 
 mascot = ""

@@ -44,34 +44,34 @@ pub struct SkinConfig {
 fn default_width() -> f32 { 246.0 }
 fn default_height() -> f32 { 48.0 }
 fn default_layout() -> String { "card".into() }
-fn default_bg() -> String { "#D9F0D4".into() }
-fn default_border() -> String { "#90C488".into() }
+fn default_bg() -> String { "#EAF6E8".into() }
+fn default_border() -> String { "#B5DCB0".into() }
 fn default_radius() -> f32 { 11.0 }
 fn default_font_size() -> f32 { 15.0 }
-fn default_upload_color() -> String { "#267A38".into() }
-fn default_download_color() -> String { "#2E6EA8".into() }
-fn default_cpu_color() -> String { "#1B2A19".into() }
-fn default_memory_color() -> String { "#1B2A19".into() }
-fn default_gpu_color() -> String { "#2A6B5A".into() }
+fn default_upload_color() -> String { "#2E8540".into() }
+fn default_download_color() -> String { "#3B78B5".into() }
+fn default_cpu_color() -> String { "#263524".into() }
+fn default_memory_color() -> String { "#263524".into() }
+fn default_gpu_color() -> String { "#2E6F5E".into() }
 fn default_disk_color() -> String { "#9C3D63".into() }
-fn default_label_color() -> String { "#4F664C".into() }
+fn default_label_color() -> String { "#647A61".into() }
 
 impl Default for SkinConfig {
     fn default() -> Self {
         Self {
             width: 246.0,
             height: 48.0,
-            background_color: "#D9F0D4".into(),
-            border_color: "#90C488".into(),
+            background_color: "#EAF6E8".into(),
+            border_color: "#B5DCB0".into(),
             border_radius: 11.0,
             font_size: 15.0,
-            upload_color: "#267A38".into(),
-            download_color: "#2E6EA8".into(),
-            cpu_color: "#1B2A19".into(),
-            memory_color: "#1B2A19".into(),
-            gpu_color: "#2A6B5A".into(),
+            upload_color: "#2E8540".into(),
+            download_color: "#3B78B5".into(),
+            cpu_color: "#263524".into(),
+            memory_color: "#263524".into(),
+            gpu_color: "#2E6F5E".into(),
             disk_color: "#9C3D63".into(),
-            label_color: "#4F664C".into(),
+            label_color: "#647A61".into(),
             layout: "card".into(),
             mascot: String::new(),
             mascot_file: None,

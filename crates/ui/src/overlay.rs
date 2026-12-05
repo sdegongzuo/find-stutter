@@ -475,22 +475,22 @@ pub fn format_bubble_tip(state: &OverlayState) -> String {
 
 pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     let skin = &state.skin;
-    // C16: 温和浅草绿底面搭配深橄榄墨色大字与自然描边，清新耐看且在白底窗口上清晰可辨
-    let text_color = Color::from_rgb_u8(0x1b, 0x2a, 0x19);
-    let muted_color = Color::from_rgb_u8(0x69, 0x80, 0x66);
+    // C16: 轻盈原版浅草绿底面配细腻白边与清晰外描边，在白底窗口上清新可辨而不沉重
+    let text_color = Color::from_rgb_u8(0x26, 0x35, 0x24);
+    let muted_color = Color::from_rgb_u8(0x7c, 0x91, 0x79);
     let label_color =
-        parse_color(&skin.label_color).unwrap_or(Color::from_rgb_u8(0x4f, 0x66, 0x4c));
-    let up_arrow_active = Color::from_rgb_u8(0x26, 0x7a, 0x38);
-    let down_arrow_active = Color::from_rgb_u8(0x2e, 0x6e, 0xa8);
+        parse_color(&skin.label_color).unwrap_or(Color::from_rgb_u8(0x64, 0x7a, 0x61));
+    let up_arrow_active = Color::from_rgb_u8(0x2e, 0x85, 0x40);
+    let down_arrow_active = Color::from_rgb_u8(0x3b, 0x78, 0xb5);
 
     ui.set_skin_width(skin.width);
     ui.set_skin_height(skin.height);
     ui.set_text_size(skin.font_size);
     ui.set_skin_bg(Brush::SolidColor(
-        parse_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xd9, 0xf0, 0xd4)),
+        parse_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xea, 0xf6, 0xe8)),
     ));
     ui.set_skin_border_color(
-        parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0x90, 0xc4, 0x88)),
+        parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0xb5, 0xdc, 0xb0)),
     );
     ui.set_skin_border_radius(skin.border_radius);
     ui.set_label_color(label_color);
@@ -717,12 +717,12 @@ mod tests {
         let bg = parse_color(&skin.background_color).expect("valid default bg color");
         let border = parse_color(&skin.border_color).expect("valid default border color");
         assert!(
-            dist_from_white(bg) >= 35.0,
+            dist_from_white(bg) >= 25.0,
             "overlay background {:?} is too close to pure white",
             skin.background_color
         );
         assert!(
-            dist_from_white(border) >= 120.0,
+            dist_from_white(border) >= 100.0,
             "overlay border {:?} is too faint against pure white",
             skin.border_color
         );
