@@ -1,5 +1,6 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, StandardListView } from "std-widgets.slint";
 import { TrafficDailyDetail, TrafficProcessRow } from "traffic-detail.slint";
+export { CompareWindow, CompareTargetRow } from "compare.slint";
 
 
 component MetricRowCell inherits Rectangle {
@@ -71,6 +72,7 @@ export component Overlay inherits Window {
     height: root.show-alert-bar ? root.skin-height + 18px : root.skin-height;
     always-on-top: true;
     title: "find-stutter";
+    icon: @image-url("../assets/find-stutter.svg");
 
     no-frame: true;
     background: transparent;
@@ -527,6 +529,7 @@ export component Taskbar inherits Window {
     height: 28px;
     always-on-top: true;
     title: "find-stutter-taskbar";
+    icon: @image-url("../assets/find-stutter.svg");
     no-frame: true;
     background: transparent;
 
@@ -625,6 +628,19 @@ struct ProcessRowData {
     handle-high: bool,
     handle-badge: string,
     located: bool,
+    // C11: 该行已加入对比；compare-order 为在对比条里的序号（0 表示未加入）
+    compare-on: bool = false,
+    compare-order: int = 0,
+}
+
+// 对比控制条上的一个已选对象标签
+export struct CompareChipData {
+    key: string,
+    label: string,
+    sub-label: string,
+    has-icon: bool,
+    icon: image,
+    order: int,
 }
 
 component ToolbarChip inherits Rectangle {
@@ -932,9 +948,17 @@ component ProcessRow inherits Rectangle {
     callback group-toggle(string);
     callback context-menu(string, int, string, bool, int);
     callback row-clicked(string, int, string, bool, int);
+    callback compare-toggle(string, int, string, bool, int);
 
     property <bool> chevron-hovered: false;
-    property <bool> row-hovered: row-ta.has-hover || (root.data.is-group && root.chevron-hovered);
+    // 对比按钮自身也参与悬停判定：指针移到按钮上时 row-ta 会失去 hover，
+    // 只靠 row-ta.has-hover 会让按钮在"淡出→不再接收 hover→又淡入"之间来回翻转
+    property <bool> cmp-add-hovered: false;
+    property <bool> row-hovered: row-ta.has-hover
+        || (root.data.is-group && root.chevron-hovered)
+        || root.cmp-add-hovered;
+    // C11: 应用行、独立进程行与子进程行都可加入对比；窗口行、服务行不可
+    property <bool> compare-able: !root.data.is-window && !root.data.is-service;
 
     background: root.selected ? #e6f2ff
         : root.data.located ? #edf6ff
@@ -951,6 +975,17 @@ component ProcessRow inherits Rectangle {
     }
 
     if root.selected: Rectangle {
+        x: 0px;
+        y: 2px;
+        width: 3px;
+        height: parent.height - 4px;
+        border-radius: 1.5px;
+        background: #1668dc;
+        z: 5;
+    }
+
+    // C11: 已加入对比的行在左缘固定一条蓝线，清空搜索或改排序后仍一眼可辨
+    if root.data.compare-on && !root.selected: Rectangle {
         x: 0px;
         y: 2px;
         width: 3px;
@@ -1200,6 +1235,84 @@ component ProcessRow inherits Rectangle {
                     }
                 }
 
+                // C11: 固定宽度的槽位——已加入时常显序号，未加入时悬停才显现入口；
+                // 宽度恒定，悬停时不挤动名称文字
+                if root.compare-able: Rectangle {
+                    y: (parent.height - 18px) / 2;
+                    width: 52px;
+                    height: 18px;
+
+                    if root.data.compare-on: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: 9px;
+                        background: #e8f2ff;
+                        border-width: 1px;
+                        border-color: #9ac5ff;
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "对比 \{root.data.compare-order}";
+                            color: #1668dc;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        cmp-on-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.compare-toggle(
+                                    root.data.row-key,
+                                    root.data.pid,
+                                    root.data.name,
+                                    root.data.is-group,
+                                    root.data.child-count,
+                                );
+                            }
+                        }
+                        Tooltip { text: @markdown("已加入对比，点击移出"); }
+                    }
+
+                    if !root.data.compare-on: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: 9px;
+                        // 未悬停时整体透明（不是 opacity: 0）：透明元素仍参与悬停判定，
+                        // 指针移到按钮上时按钮不会先消失，避免一直闪或点了没反应
+                        background: cmp-add-ta.has-hover ? #e8f2ff
+                            : (root.row-hovered ? #f3f5f8 : transparent);
+                        border-width: 1px;
+                        border-color: cmp-add-ta.has-hover ? #9ac5ff
+                            : (root.row-hovered ? #d5dbe3 : transparent);
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "对比";
+                            color: cmp-add-ta.has-hover ? #1668dc
+                                : (root.row-hovered ? #526071 : transparent);
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        cmp-add-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => { root.cmp-add-hovered = self.has-hover; }
+                            clicked => {
+                                root.compare-toggle(
+                                    root.data.row-key,
+                                    root.data.pid,
+                                    root.data.name,
+                                    root.data.is-group,
+                                    root.data.child-count,
+                                );
+                            }
+                        }
+                        if root.row-hovered: Tooltip { text: @markdown("加入对比"); }
+                    }
+                }
+
                 Rectangle { horizontal-stretch: 1; }
             }
         }
@@ -1342,6 +1455,7 @@ export component ProcessList inherits Window {
 
     always-on-top: false;
     title: "find-stutter - 进程详情";
+    icon: @image-url("../assets/find-stutter.svg");
     no-frame: true;
     background: transparent;
 
@@ -1399,6 +1513,12 @@ export component ProcessList inherits Window {
     in property <bool> detail-has-icon: false;
     in property <int> detail-pid: 0;
     in property <bool> detail-is-system: false;
+    in property <string> detail-origin-text: "";
+    in property <int> detail-origin-pid: 0;
+    in property <[CompareChipData]> compare-chips: [];
+    in property <int> compare-count: 0;
+    in property <bool> compare-only: false;
+    in property <bool> compare-float-open: false;
 
     callback close-requested();
     callback minimize-requested();
@@ -1430,6 +1550,13 @@ export component ProcessList inherits Window {
     callback detail-copy();
     callback detail-kill();
     callback detail-open-location();
+    callback detail-locate-origin();
+    callback compare-toggle(string, int, string, bool, int);
+    callback compare-remove(string);
+    callback compare-clear();
+    callback compare-only-toggled();
+    callback compare-float-requested();
+    callback compare-float-closed();
 
     callback resize-requested(ResizeEdge);
     callback resize-started();
@@ -1610,7 +1737,7 @@ export component ProcessList inherits Window {
                                 if root.search-text == "": Text {
                                     width: 100%;
                                     height: 100%;
-                                    text: "搜索名称 / PID / 端口";
+                                    text: "搜索名称 / PID / 端口，多个用 | 或空格分隔";
                                     color: #98a2b3;
                                     font-size: 12px;
                                     vertical-alignment: center;
@@ -1984,6 +2111,145 @@ export component ProcessList inherits Window {
                 }
             }
 
+            // C11: 对比控制条——有已选项时才出现，跨搜索保留并固定在列表上方
+            if root.compare-chips.length > 0: Rectangle {
+                height: 30px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: #d5dbe3;
+                background: #f8f9fb;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 6px;
+                    spacing: 6px;
+
+                    Text {
+                        y: (parent.height - 16px) / 2;
+                        text: "对比";
+                        color: #526071;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    for chip[index] in root.compare-chips: Rectangle {
+                        y: (parent.height - 22px) / 2;
+                        // C11: 最多显示 4 个，多出的不占位、不接收点击
+                        width: index < 4 ? 148px : 0px;
+                        height: 22px;
+
+                        if index < 4: Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: #d5dbe3;
+                            background: #ffffff;
+                            clip: true;
+
+                            if chip.has-icon: Image {
+                                x: 5px;
+                                y: (parent.height - 14px) / 2;
+                                width: 14px;
+                                height: 14px;
+                                source: chip.icon;
+                                image-fit: contain;
+                            }
+
+                            // 名称与「所属应用 · PID」上下两行，各自省略，互不遮挡
+                            Text {
+                                x: chip.has-icon ? 23px : 6px;
+                                y: chip.sub-label != "" ? 1px : 0px;
+                                width: parent.width - (chip.has-icon ? 23px : 6px) - 18px;
+                                height: chip.sub-label != "" ? 12px : parent.height;
+                                text: chip.label;
+                                color: #18202c;
+                                font-size: 11px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if chip.sub-label != "": Text {
+                                x: chip.has-icon ? 23px : 6px;
+                                y: 11px;
+                                width: parent.width - (chip.has-icon ? 23px : 6px) - 18px;
+                                height: 10px;
+                                text: chip.sub-label;
+                                color: #667085;
+                                font-size: 9.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            // 右上角移除
+                            Rectangle {
+                                x: parent.width - 17px;
+                                y: 1px;
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 3px;
+                                background: chip-x-ta.has-hover ? #eef2f6 : transparent;
+                                chip-x-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.compare-remove(chip.key); }
+                                }
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "×";
+                                    color: #667085;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                Tooltip { text: @markdown("移出对比"); }
+                            }
+
+                            Tooltip { text: @markdown("\{chip.label}"); }
+                        }
+                    }
+
+                    if root.compare-count > 4: Text {
+                        y: (parent.height - 16px) / 2;
+                        text: "+\{root.compare-count - 4}";
+                        color: #667085;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        label: "仅看对比项";
+                        tip: "只显示已加入对比的行";
+                        active: root.compare-only;
+                        clicked => { root.compare-only-toggled(); }
+                    }
+
+                    // C12: 打开紧凑置顶浮窗，主窗口关闭后仍继续运行
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        label: "浮窗对比";
+                        tip: root.compare-float-open ? "浮窗已打开，点击回到浮窗" : "打开置顶浮窗盯几分钟";
+                        active: root.compare-float-open;
+                        clicked => { root.compare-float-requested(); }
+                    }
+
+                    ToolbarChip {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        label: "清空";
+                        tip: "移除全部对比项";
+                        clicked => { root.compare-clear(); }
+                    }
+                }
+            }
+
             Rectangle {
                 vertical-stretch: 1;
                 background: #ffffff;
@@ -2108,6 +2374,7 @@ export component ProcessList inherits Window {
                         }
                     }
 
+
                     process-list-view := ListView {
                         vertical-stretch: 1;
                         for row in root.process-model : ProcessRow {
@@ -2122,6 +2389,9 @@ export component ProcessList inherits Window {
                             }
                             row-clicked(rk, pid, name, is-g, cc) => {
                                 root.row-clicked(rk, pid, name, is-g, cc);
+                            }
+                            compare-toggle(rk, pid, name, is-g, cc) => {
+                                root.compare-toggle(rk, pid, name, is-g, cc);
                             }
                         }
                     }
@@ -2258,6 +2528,28 @@ export component ProcessList inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
+                    }
+
+                    // 被拆出的独立应用保留启动来源线索，可直接定位到启动者
+                    if root.detail-origin-text != "": HorizontalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: root.detail-origin-text;
+                            color: #475467;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        ToolbarChip {
+                            y: (parent.height - self.height) / 2;
+                            height: 24px;
+                            label: "定位";
+                            tip: "在列表中定位启动它的程序";
+                            enabled: root.detail-origin-pid > 0;
+                            clicked => { root.detail-locate-origin(); }
+                        }
                     }
 
                     if root.detail-is-system: ToolbarChip {
@@ -2865,6 +3157,7 @@ export component Analysis inherits Window {
 
     always-on-top: false;
     title: "find-stutter - 卡顿分析";
+    icon: @image-url("../assets/find-stutter.svg");
     no-frame: true;
     background: transparent;
 
@@ -4443,6 +4736,7 @@ export component TrafficStats inherits Window {
 
     always-on-top: false;
     title: "find-stutter - 历史流量统计";
+    icon: @image-url("../assets/find-stutter.svg");
     no-frame: true;
     background: transparent;
 

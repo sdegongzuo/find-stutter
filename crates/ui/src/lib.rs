@@ -1,7 +1,9 @@
 pub mod analysis;
 pub mod analytics;
+pub mod app_split;
 pub mod auto_start;
 pub mod chart;
+pub mod compare;
 pub mod elevate;
 pub mod hotreload;
 pub mod kernel_diag;

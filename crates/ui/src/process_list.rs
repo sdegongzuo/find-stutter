@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, SharedString};
 
+use crate::app_split::SplitSettings;
+use crate::compare::{CompareSelection, CompareTarget};
+
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRow {
@@ -705,6 +708,9 @@ pub struct GroupedProcess {
     pub services: Vec<String>,
 
     pub windows: Vec<crate::window::AppWindowInfo>,
+
+    /// 被拆出的独立应用的启动来源（启动者仍在运行时可定位）。
+    pub origin: Option<crate::app_split::OriginInfo>,
 }
 
 impl GroupedProcess {
@@ -783,49 +789,32 @@ pub fn group_processes(
     services: &std::collections::HashMap<u32, Vec<String>>,
     windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
 ) -> Vec<GroupedProcess> {
-    let by_pid: HashMap<u32, &ProcessRow> = rows.iter().map(|r| (r.pid, r)).collect();
+    build_groups(rows, services, windows, legacy_owner_map(rows), &HashMap::new())
+}
 
-    let mut owner_of: HashMap<u32, u32> = HashMap::with_capacity(rows.len());
-    for r in rows {
-        let self_lower = r.name.to_ascii_lowercase();
-        if is_launcher_boundary(&self_lower) {
-            let mut cur = r.pid;
-            let mut visited = std::collections::HashSet::new();
-            visited.insert(cur);
-            while let Some(cur_row) = by_pid.get(&cur) {
-                let p = cur_row.parent_pid;
-                if p == 0 || !visited.insert(p) {
-                    break;
-                }
-                match by_pid.get(&p) {
-                    Some(pr) if pr.name.eq_ignore_ascii_case(&r.name) && self_lower != "svchost.exe" => {
-                        cur = p;
-                    }
-                    _ => break,
-                }
-            }
-            owner_of.insert(r.pid, cur);
-            continue;
-        }
+/// C8/C9: 按独立应用边界分组（视觉归属 = 资源统计范围 = 结束任务范围）。
+pub fn group_processes_with(
+    rows: &[ProcessRow],
+    services: &std::collections::HashMap<u32, Vec<String>>,
+    windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
+    settings: &mut SplitSettings,
+) -> Vec<GroupedProcess> {
+    let outcome = crate::app_split::resolve_ownership(rows, windows, settings);
+    let owner_of = if outcome.owner_of.is_empty() {
+        legacy_owner_map(rows)
+    } else {
+        outcome.owner_of
+    };
+    build_groups(rows, services, windows, owner_of, &outcome.origins)
+}
 
-        let mut cur = r.pid;
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(cur);
-        while let Some(cur_row) = by_pid.get(&cur) {
-            let p = cur_row.parent_pid;
-            if p == 0 || !visited.insert(p) {
-                break;
-            }
-            let Some(pr) = by_pid.get(&p) else {
-                break;
-            };
-            if is_launcher_boundary(&pr.name.to_ascii_lowercase()) {
-                break;
-            }
-            cur = p;
-        }
-        owner_of.insert(r.pid, cur);
-    }
+fn build_groups(
+    rows: &[ProcessRow],
+    services: &std::collections::HashMap<u32, Vec<String>>,
+    windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
+    owner_of: HashMap<u32, u32>,
+    origins: &HashMap<u32, crate::app_split::OriginInfo>,
+) -> Vec<GroupedProcess> {
 
     let mut trees: std::collections::BTreeMap<u32, Vec<ProcessRow>> = Default::default();
     for r in rows {
@@ -845,6 +834,7 @@ pub fn group_processes(
             children: members,
             services: svc,
             windows: Vec::new(),
+            origin: origins.get(&root_pid).cloned(),
         });
     }
 
@@ -903,6 +893,54 @@ pub fn group_aggregate(g: &GroupedProcess) -> ProcessRow {
         acc.net_known |= r.net_known;
     }
     acc
+}
+
+
+fn legacy_owner_map(rows: &[ProcessRow]) -> HashMap<u32, u32> {
+    let by_pid: HashMap<u32, &ProcessRow> = rows.iter().map(|r| (r.pid, r)).collect();
+
+    let mut owner_of: HashMap<u32, u32> = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let self_lower = r.name.to_ascii_lowercase();
+        if is_launcher_boundary(&self_lower) {
+            let mut cur = r.pid;
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(cur);
+            while let Some(cur_row) = by_pid.get(&cur) {
+                let p = cur_row.parent_pid;
+                if p == 0 || !visited.insert(p) {
+                    break;
+                }
+                match by_pid.get(&p) {
+                    Some(pr) if pr.name.eq_ignore_ascii_case(&r.name) && self_lower != "svchost.exe" => {
+                        cur = p;
+                    }
+                    _ => break,
+                }
+            }
+            owner_of.insert(r.pid, cur);
+            continue;
+        }
+
+        let mut cur = r.pid;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(cur);
+        while let Some(cur_row) = by_pid.get(&cur) {
+            let p = cur_row.parent_pid;
+            if p == 0 || !visited.insert(p) {
+                break;
+            }
+            let Some(pr) = by_pid.get(&p) else {
+                break;
+            };
+            if is_launcher_boundary(&pr.name.to_ascii_lowercase()) {
+                break;
+            }
+            cur = p;
+        }
+        owner_of.insert(r.pid, cur);
+    }
+    owner_of
 }
 
 
@@ -1303,6 +1341,7 @@ fn open_process_detail(
     cache: &ProcessSnapshotCache,
     detail_text: &Mutex<String>,
     handle_threshold: u32,
+    split: &Mutex<SplitSettings>,
 ) {
     let snapshot = cache.lock().unwrap().clone();
     let row = snapshot.rows.iter().find(|r| r.pid == pid);
@@ -1327,6 +1366,32 @@ fn open_process_detail(
     if is_sys {
         detail.push_str("\n\n说明: System (PID 4) 是 Windows 内核宿主进程，不能直接结束任务；多进程日常运行时常驻上万句柄属于正常基线。点击上方「系统诊断」可查看内核池与驱动占用归因及处理建议。");
     }
+    // 被拆出的独立应用保留启动来源线索，启动者仍在运行时可直接定位
+    let (origin_text, origin_pid) = {
+        let mut settings = split.lock().unwrap();
+        let groups = group_processes_with(
+            &snapshot.rows,
+            &snapshot.services,
+            &snapshot.windows,
+            &mut settings,
+        );
+        groups
+            .iter()
+            .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
+            .and_then(|g| g.origin.as_ref())
+            .map(|o| {
+                let alive = snapshot.rows.iter().any(|r| r.pid == o.launcher_pid);
+                let text = if alive {
+                    format!("启动来源：{}", o.launcher_name)
+                } else {
+                    format!("启动来源：{}（已退出）", o.launcher_name)
+                };
+                (text, if alive { o.launcher_pid as i32 } else { 0 })
+            })
+            .unwrap_or_default()
+    };
+    ui.set_detail_origin_text(SharedString::from(origin_text));
+    ui.set_detail_origin_pid(origin_pid);
     *detail_text.lock().unwrap() = detail.clone();
     ui.set_detail_pid(pid as i32);
     ui.set_detail_is_system(is_sys);
@@ -2579,6 +2644,8 @@ pub struct RowSpec {
     pub is_window: bool,
     pub child_count: i32,
     pub window_count: i32,
+    pub compare_on: bool,
+    pub compare_order: i32,
 }
 
 
@@ -2623,6 +2690,8 @@ pub fn row_to_slint(spec: RowSpec) -> crate::ProcessRowData {
         is_window: spec.is_window,
         child_count: spec.child_count,
         window_count: spec.window_count,
+        compare_on: spec.compare_on,
+        compare_order: spec.compare_order,
         ..Default::default()
     }
 }
@@ -2701,6 +2770,8 @@ fn row_display(
         is_window: false,
         child_count: 0,
         window_count: 0,
+        compare_on: false,
+        compare_order: 0,
     })
 }
 
@@ -2828,6 +2899,8 @@ fn group_display(
         is_window: false,
         child_count: count,
         window_count: g.windows.len() as i32,
+        compare_on: false,
+        compare_order: 0,
     })
 }
 
@@ -3595,10 +3668,17 @@ fn collect_group_pids(
     pid: u32,
     row_key: &str,
     cache: &ProcessSnapshotCache,
+    split: &Mutex<SplitSettings>,
 ) -> Vec<u32> {
     let snapshot = cache.lock().unwrap().clone();
     if let Some(gkey) = row_key.strip_prefix("g:") {
-        let groups = group_processes(&snapshot.rows, &snapshot.services, &snapshot.windows);
+        let mut settings = split.lock().unwrap();
+        let groups = group_processes_with(
+            &snapshot.rows,
+            &snapshot.services,
+            &snapshot.windows,
+            &mut settings,
+        );
         if let Some(g) = groups.iter().find(|g| group_key(g) == gkey) {
             let mut pids = Vec::with_capacity(1 + g.children.len());
             pids.push(g.root.pid);
@@ -3613,6 +3693,283 @@ fn collect_group_pids(
     } else {
         Vec::new()
     }
+}
+
+/// C8: 结束进程树时只包含本组内归属该进程的子树，被拆出的独立应用不受影响。
+fn collect_tree_pids_in_group(
+    pid: u32,
+    row_key: &str,
+    cache: &ProcessSnapshotCache,
+    split: &Mutex<SplitSettings>,
+) -> Vec<u32> {
+    let snapshot = cache.lock().unwrap().clone();
+    let mut settings = split.lock().unwrap();
+    let groups = group_processes_with(
+        &snapshot.rows,
+        &snapshot.services,
+        &snapshot.windows,
+        &mut settings,
+    );
+    drop(settings);
+
+    let owner = |target: u32| -> Option<String> {
+        groups
+            .iter()
+            .find(|g| g.root.pid == target || g.children.iter().any(|c| c.pid == target))
+            .map(group_key)
+    };
+    let Some(root_key) = row_key
+        .strip_prefix("g:")
+        .map(str::to_string)
+        .or_else(|| owner(pid))
+    else {
+        return vec![pid];
+    };
+
+    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    for r in &snapshot.rows {
+        children_of.entry(r.parent_pid).or_default().push(r.pid);
+    }
+
+    let mut out: Vec<u32> = vec![pid];
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    seen.insert(pid);
+    let mut stack = vec![pid];
+    while let Some(cur) = stack.pop() {
+        let Some(kids) = children_of.get(&cur) else {
+            continue;
+        };
+        for kid in kids {
+            if !seen.insert(*kid) {
+                continue;
+            }
+            // 被拆出的独立应用整棵子树都不属于本组，直接跳过
+            if owner(*kid).as_deref() != Some(root_key.as_str()) {
+                continue;
+            }
+            out.push(*kid);
+            stack.push(*kid);
+        }
+    }
+    out
+}
+
+/// 从行标识构造对比对象；子进程附带所属主应用与 PID 以便区分同名进程。
+fn build_compare_target(
+    row_key: &str,
+    pid: u32,
+    name: &str,
+    is_group: bool,
+    cache: &ProcessSnapshotCache,
+    split: &Mutex<SplitSettings>,
+) -> Option<CompareTarget> {
+    let snapshot = cache.lock().unwrap().clone();
+    if is_group {
+        let gkey = row_key.strip_prefix("g:")?;
+        let mut settings = split.lock().unwrap();
+        let groups = group_processes_with(
+            &snapshot.rows,
+            &snapshot.services,
+            &snapshot.windows,
+            &mut settings,
+        );
+        let g = groups.iter().find(|g| group_key(g) == gkey)?;
+        return Some(CompareTarget {
+            key: row_key.to_string(),
+            pid: g.root.pid,
+            is_group: true,
+            name: g.root.display_name.clone(),
+            app_name: g.root.display_name.clone(),
+            label: name.to_string(),
+        });
+    }
+
+    let row = snapshot.rows.iter().find(|r| r.pid == pid)?;
+    let mut settings = split.lock().unwrap();
+    let groups = group_processes_with(
+        &snapshot.rows,
+        &snapshot.services,
+        &snapshot.windows,
+        &mut settings,
+    );
+    let app_name = groups
+        .iter()
+        .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
+        .map(|g| g.root.display_name.clone())
+        .unwrap_or_else(|| row.display_name.clone());
+    let own = if row.display_name.is_empty() {
+        row.name.clone()
+    } else {
+        row.display_name.clone()
+    };
+    Some(CompareTarget {
+        key: format!("p:{pid}"),
+        pid,
+        is_group: false,
+        name: own.clone(),
+        app_name: app_name.clone(),
+        label: format!("{own}（{app_name} · PID {pid}）"),
+    })
+}
+
+/// 右键菜单需要的分组上下文：是否可对比、是否已加入对比、启动器标记、关系纠偏状态。
+fn row_menu_context(
+    row_key: &str,
+    pid: u32,
+    is_group: bool,
+    cache: &ProcessSnapshotCache,
+    shared: &RenderShared,
+) -> (bool, bool, Option<bool>, crate::window::RelationChoice) {
+    use crate::window::RelationChoice;
+    let compare_enabled = !(row_key.starts_with("w:") || row_key.starts_with("s:"));
+    let in_compare = shared.compare.lock().unwrap().contains(row_key);
+
+    let snapshot = cache.lock().unwrap().clone();
+    let settings = shared.split.lock().unwrap();
+
+    let self_row = snapshot.rows.iter().find(|r| r.pid == pid);
+    let launcher_state = if is_group {
+        self_row.map(|r| settings.is_launcher(&r.name.to_ascii_lowercase()))
+    } else {
+        None
+    };
+
+    let relation = self_row
+        .filter(|_| !is_group)
+        .and_then(|r| {
+            let parent = snapshot.rows.iter().find(|p| p.pid == r.parent_pid)?;
+            if parent.name.eq_ignore_ascii_case(&r.name) {
+                return None;
+            }
+            Some((parent.name.to_ascii_lowercase(), r.name.to_ascii_lowercase()))
+        })
+        .map(|(p, c)| match settings.relation(&p, &c) {
+            Some(crate::app_split::RelationMode::KeepMerged) => RelationChoice::KeepMerged,
+            Some(crate::app_split::RelationMode::Independent) => RelationChoice::Independent,
+            None => RelationChoice::Auto,
+        })
+        .unwrap_or(RelationChoice::None);
+
+    (compare_enabled, in_compare, launcher_state, relation)
+}
+
+/// C12: 浮窗数据源——按当前分组结果给出整应用或单个子进程的实时指标。
+struct SnapshotCompareSource {
+    cache: Arc<ProcessSnapshotCache>,
+    split: Arc<Mutex<SplitSettings>>,
+}
+
+impl crate::compare::CompareSource for SnapshotCompareSource {
+    fn sample(&self, keys: &[String]) -> Vec<crate::compare::CompareSample> {
+        let snapshot = self.cache.lock().unwrap().clone();
+        let nb_cpus = snapshot.nb_cpus.max(1) as f32;
+        let mut settings = self.split.lock().unwrap();
+        let groups = group_processes_with(
+            &snapshot.rows,
+            &snapshot.services,
+            &snapshot.windows,
+            &mut settings,
+        );
+        drop(settings);
+
+        keys.iter()
+            .map(|key| {
+                let agg = if let Some(gkey) = key.strip_prefix("g:") {
+                    groups
+                        .iter()
+                        .find(|g| group_key(g) == gkey)
+                        .map(group_aggregate)
+                } else {
+                    key.strip_prefix("p:")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|pid| snapshot.rows.iter().find(|r| r.pid == pid).cloned())
+                };
+                match agg {
+                    Some(r) => crate::compare::CompareSample {
+                        key: key.clone(),
+                        alive: true,
+                        cpu_pct: (r.cpu_usage / nb_cpus).clamp(0.0, 100.0),
+                        private_working_set: r.physical_mem_bytes,
+                        commit: r.memory_bytes,
+                        net_bps: r.net_bps,
+                        net_total: r.net_total_bytes,
+                        disk_bps: r.disk_read_bps.saturating_add(r.disk_write_bps),
+                    },
+                    None => crate::compare::CompareSample {
+                        key: key.clone(),
+                        alive: false,
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect()
+    }
+}
+
+/// C11: 加入或移出对比（跨搜索保留，列表与浮窗同步）。
+#[allow(clippy::too_many_arguments)]
+fn toggle_compare_item(
+    ui: &crate::ProcessList,
+    row_key: &str,
+    pid: u32,
+    name: &str,
+    is_group: bool,
+    cache: &ProcessSnapshotCache,
+    shared: &RenderShared,
+    feedback_gen: &Arc<AtomicUsize>,
+) {
+    let already = shared.compare.lock().unwrap().contains(row_key);
+    if !already {
+        let Some(target) =
+            build_compare_target(row_key, pid, name, is_group, cache, &shared.split)
+        else {
+            show_transient_feedback(ui, feedback_gen, 3, "该行无法加入对比".into());
+            return;
+        };
+        let added = shared.compare.lock().unwrap().toggle(target);
+        if !added {
+            show_transient_feedback(
+                ui,
+                feedback_gen,
+                3,
+                format!("对比项最多 {} 个", CompareSelection::MAX),
+            );
+            return;
+        }
+    } else {
+        shared.compare.lock().unwrap().remove(row_key);
+    }
+    sync_compare_ui(ui, shared);
+}
+
+/// 把对比选择同步到控制条、行标记与浮窗。
+fn sync_compare_ui(ui: &crate::ProcessList, shared: &RenderShared) {
+    let items: Vec<CompareTarget> = shared.compare.lock().unwrap().items().to_vec();
+    let chips: Vec<crate::CompareChipData> = items
+        .iter()
+        .enumerate()
+        .map(|(i, t)| crate::CompareChipData {
+            key: t.key.clone().into(),
+            label: t.name.clone().into(),
+            sub_label: if t.is_group {
+                SharedString::new()
+            } else {
+                format!("{} · PID {}", t.app_name, t.pid).into()
+            },
+            has_icon: false,
+            icon: slint::Image::default(),
+            order: i as i32 + 1,
+        })
+        .collect();
+    ui.set_compare_chips(slint::ModelRc::new(slint::VecModel::from(chips)));
+    ui.set_compare_count(items.len() as i32);
+    ui.set_compare_only(shared.compare_only.load(Ordering::Relaxed));
+    ui.set_compare_float_open(compare_float_alive());
+    COMPARE_FLOAT.with(|slot| {
+        if let Some(w) = slot.borrow().as_ref() {
+            w.set_targets(items);
+        }
+    });
 }
 
 // C3: 后台执行三级提权终止并在页面内即时反馈明确结果（不弹模态框、不重复弹管理员确认）
@@ -3795,6 +4152,9 @@ impl ProcessListWindow {
             navigation: Mutex::default(),
             system_handle_trend: Mutex::default(),
             render_pending: AtomicBool::new(false),
+            split: Arc::new(Mutex::new(SplitSettings::load())),
+            compare: Mutex::new(CompareSelection::new()),
+            compare_only: AtomicBool::new(false),
         });
 
         let detail_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -4135,6 +4495,218 @@ impl ProcessListWindow {
             }
         });
 
+        // C11: 行内「加入对比 / 移出对比」
+        {
+            let weak_cmp = ui.as_weak();
+            let cache_cmp = cache_tick.clone();
+            let shared_cmp = shared.clone();
+            let gen_cmp = feedback_gen.clone();
+            let sort_cmp = sort.clone();
+            let search_cmp = search.clone();
+            let expanded_cmp = expanded.clone();
+            let selection_cmp = selection.clone();
+            ui.on_compare_toggle(
+                move |row_key: slint::SharedString,
+                      pid: i32,
+                      name: slint::SharedString,
+                      is_group: bool,
+                      _child_count: i32| {
+                    let Some(ui) = weak_cmp.upgrade() else { return };
+                    toggle_compare_item(
+                        &ui,
+                        row_key.as_str(),
+                        pid.max(0) as u32,
+                        name.as_str(),
+                        is_group,
+                        &cache_cmp,
+                        &shared_cmp,
+                        &gen_cmp,
+                    );
+                    render(
+                        &ui,
+                        &cache_cmp,
+                        &sort_cmp,
+                        &search_cmp,
+                        &expanded_cmp,
+                        &selection_cmp,
+                        &shared_cmp,
+                    );
+                },
+            );
+        }
+
+        {
+            let weak_rm = ui.as_weak();
+            let shared_rm = shared.clone();
+            let cache_rm = cache_tick.clone();
+            let sort_rm = sort.clone();
+            let search_rm = search.clone();
+            let expanded_rm = expanded.clone();
+            let selection_rm = selection.clone();
+            ui.on_compare_remove(move |key: slint::SharedString| {
+                let Some(ui) = weak_rm.upgrade() else { return };
+                shared_rm.compare.lock().unwrap().remove(key.as_str());
+                sync_compare_ui(&ui, &shared_rm);
+                render(
+                    &ui,
+                    &cache_rm,
+                    &sort_rm,
+                    &search_rm,
+                    &expanded_rm,
+                    &selection_rm,
+                    &shared_rm,
+                );
+            });
+        }
+
+        {
+            let weak_cl = ui.as_weak();
+            let shared_cl = shared.clone();
+            let cache_cl = cache_tick.clone();
+            let sort_cl = sort.clone();
+            let search_cl = search.clone();
+            let expanded_cl = expanded.clone();
+            let selection_cl = selection.clone();
+            ui.on_compare_clear(move || {
+                let Some(ui) = weak_cl.upgrade() else { return };
+                shared_cl.compare.lock().unwrap().clear();
+                shared_cl.compare_only.store(false, Ordering::Relaxed);
+                sync_compare_ui(&ui, &shared_cl);
+                render(
+                    &ui,
+                    &cache_cl,
+                    &sort_cl,
+                    &search_cl,
+                    &expanded_cl,
+                    &selection_cl,
+                    &shared_cl,
+                );
+            });
+        }
+
+        {
+            let weak_co = ui.as_weak();
+            let shared_co = shared.clone();
+            let cache_co = cache_tick.clone();
+            let sort_co = sort.clone();
+            let search_co = search.clone();
+            let expanded_co = expanded.clone();
+            let selection_co = selection.clone();
+            ui.on_compare_only_toggled(move || {
+                let Some(ui) = weak_co.upgrade() else { return };
+                let next = !shared_co.compare_only.load(Ordering::Relaxed);
+                shared_co.compare_only.store(next, Ordering::Relaxed);
+                sync_compare_ui(&ui, &shared_co);
+                render(
+                    &ui,
+                    &cache_co,
+                    &sort_co,
+                    &search_co,
+                    &expanded_co,
+                    &selection_co,
+                    &shared_co,
+                );
+            });
+        }
+
+        // C12: 打开紧凑置顶对比浮窗（主窗口可关闭，浮窗继续运行）
+        {
+            let weak_fl = ui.as_weak();
+            let shared_fl = shared.clone();
+            let cache_fl = cache_tick.clone();
+            ui.on_compare_float_requested(move || {
+                let Some(ui) = weak_fl.upgrade() else { return };
+                let targets: Vec<CompareTarget> =
+                    shared_fl.compare.lock().unwrap().items().to_vec();
+                if targets.is_empty() {
+                    return;
+                }
+                if compare_float_alive() {
+                    COMPARE_FLOAT.with(|slot| {
+                        if let Some(w) = slot.borrow().as_ref() {
+                            w.set_targets(targets);
+                        }
+                    });
+                    sync_compare_ui(&ui, &shared_fl);
+                    return;
+                }
+                let source: Arc<dyn crate::compare::CompareSource> =
+                    Arc::new(SnapshotCompareSource {
+                        cache: cache_fl.clone(),
+                        split: shared_fl.split.clone(),
+                    });
+                let weak_back = ui.as_weak();
+                let back: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let weak = weak_back.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.set_detail_visible(false);
+                            crate::window::bring_to_front_ex(ui.window(), false);
+                        }
+                    });
+                });
+                match crate::compare::CompareFloatWindow::show(targets, source, back) {
+                    Ok(win) => {
+                        COMPARE_FLOAT.with(|slot| *slot.borrow_mut() = Some(win));
+                        sync_compare_ui(&ui, &shared_fl);
+                    }
+                    Err(e) => log::warn!("打开对比浮窗失败: {e}"),
+                }
+            });
+        }
+
+        {
+            let weak_fc = ui.as_weak();
+            let shared_fc = shared.clone();
+            ui.on_compare_float_closed(move || {
+                let Some(ui) = weak_fc.upgrade() else { return };
+                COMPARE_FLOAT.with(|slot| *slot.borrow_mut() = None);
+                sync_compare_ui(&ui, &shared_fc);
+            });
+        }
+
+        // 详情弹窗里「定位启动来源」：把启动者带到列表最前并展开
+        {
+            let weak_lo = ui.as_weak();
+            let cache_lo = cache_tick.clone();
+            let sort_lo = sort.clone();
+            let search_lo = search.clone();
+            let expanded_lo = expanded.clone();
+            let selection_lo = selection.clone();
+            let shared_lo = shared.clone();
+            ui.on_detail_locate_origin(move || {
+                let Some(ui) = weak_lo.upgrade() else { return };
+                let pid = ui.get_detail_origin_pid();
+                if pid <= 0 {
+                    return;
+                }
+                ui.set_detail_visible(false);
+                let snapshot = cache_lo.lock().unwrap().clone();
+                let Some(row) = snapshot.rows.iter().find(|r| r.pid == pid as u32) else {
+                    return;
+                };
+                let name = row.name.clone();
+                {
+                    let mut nav = shared_lo.navigation.lock().unwrap();
+                    nav.filter = Some(ProcessFilter::CurrentName(name.clone()));
+                    nav.pending = None;
+                    nav.notice.clear();
+                    nav.scroll_to_target = true;
+                }
+                *search_lo.lock().unwrap() = name.clone();
+                ui.set_search_text(name.into());
+                render(
+                    &ui,
+                    &cache_lo,
+                    &sort_lo,
+                    &search_lo,
+                    &expanded_lo,
+                    &selection_lo,
+                    &shared_lo,
+                );
+            });
+        }
+
         let weak_refresh = ui.as_weak();
         let cache_refresh = cache_tick.clone();
         let sort_refresh = sort.clone();
@@ -4161,6 +4733,7 @@ impl ProcessListWindow {
         let weak_end_sel = ui.as_weak();
         let sel_for_end = selection.clone();
         let cache_end_sel = cache_tick.clone();
+        let shared_end_sel = shared.clone();
         let gen_end_sel = feedback_gen.clone();
         let sub_end_sel = sub_handle.clone();
         ui.on_end_selected_requested(move || {
@@ -4172,9 +4745,21 @@ impl ProcessListWindow {
                 return;
             }
             let (pids, tree) = if sel.is_group {
-                (collect_group_pids(sel.pid, &sel.row_key, &cache_end_sel), true)
+                (
+                    collect_group_pids(sel.pid, &sel.row_key, &cache_end_sel, &shared_end_sel.split),
+                    true,
+                )
             } else {
-                (vec![sel.pid], false)
+                // C8: 子进程结束只在所属应用分组内展开，不会连带被拆出的独立应用
+                (
+                    collect_tree_pids_in_group(
+                        sel.pid,
+                        &sel.row_key,
+                        &cache_end_sel,
+                        &shared_end_sel.split,
+                    ),
+                    false,
+                )
             };
             trigger_smart_kill(&ui, pids, tree, sel.name, gen_end_sel.clone(), sub_end_sel.clone());
         });
@@ -4183,6 +4768,7 @@ impl ProcessListWindow {
         let sel_for_det = selection.clone();
         let cache_det_sel = cache_tick.clone();
         let detail_text_sel = detail_text.clone();
+        let shared_det_sel = shared.clone();
         ui.on_detail_selected_requested(move || {
             let Some(ui) = weak_det_sel.upgrade() else {
                 return;
@@ -4197,6 +4783,7 @@ impl ProcessListWindow {
                 &cache_det_sel,
                 &detail_text_sel,
                 handle_leak_threshold,
+                &shared_det_sel.split,
             );
         });
 
@@ -4219,6 +4806,10 @@ impl ProcessListWindow {
         let weak_rowmenu = ui.as_weak();
         let cache_rowmenu = cache_tick.clone();
         let selection_rowmenu = selection.clone();
+        let shared_rowmenu = shared.clone();
+        let sort_rowmenu = sort.clone();
+        let search_rowmenu = search.clone();
+        let expanded_rowmenu = expanded.clone();
         let sub_rowmenu = sub_handle.clone();
         let detail_text_rowmenu = detail_text.clone();
         let gen_rowmenu = feedback_gen.clone();
@@ -4251,20 +4842,47 @@ impl ProcessListWindow {
                         let rows = cache_rowmenu.lock().unwrap();
                         !collect_process_tree(cur_pid as u32, &rows.rows).is_empty()
                     };
+                    let (compare_enabled, in_compare, launcher_state, relation) =
+                        row_menu_context(
+                            &cur_rk,
+                            cur_pid.max(0) as u32,
+                            cur_is_group,
+                            &cache_rowmenu,
+                            &shared_rowmenu,
+                        );
                     match crate::window::show_row_menu_once(
                         ui.window(),
-                        cur_pid,
-                        &cur_name,
-                        kill_tree_enabled,
+                        &crate::window::RowMenuOptions {
+                            pid: cur_pid,
+                            name: &cur_name,
+                            kill_tree_enabled,
+                            compare_enabled,
+                            in_compare,
+                            launcher_state,
+                            relation,
+                        },
                     ) {
                         RowMenuOutcome::Command(RowMenuCmd::Kill) => {
                             let (pids, tree) = if cur_is_group {
                                 (
-                                    collect_group_pids(cur_pid as u32, &cur_rk, &cache_rowmenu),
+                                    collect_group_pids(
+                                        cur_pid as u32,
+                                        &cur_rk,
+                                        &cache_rowmenu,
+                                        &shared_rowmenu.split,
+                                    ),
                                     true,
                                 )
                             } else {
-                                (vec![cur_pid as u32], false)
+                                (
+                                    collect_tree_pids_in_group(
+                                        cur_pid as u32,
+                                        &cur_rk,
+                                        &cache_rowmenu,
+                                        &shared_rowmenu.split,
+                                    ),
+                                    false,
+                                )
                             };
                             trigger_smart_kill(
                                 &ui,
@@ -4278,9 +4896,19 @@ impl ProcessListWindow {
                         }
                         RowMenuOutcome::Command(RowMenuCmd::KillTree) => {
                             let pids = if cur_is_group {
-                                collect_group_pids(cur_pid as u32, &cur_rk, &cache_rowmenu)
+                                collect_group_pids(
+                                    cur_pid as u32,
+                                    &cur_rk,
+                                    &cache_rowmenu,
+                                    &shared_rowmenu.split,
+                                )
                             } else {
-                                vec![cur_pid as u32]
+                                collect_tree_pids_in_group(
+                                    cur_pid as u32,
+                                    &cur_rk,
+                                    &cache_rowmenu,
+                                    &shared_rowmenu.split,
+                                )
                             };
                             trigger_smart_kill(
                                 &ui,
@@ -4305,6 +4933,7 @@ impl ProcessListWindow {
                                 &cache_rowmenu,
                                 &detail_text_rowmenu,
                                 handle_leak_threshold,
+                                &shared_rowmenu.split,
                             );
                             break;
                         }
@@ -4326,6 +4955,122 @@ impl ProcessListWindow {
                                 2,
                                 format!("已复制名称 {}", cur_name),
                             );
+                            break;
+                        }
+                        RowMenuOutcome::Command(RowMenuCmd::ToggleCompare) => {
+                            toggle_compare_item(
+                                &ui,
+                                &cur_rk,
+                                cur_pid.max(0) as u32,
+                                &cur_name,
+                                cur_is_group,
+                                &cache_rowmenu,
+                                &shared_rowmenu,
+                                &gen_rowmenu,
+                            );
+                            break;
+                        }
+                        RowMenuOutcome::Command(RowMenuCmd::ToggleLauncher) => {
+                            let exe = {
+                                let rows = cache_rowmenu.lock().unwrap();
+                                rows.rows
+                                    .iter()
+                                    .find(|r| r.pid == cur_pid.max(0) as u32)
+                                    .map(|r| r.name.to_ascii_lowercase())
+                            };
+                            if let Some(exe) = exe {
+                                let now_on = {
+                                    let mut settings = shared_rowmenu.split.lock().unwrap();
+                                    let next = !settings.is_launcher(&exe);
+                                    settings.set_launcher(&exe, next);
+                                    if !settings.save() {
+                                        log::warn!("保存分组手动规则失败");
+                                    }
+                                    next
+                                };
+                                show_transient_feedback(
+                                    &ui,
+                                    &gen_rowmenu,
+                                    2,
+                                    if now_on {
+                                        format!("已把 {exe} 设为启动器：它启动的应用不再归并")
+                                    } else {
+                                        format!("已取消 {exe} 的启动器标记")
+                                    },
+                                );
+                                render(
+                                    &ui,
+                                    &cache_rowmenu,
+                                    &sort_rowmenu,
+                                    &search_rowmenu,
+                                    &expanded_rowmenu,
+                                    &selection_rowmenu,
+                                    &shared_rowmenu,
+                                );
+                            }
+                            break;
+                        }
+                        RowMenuOutcome::Command(
+                            cmd @ (RowMenuCmd::RelationKeepMerged
+                            | RowMenuCmd::RelationIndependent
+                            | RowMenuCmd::RelationAuto),
+                        ) => {
+                            let pair = {
+                                let rows = cache_rowmenu.lock().unwrap();
+                                rows.rows
+                                    .iter()
+                                    .find(|r| r.pid == cur_pid.max(0) as u32)
+                                    .and_then(|r| {
+                                        let parent =
+                                            rows.rows.iter().find(|p| p.pid == r.parent_pid)?;
+                                        Some((
+                                            parent.name.to_ascii_lowercase(),
+                                            r.name.to_ascii_lowercase(),
+                                        ))
+                                    })
+                            };
+                            if let Some((parent, child)) = pair {
+                                let mode = match cmd {
+                                    RowMenuCmd::RelationKeepMerged => {
+                                        Some(crate::app_split::RelationMode::KeepMerged)
+                                    }
+                                    RowMenuCmd::RelationIndependent => {
+                                        Some(crate::app_split::RelationMode::Independent)
+                                    }
+                                    _ => None,
+                                };
+                                let saved = {
+                                    let mut settings = shared_rowmenu.split.lock().unwrap();
+                                    settings.set_relation(&parent, &child, mode);
+                                    settings.save()
+                                };
+                                if !saved {
+                                    log::warn!("保存分组手动规则失败");
+                                }
+                                show_transient_feedback(
+                                    &ui,
+                                    &gen_rowmenu,
+                                    2,
+                                    match mode {
+                                        Some(crate::app_split::RelationMode::KeepMerged) => {
+                                            format!("{child} 保持归并到 {parent}")
+                                        }
+                                        Some(crate::app_split::RelationMode::Independent) => {
+                                            format!("{child} 独立显示")
+                                        }
+                                        None => format!("{child} 恢复自动判定"),
+                                    },
+                                );
+                                render(
+                                    &ui,
+                                    &cache_rowmenu,
+                                    &sort_rowmenu,
+                                    &search_rowmenu,
+                                    &expanded_rowmenu,
+                                    &selection_rowmenu,
+                                    &shared_rowmenu,
+                                );
+                            }
                             break;
                         }
                         RowMenuOutcome::Switch => {
@@ -4485,6 +5230,7 @@ impl ProcessListWindow {
                         &cache_click,
                         &detail_text_click,
                         handle_leak_threshold,
+                        &shared_click.split,
                     );
                 }
             },
@@ -4913,7 +5659,9 @@ impl ProcessListWindow {
         let is_maximized = self.ui.get_is_maximized();
         if !self.ui.window().is_visible() {
             self.subscription.prepare_if_idle();
-            if let Some((x, y, w, h)) = *self.saved_rect.lock().unwrap() {
+            // 先取出快照再释放锁：块内还要写回 saved_rect，持锁进入会自死锁
+            let saved_rect_now = *self.saved_rect.lock().unwrap();
+            if let Some((x, y, w, h)) = saved_rect_now {
                 // C15: 从隐藏状态重新唤起时先计算避开当前悬浮窗的落点
                 let target = if is_maximized {
                     crate::window::clamp_rect_to_nearest_monitor(x, y, w, h)
@@ -5023,9 +5771,6 @@ const RESIZE_MAX_H: f32 = 2160.0;
 
 const WINDOW_LOGICAL_W: f32 = 880.0;
 const WINDOW_LOGICAL_H: f32 = 580.0;
-
-
-const POPUP_GAP_LOGICAL: f32 = 8.0;
 
 
 fn window_logical_rect(window: &slint::Window) -> (f32, f32, f32, f32) {
@@ -5496,6 +6241,21 @@ struct RenderShared {
     navigation: Mutex<ProcessNavigation>,
     system_handle_trend: Mutex<crate::kernel_diag::SystemHandleTrend>,
     render_pending: AtomicBool,
+    /// C8/C9/C10: 独立应用边界判定的手动规则与自学习记忆。
+    split: Arc<Mutex<SplitSettings>>,
+    /// C11: 已加入对比的对象。
+    compare: Mutex<CompareSelection>,
+    compare_only: AtomicBool,
+}
+
+// C12: 对比浮窗只存在于 UI 线程，且必须在「进程详情」主窗口关闭后继续独立运行
+thread_local! {
+    static COMPARE_FLOAT: std::cell::RefCell<Option<crate::compare::CompareFloatWindow>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn compare_float_alive() -> bool {
+    COMPARE_FLOAT.with(|slot| slot.borrow().as_ref().is_some_and(|w| w.is_alive()))
 }
 
 
@@ -5581,7 +6341,16 @@ fn render(
         let s = sort.lock().unwrap();
         (s.0.clone(), s.1)
     };
-    let mut groups = group_processes(&snapshot.rows, &snapshot.services, &snapshot.windows);
+    let mut groups = {
+        let mut settings = shared.split.lock().unwrap();
+        settings.observe_survival(&snapshot.rows);
+        group_processes_with(
+            &snapshot.rows,
+            &snapshot.services,
+            &snapshot.windows,
+            &mut settings,
+        )
+    };
     let total_groups = groups.len();
     let total_procs = snapshot.rows.len();
     if total_procs > 0 {
@@ -5593,6 +6362,43 @@ fn render(
     sort_groups(&mut groups, &column, ascending);
     ui.set_sort_column(SharedString::from(column.clone()));
     ui.set_sort_ascending(ascending);
+
+    // C11: 对比项固定在顶部且不随搜索/筛选/排序丢失——先从完整列表里定位它们所属的应用
+    let (compare_keys, compare_order): (Vec<String>, HashMap<String, i32>) = {
+        let cmp = shared.compare.lock().unwrap();
+        let keys = cmp.keys();
+        let order = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as i32 + 1))
+            .collect();
+        (keys, order)
+    };
+    let pinned_groups: Vec<GroupedProcess> = if compare_order.is_empty() {
+        Vec::new()
+    } else {
+        let mut pinned: Vec<GroupedProcess> = Vec::new();
+        for key in &compare_keys {
+            let found = if let Some(gk) = key.strip_prefix("g:") {
+                groups.iter().find(|g| group_key(g) == gk).cloned()
+            } else if let Some(pid) = key.strip_prefix("p:").and_then(|s| s.parse::<u32>().ok()) {
+                groups
+                    .iter()
+                    .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some(g) = found {
+                let gkey = group_key(&g);
+                if !pinned.iter().any(|p| group_key(p) == gkey) {
+                    pinned.push(g);
+                }
+            }
+        }
+        pinned
+    };
+    let pinned_keys: Vec<String> = pinned_groups.iter().map(group_key).collect();
 
     let mut nav = shared.navigation.lock().unwrap();
     if let Some((name, key)) = resolve_navigation(
@@ -5615,15 +6421,7 @@ fn render(
                 .any(|r| filter.matches(r))
         });
     } else if !keyword.trim().is_empty() {
-        let mut port_pids = std::collections::HashSet::new();
-        if let Some(port) = parse_port(&keyword) {
-            if port > 0 {
-                for (pid, _, _, _) in port_owners(port) {
-                    port_pids.insert(pid);
-                }
-            }
-        }
-        groups = filter_groups(&groups, &keyword, &port_pids);
+        groups = filter_groups(&groups, &keyword);
     }
 
     let notice = if !nav.notice.is_empty() {
@@ -5662,6 +6460,14 @@ fn render(
 
     let expanded_set = expanded.lock().unwrap().clone();
 
+    // C11: 已加入对比的应用固定在列表顶部，不随排序、搜索、筛选变化跳动
+    let compare_only = shared.compare_only.load(Ordering::Relaxed);
+    if compare_only && !compare_order.is_empty() {
+        groups.retain(|g| pinned_keys.contains(&group_key(g)));
+    }
+    groups.retain(|g| !pinned_keys.contains(&group_key(g)));
+    groups.splice(0..0, pinned_groups.iter().cloned());
+
     let mut items: Vec<crate::ProcessRowData> = Vec::new();
     let make_row = |r: &ProcessRow, is_child: bool, is_main_child: bool| {
         let mut item = row_display(r, nb_cpus, highlight_pct, is_child, is_main_child, rates_ready);
@@ -5675,6 +6481,8 @@ fn render(
             sys_status.as_ref(),
         );
         item.located = target.is_some_and(|t| t.matches(r));
+        item.compare_order = compare_order.get(item.row_key.as_str()).copied().unwrap_or(0);
+        item.compare_on = item.compare_order > 0;
         item
     };
     for g in &groups {
@@ -5682,6 +6490,8 @@ fn render(
             items.push(make_row(&g.root, false, false));
         } else {
             let gkey = group_key(g);
+            // C11: 置顶只决定位置，不强制展开——否则对比项一直摊开，
+            // 会把搜索命中的其他行挤出视口，也让人没法把它收起来
             let is_expanded = expanded_set.contains(&gkey);
             let agg = group_aggregate(g);
             let mut group = group_display(
@@ -5710,6 +6520,8 @@ fn render(
                     sys_status.as_ref(),
                 );
             }
+            group.compare_order = compare_order.get(group.row_key.as_str()).copied().unwrap_or(0);
+            group.compare_on = group.compare_order > 0;
             items.push(group);
             if is_expanded {
                 for w in &g.windows {
@@ -5822,34 +6634,42 @@ fn render(
 }
 
 
-fn filter_groups(
-    groups: &[GroupedProcess],
-    keyword: &str,
-    port_pids: &std::collections::HashSet<u32>,
-) -> Vec<GroupedProcess> {
-    if !port_pids.is_empty() {
-
-        return groups
-            .iter()
-            .filter(|g| {
-                port_pids.contains(&g.root.pid)
-                    || g.children.iter().any(|c| port_pids.contains(&c.pid))
-            })
-            .cloned()
-            .collect();
+/// 多关键词同时筛选：任一关键词命中名称 / PID / 显示名 / 窗口标题 / 子进程即保留。
+fn filter_groups(groups: &[GroupedProcess], keyword: &str) -> Vec<GroupedProcess> {
+    let keywords = crate::compare::split_keywords(keyword);
+    if keywords.is_empty() {
+        return groups.to_vec();
     }
-    let kw = keyword.trim().to_ascii_lowercase();
+
+    let mut port_pids: std::collections::HashSet<u32> = Default::default();
+    for kw in &keywords {
+        if let Some(port) = parse_port(kw).filter(|p| *p > 0) {
+            for (pid, _, _, _) in port_owners(port) {
+                port_pids.insert(pid);
+            }
+        }
+    }
+
     groups
         .iter()
         .filter(|g| {
-            g.name.to_ascii_lowercase().contains(&kw)
-                || g.root.pid.to_string().contains(&kw)
-                || g.root.display_name.to_ascii_lowercase().contains(&kw)
-                || g.windows.iter().any(|w| w.title.to_ascii_lowercase().contains(&kw))
-                || g.children.iter().any(|c| {
-                    c.pid.to_string().contains(&kw)
-                        || c.display_name.to_ascii_lowercase().contains(&kw)
-                })
+            if port_pids.contains(&g.root.pid)
+                || g.children.iter().any(|c| port_pids.contains(&c.pid))
+            {
+                return true;
+            }
+            let mut haystacks: Vec<String> = Vec::with_capacity(4 + g.children.len() * 2);
+            haystacks.push(g.name.to_ascii_lowercase());
+            haystacks.push(g.root.pid.to_string());
+            haystacks.push(g.root.display_name.to_ascii_lowercase());
+            for w in &g.windows {
+                haystacks.push(w.title.to_ascii_lowercase());
+            }
+            for c in &g.children {
+                haystacks.push(c.pid.to_string());
+                haystacks.push(c.display_name.to_ascii_lowercase());
+            }
+            crate::compare::matches_any_keyword(&keywords, &haystacks)
         })
         .cloned()
         .collect()

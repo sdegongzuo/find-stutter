@@ -1,0 +1,610 @@
+// 进程资源对比浮窗：紧凑、浅色、默认置顶（C12）
+// no-frame 自绘标题栏，组件不依赖 overlay.slint
+
+export struct CompareTargetRow {
+    key: string,
+    name: string,
+    sub: string,
+    icon: image,
+    has-icon: bool,
+    alive: bool,
+    series-color: color,
+    cpu: string,
+    private-working-set: string,
+    memory: string,
+    net: string,
+    net-total: string,
+    cpu-avg: string,
+    cpu-peak: string,
+    mem-avg: string,
+    mem-peak: string,
+    net-avg: string,
+    net-peak: string,
+}
+
+component CaptionButton inherits Rectangle {
+    in property <string> symbol: "";
+    in property <bool> is-close: false;
+    callback clicked();
+
+    width: 26px;
+    height: 24px;
+    border-radius: 5px;
+    background: cap-ta.has-hover ? (root.is-close ? #e81123 : #e8edf3) : transparent;
+
+    cap-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if root.is-close: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke: cap-ta.has-hover ? #ffffff : #475467;
+            stroke-width: 1.3px;
+            commands: "M 0.65 0.65 L 9.35 9.35 M 9.35 0.65 L 0.65 9.35";
+        }
+    }
+
+    if !root.is-close: Text {
+        width: 100%;
+        height: 100%;
+        text: root.symbol;
+        font-size: 13px;
+        font-weight: 500;
+        color: #475467;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 22px;
+    width: chip-text.preferred-width + 14px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.active ? #9ac5ff : #d5dbe3;
+    background: root.active ? #e8f2ff : (chip-ta.has-hover ? #eef2f6 : #ffffff);
+
+    chip-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    chip-text := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? #1668dc : #263140;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ValueCell inherits Rectangle {
+    in property <string> text;
+    in property <bool> dead: false;
+
+    height: 20px;
+    horizontal-stretch: 1;
+
+    Text {
+        x: 2px;
+        y: 0px;
+        width: parent.width - 4px;
+        height: 20px;
+        text: root.text;
+        font-size: 12px;
+        color: root.dead ? #a0aab8 : #18202c;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component StatCell inherits Rectangle {
+    in property <string> avg;
+    in property <string> peak;
+    in property <bool> dead: false;
+
+    height: 28px;
+    horizontal-stretch: 1;
+
+    Text {
+        x: 2px;
+        y: 0px;
+        width: parent.width - 4px;
+        height: 14px;
+        text: "均 " + root.avg;
+        font-size: 10.5px;
+        color: #667085;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: 2px;
+        y: 14px;
+        width: parent.width - 4px;
+        height: 14px;
+        text: "峰 " + root.peak;
+        font-size: 10.5px;
+        font-weight: 600;
+        color: root.dead ? #a0aab8 : #344054;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component TargetHeader inherits Rectangle {
+    in property <CompareTargetRow> item;
+
+    height: 38px;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 1px;
+        alignment: center;
+
+        HorizontalLayout {
+            height: 18px;
+            spacing: 4px;
+
+            Rectangle {
+                width: 8px;
+                height: 18px;
+                Rectangle {
+                    x: 0px;
+                    y: 5px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.item.series-color;
+                }
+            }
+
+            if root.item.has-icon: Rectangle {
+                width: 14px;
+                height: 18px;
+
+                Image {
+                    x: 0px;
+                    y: 2px;
+                    width: 14px;
+                    height: 14px;
+                    source: root.item.icon;
+                    image-fit: contain;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: 18px;
+                text: root.item.name;
+                color: root.item.alive ? #18202c : #98a2b3;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            height: 14px;
+            text: root.item.alive ? root.item.sub : root.item.sub + " · 已退出";
+            color: root.item.alive ? #667085 : #98a2b3;
+            font-size: 10.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// metric: 0=CPU 1=专用工作集 2=内存 3=实时网络 4=累计网络
+component MetricRow inherits Rectangle {
+    in property <string> label;
+    in property <[CompareTargetRow]> targets;
+    in property <int> metric: 0;
+    in property <bool> show-diff: false;
+    in property <string> diff: "";
+    in property <bool> diff-hot: false;
+
+    height: 20px;
+
+    HorizontalLayout {
+        height: 20px;
+
+        Text {
+            width: 58px;
+            height: 20px;
+            text: root.label;
+            color: #526071;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        for t in root.targets : ValueCell {
+            text: root.metric == 0 ? t.cpu
+                : root.metric == 1 ? t.private-working-set
+                : root.metric == 2 ? t.memory
+                : root.metric == 3 ? t.net
+                : t.net-total;
+            dead: !t.alive;
+        }
+
+        if root.show-diff: Rectangle {
+            width: 72px;
+            height: 20px;
+            border-radius: 4px;
+            background: root.diff-hot ? #fff4e5 : transparent;
+            Text {
+                x: 2px;
+                y: 0px;
+                width: parent.width - 4px;
+                height: 20px;
+                text: root.diff;
+                font-size: 11.5px;
+                font-weight: root.diff-hot ? 700 : 500;
+                color: root.diff-hot ? #b54708 : #667085;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// metric: 0=CPU 1=内存 2=实时网络
+component StatRow inherits Rectangle {
+    in property <string> label;
+    in property <[CompareTargetRow]> targets;
+    in property <int> metric: 0;
+
+    height: 28px;
+
+    HorizontalLayout {
+        height: 28px;
+
+        Text {
+            width: 58px;
+            height: 28px;
+            text: root.label;
+            color: #526071;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        for t in root.targets : StatCell {
+            avg: root.metric == 0 ? t.cpu-avg : root.metric == 1 ? t.mem-avg : t.net-avg;
+            peak: root.metric == 0 ? t.cpu-peak : root.metric == 1 ? t.mem-peak : t.net-peak;
+            dead: !t.alive;
+        }
+
+        // 与差值列对齐
+        if root.targets.length == 2: Rectangle {
+            width: 72px;
+            height: 28px;
+        }
+    }
+}
+
+export component CompareWindow inherits Window {
+    title: "find-stutter - 资源对比";
+    icon: @image-url("../assets/find-stutter.svg");
+    no-frame: true;
+    background: transparent;
+    always-on-top: true;
+    preferred-width: 402px;
+    preferred-height: 640px;
+    min-width: 402px;
+    min-height: 640px;
+
+    in property <[CompareTargetRow]> targets: [];
+    in property <bool> pinned: true;
+    in property <bool> paused: false;
+    in property <bool> show-diff: false;
+    in property <string> diff-cpu: "";
+    in property <string> diff-private-working-set: "";
+    in property <string> diff-memory: "";
+    in property <string> diff-net: "";
+    in property <string> diff-net-total: "";
+    in property <bool> diff-cpu-hot: false;
+    in property <bool> diff-private-working-set-hot: false;
+    in property <bool> diff-memory-hot: false;
+    in property <bool> diff-net-hot: false;
+    in property <bool> diff-net-total-hot: false;
+    in property <image> cpu-chart;
+    in property <image> memory-chart;
+    in property <bool> has-charts: false;
+    in property <string> window-label: "近 5 分钟";
+    in property <string> status-text: "采集中";
+
+    callback close-requested();
+    callback toggle-pin();
+    callback reset-requested();
+    callback toggle-pause();
+    callback back-to-detail();
+    callback drag-started();
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #f4f6f9;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #d0d7e2;
+
+        VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+
+            // 标题栏：可拖动，右侧置顶开关与关闭
+            Rectangle {
+                height: 28px;
+
+                TouchArea {
+                    z: 0;
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                            root.drag-started();
+                        }
+                    }
+                }
+
+                Text {
+                    x: 2px;
+                    y: 0px;
+                    width: 68px;
+                    height: 28px;
+                    text: "资源对比";
+                    color: #18202c;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    x: 74px;
+                    y: 0px;
+                    width: max(0px, parent.width - 74px - pin-chip.width - 44px);
+                    height: 28px;
+                    text: root.status-text + " · " + root.window-label;
+                    color: #667085;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                pin-chip := Chip {
+                    x: parent.width - self.width - 38px;
+                    y: (parent.height - self.height) / 2;
+                    label: root.pinned ? "已置顶" : "置顶";
+                    active: root.pinned;
+                    clicked => { root.toggle-pin(); }
+                }
+
+                CaptionButton {
+                    x: parent.width - self.width - 2px;
+                    y: (parent.height - self.height) / 2;
+                    is-close: true;
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            // 实时指标与差值
+            Rectangle {
+                background: #ffffff;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #e5e9f0;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 2px;
+
+                    HorizontalLayout {
+                        height: 38px;
+
+                        Text {
+                            width: 58px;
+                            height: 38px;
+                            text: "对象";
+                            color: #98a2b3;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+
+                        for t in root.targets : TargetHeader { item: t; }
+
+                        if root.show-diff: Text {
+                            width: 72px;
+                            height: 38px;
+                            text: "差值";
+                            color: #98a2b3;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #eef1f5; }
+
+                    MetricRow {
+                        label: "CPU"; metric: 0; targets: root.targets;
+                        show-diff: root.show-diff; diff: root.diff-cpu; diff-hot: root.diff-cpu-hot;
+                    }
+                    MetricRow {
+                        label: "专用工作集"; metric: 1; targets: root.targets;
+                        show-diff: root.show-diff; diff: root.diff-private-working-set; diff-hot: root.diff-private-working-set-hot;
+                    }
+                    MetricRow {
+                        label: "内存"; metric: 2; targets: root.targets;
+                        show-diff: root.show-diff; diff: root.diff-memory; diff-hot: root.diff-memory-hot;
+                    }
+                    MetricRow {
+                        label: "实时网络"; metric: 3; targets: root.targets;
+                        show-diff: root.show-diff; diff: root.diff-net; diff-hot: root.diff-net-hot;
+                    }
+                    MetricRow {
+                        label: "累计网络"; metric: 4; targets: root.targets;
+                        show-diff: root.show-diff; diff: root.diff-net-total; diff-hot: root.diff-net-total-hot;
+                    }
+
+                    Rectangle { height: 1px; background: #eef1f5; }
+
+                    StatRow { label: "CPU 均/峰"; metric: 0; targets: root.targets; }
+                    StatRow { label: "内存 均/峰"; metric: 1; targets: root.targets; }
+                    StatRow { label: "网络 均/峰"; metric: 2; targets: root.targets; }
+                }
+            }
+
+            // CPU 走势
+            Rectangle {
+                background: #ffffff;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #e5e9f0;
+
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 3px;
+
+                    Text {
+                        height: 16px;
+                        text: "CPU 走势（" + root.window-label + "）";
+                        color: #475467;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 100px;
+
+                        if root.has-charts: Image {
+                            x: 0px;
+                            y: 0px;
+                            width: 372px;
+                            height: 100px;
+                            source: root.cpu-chart;
+                            image-fit: fill;
+                        }
+
+                        if !root.has-charts: Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 100px;
+                            text: "采集中…";
+                            color: #98a2b3;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // 内存走势
+            Rectangle {
+                background: #ffffff;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #e5e9f0;
+
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 3px;
+
+                    Text {
+                        height: 16px;
+                        text: "内存走势（" + root.window-label + "）";
+                        color: #475467;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 100px;
+
+                        if root.has-charts: Image {
+                            x: 0px;
+                            y: 0px;
+                            width: 372px;
+                            height: 100px;
+                            source: root.memory-chart;
+                            image-fit: fill;
+                        }
+
+                        if !root.has-charts: Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 100px;
+                            text: "采集中…";
+                            color: #98a2b3;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // 小控制
+            Rectangle {
+                height: 22px;
+
+                HorizontalLayout {
+                    height: 22px;
+                    spacing: 6px;
+
+                    Chip { label: "重置起点"; clicked => { root.reset-requested(); } }
+                    Chip {
+                        label: root.paused ? "继续" : "暂停";
+                        active: root.paused;
+                        clicked => { root.toggle-pause(); }
+                    }
+                    Chip { label: "返回详情"; clicked => { root.back-to-detail(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+}

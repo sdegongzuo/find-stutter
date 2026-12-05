@@ -1334,6 +1334,7 @@ name = "find-stutter"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "cc",
  "env_logger",
  "find-stutter-cli",
  "find-stutter-core",

@@ -8,6 +8,7 @@
 # Runtime / project data
 stutter.db
 process_window_state.json
+process_split_state.json
 .workbuddy/
 
 # OS / editor noise

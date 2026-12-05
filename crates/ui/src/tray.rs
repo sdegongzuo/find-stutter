@@ -157,36 +157,15 @@ fn build_menu() -> anyhow::Result<tray_icon::menu::Menu> {
 
 #[cfg(windows)]
 fn build_icon() -> anyhow::Result<tray_icon::Icon> {
-
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let cx = SIZE as f32 / 2.0;
-    let cy = SIZE as f32 / 2.0;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 10.0 {
-
-                rgba[idx] = 0xF9;
-                rgba[idx + 1] = 0xE2;
-                rgba[idx + 2] = 0xAF;
-                rgba[idx + 3] = 0xFF;
-            } else if dist <= 16.0 {
-
-                rgba[idx] = 0x1E;
-                rgba[idx + 1] = 0x1E;
-                rgba[idx + 2] = 0x2E;
-                rgba[idx + 3] = 0xFF;
-            } else {
-
-                rgba[idx + 3] = 0x00;
-            }
-        }
-    }
-    Ok(tray_icon::Icon::from_rgba(rgba, SIZE, SIZE)?)
+    let image = slint::Image::load_from_svg_data(include_bytes!("../assets/find-stutter.svg"))?;
+    let pixels = image
+        .to_rgba8()
+        .ok_or_else(|| anyhow::anyhow!("could not rasterize the tray icon"))?;
+    Ok(tray_icon::Icon::from_rgba(
+        pixels.as_bytes().to_vec(),
+        pixels.width(),
+        pixels.height(),
+    )?)
 }
 
 

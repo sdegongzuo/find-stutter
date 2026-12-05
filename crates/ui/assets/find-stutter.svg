@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">find-stutter</title>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="#000000" stroke="#000000"/>
+  <g fill="none" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round">
+    <polyline stroke="#8BECEB" points="13,33 22,33 28,21 35,45 42,33 51,33"/>
+    <polyline stroke="#FFD089" points="28,21 35,45 42,33"/>
+  </g>
+</svg>

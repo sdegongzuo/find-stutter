@@ -656,7 +656,7 @@ fn system_scale() -> f32 {
 
 
 #[cfg(windows)]
-fn monitor_scale_at(x: i32, y: i32) -> Option<f32> {
+pub fn monitor_scale_at(x: i32, y: i32) -> Option<f32> {
     use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -887,7 +887,6 @@ pub fn ensure_window_avoids_overlay(
     ));
     Some(next)
 }
-
 
 pub fn plan_centered_rect(
     win_logical_w: f32,
@@ -1166,6 +1165,11 @@ pub enum RowMenuCmd {
     Detail = 4,
     CopyPid = 5,
     CopyName = 6,
+    ToggleCompare = 7,
+    ToggleLauncher = 8,
+    RelationKeepMerged = 9,
+    RelationIndependent = 10,
+    RelationAuto = 11,
 }
 
 impl RowMenuCmd {
@@ -1177,9 +1181,46 @@ impl RowMenuCmd {
             4 => Some(Self::Detail),
             5 => Some(Self::CopyPid),
             6 => Some(Self::CopyName),
+            7 => Some(Self::ToggleCompare),
+            8 => Some(Self::ToggleLauncher),
+            9 => Some(Self::RelationKeepMerged),
+            10 => Some(Self::RelationIndependent),
+            11 => Some(Self::RelationAuto),
             _ => None,
         }
     }
+}
+
+
+/// 右键菜单里「启动者 → 被启动者」关系当前的判定状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationChoice {
+
+    /// 没有可调整的启动者关系（顶级应用或无父进程）。
+    None,
+
+    /// 自动判定中。
+    Auto,
+
+    /// 用户指定保持归并。
+    KeepMerged,
+
+    /// 用户指定独立显示。
+    Independent,
+}
+
+
+/// 行右键菜单的上下文。
+pub struct RowMenuOptions<'a> {
+    pub pid: i32,
+    pub name: &'a str,
+    pub kill_tree_enabled: bool,
+    /// 该行是否可加入对比（窗口行/服务行不可）。
+    pub compare_enabled: bool,
+    pub in_compare: bool,
+    /// Some(true)=已设为启动器，Some(false)=可设为启动器，None=不提供该项。
+    pub launcher_state: Option<bool>,
+    pub relation: RelationChoice,
 }
 
 
@@ -1198,12 +1239,7 @@ pub enum RowMenuOutcome {
 }
 
 
-pub fn show_row_menu_once(
-    window: &slint::Window,
-    pid: i32,
-    name: &str,
-    kill_tree_enabled: bool,
-) -> RowMenuOutcome {
+pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> RowMenuOutcome {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, TrackPopupMenu, MF_GRAYED,
@@ -1214,6 +1250,8 @@ pub fn show_row_menu_once(
         return RowMenuOutcome::Cancelled;
     };
 
+    let pid = opts.pid;
+
     unsafe {
         let hmenu = match CreatePopupMenu() {
             Ok(m) => m,
@@ -1223,13 +1261,23 @@ pub fn show_row_menu_once(
             }
         };
 
-        let title = format!("{} (PID {})", name, pid);
+        let title = format!("{} (PID {})", opts.name, pid);
         let _ = AppendMenuW(hmenu, MF_GRAYED | MF_STRING, 0, wide(&title));
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR(std::ptr::null()));
 
 
         let item_flags = if pid > 0 { MF_STRING } else { MF_GRAYED };
+
+        if opts.compare_enabled {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                RowMenuCmd::ToggleCompare as usize,
+                wide(if opts.in_compare { "移出对比" } else { "加入对比" }),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR(std::ptr::null()));
+        }
 
         let _ = AppendMenuW(
             hmenu,
@@ -1251,7 +1299,7 @@ pub fn show_row_menu_once(
             wide("结束任务"),
         );
 
-        if kill_tree_enabled && pid > 0 {
+        if opts.kill_tree_enabled && pid > 0 {
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
@@ -1273,6 +1321,50 @@ pub fn show_row_menu_once(
             RowMenuCmd::CopyName as usize,
             wide("复制名称"),
         );
+
+        if opts.launcher_state.is_some() || opts.relation != RelationChoice::None {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR(std::ptr::null()));
+        }
+
+        if let Some(is_launcher) = opts.launcher_state {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                RowMenuCmd::ToggleLauncher as usize,
+                wide(if is_launcher {
+                    "取消「启动器」标记"
+                } else {
+                    "设为启动器（不归并其启动的应用）"
+                }),
+            );
+        }
+
+        if opts.relation != RelationChoice::None {
+            if opts.relation != RelationChoice::KeepMerged {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    RowMenuCmd::RelationKeepMerged as usize,
+                    wide("保持归并到启动者"),
+                );
+            }
+            if opts.relation != RelationChoice::Independent {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    RowMenuCmd::RelationIndependent as usize,
+                    wide("独立显示"),
+                );
+            }
+            if opts.relation != RelationChoice::Auto {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    RowMenuCmd::RelationAuto as usize,
+                    wide("恢复自动判定"),
+                );
+            }
+        }
 
 
         let mut pt = windows::Win32::Foundation::POINT::default();
