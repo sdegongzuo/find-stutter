@@ -1,11 +1,11 @@
-layout = "bubble"
+layout = "card"
 
-width = 276.0
-height = 70.0
-background_color = "#EAF6E8"
-border_color = "#BFE3B8"
-border_radius = 14.0
-font_size = 13.0
-label_color = "#3A4A36"
+width = 246.0
+height = 48.0
+background_color = "#D9F0D4"
+border_color = "#90C488"
+border_radius = 11.0
+font_size = 15.0
+label_color = "#4F664C"
 
 mascot = ""

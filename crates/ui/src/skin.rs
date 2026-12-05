@@ -41,37 +41,37 @@ pub struct SkinConfig {
     pub mascot_file: Option<PathBuf>,
 }
 
-fn default_width() -> f32 { 314.0 }
-fn default_height() -> f32 { 70.0 }
+fn default_width() -> f32 { 246.0 }
+fn default_height() -> f32 { 48.0 }
 fn default_layout() -> String { "card".into() }
-fn default_bg() -> String { "#FFFFFF".into() }
-fn default_border() -> String { "#C0C0C8".into() }
-fn default_radius() -> f32 { 8.0 }
-fn default_font_size() -> f32 { 13.0 }
-fn default_upload_color() -> String { "#2E7D32".into() }
-fn default_download_color() -> String { "#1565C0".into() }
-fn default_cpu_color() -> String { "#37474F".into() }
-fn default_memory_color() -> String { "#6A1B9A".into() }
-fn default_gpu_color() -> String { "#00695C".into() }
-fn default_disk_color() -> String { "#AD1457".into() }
-fn default_label_color() -> String { "#546E7A".into() }
+fn default_bg() -> String { "#D9F0D4".into() }
+fn default_border() -> String { "#90C488".into() }
+fn default_radius() -> f32 { 11.0 }
+fn default_font_size() -> f32 { 15.0 }
+fn default_upload_color() -> String { "#267A38".into() }
+fn default_download_color() -> String { "#2E6EA8".into() }
+fn default_cpu_color() -> String { "#1B2A19".into() }
+fn default_memory_color() -> String { "#1B2A19".into() }
+fn default_gpu_color() -> String { "#2A6B5A".into() }
+fn default_disk_color() -> String { "#9C3D63".into() }
+fn default_label_color() -> String { "#4F664C".into() }
 
 impl Default for SkinConfig {
     fn default() -> Self {
         Self {
-            width: 314.0,
-            height: 70.0,
-            background_color: "#FFFFFF".into(),
-            border_color: "#C0C0C8".into(),
-            border_radius: 8.0,
-            font_size: 13.0,
-            upload_color: "#2E7D32".into(),
-            download_color: "#1565C0".into(),
-            cpu_color: "#37474F".into(),
-            memory_color: "#6A1B9A".into(),
-            gpu_color: "#00695C".into(),
-            disk_color: "#AD1457".into(),
-            label_color: "#546E7A".into(),
+            width: 246.0,
+            height: 48.0,
+            background_color: "#D9F0D4".into(),
+            border_color: "#90C488".into(),
+            border_radius: 11.0,
+            font_size: 15.0,
+            upload_color: "#267A38".into(),
+            download_color: "#2E6EA8".into(),
+            cpu_color: "#1B2A19".into(),
+            memory_color: "#1B2A19".into(),
+            gpu_color: "#2A6B5A".into(),
+            disk_color: "#9C3D63".into(),
+            label_color: "#4F664C".into(),
             layout: "card".into(),
             mascot: String::new(),
             mascot_file: None,

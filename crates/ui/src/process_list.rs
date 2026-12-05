@@ -3754,19 +3754,14 @@ impl ProcessListWindow {
             ("cpu".to_string(), false)
         };
 
-        let initial_rect = if let Some(s) = saved.as_ref() {
-            Some(crate::window::clamp_rect_to_nearest_monitor(s.x, s.y, s.w, s.h))
-        } else {
-            match anchor {
-                Some(a) => crate::window::plan_popup_rect_near(
-                    a,
-                    WINDOW_LOGICAL_W,
-                    WINDOW_LOGICAL_H,
-                    POPUP_GAP_LOGICAL,
-                ),
-                None => crate::window::plan_centered_rect(WINDOW_LOGICAL_W, WINDOW_LOGICAL_H),
-            }
-        };
+        // C15: 二级页面首次打开时自动避开可见悬浮窗，并保证留在当前屏幕工作区内
+        let saved_opt = saved.as_ref().map(|s| (s.x, s.y, s.w, s.h));
+        let initial_rect = crate::window::plan_secondary_rect(
+            WINDOW_LOGICAL_W,
+            WINDOW_LOGICAL_H,
+            anchor,
+            saved_opt,
+        );
         if let Some(rect) = initial_rect {
             ui.window()
                 .set_position(slint::PhysicalPosition::new(rect.0, rect.1));
@@ -4787,6 +4782,9 @@ impl ProcessListWindow {
         subscription.prepare_if_idle();
         render(&ui, &cache, &sort, &search, &expanded, &selection, &shared);
         ui.show()?;
+        if let Some(rect) = initial_rect {
+            crate::window::set_window_rect(ui.window(), rect.0, rect.1, rect.2, rect.3);
+        }
         subscription.set_active(true)?;
 
         crate::window::fit_window_to_work(ui.window());
@@ -4870,7 +4868,7 @@ impl ProcessListWindow {
     }
 
     // C5: 复用现有窗口并直接带到最前，可选按指定指标切换排序
-    pub fn focus_with_sort(&self, sort_col: Option<&str>) {
+    pub fn focus_with_sort(&self, sort_col: Option<&str>, avoid_overlay: Option<&slint::Window>) {
         if let Some(col) = sort_col {
             {
                 let mut g = self.sort.lock().unwrap();
@@ -4885,10 +4883,10 @@ impl ProcessListWindow {
                 nav.scroll_to_target = false;
             }
         }
-        self.refresh();
+        self.refresh_with_anchor(avoid_overlay);
     }
 
-    pub fn navigate_current_process(&self, name: &str) {
+    pub fn navigate_current_process(&self, name: &str, avoid_overlay: Option<&slint::Window>) {
         let name = name.trim();
         if name.is_empty() {
             return;
@@ -4903,21 +4901,53 @@ impl ProcessListWindow {
         *self.search.lock().unwrap() = name.into();
         self.ui.set_search_text(name.into());
         self.ui.set_detail_visible(false);
-        self.refresh();
+        self.refresh_with_anchor(avoid_overlay);
     }
 
     pub fn refresh(&self) {
+        self.refresh_with_anchor(None);
+    }
+
+    pub fn refresh_with_anchor(&self, avoid_overlay: Option<&slint::Window>) {
         let keep_topmost = self.pinned.load(Ordering::Relaxed);
+        let is_maximized = self.ui.get_is_maximized();
         if !self.ui.window().is_visible() {
             self.subscription.prepare_if_idle();
             if let Some((x, y, w, h)) = *self.saved_rect.lock().unwrap() {
-                let (nx, ny, nw, nh) = crate::window::clamp_rect_to_nearest_monitor(x, y, w, h);
-                crate::window::set_window_rect(self.ui.window(), nx, ny, nw, nh);
+                // C15: 从隐藏状态重新唤起时先计算避开当前悬浮窗的落点
+                let target = if is_maximized {
+                    crate::window::clamp_rect_to_nearest_monitor(x, y, w, h)
+                } else {
+                    crate::window::plan_secondary_rect(
+                        WINDOW_LOGICAL_W,
+                        WINDOW_LOGICAL_H,
+                        avoid_overlay,
+                        Some((x, y, w, h)),
+                    )
+                    .unwrap_or_else(|| crate::window::clamp_rect_to_nearest_monitor(x, y, w, h))
+                };
+                crate::window::set_window_rect(
+                    self.ui.window(),
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                );
+                *self.saved_rect.lock().unwrap() = Some(target);
             } else {
                 crate::window::clamp_position_before_show(self.ui.window());
             }
             let _ = self.ui.show();
             crate::window::ensure_app_window_for(self.ui.window());
+            if !is_maximized {
+                if let Some(ov) = avoid_overlay {
+                    if let Some(moved) =
+                        crate::window::ensure_window_avoids_overlay(self.ui.window(), ov)
+                    {
+                        *self.saved_rect.lock().unwrap() = Some(moved);
+                    }
+                }
+            }
             let weak_refresh = self.ui.as_weak();
             let pin_flag = self.pinned.clone();
             slint::Timer::single_shot(Duration::from_millis(50), move || {
@@ -4930,6 +4960,14 @@ impl ProcessListWindow {
                     );
                 }
             });
+        } else if !is_maximized {
+            if let Some(ov) = avoid_overlay {
+                if let Some(moved) =
+                    crate::window::ensure_window_avoids_overlay(self.ui.window(), ov)
+                {
+                    *self.saved_rect.lock().unwrap() = Some(moved);
+                }
+            }
         }
 
         crate::window::bring_to_front_ex(self.ui.window(), keep_topmost);

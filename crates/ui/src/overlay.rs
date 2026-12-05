@@ -1,31 +1,35 @@
-use find_stutter_core::logger::LatestSampleSummary;
-use slint::{Brush, Color, SharedString};
+use std::time::{Duration, Instant};
+
+use find_stutter_core::{logger::LatestSampleSummary, StutterEvent};
+use slint::{Brush, Color, ComponentHandle, SharedString};
 
 use crate::reader::ServiceHealth;
 use crate::skin::SkinConfig;
+
+// C14: 检测到新卡顿后悬浮窗保持短暂高亮提示的时长
+const STUTTER_FLASH_DURATION: Duration = Duration::from_secs(6);
+
+// C14: 仅对最近 60 秒内发生的事件触发「刚刚发生卡顿」闪动，避免历史记录误闪
+const RECENT_STUTTER_WINDOW_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct OverlayState {
     pub skin: SkinConfig,
     pub last_summary: Option<LatestSampleSummary>,
     pub last_event_at: Option<chrono::DateTime<chrono::Utc>>,
-
+    pub last_event_summary: Option<String>,
     pub last_notified_at: Option<chrono::DateTime<chrono::Utc>>,
     pub today_event_count: u32,
     pub service_health: ServiceHealth,
     pub last_heartbeat: Option<String>,
-
-
     pub today_net_bytes: (u64, u64),
-
     pub week_net_bytes: (u64, u64),
     pub paused: bool,
-
     pub click_through: bool,
-
     pub mascot_image: Option<slint::Image>,
-
     pub mascot_key: String,
+    initialized: bool,
+    stutter_flash_until: Option<Instant>,
 }
 
 impl OverlayState {
@@ -34,6 +38,7 @@ impl OverlayState {
             skin,
             last_summary: None,
             last_event_at: None,
+            last_event_summary: None,
             last_notified_at: None,
             today_event_count: 0,
             service_health: ServiceHealth::NoDatabase,
@@ -44,27 +49,84 @@ impl OverlayState {
             click_through: false,
             mascot_image: None,
             mascot_key: String::new(),
+            initialized: false,
+            stutter_flash_until: None,
         }
     }
 
-
     pub fn update_from_poll(&mut self, poll: &crate::reader::PollResult) {
+        self.update_from_poll_at(poll, Instant::now(), chrono::Utc::now());
+    }
+
+    // C14: 首次轮询仅建立基线不误闪，后续出现新增卡顿事件时触发短暂视觉提示
+    pub fn update_from_poll_at(
+        &mut self,
+        poll: &crate::reader::PollResult,
+        now: Instant,
+        utc_now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let prev_count = self.today_event_count;
+        let prev_event_at = self.last_event_at;
+        let incoming_event_at = poll.event.as_ref().map(|e| e.timestamp);
+
+        if self.initialized {
+            let count_increased = poll.today_event_count > prev_count;
+            let newer_recent_event = match (prev_event_at, incoming_event_at) {
+                (Some(prev), Some(curr)) => {
+                    curr > prev
+                        && utc_now.signed_duration_since(curr).num_seconds()
+                            <= RECENT_STUTTER_WINDOW_SECS
+                }
+                (None, Some(curr)) => {
+                    utc_now.signed_duration_since(curr).num_seconds() <= RECENT_STUTTER_WINDOW_SECS
+                }
+                _ => false,
+            };
+            if count_increased || newer_recent_event {
+                self.stutter_flash_until = Some(now + STUTTER_FLASH_DURATION);
+            }
+        } else {
+            self.initialized = true;
+        }
+
         self.last_summary = poll.summary.clone();
-        self.last_event_at = poll.event.as_ref().map(|e| e.timestamp);
+        self.last_event_at = incoming_event_at;
+        self.last_event_summary = poll.event.as_ref().map(summarize_stutter_event);
         self.today_event_count = poll.today_event_count;
         self.service_health = poll.health;
         self.last_heartbeat = poll.last_heartbeat.clone();
         self.today_net_bytes = poll.today_net_bytes;
         self.week_net_bytes = poll.week_net_bytes;
     }
+
+    pub fn is_stutter_alert_active(&self, now: Instant) -> bool {
+        self.stutter_flash_until.is_some_and(|until| now < until)
+    }
+
+    pub fn clear_stutter_flash(&mut self) {
+        self.stutter_flash_until = None;
+    }
+
+    // C14: 正常运行态保持静默，仅服务异常、数据延迟或暂停刷新时显示底部告警条
+    pub fn should_show_alert_bar(&self) -> bool {
+        self.paused || (self.initialized && !self.service_health.is_responsive())
+    }
 }
 
+fn summarize_stutter_event(ev: &StutterEvent) -> String {
+    let cause = ev.causes.first().map(|s| s.as_str()).unwrap_or("系统卡顿");
+    if let Some(top) = ev.culprits.first() {
+        format!("{} · {}", cause, top.name)
+    } else {
+        cause.to_string()
+    }
+}
 
 pub fn format_service_status(health: ServiceHealth) -> (SharedString, Brush) {
     let color = Brush::SolidColor(match health {
-        ServiceHealth::Running => Color::from_rgb_u8(0x3f, 0xa0, 0x55),
-        ServiceHealth::Stale => Color::from_rgb_u8(0xc4, 0xa8, 0x2e),
-        ServiceHealth::Stopped | ServiceHealth::NoDatabase => Color::from_rgb_u8(0xc4, 0x4c, 0x4c),
+        ServiceHealth::Running => Color::from_rgb_u8(0x15, 0x80, 0x3d),
+        ServiceHealth::Stale => Color::from_rgb_u8(0xb4, 0x53, 0x09),
+        ServiceHealth::Stopped | ServiceHealth::NoDatabase => Color::from_rgb_u8(0xb9, 0x1c, 0x1c),
     });
     let text = match health {
         ServiceHealth::Running => SharedString::from("● 运行中"),
@@ -77,6 +139,40 @@ pub fn format_service_status(health: ServiceHealth) -> (SharedString, Brush) {
     (text, color)
 }
 
+pub fn format_alert_bar(state: &OverlayState) -> (String, Color, Color) {
+    if state.paused {
+        return (
+            "已暂停刷新 · 右键恢复".to_string(),
+            Color::from_rgb_u8(0xe2, 0xec, 0xe9),
+            Color::from_rgb_u8(0x33, 0x41, 0x55),
+        );
+    }
+    match state.service_health {
+        ServiceHealth::Running => (
+            String::new(),
+            Color::from_rgb_u8(0xc4, 0xf2, 0xdf),
+            Color::from_rgb_u8(0x34, 0x66, 0x56),
+        ),
+        ServiceHealth::Stale => (
+            format!(
+                "● 数据延迟（心跳 {}）",
+                format_heartbeat_short(state.last_heartbeat.as_deref())
+            ),
+            Color::from_rgb_u8(0xfe, 0xf3, 0xc7),
+            Color::from_rgb_u8(0x92, 0x40, 0x0e),
+        ),
+        ServiceHealth::Stopped => (
+            "● 监控服务已停止".to_string(),
+            Color::from_rgb_u8(0xfe, 0xe2, 0xe2),
+            Color::from_rgb_u8(0xb9, 0x1c, 0x1c),
+        ),
+        ServiceHealth::NoDatabase => (
+            "● 监控服务未注册".to_string(),
+            Color::from_rgb_u8(0xfe, 0xe2, 0xe2),
+            Color::from_rgb_u8(0xb9, 0x1c, 0x1c),
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceLevel {
@@ -84,7 +180,6 @@ pub enum ResourceLevel {
     Warning,
     Critical,
 }
-
 
 pub const CPU_WARNING_PERCENT: f32 = 80.0;
 pub const CPU_CRITICAL_PERCENT: f32 = 95.0;
@@ -102,12 +197,11 @@ pub fn resource_level(value: f32, warning: f32, critical: f32) -> ResourceLevel 
     }
 }
 
-
 pub fn resource_level_color(level: ResourceLevel, normal: Color) -> Color {
     match level {
         ResourceLevel::Normal => normal,
-        ResourceLevel::Warning => Color::from_rgb_u8(0xb2, 0x6a, 0x00),
-        ResourceLevel::Critical => Color::from_rgb_u8(0xc4, 0x3c, 0x3c),
+        ResourceLevel::Warning => Color::from_rgb_u8(0xb4, 0x5f, 0x06),
+        ResourceLevel::Critical => Color::from_rgb_u8(0xc9, 0x3b, 0x3b),
     }
 }
 
@@ -125,15 +219,13 @@ pub fn memory_usage_color(value: f32, normal: Color) -> Color {
     )
 }
 
-
 pub fn event_count_color(count: u32, neutral: Color) -> Color {
     if count == 0 {
         neutral
     } else {
-        Color::from_rgb_u8(0xb2, 0x6a, 0x00)
+        Color::from_rgb_u8(0xb4, 0x53, 0x09)
     }
 }
-
 
 pub fn format_percent(value: f32) -> String {
     if value.is_finite() {
@@ -143,6 +235,13 @@ pub fn format_percent(value: f32) -> String {
     }
 }
 
+pub fn format_percent_parts(value: f32) -> (String, String) {
+    if value.is_finite() {
+        (format!("{value:.0}"), "%".to_string())
+    } else {
+        ("--".to_string(), String::new())
+    }
+}
 
 pub fn format_gpu_value(usage: Option<f32>) -> String {
     match usage {
@@ -155,21 +254,25 @@ pub fn format_event_count(count: u32) -> String {
     format!("今日卡顿 {count}")
 }
 
+pub fn format_event_badge_text(count: u32) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
 
 pub fn format_heartbeat_time(raw: Option<&str>) -> String {
     format_local_time(raw, "%H:%M:%S")
 }
 
-
 pub fn format_heartbeat_short(raw: Option<&str>) -> String {
     format_local_time(raw, "%H:%M")
 }
 
-
 fn format_heartbeat_datetime(raw: Option<&str>) -> String {
     format_local_time(raw, "%Y-%m-%d %H:%M:%S")
 }
-
 
 fn format_local_time(raw: Option<&str>, pattern: &str) -> String {
     let Some(raw) = raw else {
@@ -181,11 +284,9 @@ fn format_local_time(raw: Option<&str>, pattern: &str) -> String {
     }
 }
 
-
 pub fn format_heartbeat_text(raw: Option<&str>) -> String {
     format!("最近心跳 {}", format_heartbeat_time(raw))
 }
-
 
 pub fn format_last_event_elapsed(seconds: i64) -> String {
     let s = seconds.max(0);
@@ -200,40 +301,83 @@ pub fn format_last_event_elapsed(seconds: i64) -> String {
     }
 }
 
-
-pub fn format_last_event_text(raw: Option<chrono::DateTime<chrono::Utc>>) -> String {
-    let Some(ts) = raw else {
-        return "卡顿 --".to_string();
-    };
-    let seconds = (chrono::Utc::now().signed_duration_since(ts)).num_seconds();
-    format!("卡顿 {}", format_last_event_elapsed(seconds))
-}
-
-
-pub fn format_last_event_tip(state: &OverlayState) -> String {
-    match state.last_event_at {
-        Some(ts) => {
-            let seconds = (chrono::Utc::now().signed_duration_since(ts)).num_seconds();
-            format!(
-                "最近一次卡顿：{}（{}）\n点击「今日卡顿」查看明细",
-                format_last_event_elapsed(seconds),
-                ts.with_timezone(&chrono::Local).format("%H:%M:%S")
-            )
-        }
-        None => "暂无卡顿记录\n点击「今日卡顿」查看明细".to_string(),
+pub fn format_event_badge_tip(state: &OverlayState, flash_active: bool) -> String {
+    let mut lines = Vec::new();
+    if flash_active {
+        lines.push("刚刚检测到新卡顿！".to_string());
     }
+    if state.today_event_count == 0 {
+        lines.push("今日暂无卡顿记录".to_string());
+    } else {
+        lines.push(format!(
+            "今日卡顿 {} 次（不含构建自伤）",
+            state.today_event_count
+        ));
+    }
+    if let Some(ts) = state.last_event_at {
+        let seconds = chrono::Utc::now().signed_duration_since(ts).num_seconds();
+        lines.push(format!(
+            "最近一次：{}（{}）",
+            ts.with_timezone(&chrono::Local).format("%H:%M:%S"),
+            format_last_event_elapsed(seconds)
+        ));
+        if let Some(summary) = &state.last_event_summary {
+            lines.push(format!("原因：{}", summary));
+        }
+    }
+    lines.push("点击打开卡顿分析".to_string());
+    lines.join("\n")
 }
-
 
 pub fn format_today_up_traffic(sent: u64) -> String {
     format!("↑{}", crate::process_list::format_bytes(sent))
 }
 
-
 pub fn format_today_down_traffic(recv: u64) -> String {
     format!("↓{}", crate::process_list::format_bytes(recv))
 }
 
+pub fn format_bytes_parts(bytes: u64) -> (String, String) {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let v = bytes as f64;
+    if v >= TB {
+        (format!("{:.1}", v / TB), "T".to_string())
+    } else if v >= GB {
+        (format!("{:.1}", v / GB), "G".to_string())
+    } else if v >= MB {
+        (format!("{:.1}", v / MB), "M".to_string())
+    } else if v >= KB {
+        (format!("{:.1}", v / KB), "K".to_string())
+    } else {
+        (bytes.to_string(), "B".to_string())
+    }
+}
+
+pub fn format_bps_parts(bps: u64) -> (String, String) {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let v = bps as f64;
+    let fmt = |n: f64| {
+        if n >= 100.0 {
+            format!("{n:.0}")
+        } else {
+            format!("{n:.1}")
+        }
+    };
+    if v >= GB {
+        (fmt(v / GB), "GB/s".to_string())
+    } else if v >= MB {
+        (fmt(v / MB), "MB/s".to_string())
+    } else if v >= KB {
+        (fmt(v / KB), "KB/s".to_string())
+    } else {
+        (bps.to_string(), "B/s".to_string())
+    }
+}
 
 pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
     format!(
@@ -243,7 +387,6 @@ pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
         crate::process_list::format_bytes(recv)
     )
 }
-
 
 fn format_traffic_tip(
     today_label: &str,
@@ -259,7 +402,6 @@ fn format_traffic_tip(
     )
 }
 
-
 pub fn format_traffic_tips(state: &OverlayState) -> (String, String) {
     let (sent, recv) = state.today_net_bytes;
     let (week_sent, week_recv) = state.week_net_bytes;
@@ -269,16 +411,12 @@ pub fn format_traffic_tips(state: &OverlayState) -> (String, String) {
     )
 }
 
-
 pub fn format_service_line_tip(state: &OverlayState) -> String {
     if state.paused {
         return "界面已暂停刷新；后台服务仍持续采集，可在右键菜单恢复".to_string();
     }
     let (status, _) = format_service_status(state.service_health);
-
     let status_text = status.as_str().trim_start_matches('●').trim();
-
-
     let status_text = status_text.strip_prefix("服务").unwrap_or(status_text);
     format!(
         "服务{}\n最近心跳 {}",
@@ -286,7 +424,6 @@ pub fn format_service_line_tip(state: &OverlayState) -> String {
         format_heartbeat_datetime(state.last_heartbeat.as_deref())
     )
 }
-
 
 pub fn format_bps(bps: u64) -> String {
     const KB: f64 = 1024.0;
@@ -303,7 +440,6 @@ pub fn format_bps(bps: u64) -> String {
         format!("{:>5} B/s", bps)
     }
 }
-
 
 pub fn parse_color(s: &str) -> Option<Color> {
     let hex = s.trim().trim_start_matches('#');
@@ -322,64 +458,48 @@ pub fn parse_color(s: &str) -> Option<Color> {
     }
 }
 
-
 pub fn format_bubble_tip(state: &OverlayState) -> String {
     if state.paused {
         return "界面已暂停刷新；后台服务仍持续采集，可在右键菜单恢复".to_string();
     }
     let (status, _) = format_service_status(state.service_health);
     format!(
-        "{}\n{}\n{}\n今日流量 {} / {}",
+        "{} · {}\n{}\n今日流量 {} / {}",
         status,
-        format_event_count(state.today_event_count),
         format_heartbeat_text(state.last_heartbeat.as_deref()),
+        format_event_count(state.today_event_count),
         format_today_up_traffic(state.today_net_bytes.0),
         format_today_down_traffic(state.today_net_bytes.1)
     )
 }
 
-
 pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
-
-
     let skin = &state.skin;
-    let is_bubble = skin.layout == "bubble";
-    let skin_label = parse_color(&skin.label_color).unwrap_or(Color::from_rgb_u8(0x3a, 0x4a, 0x36));
-    let text_color = if is_bubble {
-        skin_label
-    } else {
-        Color::from_rgb_u8(0x1e, 0x1e, 0x2e)
-    };
-    let label_color = if is_bubble {
-        skin_label.with_alpha(0.72)
-    } else {
-        Color::from_rgb_u8(0x6e, 0x6e, 0x78)
-    };
-    let hb_gray = if is_bubble {
-        skin_label.with_alpha(0.62)
-    } else {
-        Color::from_rgb_u8(0x8a, 0x8a, 0x92)
-    };
-    let event_neutral = hb_gray;
+    // C16: 温和浅草绿底面搭配深橄榄墨色大字与自然描边，清新耐看且在白底窗口上清晰可辨
+    let text_color = Color::from_rgb_u8(0x1b, 0x2a, 0x19);
+    let muted_color = Color::from_rgb_u8(0x69, 0x80, 0x66);
+    let label_color =
+        parse_color(&skin.label_color).unwrap_or(Color::from_rgb_u8(0x4f, 0x66, 0x4c));
+    let up_arrow_active = Color::from_rgb_u8(0x26, 0x7a, 0x38);
+    let down_arrow_active = Color::from_rgb_u8(0x2e, 0x6e, 0xa8);
 
-    ui.set_skin_width(skin.width as f32);
-    ui.set_skin_height(skin.height as f32);
-    ui.set_text_size(skin.font_size as f32);
+    ui.set_skin_width(skin.width);
+    ui.set_skin_height(skin.height);
+    ui.set_text_size(skin.font_size);
     ui.set_skin_bg(Brush::SolidColor(
-        parse_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xff, 0xff, 0xff)),
+        parse_color(&skin.background_color).unwrap_or(Color::from_rgb_u8(0xd9, 0xf0, 0xd4)),
     ));
     ui.set_skin_border_color(
-        parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0xc0, 0xc0, 0xc0)),
+        parse_color(&skin.border_color).unwrap_or(Color::from_rgb_u8(0x90, 0xc4, 0x88)),
     );
-    ui.set_skin_border_radius(skin.border_radius as f32);
+    ui.set_skin_border_radius(skin.border_radius);
     ui.set_label_color(label_color);
     ui.set_cpu_color(text_color);
     ui.set_mem_color(text_color);
-    ui.set_event_color(event_count_color(state.today_event_count, event_neutral));
+    ui.set_event_color(event_count_color(state.today_event_count, muted_color));
     ui.set_gpu_color(text_color);
     ui.set_net_color(text_color);
-    ui.set_hb_color(hb_gray);
-
+    ui.set_hb_color(label_color);
 
     let mascot_key = skin
         .mascot_file
@@ -402,76 +522,209 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
         None => ui.set_mascot_visible(false),
     }
 
-
-    let (text, color) = format_service_status(state.service_health);
-    ui.set_service_status(text);
-    ui.set_service_status_color(color);
+    let (status_text, status_color) = format_service_status(state.service_health);
+    ui.set_service_status(status_text);
+    ui.set_service_status_color(status_color);
     ui.set_service_line_tip(SharedString::from(format_service_line_tip(state)));
 
+    let show_alert = state.should_show_alert_bar();
+    let prev_alert = ui.get_show_alert_bar();
+    let (alert_text, alert_bg, alert_fg) = format_alert_bar(state);
+    ui.set_show_alert_bar(show_alert);
+    ui.set_alert_bar_text(SharedString::from(alert_text));
+    ui.set_alert_bar_bg(alert_bg);
+    ui.set_alert_bar_fg(alert_fg);
+    if show_alert != prev_alert {
+        crate::window::fit_window_to_work(ui.window());
+    }
 
     match &state.last_summary {
         Some(s) => {
-            ui.set_cpu_value(SharedString::from(format_percent(s.cpu_usage_percent)));
-            ui.set_mem_value(SharedString::from(format_percent(s.mem_usage_percent)));
+            let (cpu_num, cpu_unit) = format_percent_parts(s.cpu_usage_percent);
+            let (mem_num, mem_unit) = format_percent_parts(s.mem_usage_percent);
+            ui.set_cpu_value(SharedString::from(cpu_num));
+            ui.set_cpu_unit(SharedString::from(cpu_unit));
+            ui.set_mem_value(SharedString::from(mem_num));
+            ui.set_mem_unit(SharedString::from(mem_unit));
             ui.set_cpu_color(cpu_usage_color(s.cpu_usage_percent, text_color));
             ui.set_mem_color(memory_usage_color(s.mem_usage_percent, text_color));
-            ui.set_net_send_value(SharedString::from(
-                format_bps(s.net_sent_bps).trim().to_string(),
-            ));
-            ui.set_net_recv_value(SharedString::from(
-                format_bps(s.net_recv_bps).trim().to_string(),
-            ));
+
+            let (send_num, send_unit) = format_bps_parts(s.net_sent_bps);
+            let (recv_num, recv_unit) = format_bps_parts(s.net_recv_bps);
+            ui.set_net_send_value(SharedString::from(send_num));
+            ui.set_net_send_unit(SharedString::from(send_unit));
+            ui.set_net_recv_value(SharedString::from(recv_num));
+            ui.set_net_recv_unit(SharedString::from(recv_unit));
+            ui.set_net_send_color(if s.net_sent_bps > 0 { text_color } else { muted_color });
+            ui.set_net_recv_color(if s.net_recv_bps > 0 { text_color } else { muted_color });
+            ui.set_net_send_arrow_color(if s.net_sent_bps > 0 {
+                up_arrow_active
+            } else {
+                muted_color
+            });
+            ui.set_net_recv_arrow_color(if s.net_recv_bps > 0 {
+                down_arrow_active
+            } else {
+                muted_color
+            });
+
             ui.set_gpu_value(SharedString::from(format_gpu_value(s.gpu_usage_percent)));
             ui.set_gpu_color(if s.gpu_usage_percent.is_some_and(f32::is_finite) {
                 text_color
             } else {
-                hb_gray
+                muted_color
             });
-
         }
         None => {
             ui.set_cpu_value(SharedString::from("--"));
+            ui.set_cpu_unit(SharedString::from(""));
             ui.set_mem_value(SharedString::from("--"));
+            ui.set_mem_unit(SharedString::from(""));
             ui.set_net_send_value(SharedString::from("--"));
+            ui.set_net_send_unit(SharedString::from(""));
             ui.set_net_recv_value(SharedString::from("--"));
+            ui.set_net_recv_unit(SharedString::from(""));
+            ui.set_net_send_color(muted_color);
+            ui.set_net_recv_color(muted_color);
+            ui.set_net_send_arrow_color(muted_color);
+            ui.set_net_recv_arrow_color(muted_color);
             ui.set_gpu_value(SharedString::from("--"));
             ui.set_cpu_color(text_color);
             ui.set_mem_color(text_color);
-            ui.set_gpu_color(hb_gray);
+            ui.set_gpu_color(muted_color);
         }
     }
 
-
-    ui.set_net_today_up(SharedString::from(format_today_up_traffic(
-        state.today_net_bytes.0,
-    )));
-    ui.set_net_today_down(SharedString::from(format_today_down_traffic(
-        state.today_net_bytes.1,
-    )));
+    let (up_num, up_unit) = format_bytes_parts(state.today_net_bytes.0);
+    let (down_num, down_unit) = format_bytes_parts(state.today_net_bytes.1);
+    ui.set_net_today_up_value(SharedString::from(up_num));
+    ui.set_net_today_up_unit(SharedString::from(up_unit));
+    ui.set_net_today_down_value(SharedString::from(down_num));
+    ui.set_net_today_down_unit(SharedString::from(down_unit));
 
     let (net_up_tip, net_down_tip) = format_traffic_tips(state);
     ui.set_net_up_tip(SharedString::from(net_up_tip));
     ui.set_net_down_tip(SharedString::from(net_down_tip));
 
+    let flash_active = state.is_stutter_alert_active(Instant::now());
+    ui.set_event_count_num(state.today_event_count as i32);
+    ui.set_event_badge_text(SharedString::from(format_event_badge_text(
+        state.today_event_count,
+    )));
+    ui.set_stutter_alert_active(flash_active);
+    ui.set_event_badge_tip(SharedString::from(format_event_badge_tip(
+        state,
+        flash_active,
+    )));
 
-    ui.set_event_count(SharedString::from(format_event_count(state.today_event_count)));
-    ui.set_event_color(event_count_color(state.today_event_count, event_neutral));
     ui.set_bubble_tip(SharedString::from(format_bubble_tip(state)));
-
-
-    ui.set_last_heartbeat(SharedString::from(format_heartbeat_short(
-        state.last_heartbeat.as_deref(),
-    )));
-
-
-    ui.set_last_event(SharedString::from(format_last_event_text(
-        state.last_event_at,
-    )));
-    ui.set_last_event_tip(SharedString::from(format_last_event_tip(state)));
-
-
     ui.set_show_gpu(false);
-
-
     ui.set_paused(state.paused);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::PollResult;
+    use find_stutter_core::Severity;
+
+    fn sample_poll(
+        health: ServiceHealth,
+        today_event_count: u32,
+        event_ts: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> PollResult {
+        PollResult {
+            summary: None,
+            event: event_ts.map(|ts| StutterEvent {
+                timestamp: ts,
+                duration_ms: 1200,
+                severity: Severity::Major,
+                causes: vec!["CPU 飙高".to_string()],
+                culprits: vec![],
+                ..Default::default()
+            }),
+            health,
+            today_event_count,
+            last_heartbeat: None,
+            today_net_bytes: (0, 0),
+            week_net_bytes: (0, 0),
+        }
+    }
+
+    // C13: 默认皮肤缩小整体占屏面积同时放大核心字号
+    #[test]
+    fn c13_default_skin_smaller_area_and_larger_font() {
+        let skin = SkinConfig::default();
+        let old_area = 276.0 * 70.0;
+        let new_area = skin.width * skin.height;
+        assert!(new_area < old_area * 0.75, "new area {new_area} should be well under {old_area}");
+        assert!(skin.font_size >= 15.0, "core font size should be enlarged, got {}", skin.font_size);
+    }
+
+    // C14: 服务正常时不显示状态条，异常或暂停时明确显示告警条
+    #[test]
+    fn c14_alert_bar_silent_when_running_and_visible_when_abnormal_or_paused() {
+        let mut state = OverlayState::new(SkinConfig::default());
+        assert!(!state.should_show_alert_bar());
+        let t0 = Instant::now();
+        let utc0 = chrono::Utc::now();
+        state.update_from_poll_at(&sample_poll(ServiceHealth::Running, 0, None), t0, utc0);
+        assert!(!state.should_show_alert_bar());
+
+        state.paused = true;
+        assert!(state.should_show_alert_bar());
+        state.paused = false;
+
+        for abnormal in [ServiceHealth::Stale, ServiceHealth::Stopped, ServiceHealth::NoDatabase] {
+            state.service_health = abnormal;
+            assert!(state.should_show_alert_bar());
+        }
+    }
+
+    // C14: 首次轮询建立基线不误闪，后续新增卡顿时短暂提示并在超时或点击后恢复克制态
+    #[test]
+    fn c14_new_stutter_flashes_temporarily_and_clears() {
+        let mut state = OverlayState::new(SkinConfig::default());
+        let t0 = Instant::now();
+        let utc0 = chrono::Utc::now();
+
+        state.update_from_poll_at(&sample_poll(ServiceHealth::Running, 5, Some(utc0)), t0, utc0);
+        assert!(!state.is_stutter_alert_active(t0));
+
+        let t1 = t0 + Duration::from_secs(2);
+        let utc1 = utc0 + chrono::Duration::seconds(2);
+        state.update_from_poll_at(&sample_poll(ServiceHealth::Running, 6, Some(utc1)), t1, utc1);
+        assert!(state.is_stutter_alert_active(t1));
+        assert!(state.is_stutter_alert_active(t1 + Duration::from_secs(5)));
+        assert!(!state.is_stutter_alert_active(t1 + Duration::from_secs(7)));
+
+        state.update_from_poll_at(&sample_poll(ServiceHealth::Running, 7, Some(utc1)), t1, utc1);
+        assert!(state.is_stutter_alert_active(t1));
+        state.clear_stutter_flash();
+        assert!(!state.is_stutter_alert_active(t1));
+    }
+
+    // C16: 悬浮窗底色与边框相对纯白界面具备明显色差区分，避免与浅色页面融为一体
+    #[test]
+    fn c16_overlay_surface_has_clear_contrast_against_white_background() {
+        let skin = SkinConfig::default();
+        let dist_from_white = |c: Color| {
+            let dr = 255.0 - c.red() as f32;
+            let dg = 255.0 - c.green() as f32;
+            let db = 255.0 - c.blue() as f32;
+            (dr * dr + dg * dg + db * db).sqrt()
+        };
+        let bg = parse_color(&skin.background_color).expect("valid default bg color");
+        let border = parse_color(&skin.border_color).expect("valid default border color");
+        assert!(
+            dist_from_white(bg) >= 35.0,
+            "overlay background {:?} is too close to pure white",
+            skin.background_color
+        );
+        assert!(
+            dist_from_white(border) >= 120.0,
+            "overlay border {:?} is too faint against pure white",
+            skin.border_color
+        );
+    }
 }

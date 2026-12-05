@@ -209,9 +209,7 @@ pub fn apply_command(
         }
         TrayCommand::TogglePause => {
             state.paused = !state.paused;
-
-
-            ui.set_paused(state.paused);
+            crate::overlay::apply_metrics(ui, state);
             log::info!(
                 "托盘暂停监控: {}",
                 if state.paused { "暂停" } else { "恢复" }

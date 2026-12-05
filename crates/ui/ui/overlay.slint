@@ -2,473 +2,520 @@ import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, StandardLis
 import { TrafficDailyDetail, TrafficProcessRow } from "traffic-detail.slint";
 
 
-component ClickableValue inherits Rectangle {
-    in property <string> text;
-    in property <color> text-color: #1e1e2e;
-    in property <length> font-size: 14px;
-
-    in property <int> font-weight: 600;
+component MetricRowCell inherits Rectangle {
+    in property <string> prefix;
+    in property <color> prefix-color: #64748b;
+    in property <int> prefix-weight: 500;
+    in property <string> value;
+    in property <string> unit: "";
+    in property <color> value-color: #18202c;
+    in property <color> unit-color: #64748b;
+    in property <length> value-size: 15px;
+    in property <int> value-weight: 600;
     in property <bool> hovered: false;
-    in property <string> tooltip-text: "点击查看进程详情";
-    property <length> pad-x: 3px;
-    height: 18px;
-    out property <length> content-width: value-text.preferred-width + 2 * self.pad-x;
-    width: self.content-width;
-    background: root.hovered ? root.text-color.with-alpha(0.12) : transparent;
-    border-radius: 3px;
+    in property <string> tooltip-text: "";
 
-    value-text := Text {
+    property <length> pad-x: 3px;
+    property <length> unit-gap: root.unit != "" ? 1.5px : 0px;
+
+    height: 19px;
+    border-radius: 5px;
+    background: root.hovered ? #ffffff8c : transparent;
+
+    prefix-txt := Text {
         x: root.pad-x;
-        width: root.width - 2 * root.pad-x;
         height: 100%;
         vertical-alignment: center;
-        horizontal-alignment: center;
-        text: root.text;
-        color: root.text-color;
-        font-size: root.font-size;
-        font-weight: root.font-weight;
-        overflow: elide;
+        text: root.prefix;
+        color: root.prefix-color;
+        font-size: 10.5px;
+        font-weight: root.prefix-weight;
     }
 
-    Rectangle {
-        x: root.pad-x;
-        y: root.height - 2px;
-        width: root.width - 2 * root.pad-x;
-        height: 1px;
-        background: root.text-color;
-        opacity: root.hovered ? 0.9 : 0.25;
+    unit-txt := Text {
+        x: parent.width - root.pad-x - self.preferred-width;
+        y: 2.5px;
+        width: self.preferred-width;
+        height: parent.height - 2.5px;
+        vertical-alignment: center;
+        text: root.unit;
+        color: root.unit-color;
+        font-size: 10px;
+        font-weight: 500;
+    }
+
+    Text {
+        x: max(prefix-txt.x + prefix-txt.preferred-width + 2px, unit-txt.x - self.preferred-width - root.unit-gap);
+        width: max(0px, unit-txt.x - self.x - root.unit-gap);
+        height: 100%;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        text: root.value;
+        color: root.value-color;
+        font-size: root.value-size;
+        font-weight: root.value-weight;
+        overflow: elide;
     }
 }
 
 enum TooltipTarget {
-    none, cpu, memory, network-send, network-receive, upload, download, event-count, summary, service, last-event
+    none, cpu, memory, network-send, network-receive, upload, download, event-count, summary, service
 }
 
 export component Overlay inherits Window {
+    // C13: 正常态缩小占屏面积并放大核心字号，异常/暂停时临时展开底部状态条
+    in property <length> skin-width: 246px;
+    in property <length> skin-height: 48px;
+    in property <bool> show-alert-bar: false;
     width: root.skin-width;
-    height: root.skin-height;
+    height: root.show-alert-bar ? root.skin-height + 18px : root.skin-height;
     always-on-top: true;
     title: "find-stutter";
-
 
     no-frame: true;
     background: transparent;
 
-
-    in property <length> skin-width: 314px;
-    in property <length> skin-height: 70px;
-    in property <brush> skin-bg: #ffffff;
-    in property <color> skin-border-color: #c0c0c0;
-    in property <length> skin-border-radius: 8px;
-    in property <color> cpu-color: #1e1e2e;
-    in property <color> mem-color: #1e1e2e;
-    in property <color> event-color: #c44c4c;
-    in property <color> gpu-color: #1e1e2e;
-    in property <color> net-color: #1e1e2e;
-    in property <color> hb-color: #8a8a92;
-    in property <color> label-color: #7b7b85;
-
-
-    in property <color> paused-color: #5b6b7f;
-    in property <length> text-size: 13px;
-    property <length> status-text-size: max(9px, root.text-size - 4px);
-
+    in property <brush> skin-bg: #d9f0d4;
+    in property <color> skin-border-color: #90c488;
+    in property <length> skin-border-radius: 11px;
+    in property <color> cpu-color: #1b2a19;
+    in property <color> mem-color: #1b2a19;
+    in property <color> event-color: #9e5506;
+    in property <color> gpu-color: #1b2a19;
+    in property <color> net-color: #20301e;
+    in property <color> net-send-color: #20301e;
+    in property <color> net-recv-color: #20301e;
+    in property <color> net-send-arrow-color: #267a38;
+    in property <color> net-recv-arrow-color: #2e6ea8;
+    in property <color> hb-color: #4f664c;
+    in property <color> label-color: #4f664c;
+    in property <color> paused-color: #425440;
+    in property <length> text-size: 15px;
 
     in property <string> service-status: "● 检测中";
-    in property <brush> service-status-color: #888;
-
+    in property <brush> service-status-color: #4f664c;
+    in property <color> alert-bar-bg: #fee2e2;
+    in property <color> alert-bar-fg: #b91c1c;
+    in property <string> alert-bar-text: "";
 
     in property <string> cpu-label: "CPU";
     in property <string> cpu-value: "--";
+    in property <string> cpu-unit: "";
     in property <string> mem-label: "内存";
     in property <string> mem-value: "--";
+    in property <string> mem-unit: "";
     in property <string> gpu-label: "GPU";
     in property <string> gpu-value: "--";
-
-
     in property <bool> show-gpu: false;
-
 
     in property <string> net-send-label: "↑";
     in property <string> net-send-value: "--";
+    in property <string> net-send-unit: "";
     in property <string> net-recv-label: "↓";
     in property <string> net-recv-value: "--";
+    in property <string> net-recv-unit: "";
 
-    in property <string> net-today-up: "↑ --";
-    in property <string> net-today-down: "↓ --";
+    in property <string> net-today-up-value: "--";
+    in property <string> net-today-up-unit: "";
+    in property <string> net-today-down-value: "--";
+    in property <string> net-today-down-unit: "";
 
     in property <string> net-up-tip: "";
     in property <string> net-down-tip: "";
-    in property <string> event-count: "今日卡顿 0";
-
-    in property <string> last-heartbeat: "--";
-
+    in property <string> event-badge-text: "0";
+    in property <int> event-count-num: 0;
+    in property <bool> stutter-alert-active: false;
+    in property <string> event-badge-tip: "点击打开卡顿分析";
 
     in property <string> bubble-tip: "";
+    in property <string> service-line-tip: "";
 
     in property <image> mascot-image;
     in property <bool> mascot-visible: false;
-
-
     in-out property <bool> paused: false;
 
-    in property <string> last-event: "卡顿 --";
-
-    in property <string> last-event-tip: "";
-
-    in property <string> service-line-tip: "";
-
-
     callback drag-moved(length, length);
-
-
     callback drag-ended();
     callback menu-requested(length, length);
-
-
     callback resource-clicked(string);
-
     callback event-count-clicked();
-
     callback traffic-clicked();
-
     callback tooltip-hover(bool);
+
+    property <bool> drag-suppressed-click: false;
+    property <length> drag-distance: 0px;
+
     property <TooltipTarget> tooltip-target: ta.has-hover && !ta.pressed
         ? root.tooltip-hit(ta.mouse-x, ta.mouse-y) : TooltipTarget.none;
+
+    property <bool> is-clickable-hover:
+        root.tooltip-target == TooltipTarget.cpu
+        || root.tooltip-target == TooltipTarget.memory
+        || root.tooltip-target == TooltipTarget.network-send
+        || root.tooltip-target == TooltipTarget.network-receive
+        || root.tooltip-target == TooltipTarget.upload
+        || root.tooltip-target == TooltipTarget.download
+        || root.tooltip-target == TooltipTarget.event-count;
+
     out property <string> tooltip-text:
-        tooltip-target == TooltipTarget.cpu ? main-cpu-value.tooltip-text :
-        tooltip-target == TooltipTarget.memory ? main-mem-value.tooltip-text :
-        tooltip-target == TooltipTarget.network-send ? main-net-send-value.tooltip-text :
-        tooltip-target == TooltipTarget.network-receive ? main-net-recv-value.tooltip-text :
-        tooltip-target == TooltipTarget.upload ? main-net-up-value.tooltip-text :
-        tooltip-target == TooltipTarget.download ? main-net-down-value.tooltip-text :
-        tooltip-target == TooltipTarget.event-count ? main-event-text.tooltip-text :
-        tooltip-target == TooltipTarget.summary ? root.bubble-tip :
+        tooltip-target == TooltipTarget.cpu ? cpu-cell.tooltip-text :
+        tooltip-target == TooltipTarget.memory ? mem-cell.tooltip-text :
+        tooltip-target == TooltipTarget.network-send ? live-send-cell.tooltip-text :
+        tooltip-target == TooltipTarget.network-receive ? live-recv-cell.tooltip-text :
+        tooltip-target == TooltipTarget.upload ? today-up-cell.tooltip-text :
+        tooltip-target == TooltipTarget.download ? today-down-cell.tooltip-text :
+        tooltip-target == TooltipTarget.event-count ? root.event-badge-tip :
         tooltip-target == TooltipTarget.service ? root.service-line-tip :
-        tooltip-target == TooltipTarget.last-event ? root.last-event-tip : "";
+        tooltip-target == TooltipTarget.summary ? root.bubble-tip : "";
 
     out property <length> tooltip-anchor-y:
-        tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.summary
-            || tooltip-target == TooltipTarget.network-send || tooltip-target == TooltipTarget.upload
-        ? main-cpu-value.absolute-position.y
-        : tooltip-target == TooltipTarget.memory || tooltip-target == TooltipTarget.network-receive
-            || tooltip-target == TooltipTarget.download
-        ? main-mem-value.absolute-position.y
-        : main-service.absolute-position.y;
-    changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
+        tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.upload
+            || tooltip-target == TooltipTarget.network-send || tooltip-target == TooltipTarget.summary
+        ? cpu-cell.absolute-position.y
+        : tooltip-target == TooltipTarget.memory || tooltip-target == TooltipTarget.download
+            || tooltip-target == TooltipTarget.network-receive
+        ? mem-cell.absolute-position.y
+        : tooltip-target == TooltipTarget.event-count
+        ? stutter-badge.absolute-position.y
+        : root.skin-height;
 
+    changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
 
     function in-elem(px: length, py: length, rx: length, ry: length, rw: length, rh: length) -> bool {
         return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
     }
 
-
-    function in-col(px: length, cx: length, cw: length) -> bool {
-        return px >= cx && px <= cx + cw;
-    }
     function resource-kind(x: length, y: length) -> string {
-        if (root.in-col(x, main-col1.absolute-position.x, main-col1.width)) {
-            if (root.in-elem(x, y, main-cpu-value.absolute-position.x, main-cpu-value.absolute-position.y, main-cpu-value.width, main-cpu-value.height)) { return "cpu"; }
-            if (root.in-elem(x, y, main-mem-value.absolute-position.x, main-mem-value.absolute-position.y, main-mem-value.width, main-mem-value.height)) { return "mem"; }
-        }
-        if (root.in-col(x, live-column.absolute-position.x, live-column.width)) {
-            if (root.in-elem(x, y, main-net-send-value.absolute-position.x, main-net-send-value.absolute-position.y, main-net-send-value.width, main-net-send-value.height)
-                || root.in-elem(x, y, main-net-recv-value.absolute-position.x, main-net-recv-value.absolute-position.y, main-net-recv-value.width, main-net-recv-value.height)) { return "net"; }
-        }
+        if (root.in-elem(x, y, cpu-cell.absolute-position.x, cpu-cell.absolute-position.y, cpu-cell.width, cpu-cell.height)) { return "cpu"; }
+        if (root.in-elem(x, y, mem-cell.absolute-position.x, mem-cell.absolute-position.y, mem-cell.width, mem-cell.height)) { return "mem"; }
+        if (root.in-elem(x, y, live-send-cell.absolute-position.x, live-send-cell.absolute-position.y, live-send-cell.width, live-send-cell.height)
+            || root.in-elem(x, y, live-recv-cell.absolute-position.x, live-recv-cell.absolute-position.y, live-recv-cell.width, live-recv-cell.height)) { return "net"; }
         return "";
     }
+
     function event-count-hit(x: length, y: length) -> bool {
-        return root.in-col(x, today-column.absolute-position.x, today-column.width)
-            && root.in-elem(x, y, main-event-text.absolute-position.x, main-event-text.absolute-position.y, main-event-text.width, main-event-text.height);
+        return root.in-elem(x, y, stutter-badge.absolute-position.x, stutter-badge.absolute-position.y, stutter-badge.width, stutter-badge.height);
     }
 
+    function traffic-target(x: length, y: length) -> TooltipTarget {
+        if (root.in-elem(x, y, today-up-cell.absolute-position.x, today-up-cell.absolute-position.y, today-up-cell.width, today-up-cell.height)) { return TooltipTarget.upload; }
+        if (root.in-elem(x, y, today-down-cell.absolute-position.x, today-down-cell.absolute-position.y, today-down-cell.width, today-down-cell.height)) { return TooltipTarget.download; }
+        return TooltipTarget.none;
+    }
 
     function traffic-hit(x: length, y: length) -> bool {
         return root.traffic-target(x, y) != TooltipTarget.none;
     }
-    function traffic-target(x: length, y: length) -> TooltipTarget {
-        if (!root.in-col(x, today-column.absolute-position.x, today-column.width)) { return TooltipTarget.none; }
-        if (root.in-elem(x, y, main-net-up-value.absolute-position.x, main-net-up-value.absolute-position.y, main-net-up-value.width, main-net-up-value.height)) { return TooltipTarget.upload; }
-        if (root.in-elem(x, y, main-net-down-value.absolute-position.x, main-net-down-value.absolute-position.y, main-net-down-value.width, main-net-down-value.height)) { return TooltipTarget.download; }
-        return TooltipTarget.none;
-    }
+
     function tooltip-hit(x: length, y: length) -> TooltipTarget {
+        if (root.show-alert-bar && y >= root.skin-height) { return TooltipTarget.service; }
         if (root.event-count-hit(x, y)) { return TooltipTarget.event-count; }
         let traffic = root.traffic-target(x, y);
         if (traffic != TooltipTarget.none) { return traffic; }
-        let resource = root.resource-kind(x, y);
-        if (resource == "cpu") { return TooltipTarget.cpu; }
-        if (resource == "mem") { return TooltipTarget.memory; }
-        if (resource == "net") {
-            return y < main-net-recv-value.absolute-position.y
-                ? TooltipTarget.network-send : TooltipTarget.network-receive;
-        }
-        if (root.in-elem(x, y, main-cpu-lbl.absolute-position.x, main-cpu-lbl.absolute-position.y, main-cpu-lbl.width, main-cpu-lbl.height)) { return TooltipTarget.summary; }
-        if (root.in-elem(x, y, main-service.absolute-position.x, main-service.absolute-position.y, main-service.width, main-service.height)) { return TooltipTarget.service; }
-        if (root.in-elem(x, y, main-last-event.absolute-position.x, main-last-event.absolute-position.y, main-last-event.width, main-last-event.height)) { return TooltipTarget.last-event; }
-        return TooltipTarget.none;
+        if (root.in-elem(x, y, cpu-cell.absolute-position.x, cpu-cell.absolute-position.y, cpu-cell.width, cpu-cell.height)) { return TooltipTarget.cpu; }
+        if (root.in-elem(x, y, mem-cell.absolute-position.x, mem-cell.absolute-position.y, mem-cell.width, mem-cell.height)) { return TooltipTarget.memory; }
+        if (root.in-elem(x, y, live-send-cell.absolute-position.x, live-send-cell.absolute-position.y, live-send-cell.width, live-send-cell.height)) { return TooltipTarget.network-send; }
+        if (root.in-elem(x, y, live-recv-cell.absolute-position.x, live-recv-cell.absolute-position.y, live-recv-cell.width, live-recv-cell.height)) { return TooltipTarget.network-receive; }
+        return TooltipTarget.summary;
     }
 
     function hovering(el-x: length, el-y: length, el-w: length, el-h: length) -> bool {
-        return ta.has-hover && root.in-elem(ta.mouse-x, ta.mouse-y, el-x, el-y, el-w, el-h);
+        return ta.has-hover && !ta.pressed && root.in-elem(ta.mouse-x, ta.mouse-y, el-x, el-y, el-w, el-h);
     }
 
     ta := TouchArea {
         z: 100;
+        mouse-cursor: root.is-clickable-hover ? pointer : default;
         moved => {
-            root.drag-moved(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+            let dx = self.mouse-x - self.pressed-x;
+            let dy = self.mouse-y - self.pressed-y;
+            root.drag-distance += abs(dx) + abs(dy);
+            if (root.drag-distance > 3px) {
+                root.drag-suppressed-click = true;
+            }
+            root.drag-moved(dx, dy);
         }
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
+                root.drag-suppressed-click = false;
+                root.drag-distance = 0px;
                 root.tooltip-hover(false);
             }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
                 root.menu-requested(self.mouse-x, self.mouse-y);
             }
-
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
                 root.drag-ended();
             }
         }
-
-
         clicked => {
+            if (root.drag-suppressed-click) {
+                root.drag-suppressed-click = false;
+                return;
+            }
             if (root.event-count-hit(self.pressed-x, self.pressed-y)) {
                 root.event-count-clicked();
             } else if (root.traffic-hit(self.pressed-x, self.pressed-y)) {
                 root.traffic-clicked();
             } else {
-
-                if (root.resource-kind(self.pressed-x, self.pressed-y) != "") {
-                    root.resource-clicked(root.resource-kind(self.pressed-x, self.pressed-y));
+                let rk = root.resource-kind(self.pressed-x, self.pressed-y);
+                if (rk != "") {
+                    root.resource-clicked(rk);
                 }
             }
         }
     }
 
-
+    // C16: 沿用温和浅草绿底色并辅以柔和渐变与鼠尾草绿描边，清新自然且在白底上清晰可辨
     Rectangle {
         width: 100%;
         height: 100%;
-        background: root.skin-bg;
-        border-width: 1px;
-        border-color: root.skin-border-color;
+        clip: true;
+        background: root.stutter-alert-active
+            ? @linear-gradient(180deg, #fef6df 0%, #fbe7b5 100%)
+            : @linear-gradient(180deg, #e9f6e6 0%, #cbeac5 100%);
+        border-width: root.stutter-alert-active ? 1.5px : 1.25px;
+        border-color: root.stutter-alert-active ? #e0a33a : root.skin-border-color;
         border-radius: root.skin-border-radius;
 
+        // 顶部极轻浅白微光，保持绿意为主
+        Rectangle {
+            x: 10px;
+            y: 1.5px;
+            width: parent.width - 20px;
+            height: 1px;
+            background: root.stutter-alert-active ? #ffffff99 : #ffffff55;
+        }
 
-        columns := Rectangle {
-            y: (parent.height - 62px) / 2;
-            height: 62px;
-            width: 100%;
-            property <length> side-padding: 12px;
-            property <length> mascot-space: root.mascot-visible ? 40px : 0px;
-            property <length> column-width: max(0px, (self.width - 2 * self.side-padding - self.mascot-space) / 3);
+        core-area := Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: root.skin-height;
 
+            // Col 1: CPU & 内存
+            Rectangle {
+                x: 6px;
+                y: 4px;
+                width: 62px;
+                height: parent.height - 8px;
 
-            main-col1 := VerticalLayout {
-                x: columns.side-padding;
-                width: columns.column-width;
-                height: 100%;
-                spacing: 4px;
-                Rectangle {
-                    height: 18px;
-                    main-cpu-lbl := Text {
-                        x: 0;
-                        width: self.preferred-width;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.cpu-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    main-cpu-value := ClickableValue {
-                        x: main-cpu-lbl.preferred-width + 3px;
-                        text: root.cpu-value;
-                        text-color: root.cpu-color;
-                        font-size: root.text-size;
-                        tooltip-text: "点击查看占用 CPU 最高的进程";
-                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    }
-                }
-                Rectangle {
-                    height: 18px;
-                    main-mem-lbl := Text {
-                        x: 0;
-                        width: self.preferred-width;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.mem-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    main-mem-value := ClickableValue {
-                        x: main-mem-lbl.preferred-width + 3px;
-                        text: root.mem-value;
-                        text-color: root.mem-color;
-                        font-size: root.text-size;
-                        tooltip-text: "点击查看占用内存最高的进程";
-                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    }
+                cpu-cell := MetricRowCell {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    prefix: root.cpu-label;
+                    prefix-color: root.label-color;
+                    value: root.cpu-value;
+                    unit: root.cpu-unit;
+                    value-color: root.cpu-color;
+                    unit-color: root.cpu-color.with-alpha(0.68);
+                    value-size: root.text-size;
+                    value-weight: 700;
+                    tooltip-text: "点击查看占用 CPU 最高的进程";
+                    hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
 
-
-                Rectangle {
-                    height: 18px;
-                    main-service := Text {
-                        x: 0;
-                        width: 100%;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.service-status + " " + root.last-heartbeat;
-
-                        color: root.paused ? root.paused-color : root.service-status-color;
-                        font-size: root.status-text-size;
-                        overflow: elide;
-                    }
-                }
-
-
-                if root.show-gpu : Rectangle {
-                    height: 18px;
-                    main-gpu-lbl := Text {
-                        x: 0;
-                        width: self.preferred-width;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.gpu-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    Text {
-
-                        x: main-gpu-lbl.preferred-width + 3px;
-                        width: self.preferred-width;
-                        height: 100%;
-                        vertical-alignment: center;
-                        text: root.gpu-value;
-                        color: root.gpu-color;
-                        font-size: max(12px, root.text-size - 1px);
-                        font-weight: 600;
-                    }
+                mem-cell := MetricRowCell {
+                    x: 0px;
+                    y: 21px;
+                    width: parent.width;
+                    prefix: root.mem-label;
+                    prefix-color: root.label-color;
+                    value: root.mem-value;
+                    unit: root.mem-unit;
+                    value-color: root.mem-color;
+                    unit-color: root.mem-color.with-alpha(0.68);
+                    value-size: root.text-size;
+                    value-weight: 700;
+                    tooltip-text: "点击查看占用内存最高的进程";
+                    hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
             }
 
+            // Divider 1
+            Rectangle {
+                x: 71px;
+                y: 11px;
+                width: 1px;
+                height: parent.height - 22px;
+                background: root.stutter-alert-active ? #e0a33a66 : #add2a6;
+            }
 
-            today-column := VerticalLayout {
-                x: columns.side-padding + columns.column-width;
-                width: columns.column-width;
-                height: 100%;
-                spacing: 4px;
-                main-net-up-value := ClickableValue {
-                    x: (parent.width - self.width) / 2;
-                    width: min(self.content-width, parent.width);
-                    text: root.net-today-up;
-                    text-color: root.net-color;
-                    font-size: max(12px, root.text-size - 1px);
-                    font-weight: 600;
+            // Col 2: 今日累计流量
+            Rectangle {
+                x: 75px;
+                y: 4px;
+                width: 56px;
+                height: parent.height - 8px;
+
+                today-up-cell := MetricRowCell {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    prefix: "↑";
+                    prefix-color: #267a38;
+                    prefix-weight: 700;
+                    value: root.net-today-up-value;
+                    unit: root.net-today-up-unit;
+                    value-color: root.net-color;
+                    unit-color: root.label-color;
+                    value-size: max(13px, root.text-size - 0.5px);
+                    value-weight: 600;
                     tooltip-text: root.net-up-tip;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
-                main-net-down-value := ClickableValue {
-                    x: (parent.width - self.width) / 2;
-                    width: min(self.content-width, parent.width);
-                    text: root.net-today-down;
-                    text-color: root.net-color;
-                    font-size: max(12px, root.text-size - 1px);
-                    font-weight: 600;
+
+                today-down-cell := MetricRowCell {
+                    x: 0px;
+                    y: 21px;
+                    width: parent.width;
+                    prefix: "↓";
+                    prefix-color: #2e6ea8;
+                    prefix-weight: 700;
+                    value: root.net-today-down-value;
+                    unit: root.net-today-down-unit;
+                    value-color: root.net-color;
+                    unit-color: root.label-color;
+                    value-size: max(13px, root.text-size - 0.5px);
+                    value-weight: 600;
                     tooltip-text: root.net-down-tip;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
+            }
 
+            // Divider 2
+            Rectangle {
+                x: 134px;
+                y: 11px;
+                width: 1px;
+                height: parent.height - 22px;
+                background: root.stutter-alert-active ? #e0a33a66 : #add2a6;
+            }
 
-                main-event-text := ClickableValue {
-                    x: (parent.width - self.width) / 2;
-                    width: min(self.content-width, parent.width);
-                    text: root.event-count;
-                    text-color: root.event-color;
-                    font-size: root.status-text-size;
-                    font-weight: 400;
-                    tooltip-text: "今日新增卡顿次数（不含构建自伤）\n点击打开卡顿分析";
+            // Col 3: 实时网速
+            Rectangle {
+                x: 138px;
+                y: 4px;
+                width: 70px;
+                height: parent.height - 8px;
+
+                live-send-cell := MetricRowCell {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    prefix: root.net-send-label;
+                    prefix-color: root.net-send-arrow-color;
+                    prefix-weight: 700;
+                    value: root.net-send-value;
+                    unit: root.net-send-unit;
+                    value-color: root.net-send-color;
+                    unit-color: root.label-color;
+                    value-size: max(13px, root.text-size - 0.5px);
+                    value-weight: 600;
+                    tooltip-text: "点击查看实时网络占用最高的进程";
+                    hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                }
+
+                live-recv-cell := MetricRowCell {
+                    x: 0px;
+                    y: 21px;
+                    width: parent.width;
+                    prefix: root.net-recv-label;
+                    prefix-color: root.net-recv-arrow-color;
+                    prefix-weight: 700;
+                    value: root.net-recv-value;
+                    unit: root.net-recv-unit;
+                    value-color: root.net-recv-color;
+                    unit-color: root.label-color;
+                    value-size: max(13px, root.text-size - 0.5px);
+                    value-weight: 600;
+                    tooltip-text: "点击查看实时网络占用最高的进程";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
             }
 
-
-            live-column := VerticalLayout {
-                x: columns.side-padding + 2 * columns.column-width;
-                width: columns.column-width;
-                height: 100%;
-                spacing: 4px;
-                property <length> arrow-width: max(main-net-send-lbl.preferred-width, main-net-recv-lbl.preferred-width);
-                property <length> arrow-gap: 3px;
-                property <length> value-width-limit: max(0px, self.width - self.arrow-width - self.arrow-gap);
-                property <length> arrow-x: max(0px, self.value-width-limit - max(main-net-send-value.width, main-net-recv-value.width));
-                Rectangle {
-                    height: 18px;
-                    main-net-send-lbl := Text {
-                        x: live-column.arrow-x;
-                        width: live-column.arrow-width;
-                        height: 100%;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        text: root.net-send-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    main-net-send-value := ClickableValue {
-                        x: parent.width - self.width;
-                        width: min(self.content-width, live-column.value-width-limit);
-                        text: root.net-send-value;
-                        text-color: root.net-color;
-                        font-size: max(12px, root.text-size - 1px);
-                        tooltip-text: "点击查看网络占用最高的进程";
-                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    }
-                }
-                Rectangle {
-                    height: 18px;
-                    main-net-recv-lbl := Text {
-                        x: live-column.arrow-x;
-                        width: live-column.arrow-width;
-                        height: 100%;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        text: root.net-recv-label;
-                        color: root.label-color;
-                        font-size: max(10px, root.text-size - 3px);
-                    }
-                    main-net-recv-value := ClickableValue {
-                        x: parent.width - self.width;
-                        width: min(self.content-width, live-column.value-width-limit);
-                        text: root.net-recv-value;
-                        text-color: root.net-color;
-                        font-size: max(12px, root.text-size - 1px);
-                        tooltip-text: "点击查看网络占用最高的进程";
-                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    }
-                }
-
-                main-last-event := Text {
-                    height: 18px;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                    text: root.last-event;
-                    color: root.hb-color;
-                    font-size: root.status-text-size;
-                    overflow: elide;
-                }
+            // Divider 3
+            Rectangle {
+                x: 211px;
+                y: 11px;
+                width: 1px;
+                height: parent.height - 22px;
+                background: root.stutter-alert-active ? #e0a33a66 : #add2a6;
             }
 
+            // C14: 平时保留柔和克制的数字入口，新卡顿刚发生时短暂亮起提醒
+            stutter-badge := Rectangle {
+                x: 216px;
+                y: 8px;
+                width: 24px;
+                height: parent.height - 16px;
+                border-radius: 7px;
+                border-width: root.stutter-alert-active ? 1px : 0px;
+                border-color: root.stutter-alert-active ? #b45309 : transparent;
+                background: root.stutter-alert-active
+                    ? #c96a0a
+                    : root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height)
+                        ? (root.event-count-num > 0 ? #d9770633 : #ffffff88)
+                        : root.event-count-num > 0
+                            ? #d9770622
+                            : transparent;
 
-            if root.mascot-visible : Image {
-                x: columns.width - columns.side-padding - self.width;
-                source: root.mascot-image;
-                width: 32px;
-                height: 100%;
-                image-fit: contain;
+                if root.stutter-alert-active : Rectangle {
+                    x: parent.width - 6px;
+                    y: 3px;
+                    width: 4px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: #fef08a;
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: root.event-badge-text;
+                    color: root.stutter-alert-active
+                        ? #ffffff
+                        : root.event-count-num > 0
+                            ? #9e5506
+                            : #5c7559;
+                    font-size: root.event-count-num >= 100 ? 11px : 13px;
+                    font-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
+                }
             }
         }
 
+        // C14: 仅在监控异常或已暂停时显示底部告警条，正常运行时保持静默不占位
+        if root.show-alert-bar : Rectangle {
+            x: 1px;
+            y: root.skin-height;
+            width: parent.width - 2px;
+            height: 17px;
+            background: root.alert-bar-bg;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: root.alert-bar-fg.with-alpha(0.18);
+            }
+
+            Text {
+                x: 8px;
+                width: parent.width - 16px;
+                height: 100%;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                text: root.alert-bar-text;
+                color: root.alert-bar-fg;
+                font-size: 10.5px;
+                font-weight: 600;
+                overflow: elide;
+            }
+        }
     }
 }
 

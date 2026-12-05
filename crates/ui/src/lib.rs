@@ -171,6 +171,10 @@ pub fn run() -> anyhow::Result<()> {
     });
     #[cfg(windows)]
     tooltip::attach(&ui);
+    {
+        let mut s = state.lock();
+        overlay::apply_metrics(&ui, &mut s);
+    }
     ui.show()?;
 
 
@@ -198,16 +202,17 @@ pub fn run() -> anyhow::Result<()> {
         let slot = process_win.clone();
         let anchor = ui.as_weak();
         Rc::new(move |sort_col: Option<&str>, current_name: Option<&str>| {
+            let anchor_ui = anchor.upgrade();
+            let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
             let mut slot = slot.lock().unwrap();
             if let Some(window) = slot.as_ref() {
                 if let Some(name) = current_name {
-                    window.navigate_current_process(name);
+                    window.navigate_current_process(name, anchor_win);
                 } else {
-                    window.focus_with_sort(sort_col);
+                    window.focus_with_sort(sort_col, anchor_win);
                 }
                 return;
             }
-            let anchor = anchor.upgrade();
             match crate::process_list::ProcessListWindow::show(
                 proc_highlight_pct,
                 proc_handle_threshold,
@@ -216,11 +221,11 @@ pub fn run() -> anyhow::Result<()> {
                 false,
                 sort_col.unwrap_or(""),
                 Some(proc_db_path.clone()),
-                anchor.as_ref().map(|ui| ui.window()),
+                anchor_win,
             ) {
                 Ok(window) => {
                     if let Some(name) = current_name {
-                        window.navigate_current_process(name);
+                        window.navigate_current_process(name, anchor_win);
                     }
                     log::info!("进程详情窗口已打开");
                     *slot = Some(Arc::new(window));
@@ -236,13 +241,16 @@ pub fn run() -> anyhow::Result<()> {
     let open_analysis = {
         let slot = analysis_win.clone();
         let open_process = open_process.clone();
+        let anchor = ui.as_weak();
         Rc::new(move || {
+            let anchor_ui = anchor.upgrade();
+            let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
             let mut slot = slot.lock().unwrap();
             if let Some(window) = slot.as_ref() {
-                window.refresh();
+                window.refresh_with_anchor(anchor_win);
                 return;
             }
-            match crate::analysis::AnalysisWindow::show() {
+            match crate::analysis::AnalysisWindow::show_with_anchor(anchor_win) {
                 Ok(window) => {
                     let open_process = open_process.clone();
                     window.on_open_current_process(move |name| open_process(None, Some(&name)));
@@ -271,18 +279,32 @@ pub fn run() -> anyhow::Result<()> {
         open_process_for_res(Some(target.key), None);
     });
 
-
     let open_analysis_for_event = open_analysis.clone();
-    ui.on_event_count_clicked(move || open_analysis_for_event());
-
+    let state_for_event = state.clone();
+    let weak_ui_for_event = ui.as_weak();
+    ui.on_event_count_clicked(move || {
+        // C14: 点击卡顿数字入口后立即消除短暂闪烁提醒
+        state_for_event.lock().clear_stutter_flash();
+        if let Some(ui) = weak_ui_for_event.upgrade() {
+            let mut s = state_for_event.lock();
+            overlay::apply_metrics(&ui, &mut s);
+        }
+        open_analysis_for_event();
+    });
 
     let open_traffic = {
         let slot = traffic_win_for_event.clone();
         let history = traffic_history_for_event.clone();
+        let anchor = ui.as_weak();
         Rc::new(move || {
+            let anchor_ui = anchor.upgrade();
+            let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
             let mut guard = slot.lock().unwrap();
             if guard.is_none() {
-                match traffic::TrafficStatsWindow::show_with_history(history.clone()) {
+                match traffic::TrafficStatsWindow::show_with_history_and_anchor(
+                    history.clone(),
+                    anchor_win,
+                ) {
                     Ok(w) => *guard = Some(std::sync::Arc::new(w)),
                     Err(e) => {
                         log::warn!("历史流量统计窗口打开失败: {}", e);
@@ -291,7 +313,7 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             if let Some(w) = guard.as_ref() {
-                w.refresh();
+                w.refresh_with_anchor(anchor_win);
             }
         })
     };
@@ -314,11 +336,10 @@ pub fn run() -> anyhow::Result<()> {
                     let mut s = state_for_menu.lock();
                     s.paused = !s.paused;
                     let p = s.paused;
-                    drop(s);
                     log::info!("右键菜单暂停监控: {}", if p { "暂停" } else { "恢复" });
 
                     if let Some(ui2) = weak_ui_for_menu.upgrade() {
-                        ui2.set_paused(p);
+                        overlay::apply_metrics(&ui2, &mut s);
                     }
                 }
                 Some(crate::window::NativeMenuCmd::ToggleClickThrough) => {
@@ -555,10 +576,9 @@ pub fn run() -> anyhow::Result<()> {
 
             let prof_b = std::time::Instant::now();
             if let Some(poll) = &latest {
-                state_for_tick.lock().update_from_poll(poll);
-
                 if !paused {
                     let mut s = state_for_tick.lock();
+                    s.update_from_poll(poll);
                     if let Some(ev) = &poll.event {
                         if crate::notify::should_notify(
                             s.last_notified_at,
@@ -583,15 +603,10 @@ pub fn run() -> anyhow::Result<()> {
                         tb.apply(&s);
                     }
                 }
-            } else { match weak_ui.upgrade() { Some(ui) => {
-
-
-                ui.set_paused(true);
-                ui.set_service_status(slint::SharedString::from("已暂停"));
-                ui.set_service_status_color(slint::Brush::SolidColor(
-                    slint::Color::from_rgb_u8(0x8a, 0x8a, 0x92),
-                ));
-            } _ => {}}}
+            } else if let Some(ui) = weak_ui.upgrade() {
+                let mut s = state_for_tick.lock();
+                overlay::apply_metrics(&ui, &mut s);
+            }
             prof_push = prof_c.elapsed().as_millis();
             if prof_tick {
                 let total = prof_t0.elapsed().as_millis();

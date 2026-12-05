@@ -179,6 +179,13 @@ impl TrafficStatsWindow {
 
 
     pub fn show_with_history(history: Arc<TrafficHistory>) -> anyhow::Result<Self> {
+        Self::show_with_history_and_anchor(history, None)
+    }
+
+    pub fn show_with_history_and_anchor(
+        history: Arc<TrafficHistory>,
+        anchor: Option<&slint::Window>,
+    ) -> anyhow::Result<Self> {
         let ui = crate::TrafficStats::new()?;
         let stats_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
         let scale_mode = Arc::new(Mutex::new(ui.get_scale_mode()));
@@ -391,12 +398,25 @@ impl TrafficStatsWindow {
         });
 
 
-        let planned = crate::window::plan_centered_rect(TRAFFIC_LOGICAL_W, TRAFFIC_LOGICAL_H);
+        // C15: 打开历史流量统计窗口时自动避开可见悬浮窗
+        let planned = crate::window::plan_secondary_rect(
+            TRAFFIC_LOGICAL_W,
+            TRAFFIC_LOGICAL_H,
+            anchor,
+            None,
+        );
         if let Some(rect) = planned {
             ui.window()
                 .set_position(slint::PhysicalPosition::new(rect.0, rect.1));
+            ui.window().set_size(slint::PhysicalSize::new(
+                rect.2.max(1) as u32,
+                rect.3.max(1) as u32,
+            ));
         }
         ui.show()?;
+        if let Some(rect) = planned {
+            crate::window::set_window_rect(ui.window(), rect.0, rect.1, rect.2, rect.3);
+        }
 
         if planned.is_none() {
             crate::window::fit_window_to_work(ui.window());
@@ -453,12 +473,21 @@ impl TrafficStatsWindow {
 
 
     pub fn refresh(&self) {
+        self.refresh_with_anchor(None);
+    }
+
+    pub fn refresh_with_anchor(&self, avoid_overlay: Option<&slint::Window>) {
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
             crate::window::ensure_app_window_for(self.ui.window());
             crate::window::install_native_resize(self.ui.window());
 
             self.start_auto_refresh();
+        }
+        if !self.ui.get_is_maximized() {
+            if let Some(ov) = avoid_overlay {
+                crate::window::ensure_window_avoids_overlay(self.ui.window(), ov);
+            }
         }
 
         crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());

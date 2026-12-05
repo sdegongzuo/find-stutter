@@ -700,6 +700,195 @@ pub fn plan_popup_rect_near(
 }
 
 
+pub const OVERLAY_AVOID_GAP_LOGICAL: f32 = 12.0;
+
+// C15: 判断两个物理屏幕矩形是否重叠
+pub fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    aw > 0
+        && ah > 0
+        && bw > 0
+        && bh > 0
+        && ax < bx + bw
+        && ax + aw > bx
+        && ay < by + bh
+        && ay + ah > by
+}
+
+// C15: 在屏幕工作区内规划避开悬浮窗的二级页面位置；不重叠时保持原位，重叠时优先以最小位移平移，空间不足时再沿最大可用侧微缩尺寸
+pub fn avoid_overlay_rect(
+    preferred: (i32, i32, i32, i32),
+    overlay: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    gap: i32,
+    min_size: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let base = clamp_rect_to_work(preferred.0, preferred.1, preferred.2, preferred.3, work);
+    let (wl, wt, wr, wb) = work;
+    let work_rect = (wl, wt, (wr - wl).max(0), (wb - wt).max(0));
+    if !rects_overlap(overlay, work_rect) || !rects_overlap(base, overlay) {
+        return base;
+    }
+
+    let (bx, by, bw, bh) = base;
+    let (ox, oy, ow, oh) = overlay;
+    let g = gap.max(0);
+
+    for pad in [g, 0] {
+        let mut best: Option<((i32, i32, i32, i32), i64)> = None;
+        let candidates = [
+            // 下、左、上、右依次评估，位移最短者胜出
+            (bx, oy + oh + pad),
+            (ox - pad - bw, by),
+            (bx, oy - pad - bh),
+            (ox + ow + pad, by),
+        ];
+        for (cx, cy) in candidates {
+            if cx >= wl && cx + bw <= wr && cy >= wt && cy + bh <= wb {
+                let cand = (cx, cy, bw, bh);
+                if !rects_overlap(cand, overlay) {
+                    let dist = (cx - bx).abs() as i64 + (cy - by).abs() as i64;
+                    if best.is_none_or(|(_, best_d)| dist < best_d) {
+                        best = Some((cand, dist));
+                    }
+                }
+            }
+        }
+        if let Some((rect, _)) = best {
+            return rect;
+        }
+    }
+
+    let min_w = min_size.0.max(1).min(bw);
+    let min_h = min_size.1.max(1).min(bh);
+    for pad in [g, 0] {
+        let regions = [
+            (wl, wt, ox - pad, wb),
+            (ox + ow + pad, wt, wr, wb),
+            (wl, wt, wr, oy - pad),
+            (wl, oy + oh + pad, wr, wb),
+        ];
+        let mut best: Option<((i32, i32, i32, i32), i64, i64)> = None;
+        for (rl, rt, rr, rb) in regions {
+            let rw = rr - rl;
+            let rh = rb - rt;
+            if rw < min_w || rh < min_h {
+                continue;
+            }
+            let cand = clamp_rect_to_work(bx, by, bw.min(rw), bh.min(rh), (rl, rt, rr, rb));
+            if rects_overlap(cand, overlay) {
+                continue;
+            }
+            let area = cand.2 as i64 * cand.3 as i64;
+            let dist = (cand.0 - bx).abs() as i64 + (cand.1 - by).abs() as i64;
+            if best.is_none_or(|(_, ba, bd)| area > ba || (area == ba && dist < bd)) {
+                best = Some((cand, area, dist));
+            }
+        }
+        if let Some((rect, _, _)) = best {
+            return rect;
+        }
+    }
+
+    base
+}
+
+// C15: 为二级页面规划初始落点，落点在悬浮窗所在屏（或记忆屏）工作区内并自动避开可见悬浮窗
+pub fn plan_secondary_rect(
+    win_logical_w: f32,
+    win_logical_h: f32,
+    avoid_overlay: Option<&slint::Window>,
+    saved: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let overlay_rect = avoid_overlay
+        .filter(|ov| ov.is_visible())
+        .and_then(native_rect);
+
+    let (preferred, work, scale) = if let Some((sx, sy, sw, sh)) = saved {
+        let cx = sx + sw / 2;
+        let cy = sy + sh / 2;
+        let work = monitor_work_area_at(cx, cy)?;
+        let scale = monitor_scale_at(cx, cy).unwrap_or_else(system_scale);
+        ((sx, sy, sw, sh), work, scale)
+    } else if let Some(ov) = avoid_overlay {
+        if let Some(or) = native_rect(ov) {
+            let cx = or.0 + or.2 / 2;
+            let cy = or.1 + or.3 / 2;
+            let work = monitor_work_area_at(cx, cy)?;
+            let scale = ov.scale_factor().max(0.5);
+            let w = (win_logical_w * scale).round() as i32;
+            let h = (win_logical_h * scale).round() as i32;
+            if w <= 1 || h <= 1 {
+                return None;
+            }
+            let (l, t, r, b) = work;
+            let x = l + ((r - l) - w) / 2;
+            let y = t + ((b - t) - h) / 2;
+            ((x, y, w, h), work, scale)
+        } else {
+            let rect = plan_centered_rect(win_logical_w, win_logical_h)?;
+            let work = monitor_work_area_at(rect.0 + rect.2 / 2, rect.1 + rect.3 / 2)?;
+            let scale = monitor_scale_at(rect.0 + rect.2 / 2, rect.1 + rect.3 / 2)
+                .unwrap_or_else(system_scale);
+            (rect, work, scale)
+        }
+    } else {
+        let rect = plan_centered_rect(win_logical_w, win_logical_h)?;
+        let work = monitor_work_area_at(rect.0 + rect.2 / 2, rect.1 + rect.3 / 2)?;
+        let scale = monitor_scale_at(rect.0 + rect.2 / 2, rect.1 + rect.3 / 2)
+            .unwrap_or_else(system_scale);
+        (rect, work, scale)
+    };
+
+    if let Some(ov_rect) = overlay_rect {
+        let gap = (OVERLAY_AVOID_GAP_LOGICAL * scale).round() as i32;
+        let min_w = (560.0 * scale).round() as i32;
+        let min_h = (340.0 * scale).round() as i32;
+        Some(avoid_overlay_rect(preferred, ov_rect, work, gap, (min_w, min_h)))
+    } else {
+        Some(clamp_rect_to_work(
+            preferred.0,
+            preferred.1,
+            preferred.2,
+            preferred.3,
+            work,
+        ))
+    }
+}
+
+// C15: 唤起已存在的二级页面时若被悬浮窗遮挡，则自动移开到当前屏幕不重叠区域
+pub fn ensure_window_avoids_overlay(
+    win: &slint::Window,
+    overlay: &slint::Window,
+) -> Option<(i32, i32, i32, i32)> {
+    if !overlay.is_visible() {
+        return None;
+    }
+    let cur = native_rect(win)?;
+    let ov_rect = native_rect(overlay)?;
+    if !rects_overlap(cur, ov_rect) {
+        return None;
+    }
+    let work = monitor_work_area_for_window(win)?;
+    let scale = win.scale_factor().max(0.5);
+    let gap = (OVERLAY_AVOID_GAP_LOGICAL * scale).round() as i32;
+    let min_w = (560.0 * scale).round() as i32;
+    let min_h = (340.0 * scale).round() as i32;
+    let next = avoid_overlay_rect(cur, ov_rect, work, gap, (min_w, min_h));
+    if next == cur {
+        return None;
+    }
+    set_window_rect(win, next.0, next.1, next.2, next.3);
+    win.set_position(slint::PhysicalPosition::new(next.0, next.1));
+    win.set_size(slint::PhysicalSize::new(
+        next.2.max(1) as u32,
+        next.3.max(1) as u32,
+    ));
+    Some(next)
+}
+
+
 pub fn plan_centered_rect(
     win_logical_w: f32,
     win_logical_h: f32,
@@ -1384,5 +1573,56 @@ fn toggle_transparent_style(style: isize, enable: bool) -> isize {
         style | flag
     } else {
         style & !flag
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // C15: 二级页面不与悬浮窗重叠时保持原始偏好落点不跳动
+    #[test]
+    fn c15_non_overlapping_keeps_preferred_rect() {
+        let work = (0, 0, 1920, 1032);
+        let overlay = (1668, 0, 252, 48);
+        let preferred = (480, 196, 960, 640);
+        let got = avoid_overlay_rect(preferred, overlay, work, 12, (560, 340));
+        assert_eq!(got, preferred);
+    }
+
+    // C15: 二级页面与边缘悬浮窗重叠时自动平移避让并留在当前屏幕工作区内
+    #[test]
+    fn c15_overlapping_shifts_clear_of_overlay_inside_work_area() {
+        let work = (0, 0, 1920, 1032);
+        let overlay = (1668, 0, 252, 48);
+        let preferred = (1000, 10, 920, 640);
+        let got = avoid_overlay_rect(preferred, overlay, work, 12, (560, 340));
+        assert!(!rects_overlap(got, overlay), "result {got:?} still overlaps {overlay:?}");
+        assert!(got.0 >= work.0 && got.0 + got.2 <= work.2);
+        assert!(got.1 >= work.1 && got.1 + got.3 <= work.3);
+        assert_eq!((got.2, got.3), (920, 640));
+    }
+
+    // C15: 高分屏近满屏窗口与悬浮窗重叠时沿可用侧微缩，仍保证零遮挡且留在工作区内
+    #[test]
+    fn c15_large_window_shrinks_minimally_to_avoid_overlay() {
+        let work = (0, 0, 1920, 1020);
+        let overlay = (1542, 0, 378, 72);
+        let preferred = (195, 0, 1530, 1020);
+        let got = avoid_overlay_rect(preferred, overlay, work, 18, (840, 510));
+        assert!(!rects_overlap(got, overlay), "result {got:?} still overlaps {overlay:?}");
+        assert!(got.0 >= work.0 && got.0 + got.2 <= work.2);
+        assert!(got.1 >= work.1 && got.1 + got.3 <= work.3);
+        assert!(got.2 >= 840 && got.3 >= 510);
+    }
+
+    // C15: 悬浮窗在副屏时不影响主屏上的二级窗口落点
+    #[test]
+    fn c15_overlay_on_other_monitor_does_not_displace_window() {
+        let work = (0, 0, 1920, 1032);
+        let overlay_second_monitor = (1920, 100, 252, 48);
+        let preferred = (480, 196, 960, 640);
+        let got = avoid_overlay_rect(preferred, overlay_second_monitor, work, 12, (560, 340));
+        assert_eq!(got, preferred);
     }
 }
