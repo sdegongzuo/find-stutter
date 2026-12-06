@@ -44,7 +44,7 @@ impl RelationMode {
 const STATE_FILE: &str = "process_split_state.json";
 
 /// 手动规则 + 自学习记忆，持久化到磁盘（C10）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SplitSettings {
     pub launcher_exes: BTreeSet<String>,
     pub relations: BTreeMap<String, RelationMode>,
@@ -515,9 +515,15 @@ impl ProbeContext {
 
     /// 生产上下文：注入表为空，缺失项回落到真实系统探测。
     pub fn from_rows(
-        _rows: &[ProcessRow],
+        rows: &[ProcessRow],
         windows: &HashMap<u32, Vec<crate::window::AppWindowInfo>>,
     ) -> Self {
+        let mut cache = job_cache();
+        if cache.len() > rows.len().saturating_mul(2) {
+            let live: HashSet<_> = rows.iter().map(|row| (row.pid, row.created_at)).collect();
+            cache.retain(|key, _| live.contains(key));
+            cache.shrink_to_fit();
+        }
         Self {
             identities: HashMap::new(),
             subsystems: HashMap::new(),
@@ -570,11 +576,7 @@ impl ProbeContext {
                 return *v;
             }
         }
-        let snapshot = self.job_snapshot.get_or_init(capture_job_snapshot);
-        let result = match snapshot {
-            Some(s) => probe_job_binding(s, child.pid, parent.pid),
-            None => false,
-        };
+        let result = probe_job_binding(&self.job_snapshot, child.pid, parent.pid);
         job_cache().insert(key, result);
         result
     }
@@ -755,7 +757,7 @@ fn is_group_boundary(name_lower: &str) -> bool {
 pub fn resolve_ownership(
     rows: &[ProcessRow],
     windows: &HashMap<u32, Vec<crate::window::AppWindowInfo>>,
-    settings: &mut SplitSettings,
+    settings: &SplitSettings,
 ) -> SplitOutcome {
     let ctx = ProbeContext::from_rows(rows, windows);
     resolve_ownership_with(rows, &ctx, settings)
@@ -914,57 +916,22 @@ struct JobSnapshot {
 #[cfg(windows)]
 fn capture_job_snapshot() -> Option<JobSnapshot> {
     let job_index = job_type_index()?;
-    let mut buf_len: u32 = 32 * 1024 * 1024;
-    let mut buf: Vec<u8> = Vec::new();
-    for _ in 0..4 {
-        buf.resize(buf_len as usize, 0u8);
-        let mut need: u32 = 0;
-        let st = unsafe {
-            ntdll::NtQuerySystemInformation(
-                SYSTEM_EXTENDED_HANDLE_INFORMATION,
-                buf.as_mut_ptr() as *mut std::ffi::c_void,
-                buf_len,
-                &mut need,
-            )
-        };
-        if st == 0 {
-            let header = std::mem::size_of::<usize>() * 2;
-            if buf.len() < header {
-                return None;
-            }
-            let count = unsafe { (buf.as_ptr() as *const usize).read_unaligned() };
-            let item = std::mem::size_of::<ntdll::SystemHandleTableEntryInfoEx>();
-            let max_items = buf.len().saturating_sub(header) / item;
-            let n = count.min(max_items);
-            let mut jobs = Vec::new();
-            for i in 0..n {
-                let ptr = unsafe {
-                    buf.as_ptr().add(header + i * item)
-                        as *const ntdll::SystemHandleTableEntryInfoEx
-                };
-                let e = unsafe { ptr.read_unaligned() };
-                if e.object_type_index == job_index {
-                    jobs.push((e.unique_process_id as u32, e.handle_value));
-                }
-            }
-            return Some(JobSnapshot { jobs });
+    let mut jobs = Vec::new();
+    find_stutter_core::win32::visit_system_handles(|pid, handle, type_index| {
+        if type_index == job_index {
+            jobs.push((pid, handle));
         }
-        if st == STATUS_INFO_LENGTH_MISMATCH && need > 0 {
-            buf_len = need.saturating_add(4 * 1024 * 1024).min(128 * 1024 * 1024);
-        } else {
-            return None;
-        }
-    }
-    None
+    })?;
+    Some(JobSnapshot { jobs })
 }
 
 #[cfg(not(windows))]
-fn capture_job_snapshot() -> Option<JobSnapshot> {
-    None
+fn probe_job_binding(_snapshot: &OnceLock<Option<JobSnapshot>>, _child_pid: u32, _parent_pid: u32) -> bool {
+    false
 }
 
 #[cfg(windows)]
-fn probe_job_binding(snapshot: &JobSnapshot, child_pid: u32, parent_pid: u32) -> bool {
+fn probe_job_binding(snapshot: &OnceLock<Option<JobSnapshot>>, child_pid: u32, parent_pid: u32) -> bool {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, HANDLE};
     use windows::Win32::System::JobObjects::IsProcessInJob;
@@ -982,7 +949,14 @@ fn probe_job_binding(snapshot: &JobSnapshot, child_pid: u32, parent_pid: u32) ->
         let mut result = false;
         let mut in_any = BOOL(0);
         let in_job = IsProcessInJob(child, None, &mut in_any).is_ok() && in_any.as_bool();
-        if in_job {
+        let parent_can_share_job = parent.is_some_and(|ph| {
+            let mut flag = BOOL(0);
+            IsProcessInJob(ph, None, &mut flag).is_err() || flag.as_bool()
+        });
+        if let Some(snapshot) = (in_job && parent_can_share_job)
+            .then(|| snapshot.get_or_init(capture_job_snapshot).as_ref())
+            .flatten()
+        {
             for (owner_pid, handle_value) in &snapshot.jobs {
                 let Ok(owner) = OpenProcess(PROCESS_DUP_HANDLE, false, *owner_pid) else {
                     continue;
@@ -1030,11 +1004,6 @@ fn probe_job_binding(snapshot: &JobSnapshot, child_pid: u32, parent_pid: u32) ->
     }
 }
 
-#[cfg(not(windows))]
-fn probe_job_binding(_snapshot: &JobSnapshot, _child_pid: u32, _parent_pid: u32) -> bool {
-    false
-}
-
 #[cfg(windows)]
 fn job_kill_on_close(job: windows::Win32::Foundation::HANDLE) -> bool {
     use windows::Win32::System::JobObjects::{
@@ -1054,11 +1023,6 @@ fn job_kill_on_close(job: windows::Win32::Foundation::HANDLE) -> bool {
     };
     ok.is_ok() && info.LimitFlags.0 & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0 != 0
 }
-
-#[cfg(windows)]
-const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
-#[cfg(windows)]
-const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
 /// Job 对象类型索引（各系统版本不同，运行时从类型表里查）。
 #[cfg(windows)]
@@ -1114,27 +1078,8 @@ fn resolve_job_type_index() -> Option<u16> {
 
 #[cfg(windows)]
 mod ntdll {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct SystemHandleTableEntryInfoEx {
-        pub object: *mut core::ffi::c_void,
-        pub unique_process_id: usize,
-        pub handle_value: usize,
-        pub granted_access: u32,
-        pub creator_back_trace_index: u16,
-        pub object_type_index: u16,
-        pub handle_attributes: u32,
-        pub reserved: u32,
-    }
-
     #[link(name = "ntdll")]
     unsafe extern "system" {
-        pub fn NtQuerySystemInformation(
-            class: i32,
-            buf: *mut core::ffi::c_void,
-            len: u32,
-            ret: *mut u32,
-        ) -> i32;
         pub fn NtQueryObject(
             handle: *mut core::ffi::c_void,
             class: u32,
@@ -1550,6 +1495,61 @@ mod tests {
         ctx.job_bound.insert(200, true);
         let out = resolve_ownership_with(&rows, &ctx, &SplitSettings::default());
         assert_eq!(out.owner_of[&200], 100, "父亡子灭强绑定不得误拆");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn c9_windows_probe_finds_a_shared_kill_on_close_job() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.unwrap();
+        let _job_guard = unsafe { OwnedHandle::from_raw_handle(job.0) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        }.unwrap();
+
+        let spawn_job_member = || {
+            let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let mut child = Command::new(shell)
+                .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 15"])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let assigned = unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())) };
+            if assigned.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            assigned.unwrap();
+            child
+        };
+        let parent = spawn_job_member();
+        let child = spawn_job_member();
+        let snapshot = OnceLock::new();
+        assert!(!probe_job_binding(&snapshot, child.id(), 0));
+        assert!(snapshot.get().is_none());
+        assert!(probe_job_binding(&snapshot, child.id(), parent.id()));
     }
 
     #[test]

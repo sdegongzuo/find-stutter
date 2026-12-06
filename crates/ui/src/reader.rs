@@ -4,7 +4,7 @@ use std::time::Duration;
 use find_stutter_core::logger::{read_latest_sample_summary, LatestSampleSummary};
 use find_stutter_core::{CauseKind, Config, ProcessBrief, StutterEvent};
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 
 fn events_has_column(conn: &Connection, column: &str) -> bool {
@@ -58,6 +58,63 @@ pub struct PollResult {
 struct LiveConn {
     conn: Connection,
     events_build_induced: bool,
+    light_read: Option<(i64, LightRead)>,
+}
+
+#[derive(Clone)]
+struct LightRead {
+    summary: Option<LatestSampleSummary>,
+    heartbeat: Option<String>,
+    event_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl LiveConn {
+    fn read_current(&mut self, want_event_detail: bool) -> LightRead {
+        let version = if want_event_detail {
+            None
+        } else {
+            self.conn
+                .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                .ok()
+        };
+        if let Some((cached_version, cached)) = &self.light_read {
+            if Some(*cached_version) == version {
+                return cached.clone();
+            }
+        }
+
+        let summary = read_latest_sample_summary(&self.conn);
+        let heartbeat = self.conn
+            .query_row("SELECT timestamp FROM service_heartbeat WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional();
+        let event_at = if want_event_detail {
+            Ok(None)
+        } else {
+            self.conn
+                .query_row("SELECT timestamp FROM stutter_events ORDER BY id DESC LIMIT 1", [], |row| {
+                    let timestamp: String = row.get(0)?;
+                    Ok(chrono::DateTime::parse_from_rfc3339(&timestamp)
+                        .ok()
+                        .map(|date| date.with_timezone(&chrono::Utc)))
+                })
+                .optional()
+                .map(Option::flatten)
+        };
+        let cache_version = version.filter(|_| {
+            summary.is_ok() && heartbeat.is_ok() && event_at.is_ok()
+        });
+        let read = LightRead {
+            summary: summary.ok().flatten(),
+            heartbeat: heartbeat.ok().flatten(),
+            event_at: event_at.ok().flatten(),
+        };
+        if !want_event_detail {
+            self.light_read = cache_version.map(|version| (version, read.clone()));
+        }
+        read
+    }
 }
 
 
@@ -191,6 +248,7 @@ impl DbReader {
                     *guard = Some(LiveConn {
                         conn: c,
                         events_build_induced,
+                        light_read: None,
                     });
                 }
                 Err(e) => {
@@ -207,7 +265,7 @@ impl DbReader {
                 }
             }
         }
-        let Some(live) = guard.as_ref() else {
+        let Some(live) = guard.as_mut() else {
             return PollResult {
                 summary: None,
                 event: None,
@@ -219,19 +277,8 @@ impl DbReader {
             };
         };
 
+        let LightRead { summary, heartbeat, event_at } = live.read_current(want_event_detail);
         let conn = &live.conn;
-
-
-        let summary = read_latest_sample_summary(conn).ok().flatten();
-
-
-        let heartbeat: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT timestamp, pid FROM service_heartbeat WHERE id = 1",
-                [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .ok();
 
 
         let today_event_count: u32 = {
@@ -373,27 +420,11 @@ impl DbReader {
             })
             .ok()
         } else {
-
-
-            conn.query_row(
-                "SELECT timestamp FROM stutter_events ORDER BY id DESC LIMIT 1",
-                [],
-                |row| {
-                    let ts_str: String = row.get(0)?;
-                    let timestamp = chrono::DateTime::parse_from_rfc3339(&ts_str)
-                        .map(|d| d.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now());
-                    Ok(StutterEvent {
-                        timestamp,
-                        ..Default::default()
-                    })
-                },
-            )
-            .ok()
+            event_at.map(|timestamp| StutterEvent { timestamp, ..Default::default() })
         };
 
 
-        let health = if let Some((ts, _)) = &heartbeat {
+        let health = if let Some(ts) = &heartbeat {
             match chrono::DateTime::parse_from_rfc3339(ts) {
                 Ok(parsed) => {
                     let age = chrono::Utc::now()
@@ -416,7 +447,7 @@ impl DbReader {
             event,
             health,
             today_event_count,
-            last_heartbeat: heartbeat.map(|(ts, _)| ts),
+            last_heartbeat: heartbeat,
             today_net_bytes,
             week_net_bytes,
         }
@@ -489,5 +520,46 @@ impl DbReader {
     pub fn close(&self) {
         *self.conn.lock() = None;
         *self.traffic.lock() = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c14_light_poll_keeps_health_fresh_and_invalidates_on_a_commit() {
+        let uri = "file:c14-overlay-poll?mode=memory&cache=shared";
+        let writer = Connection::open(uri).unwrap();
+        writer.execute_batch(
+            "CREATE TABLE samples (
+                id INTEGER PRIMARY KEY, timestamp TEXT, cpu_usage REAL, mem_usage_percent REAL,
+                mem_available_mb INTEGER, net_sent_bps INTEGER, net_recv_bps INTEGER,
+                disk_read_bps INTEGER, disk_write_bps INTEGER, gpu_usage REAL, cpu_temp REAL
+             );
+             CREATE TABLE service_heartbeat (id INTEGER PRIMARY KEY, timestamp TEXT);
+             CREATE TABLE stutter_events (id INTEGER PRIMARY KEY, timestamp TEXT);",
+        ).unwrap();
+        let ts = chrono::Utc::now().to_rfc3339();
+        writer.execute("INSERT INTO service_heartbeat VALUES (1, ?1)", [&ts]).unwrap();
+        let mut reader = DbReader::new(uri);
+        *reader.conn.lock() = Some(LiveConn {
+            conn: Connection::open(uri).unwrap(),
+            events_build_induced: false,
+            light_read: None,
+        });
+
+        assert_eq!(reader.poll_light().health, ServiceHealth::Running);
+        assert!(reader.conn.lock().as_ref().unwrap().light_read.is_some());
+        reader.stale_threshold = Duration::ZERO;
+        assert_eq!(reader.poll_light().health, ServiceHealth::Stale);
+
+        let tx = writer.unchecked_transaction().unwrap();
+        tx.execute("INSERT INTO stutter_events VALUES (1, ?1)", [&ts]).unwrap();
+        tx.execute("INSERT INTO samples (timestamp, cpu_usage) VALUES (?1, 23.5)", [&ts]).unwrap();
+        tx.commit().unwrap();
+        let poll = reader.poll_light();
+        assert_eq!(poll.summary.unwrap().cpu_usage_percent, 23.5);
+        assert_eq!(poll.event.unwrap().timestamp.to_rfc3339(), ts);
     }
 }

@@ -23,6 +23,11 @@ windows = { version = "0.101", features = [
     "Win32_System_Registry",
     "Win32_Security_Authorization",
     "Win32_System_Services",
+    "Wdk_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_ProcessStatus",
 ] }
 wmi = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }

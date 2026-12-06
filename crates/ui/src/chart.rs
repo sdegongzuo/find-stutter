@@ -1,28 +1,11 @@
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use slint::{Rgb8Pixel, SharedPixelBuffer};
 
 use crate::analytics::{ResourceData, ResourcePoint, ResourceView, TrendPoint};
 
 
-fn rgb_to_rgba8(rgb: &[u8], w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    {
-        let slice = buffer.make_mut_slice();
-        for i in 0..(w * h) as usize {
-            slice[i] = Rgba8Pixel {
-                r: rgb[i * 3],
-                g: rgb[i * 3 + 1],
-                b: rgb[i * 3 + 2],
-                a: 0xFF,
-            };
-        }
-    }
-    buffer
-}
-
-
 pub(crate) fn render_trend_chart<F>(trend: &[TrendPoint], w: u32, h: u32, on_done: F)
 where
-    F: FnOnce(Option<SharedPixelBuffer<Rgba8Pixel>>) + Send + 'static,
+    F: FnOnce(Option<SharedPixelBuffer<Rgb8Pixel>>) + Send + 'static,
 {
 
     if trend.is_empty() {
@@ -34,11 +17,12 @@ where
     let height = h.max(1);
 
 
-    let mut rgb: Vec<u8> = vec![0xFF; (width * height * 3) as usize];
+    let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
 
     {
         use plotters::prelude::*;
-        let root = BitMapBackend::with_buffer(&mut rgb, (width, height)).into_drawing_area();
+        let root = BitMapBackend::with_buffer(pixels.make_mut_bytes(), (width, height))
+            .into_drawing_area();
         root.fill(&WHITE).ok();
 
         let n = trend.len();
@@ -99,9 +83,7 @@ where
     }
 
 
-    let buffer = rgb_to_rgba8(&rgb, width, height);
-
-    on_done(Some(buffer));
+    on_done(Some(pixels));
 }
 
 
@@ -132,7 +114,7 @@ pub(crate) fn render_resource_chart<F>(
     view: &ResourceView,
     on_done: F,
 ) where
-    F: FnOnce(Option<SharedPixelBuffer<Rgba8Pixel>>) + Send + 'static,
+    F: FnOnce(Option<SharedPixelBuffer<Rgb8Pixel>>) + Send + 'static,
 {
     if data.points.is_empty() {
         on_done(None);
@@ -141,11 +123,12 @@ pub(crate) fn render_resource_chart<F>(
 
     let width = w.max(1);
     let height = h.max(1);
-    let mut rgb: Vec<u8> = vec![0xFF; (width * height * 3) as usize];
+    let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
 
     {
         use plotters::prelude::*;
-        let root = BitMapBackend::with_buffer(&mut rgb, (width, height)).into_drawing_area();
+        let root = BitMapBackend::with_buffer(pixels.make_mut_bytes(), (width, height))
+            .into_drawing_area();
         root.fill(&WHITE).ok();
 
 
@@ -321,9 +304,7 @@ pub(crate) fn render_resource_chart<F>(
     }
 
 
-    let buffer = rgb_to_rgba8(&rgb, width, height);
-
-    on_done(Some(buffer));
+    on_done(Some(pixels));
 }
 
 

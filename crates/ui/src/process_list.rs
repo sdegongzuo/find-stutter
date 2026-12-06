@@ -62,9 +62,9 @@ pub struct ProcessRow {
 pub struct ProcessSampler {
     sys: sysinfo::System,
 
-    kernel_buffer: Vec<u8>,
+    cpu_table: find_stutter_core::win32::CpuUsageTable,
 
-    prev_io: HashMap<u32, IoSnapshot>,
+    prev_io: HashMap<(u32, u64), IoSnapshot>,
 
     prev_time: Option<Instant>,
 
@@ -453,7 +453,7 @@ impl ProcessSampler {
         sys.refresh_memory();
         Self {
             total_mem: sys.total_memory().max(1),
-            kernel_buffer: Vec::new(),
+            cpu_table: Default::default(),
             sys,
             prev_io: HashMap::new(),
             prev_time: None,
@@ -468,23 +468,26 @@ impl ProcessSampler {
 
     fn initial_rows(&mut self) -> Vec<ProcessRow> {
         self.prev_time = Some(Instant::now());
-        let kernel = system_process_memory_snapshot(&mut self.kernel_buffer);
+        self.cpu_table.refresh();
+        let kernel: HashMap<_, _> = self.cpu_table.rows.iter().map(|row| (row.pid, row)).collect();
         self.sys
             .processes()
             .iter()
             .map(|(pid, process)| {
                 let pid = pid.as_u32();
                 let name = process.name().to_string_lossy().into_owned();
-                let native = kernel.get(&pid).filter(|p| p.belongs_to(process.start_time()));
-                let (io, detail) = process_io_and_memory(pid);
-                self.prev_io.insert(pid, io);
-                let (memory_bytes, physical_mem_bytes) =
-                    sample_memory(process.memory(), detail, native);
+                let native = kernel.get(&pid).copied().filter(|row| {
+                    process.start_time() == 0 || row.start_time_unix() == Some(process.start_time())
+                });
+                let (io, memory) = process_counters(pid, native, process.memory());
+                let start = native.map_or(process.start_time(), |row| row.created_at);
+                self.prev_io.insert((pid, start), io);
+                let (memory_bytes, physical_mem_bytes) = memory;
                 ProcessRow {
                     pid,
-                    created_at: native.and_then(|p| p.created_at),
-                    handle_count: native.map(|p| p.handles),
-                    thread_count: native.map(|p| p.threads),
+                    created_at: native.map(|p| p.created_at).filter(|&at| at != 0),
+                    handle_count: native.map(|p| p.handle_count),
+                    thread_count: native.map(|p| p.thread_count),
                     parent_pid: process.parent().map(|pid| pid.as_u32()).unwrap_or(0),
                     display_name: name.clone(),
                     exe_path: None,
@@ -507,18 +510,10 @@ impl ProcessSampler {
     }
 
 
-    pub fn refresh_cpu_only(&mut self) -> HashMap<u32, f32> {
-        self.sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing().with_cpu(),
-        );
+    pub fn refresh_cpu_only(&mut self) -> Option<&find_stutter_core::win32::CpuUsageTable> {
+        self.cpu_table.refresh_cpu()?;
         self.last_refresh_at = Some(Instant::now());
-        self.sys
-            .processes()
-            .iter()
-            .map(|(pid, p)| (pid.as_u32(), p.cpu_usage()))
-            .collect()
+        Some(&self.cpu_table)
     }
 
 
@@ -533,9 +528,14 @@ impl ProcessSampler {
         }
 
 
-        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        self.sys.refresh_cpu_all();
+        self.sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_memory(),
+        );
         self.sys.refresh_memory();
+        // 记下本次全量采样的时刻，下一次 CPU 轻量刷新从这里求差
+        self.cpu_table.refresh();
         self.last_refresh_at = Some(Instant::now());
 
         let now = Instant::now();
@@ -552,27 +552,30 @@ impl ProcessSampler {
         let (net_map, net_known) = self.net.read();
 
         let mut rows: Vec<ProcessRow> = Vec::with_capacity(self.sys.processes().len());
-        let mut next_io: HashMap<u32, IoSnapshot> = HashMap::new();
+        let mut next_io = HashMap::with_capacity(self.sys.processes().len());
 
         let mut roles: HashMap<u32, ChromiumRole> = HashMap::new();
 
 
-        let kernel = system_process_memory_snapshot(&mut self.kernel_buffer);
+        let kernel: HashMap<_, _> = self.cpu_table.rows.iter().map(|row| (row.pid, row)).collect();
 
         for (pid, p) in self.sys.processes() {
             let pid_u32 = pid.as_u32();
 
-            let (cur, detail) = process_io_and_memory(pid_u32);
+            let native = kernel.get(&pid_u32).copied().filter(|row| {
+                p.start_time() == 0 || row.start_time_unix() == Some(p.start_time())
+            });
+            let (cur, (mem, pws)) = process_counters(pid_u32, native, p.memory());
+            let instance = (pid_u32, native.map_or(p.start_time(), |row| row.created_at));
 
-
-            let (read_bps, write_bps) = match (self.prev_io.get(&pid_u32), dt) {
+            let (read_bps, write_bps) = match (self.prev_io.get(&instance), dt) {
                 (Some(prev), Some(dt)) if dt > 0.0 => (
                     rate(prev.read, cur.read, dt),
                     rate(prev.write, cur.write, dt),
                 ),
                 _ => (0, 0),
             };
-            next_io.insert(pid_u32, cur);
+            next_io.insert(instance, cur);
 
 
             let exe_name = p.name().to_string_lossy();
@@ -580,22 +583,21 @@ impl ProcessSampler {
                 roles.insert(pid_u32, chromium_role_from_args(p.cmd()));
             }
 
-            let native = kernel.get(&pid_u32).filter(|entry| entry.belongs_to(p.start_time()));
-            let (mem, pws) = sample_memory(p.memory(), detail, native);
-
             let ports = self.port_cache.get(&pid_u32).cloned().unwrap_or_default();
             let net_stat = net_map.get(&pid_u32).copied().unwrap_or_default();
             rows.push(ProcessRow {
                 pid: pid_u32,
-                created_at: native.and_then(|p| p.created_at),
-                handle_count: native.map(|p| p.handles),
-                thread_count: native.map(|p| p.threads),
+                created_at: native.map(|p| p.created_at).filter(|&at| at != 0),
+                handle_count: native.map(|p| p.handle_count),
+                thread_count: native.map(|p| p.thread_count),
                 parent_pid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
                 name: p.name().to_string_lossy().into_owned(),
 
                 display_name: String::new(),
                 exe_path: None,
-                cpu_usage: p.cpu_usage(),
+                cpu_usage: native
+                    .and_then(|_| self.cpu_table.cpu.get(&pid_u32).copied())
+                    .unwrap_or_default(),
                 memory_bytes: mem,
                 physical_mem_bytes: pws,
                 memory_pct: mem_pct(mem, total_mem),
@@ -672,17 +674,19 @@ impl ProcessSampler {
 }
 
 
-fn sample_memory(
+fn process_counters(
+    pid: u32,
+    native: Option<&find_stutter_core::win32::TableProcess>,
     working_set: u64,
-    detail: Option<(u64, u64, u64)>,
-    fallback: Option<&KernelProcess>,
-) -> (u64, u64) {
-    if let Some((commit, private_working_set, _)) = detail {
-        return (commit, private_working_set);
+) -> (IoSnapshot, (u64, u64)) {
+    if let Some(row) = native {
+        return (
+            IoSnapshot { read: row.read_bytes, write: row.write_bytes },
+            (row.commit_bytes, row.private_working_set),
+        );
     }
-
-
-    fallback.map_or((working_set, working_set), |p| (p.commit, p.private_pages))
+    let (io, memory) = process_io_and_memory(pid);
+    (io, memory.unwrap_or((working_set, working_set)))
 }
 
 
@@ -797,7 +801,7 @@ pub fn group_processes_with(
     rows: &[ProcessRow],
     services: &std::collections::HashMap<u32, Vec<String>>,
     windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
-    settings: &mut SplitSettings,
+    settings: &SplitSettings,
 ) -> Vec<GroupedProcess> {
     let outcome = crate::app_split::resolve_ownership(rows, windows, settings);
     let owner_of = if outcome.owner_of.is_empty() {
@@ -882,17 +886,20 @@ fn build_groups(
 pub fn group_aggregate(g: &GroupedProcess) -> ProcessRow {
     let mut acc = g.root.clone();
     for r in &g.children {
-        acc.cpu_usage += r.cpu_usage;
-        acc.memory_bytes += r.memory_bytes;
-        acc.physical_mem_bytes += r.physical_mem_bytes;
-        acc.disk_read_bps = acc.disk_read_bps.saturating_add(r.disk_read_bps);
-        acc.disk_write_bps = acc.disk_write_bps.saturating_add(r.disk_write_bps);
-        acc.net_bps = acc.net_bps.saturating_add(r.net_bps);
-        acc.net_total_bytes = acc.net_total_bytes.saturating_add(r.net_total_bytes);
-
-        acc.net_known |= r.net_known;
+        accumulate_group_row(&mut acc, r);
     }
     acc
+}
+
+fn accumulate_group_row(acc: &mut ProcessRow, row: &ProcessRow) {
+    acc.cpu_usage += row.cpu_usage;
+    acc.memory_bytes += row.memory_bytes;
+    acc.physical_mem_bytes += row.physical_mem_bytes;
+    acc.disk_read_bps = acc.disk_read_bps.saturating_add(row.disk_read_bps);
+    acc.disk_write_bps = acc.disk_write_bps.saturating_add(row.disk_write_bps);
+    acc.net_bps = acc.net_bps.saturating_add(row.net_bps);
+    acc.net_total_bytes = acc.net_total_bytes.saturating_add(row.net_total_bytes);
+    acc.net_known |= row.net_known;
 }
 
 
@@ -1357,7 +1364,7 @@ fn open_process_detail(
     let exe_path = row
         .and_then(|r| r.exe_path.clone())
         .or_else(|| process_exe_path(pid));
-    let icon_img = resolve_ui_icon(exe_path.as_deref());
+    let icon_img = crate::process_icons::ui_icon(exe_path.as_deref());
     let is_sys = crate::kernel_diag::is_system_kernel_process(pid, &name);
     let mut detail = process_detail_with_readiness(
         pid, &name, row, snapshot.nb_cpus, snapshot.full_at.is_some(),
@@ -1368,13 +1375,7 @@ fn open_process_detail(
     }
     // 被拆出的独立应用保留启动来源线索，启动者仍在运行时可直接定位
     let (origin_text, origin_pid) = {
-        let mut settings = split.lock().unwrap();
-        let groups = group_processes_with(
-            &snapshot.rows,
-            &snapshot.services,
-            &snapshot.windows,
-            &mut settings,
-        );
+        let groups = snapshot.groups(&split.lock().unwrap());
         groups
             .iter()
             .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
@@ -2088,7 +2089,7 @@ fn ip4_text(addr: u32) -> String {
 
 
 #[cfg(windows)]
-fn process_io_and_memory(pid: u32) -> (IoSnapshot, Option<(u64, u64, u64)>) {
+fn process_io_and_memory(pid: u32) -> (IoSnapshot, Option<(u64, u64)>) {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
@@ -2119,7 +2120,6 @@ fn process_io_and_memory(pid: u32) -> (IoSnapshot, Option<(u64, u64, u64)>) {
             Some((
                 mc.PagefileUsage as u64,
                 mc.PrivateWorkingSetSize as u64,
-                mc.WorkingSetSize as u64,
             ))
         } else {
             None
@@ -2130,99 +2130,8 @@ fn process_io_and_memory(pid: u32) -> (IoSnapshot, Option<(u64, u64, u64)>) {
 }
 
 #[cfg(not(windows))]
-fn process_io_and_memory(_pid: u32) -> (IoSnapshot, Option<(u64, u64, u64)>) {
+fn process_io_and_memory(_pid: u32) -> (IoSnapshot, Option<(u64, u64)>) {
     (IoSnapshot { read: 0, write: 0 }, None)
-}
-
-#[derive(Clone, Copy)]
-struct KernelProcess {
-    commit: u64,
-    private_pages: u64,
-    handles: u32,
-    threads: u32,
-    created_at: Option<u64>,
-}
-
-impl KernelProcess {
-
-
-    fn belongs_to(&self, unix_start: u64) -> bool {
-        const WINDOWS_EPOCH_SECONDS: u64 = 11_644_473_600;
-        unix_start == 0 || self.created_at.is_some_and(|ticks| {
-            (ticks / 10_000_000).checked_sub(WINDOWS_EPOCH_SECONDS) == Some(unix_start)
-        })
-    }
-}
-
-
-#[cfg(windows)]
-fn system_process_memory_snapshot(buf: &mut Vec<u8>) -> HashMap<u32, KernelProcess> {
-    use windows::Wdk::System::SystemInformation::{
-        NtQuerySystemInformation, SystemProcessInformation,
-    };
-    use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
-
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-    const ENTRY_SIZE: usize = std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
-    let mut out = HashMap::new();
-
-    let mut buf_len = (buf.len() as u32).max(4 * 1024 * 1024);
-    for _ in 0..5 {
-        buf.resize(buf_len as usize, 0);
-        let mut need: u32 = 0;
-        let nt = unsafe {
-            NtQuerySystemInformation(
-                SystemProcessInformation,
-                buf.as_mut_ptr() as _,
-                buf_len,
-                &mut need,
-            )
-        };
-        if nt.is_ok() {
-
-            let mut offset = 0usize;
-            let returned = (need as usize).min(buf.len());
-            while offset + ENTRY_SIZE <= returned {
-                let entry = unsafe {
-                    buf.as_ptr()
-                        .add(offset)
-                        .cast::<SYSTEM_PROCESS_INFORMATION>()
-                        .read_unaligned()
-                };
-
-                let pid = entry.UniqueProcessId.0 as u32;
-                if pid != 0 {
-
-
-                    let created = u64::from_le_bytes(entry.Reserved1[24..32].try_into().unwrap());
-                    out.insert(pid, KernelProcess {
-                        commit: entry.PagefileUsage as u64,
-                        private_pages: entry.PrivatePageCount as u64,
-                        handles: entry.HandleCount,
-                        threads: entry.NumberOfThreads,
-                        created_at: (created > 0).then_some(created),
-                    });
-                }
-                if (entry.NextEntryOffset as usize) < ENTRY_SIZE {
-                    break;
-                }
-                offset += entry.NextEntryOffset as usize;
-            }
-            return out;
-        } else if nt.0 == STATUS_INFO_LENGTH_MISMATCH && need > 0 {
-            buf_len = need.max(buf_len.saturating_mul(2)).min(64 * 1024 * 1024);
-        } else {
-
-            log::debug!("NtQuerySystemInformation(SystemProcessInformation) 失败: {:?}", nt);
-            return out;
-        }
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn system_process_memory_snapshot(_buf: &mut Vec<u8>) -> HashMap<u32, KernelProcess> {
-    HashMap::new()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2581,30 +2490,6 @@ fn net_total_heat(bytes: u64, known: bool) -> (i32, bool) {
     (heat, false)
 }
 
-thread_local! {
-    static UI_ICON_CACHE: std::cell::RefCell<HashMap<String, Option<slint::Image>>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
-fn resolve_ui_icon(exe_path: Option<&str>) -> Option<slint::Image> {
-    let key = exe_path
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    UI_ICON_CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(cached) = map.get(&key) {
-            return cached.clone();
-        }
-        let rgba = match exe_path {
-            Some(p) if !p.trim().is_empty() => crate::process_icons::icon_for_exe_path(p),
-            _ => crate::process_icons::default_exe_icon(),
-        };
-        let img = rgba.map(|r| r.to_slint_image());
-        map.insert(key, img.clone());
-        img
-    })
-}
-
 #[derive(Clone, Default)]
 pub struct RowSpec {
     pub row_key: String,
@@ -2730,7 +2615,7 @@ fn row_display(
     let (d_heat, d_idle) = disk_heat(disk_bps, rates_ready);
     let (n_heat, n_idle) = net_heat(r.net_bps, r.net_known);
     let (nt_heat, nt_idle) = net_total_heat(r.net_total_bytes, r.net_known);
-    let icon = resolve_ui_icon(r.exe_path.as_deref());
+    let icon = crate::process_icons::ui_icon(r.exe_path.as_deref());
 
     row_to_slint(RowSpec {
         row_key: format!("p:{}", r.pid),
@@ -2859,7 +2744,7 @@ fn group_display(
         .exe_path
         .as_deref()
         .or_else(|| g.children.iter().find_map(|c| c.exe_path.as_deref()));
-    let icon = resolve_ui_icon(exe_path);
+    let icon = crate::process_icons::ui_icon(exe_path);
 
     row_to_slint(RowSpec {
         row_key: format!("g:{}", group_key_str),
@@ -2920,6 +2805,63 @@ struct ProcessSnapshot {
     windows: Arc<HashMap<u32, Vec<crate::window::AppWindowInfo>>>,
 
     full_at: Option<Instant>,
+    grouping: Arc<Mutex<Option<SnapshotGrouping>>>,
+}
+
+struct SnapshotGrouping {
+    settings: SplitSettings,
+    groups: Arc<[GroupMembership]>,
+}
+
+struct GroupMembership {
+    key: String,
+    name: String,
+    root: usize,
+    children: Vec<usize>,
+    services: Vec<String>,
+    windows: Vec<crate::window::AppWindowInfo>,
+    origin: Option<crate::app_split::OriginInfo>,
+}
+
+impl ProcessSnapshot {
+    fn memberships(&self, settings: &SplitSettings) -> Arc<[GroupMembership]> {
+        let mut cache = self.grouping.lock().unwrap();
+        if let Some(cached) = cache.as_ref().filter(|cached| cached.settings == *settings) {
+            return Arc::clone(&cached.groups);
+        }
+
+        let indices: HashMap<_, _> = self.rows.iter().enumerate()
+            .map(|(index, row)| (row.pid, index))
+            .collect();
+        let groups: Arc<[_]> = group_processes_with(&self.rows, &self.services, &self.windows, settings)
+            .into_iter()
+            .map(|group| GroupMembership {
+                key: group_key(&group),
+                name: group.name,
+                root: indices[&group.root.pid],
+                children: group.children.iter().map(|row| indices[&row.pid]).collect(),
+                services: group.services,
+                windows: group.windows,
+                origin: group.origin,
+            })
+            .collect();
+        *cache = Some(SnapshotGrouping { settings: settings.clone(), groups: Arc::clone(&groups) });
+        groups
+    }
+
+    fn groups(&self, settings: &SplitSettings) -> Vec<GroupedProcess> {
+        self.memberships(settings)
+            .iter()
+            .map(|group| GroupedProcess {
+                name: group.name.clone(),
+                root: self.rows[group.root].clone(),
+                children: group.children.iter().map(|&index| self.rows[index].clone()).collect(),
+                services: group.services.clone(),
+                windows: group.windows.clone(),
+                origin: group.origin.clone(),
+            })
+            .collect()
+    }
 }
 
 type ProcessSnapshotCache = Mutex<Arc<ProcessSnapshot>>;
@@ -2984,7 +2926,7 @@ fn remember_process_snapshot(
 trait ProcessSnapshotSource: Send {
     fn initial_rows(&mut self) -> Vec<ProcessRow>;
     fn sample(&mut self) -> Vec<ProcessRow>;
-    fn refresh_cpu_only(&mut self) -> HashMap<u32, f32>;
+    fn refresh_cpu_only(&mut self) -> Option<&find_stutter_core::win32::CpuUsageTable>;
     fn cpu_count(&self) -> usize;
     fn total_memory(&self) -> u64;
     fn system_mem_summary(&mut self) -> Option<SystemMemSummary>;
@@ -3013,7 +2955,7 @@ impl ProcessSnapshotSource for RealProcessSnapshotSource {
         self.sampler.sample()
     }
 
-    fn refresh_cpu_only(&mut self) -> HashMap<u32, f32> {
+    fn refresh_cpu_only(&mut self) -> Option<&find_stutter_core::win32::CpuUsageTable> {
         self.sampler.refresh_cpu_only()
     }
 
@@ -3112,6 +3054,7 @@ fn shared_process_sampler(db_path: Option<PathBuf>) -> Arc<SharedProcessSampler>
 struct SubscriberEntry {
     active: bool,
     refresh_ms: u64,
+    fallback_interval: bool,
     notify: SubscriberNotify,
 }
 
@@ -3142,8 +3085,8 @@ impl SharedSamplerState {
         self.subscribers
             .values()
             .filter(|s| s.active)
+            .min_by_key(|s| (s.fallback_interval, s.refresh_ms))
             .map(|s| s.refresh_ms.clamp(timing.min_refresh_ms, timing.max_refresh_ms))
-            .min()
     }
 
     fn active_notifiers(&self) -> Vec<SubscriberNotify> {
@@ -3163,6 +3106,7 @@ struct SharedProcessSampler {
     wake: Condvar,
     factory: SnapshotSourceFactory,
     timing: SamplerTiming,
+    split: Arc<Mutex<SplitSettings>>,
 }
 
 enum WorkerAction {
@@ -3185,6 +3129,7 @@ impl SharedProcessSampler {
             wake: Condvar::new(),
             factory,
             timing,
+            split: Arc::new(Mutex::new(SplitSettings::load())),
         })
     }
 
@@ -3220,6 +3165,21 @@ impl SharedProcessSampler {
         refresh_ms: u64,
         notify: SubscriberNotify,
     ) -> SamplerSubscription {
+        self.register(refresh_ms, false, notify)
+    }
+
+    fn subscribe_compare(self: &Arc<Self>, refresh_ms: u64) -> std::io::Result<SamplerSubscription> {
+        let subscription = self.register(refresh_ms, true, Arc::new(|| {}));
+        subscription.set_active(true)?;
+        Ok(subscription)
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        refresh_ms: u64,
+        fallback_interval: bool,
+        notify: SubscriberNotify,
+    ) -> SamplerSubscription {
         let clamped = refresh_ms.clamp(self.timing.min_refresh_ms, self.timing.max_refresh_ms);
         let mut st = self.state.lock().unwrap();
         let id = st.next_sub_id;
@@ -3229,6 +3189,7 @@ impl SharedProcessSampler {
             SubscriberEntry {
                 active: false,
                 refresh_ms: clamped,
+                fallback_interval,
                 notify,
             },
         );
@@ -3550,6 +3511,7 @@ fn run_worker(hub: Arc<SharedProcessSampler>) {
                     services: cached_services.clone(),
                     windows,
                     full_at: Some(full_at),
+                    grouping: Default::default(),
                 });
                 let notify_list = {
                     let st = hub.state.lock().unwrap();
@@ -3581,31 +3543,19 @@ fn run_worker(hub: Arc<SharedProcessSampler>) {
                     continue;
                 };
                 let started = Instant::now();
-                let cpu_map = src.refresh_cpu_only();
-                let base = hub.cache.lock().unwrap().clone();
-                let notify_list = if base.rows.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut updated = (*base).clone();
-                    for row in &mut updated.rows {
-                        if let Some(cpu_usage) = cpu_map.get(&row.pid) {
-                            row.cpu_usage = *cpu_usage;
-                        }
-                    }
-                    let next = Arc::new(updated);
+                let notify_list = src.refresh_cpu_only().map_or_else(Vec::new, |cpu_table| {
                     let st = hub.state.lock().unwrap();
-                    if !st.has_active() {
-                        Vec::new()
-                    } else {
-                        let mut current = hub.cache.lock().unwrap();
-                        if Arc::ptr_eq(&current, &base) {
-                            *current = next;
-                            st.active_notifiers()
-                        } else {
-                            Vec::new()
-                        }
+                    let mut current = hub.cache.lock().unwrap();
+                    if !st.has_active() || current.rows.is_empty() {
+                        return Vec::new();
                     }
-                };
+                    let snapshot = Arc::make_mut(&mut current);
+                    for row in &mut snapshot.rows {
+                        row.cpu_usage = cpu_table.usage_for_instance(row.pid, row.created_at)
+                            .unwrap_or_default();
+                    }
+                    st.active_notifiers()
+                });
                 for cb in notify_list {
                     cb();
                 }
@@ -3695,20 +3645,12 @@ fn collect_group_pids(
 ) -> Vec<u32> {
     let snapshot = cache.lock().unwrap().clone();
     if let Some(gkey) = row_key.strip_prefix("g:") {
-        let mut settings = split.lock().unwrap();
-        let groups = group_processes_with(
-            &snapshot.rows,
-            &snapshot.services,
-            &snapshot.windows,
-            &mut settings,
-        );
-        if let Some(g) = groups.iter().find(|g| group_key(g) == gkey) {
-            let mut pids = Vec::with_capacity(1 + g.children.len());
-            pids.push(g.root.pid);
-            for c in &g.children {
-                pids.push(c.pid);
-            }
-            return pids;
+        let groups = snapshot.memberships(&split.lock().unwrap());
+        if let Some(group) = groups.iter().find(|group| group.key == gkey) {
+            return std::iter::once(group.root)
+                .chain(group.children.iter().copied())
+                .map(|index| snapshot.rows[index].pid)
+                .collect();
         }
     }
     if pid > 0 {
@@ -3726,14 +3668,7 @@ fn collect_tree_pids_in_group(
     split: &Mutex<SplitSettings>,
 ) -> Vec<u32> {
     let snapshot = cache.lock().unwrap().clone();
-    let mut settings = split.lock().unwrap();
-    let groups = group_processes_with(
-        &snapshot.rows,
-        &snapshot.services,
-        &snapshot.windows,
-        &mut settings,
-    );
-    drop(settings);
+    let groups = snapshot.groups(&split.lock().unwrap());
 
     let owner = |target: u32| -> Option<String> {
         groups
@@ -3789,32 +3724,21 @@ fn build_compare_target(
     let snapshot = cache.lock().unwrap().clone();
     if is_group {
         let gkey = row_key.strip_prefix("g:")?;
-        let mut settings = split.lock().unwrap();
-        let groups = group_processes_with(
-            &snapshot.rows,
-            &snapshot.services,
-            &snapshot.windows,
-            &mut settings,
-        );
-        let g = groups.iter().find(|g| group_key(g) == gkey)?;
+        let groups = snapshot.memberships(&split.lock().unwrap());
+        let group = groups.iter().find(|group| group.key == gkey)?;
+        let root = &snapshot.rows[group.root];
         return Some(CompareTarget {
             key: row_key.to_string(),
-            pid: g.root.pid,
+            pid: root.pid,
             is_group: true,
-            name: g.root.display_name.clone(),
-            app_name: g.root.display_name.clone(),
+            name: root.display_name.clone(),
+            app_name: root.display_name.clone(),
             label: name.to_string(),
         });
     }
 
     let row = snapshot.rows.iter().find(|r| r.pid == pid)?;
-    let mut settings = split.lock().unwrap();
-    let groups = group_processes_with(
-        &snapshot.rows,
-        &snapshot.services,
-        &snapshot.windows,
-        &mut settings,
-    );
+    let groups = snapshot.groups(&split.lock().unwrap());
     let app_name = groups
         .iter()
         .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
@@ -3878,30 +3802,30 @@ fn row_menu_context(
 
 /// C12: 浮窗数据源——按当前分组结果给出整应用或单个子进程的实时指标。
 struct SnapshotCompareSource {
-    cache: Arc<ProcessSnapshotCache>,
-    split: Arc<Mutex<SplitSettings>>,
+    subscription: SamplerSubscription,
 }
 
 impl crate::compare::CompareSource for SnapshotCompareSource {
     fn sample(&self, keys: &[String]) -> Vec<crate::compare::CompareSample> {
-        let snapshot = self.cache.lock().unwrap().clone();
+        let hub = &self.subscription.hub;
+        let snapshot = hub.cache.lock().unwrap().clone();
         let nb_cpus = snapshot.nb_cpus.max(1) as f32;
-        let mut settings = self.split.lock().unwrap();
-        let groups = group_processes_with(
-            &snapshot.rows,
-            &snapshot.services,
-            &snapshot.windows,
-            &mut settings,
-        );
-        drop(settings);
+        let groups = keys.iter().any(|key| key.starts_with("g:")).then(|| {
+            snapshot.memberships(&hub.split.lock().unwrap())
+        });
 
         keys.iter()
             .map(|key| {
                 let agg = if let Some(gkey) = key.strip_prefix("g:") {
-                    groups
-                        .iter()
-                        .find(|g| group_key(g) == gkey)
-                        .map(group_aggregate)
+                    groups.as_ref()
+                        .and_then(|groups| groups.iter().find(|group| group.key == gkey))
+                        .map(|group| {
+                            let mut result = snapshot.rows[group.root].clone();
+                            for &index in &group.children {
+                                accumulate_group_row(&mut result, &snapshot.rows[index]);
+                            }
+                            result
+                        })
                 } else {
                     key.strip_prefix("p:")
                         .and_then(|s| s.parse::<u32>().ok())
@@ -4175,7 +4099,8 @@ impl ProcessListWindow {
             navigation: Mutex::default(),
             system_handle_trend: Mutex::default(),
             render_pending: AtomicBool::new(false),
-            split: Arc::new(Mutex::new(SplitSettings::load())),
+            split: hub.split.clone(),
+            last_split_observation: Mutex::default(),
             compare: Mutex::new(CompareSelection::new()),
             compare_only: AtomicBool::new(false),
         });
@@ -4636,7 +4561,8 @@ impl ProcessListWindow {
         {
             let weak_fl = ui.as_weak();
             let shared_fl = shared.clone();
-            let cache_fl = cache_tick.clone();
+            let hub_fl = hub.clone();
+            let refresh_fl = refresh_ms_atomic.clone();
             ui.on_compare_float_requested(move || {
                 let Some(ui) = weak_fl.upgrade() else { return };
                 let targets: Vec<CompareTarget> =
@@ -4653,11 +4579,11 @@ impl ProcessListWindow {
                     sync_compare_ui(&ui, &shared_fl);
                     return;
                 }
-                let source: Arc<dyn crate::compare::CompareSource> =
-                    Arc::new(SnapshotCompareSource {
-                        cache: cache_fl.clone(),
-                        split: shared_fl.split.clone(),
-                    });
+                let Ok(subscription) = hub_fl.subscribe_compare(refresh_fl.load(Ordering::Relaxed)) else {
+                    log::warn!("无法启动对比浮窗的进程采样");
+                    return;
+                };
+                let source = Arc::new(SnapshotCompareSource { subscription });
                 let weak_back = ui.as_weak();
                 let back: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let weak = weak_back.clone();
@@ -5594,7 +5520,9 @@ impl ProcessListWindow {
             Duration::from_millis(CPU_REFRESH_MS),
             move || {
                 if let Some(ui) = weak_tick.upgrade() {
-                    if ui.window().is_visible() && !crate::window::size_move_active() {
+                    // 最小化到任务栏时窗口看不见，不必每秒重排重绘；恢复后下一拍自动接上
+                    let shown = ui.window().is_visible() && !crate::window::is_minimized(ui.window());
+                    if shown && !crate::window::size_move_active() {
                         crate::window::reconcile_geometry(ui.window());
                         render_pending_snapshot(
                             &ui,
@@ -6287,6 +6215,7 @@ struct RenderShared {
     render_pending: AtomicBool,
     /// C8/C9/C10: 独立应用边界判定的手动规则与自学习记忆。
     split: Arc<Mutex<SplitSettings>>,
+    last_split_observation: Mutex<Option<Instant>>,
     /// C11: 已加入对比的对象。
     compare: Mutex<CompareSelection>,
     compare_only: AtomicBool,
@@ -6408,13 +6337,14 @@ fn render(
     };
     let mut groups = {
         let mut settings = shared.split.lock().unwrap();
-        settings.observe_survival(&snapshot.rows);
-        group_processes_with(
-            &snapshot.rows,
-            &snapshot.services,
-            &snapshot.windows,
-            &mut settings,
-        )
+        if let Some(full_at) = snapshot.full_at {
+            let mut observed = shared.last_split_observation.lock().unwrap();
+            if observed.is_none_or(|previous| previous < full_at) {
+                settings.observe_survival(&snapshot.rows);
+                *observed = Some(full_at);
+            }
+        }
+        snapshot.groups(&settings)
     };
     let total_groups = groups.len();
     let total_procs = snapshot.rows.len();
@@ -6757,9 +6687,8 @@ fn parse_port(kw: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn c4_dev_columns_data_preserved_while_idle_zeroes_muted() {
-        let row = ProcessRow {
+    fn sample_process_row() -> ProcessRow {
+        ProcessRow {
             pid: 4242,
             created_at: None,
             handle_count: Some(120),
@@ -6780,7 +6709,12 @@ mod tests {
             net_known: true,
             ports: vec![3000, 8080],
             status: "运行中".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn c4_dev_columns_data_preserved_while_idle_zeroes_muted() {
+        let row = sample_process_row();
         let ui_row = row_display(&row, 8, 30.0, false, false, true);
         assert_eq!(ui_row.pid, 4242);
         assert_eq!(ui_row.disk.as_str(), "—");
@@ -6788,6 +6722,102 @@ mod tests {
         assert!(ui_row.cpu_idle);
         assert_eq!(ui_row.port.as_str(), "3000, 8080");
         assert!(!ui_row.port_idle);
+    }
+
+    #[test]
+    fn c8_c10_c12_snapshot_membership_shares_cpu_updates_and_applies_rule_changes() {
+        use crate::app_split::RelationMode;
+        use crate::compare::CompareSource;
+
+        let mut root = sample_process_row();
+        root.cpu_usage = 12.0;
+        let mut child = root.clone();
+        child.pid += 1;
+        child.parent_pid = root.pid;
+        child.name = "companion.exe".into();
+        let pid = root.pid;
+        let child_pid = child.pid;
+        let root_key = format!("g:{}:{pid}", root.name);
+        let mut settings = SplitSettings::default();
+        settings.set_relation(&root.name, &child.name, Some(RelationMode::KeepMerged));
+        let snapshot = ProcessSnapshot {
+            rows: vec![root, child],
+            nb_cpus: 2,
+            ..ProcessSnapshot::default()
+        };
+
+        let first = snapshot.memberships(&settings);
+        let mut cpu_tick = snapshot.clone();
+        cpu_tick.rows[1].cpu_usage = 30.0;
+        assert!(Arc::ptr_eq(&first, &cpu_tick.memberships(&settings)));
+        assert_eq!(group_aggregate(&cpu_tick.groups(&settings)[0]).cpu_usage, 42.0);
+
+        let hub = SharedProcessSampler::new(
+            Some(PathBuf::from("c8-c10-c12-membership-test")),
+            Arc::new(|_| unreachable!()),
+            SamplerTiming::default(),
+        );
+        *hub.cache.lock().unwrap() = Arc::new(cpu_tick);
+        *hub.split.lock().unwrap() = settings;
+        let cache = &hub.cache;
+        let split = &hub.split;
+        let source = SnapshotCompareSource {
+            subscription: hub.register(30_000, true, Arc::new(|| {})),
+        };
+        assert_eq!(source.sample(std::slice::from_ref(&root_key))[0].cpu_pct, 21.0);
+        assert_eq!(collect_group_pids(pid, &root_key, cache, split), [pid, child_pid]);
+
+        split.lock().unwrap().set_relation("node.exe", "companion.exe", Some(RelationMode::Independent));
+        assert_eq!(source.sample(std::slice::from_ref(&root_key))[0].cpu_pct, 6.0);
+        assert_eq!(collect_group_pids(pid, &root_key, cache, split), [pid]);
+
+        let next = ProcessSnapshot {
+            rows: vec![sample_process_row()],
+            ..ProcessSnapshot::default()
+        };
+        assert!(!Arc::ptr_eq(&first, &next.memberships(&split.lock().unwrap())));
+    }
+
+    #[test]
+    fn c12_compare_keeps_shared_samples_fresh_after_detail_closes() {
+        struct TestSource;
+        impl ProcessSnapshotSource for TestSource {
+            fn initial_rows(&mut self) -> Vec<ProcessRow> { vec![sample_process_row()] }
+            fn sample(&mut self) -> Vec<ProcessRow> { self.initial_rows() }
+            fn refresh_cpu_only(&mut self) -> Option<&find_stutter_core::win32::CpuUsageTable> { None }
+            fn cpu_count(&self) -> usize { 1 }
+            fn total_memory(&self) -> u64 { 1 }
+            fn system_mem_summary(&mut self) -> Option<SystemMemSummary> { None }
+            fn service_map(&mut self) -> HashMap<u32, Vec<String>> { HashMap::new() }
+            fn window_map(&mut self) -> HashMap<u32, Vec<crate::window::AppWindowInfo>> { HashMap::new() }
+        }
+
+        let timing = SamplerTiming { min_refresh_ms: 5, ..SamplerTiming::default() };
+        let hub = SharedProcessSampler::new(
+            Some(PathBuf::from("c12-compare-sampler-test")),
+            Arc::new(|_| Box::new(TestSource)),
+            timing,
+        );
+        let (notify, observed) = std::sync::mpsc::channel();
+        let detail = hub.register_inactive(50, Arc::new(move || { let _ = notify.send(()); }));
+        detail.set_active(true).unwrap();
+        let compare = hub.subscribe_compare(10).unwrap();
+        assert_eq!(hub.state.lock().unwrap().min_refresh_ms(&timing), Some(50));
+        let previous = loop {
+            observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            if let Some(at) = hub.cache.lock().unwrap().full_at {
+                break at;
+            }
+        };
+        drop(detail);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.cache.lock().unwrap().full_at <= Some(previous) {
+            assert!(Instant::now() < deadline, "compare lost its shared sampler");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hub.state.lock().unwrap().worker_spawn_count, 1);
+        drop(compare);
+        assert!(!hub.has_active_subscribers());
     }
 
     #[test]

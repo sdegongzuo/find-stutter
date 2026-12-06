@@ -739,7 +739,11 @@ fn current_totals() -> HashMap<u32, PidBytes> {
 
 pub fn alive_instances() -> HashMap<u32, u64> {
     let mut sys = sysinfo::System::new().expect("System 初始化失败");
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
     start_times_of(&sys, sys.processes().keys().copied())
 }
 
@@ -766,7 +770,11 @@ fn refresh_selected_processes(pids: &[u32]) -> (sysinfo::System, Vec<sysinfo::Pi
     let wanted: Vec<_> = pids.iter().map(|pid| sysinfo::Pid::from_u32(*pid)).collect();
     let mut sys = sysinfo::System::new().expect("System 初始化失败");
     if !wanted.is_empty() {
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&wanted), true);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&wanted),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
     }
     (sys, wanted)
 }

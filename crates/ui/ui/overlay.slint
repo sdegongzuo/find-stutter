@@ -18,6 +18,15 @@ component MetricRowCell inherits Rectangle {
 
     property <length> pad-x: 3px;
     property <length> unit-gap: root.unit != "" ? 1.5px : 0px;
+    // C19: 按前缀、数字、单位的实际字宽算出本行所需宽度，供所在列取两行中的较大值
+    out property <length> content-width:
+        root.pad-x * 2
+        + prefix-txt.preferred-width
+        + 2px
+        + value-txt.preferred-width
+        + root.unit-gap
+        + unit-txt.preferred-width
+        + 1px;
 
     height: 19px;
     border-radius: 5px;
@@ -45,17 +54,15 @@ component MetricRowCell inherits Rectangle {
         font-weight: 500;
     }
 
-    Text {
-        x: max(prefix-txt.x + prefix-txt.preferred-width + 2px, unit-txt.x - self.preferred-width - root.unit-gap);
-        width: max(0px, unit-txt.x - self.x - root.unit-gap);
+    // C19: 数字按自身字宽排在单位左侧，不设省略
+    value-txt := Text {
+        x: unit-txt.x - self.preferred-width - root.unit-gap;
         height: 100%;
         vertical-alignment: center;
-        horizontal-alignment: right;
         text: root.value;
         color: root.value-color;
         font-size: root.value-size;
         font-weight: root.value-weight;
-        overflow: elide;
     }
 }
 
@@ -68,8 +75,33 @@ export component Overlay inherits Window {
     in property <length> skin-width: 246px;
     in property <length> skin-height: 48px;
     in property <bool> show-alert-bar: false;
-    width: root.skin-width;
+    // C19: 各列至少放下本列两行里更宽的那一项；窗口取皮肤宽度、数字所需宽度、告警条文案宽度的较大者，短数字仍保持原占位
+    property <length> edge-pad: 6px;
+    property <length> col-gap: 3px;
+    property <length> col-div: 1px;
+    property <length> col1-min: max(cpu-cell.content-width, mem-cell.content-width);
+    out property <length> col2-min: max(today-up-cell.content-width, today-down-cell.content-width);
+    property <length> col3-min: max(live-send-cell.content-width, live-recv-cell.content-width);
+    property <length> badge-min: max(24px, badge-label.preferred-width + 8px);
+    out property <length> metrics-min: root.edge-pad * 2 + root.col1-min + root.col2-min + root.col3-min + root.badge-min + (root.col-gap * 2 + root.col-div) * 3;
+    property <length> alert-need: root.show-alert-bar ? alert-measure.preferred-width + 22px : 0px;
+    width: max(root.skin-width, root.metrics-min, root.alert-need);
+    property <length> slack-total: max(0px, root.width - root.metrics-min);
+    property <length> slack-each: root.slack-total / 3;
+    property <length> col1-w: root.col1-min + root.slack-each;
+    property <length> col2-w: root.col2-min + root.slack-each;
+    property <length> col3-w: root.col3-min + root.slack-total - root.slack-each * 2;
+    property <length> col1-x: root.edge-pad;
+    property <length> div1-x: root.col1-x + root.col1-w + root.col-gap;
+    property <length> col2-x: root.div1-x + root.col-div + root.col-gap;
+    property <length> div2-x: root.col2-x + root.col2-w + root.col-gap;
+    property <length> col3-x: root.div2-x + root.col-div + root.col-gap;
+    property <length> div3-x: root.col3-x + root.col3-w + root.col-gap;
+    property <length> badge-x: root.div3-x + root.col-div + root.col-gap;
     height: root.show-alert-bar ? root.skin-height + 18px : root.skin-height;
+    callback layout-resized(length, length);
+    changed width => { root.layout-resized(self.width, self.height); }
+    changed height => { root.layout-resized(self.width, self.height); }
     always-on-top: true;
     title: "find-stutter";
     icon: @image-url("../assets/find-stutter.svg");
@@ -311,6 +343,15 @@ export component Overlay inherits Window {
             border-color: root.inner-border-color;
         }
 
+        // C19: 与底部告警条同一字号字重，用来量出文案实际宽度
+        alert-measure := Text {
+            y: -40px;
+            text: root.alert-bar-text;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: transparent;
+        }
+
         core-area := Rectangle {
             x: 0px;
             y: 0px;
@@ -319,9 +360,9 @@ export component Overlay inherits Window {
 
             // Col 1: CPU & 内存
             Rectangle {
-                x: 6px;
+                x: root.col1-x;
                 y: 4px;
-                width: 62px;
+                width: root.col1-w;
                 height: parent.height - 8px;
 
                 cpu-cell := MetricRowCell {
@@ -359,18 +400,18 @@ export component Overlay inherits Window {
 
             // Divider 1
             Rectangle {
-                x: 71px;
+                x: root.div1-x;
                 y: 11px;
-                width: 1px;
+                width: root.col-div;
                 height: parent.height - 22px;
                 background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // Col 2: 今日累计流量
             Rectangle {
-                x: 75px;
+                x: root.col2-x;
                 y: 4px;
-                width: 56px;
+                width: root.col2-w;
                 height: parent.height - 8px;
 
                 today-up-cell := MetricRowCell {
@@ -410,18 +451,18 @@ export component Overlay inherits Window {
 
             // Divider 2
             Rectangle {
-                x: 134px;
+                x: root.div2-x;
                 y: 11px;
-                width: 1px;
+                width: root.col-div;
                 height: parent.height - 22px;
                 background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // Col 3: 实时网速
             Rectangle {
-                x: 138px;
+                x: root.col3-x;
                 y: 4px;
-                width: 70px;
+                width: root.col3-w;
                 height: parent.height - 8px;
 
                 live-send-cell := MetricRowCell {
@@ -461,18 +502,18 @@ export component Overlay inherits Window {
 
             // Divider 3
             Rectangle {
-                x: 211px;
+                x: root.div3-x;
                 y: 11px;
-                width: 1px;
+                width: root.col-div;
                 height: parent.height - 22px;
                 background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // C14: 平时保留柔和克制的数字入口，新卡顿刚发生时短暂亮起提醒
             stutter-badge := Rectangle {
-                x: 216px;
+                x: root.badge-x;
                 y: 8px;
-                width: 24px;
+                width: root.badge-min;
                 height: parent.height - 16px;
                 border-radius: 7px;
                 border-width: root.stutter-alert-active ? 1px : 0px;
@@ -494,8 +535,8 @@ export component Overlay inherits Window {
                     background: root.badge-active-dot;
                 }
 
-                Text {
-                    width: 100%;
+                badge-label := Text {
+                    x: (parent.width - self.preferred-width) / 2;
                     height: 100%;
                     vertical-alignment: center;
                     horizontal-alignment: center;
@@ -528,16 +569,13 @@ export component Overlay inherits Window {
             }
 
             Text {
-                x: 8px;
-                width: parent.width - 16px;
+                x: (parent.width - self.preferred-width) / 2;
                 height: 100%;
                 vertical-alignment: center;
-                horizontal-alignment: center;
                 text: root.alert-bar-text;
                 color: root.alert-bar-fg;
                 font-size: 10.5px;
                 font-weight: 600;
-                overflow: elide;
             }
         }
     }

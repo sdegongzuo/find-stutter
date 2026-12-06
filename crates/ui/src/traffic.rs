@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
-use find_stutter_core::logger::{daily_network_traffic_detail, DailyTraffic, DailyTrafficDetail};
+use find_stutter_core::logger::{DailyTraffic, DailyTrafficCache, DailyTrafficDetail};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 mod process_detail;
@@ -133,6 +133,7 @@ impl Drop for LoadInFlight {
 
 pub struct TrafficHistory {
     db_path: PathBuf,
+    query_cache: Mutex<Option<DailyTrafficCache>>,
     daily: Mutex<CacheState>,
     detail: Mutex<process_detail::DetailState>,
     gate: Arc<Mutex<LoadGate>>,
@@ -505,6 +506,7 @@ impl TrafficHistory {
     pub fn new(db_path: PathBuf) -> Self {
         Self {
             db_path,
+            query_cache: Mutex::default(),
             daily: Mutex::new(CacheState::default()),
             detail: Mutex::default(),
             gate: Arc::new(Mutex::new(LoadGate::default())),
@@ -539,7 +541,8 @@ impl TrafficHistory {
         let spawned = std::thread::Builder::new()
             .name("traffic-daily".into())
             .spawn(move || {
-                let outcome = query_daily(&history.db_path);
+                let outcome =
+                    query_daily(&history.db_path, &mut history.query_cache.lock().unwrap());
                 let _ = slint::invoke_from_event_loop(move || {
                     let _in_flight = in_flight;
                     history.handle_outcome(source, outcome);
@@ -589,7 +592,7 @@ impl TrafficHistory {
 }
 
 
-fn query_daily(db_path: &Path) -> TrafficOutcome {
+fn query_daily(db_path: &Path, cache: &mut Option<DailyTrafficCache>) -> TrafficOutcome {
 
     let since = (Utc::now() - ChronoDuration::days(LOOKBACK_DAYS))
         .format("%Y-%m-%dT%H:%M:%S")
@@ -601,7 +604,7 @@ fn query_daily(db_path: &Path) -> TrafficOutcome {
             return TrafficOutcome::Failed(format!("打开数据库失败：{e}"));
         }
     };
-    let mut rows = match daily_network_traffic_detail(&conn, &since) {
+    let mut rows = match DailyTrafficCache::refresh(cache, &conn, &since) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("历史流量统计：每日流量查询失败 ({})", e);

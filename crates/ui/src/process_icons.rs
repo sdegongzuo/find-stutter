@@ -1,48 +1,78 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
-#[derive(Clone)]
-pub struct IconRgba {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+type IconPixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+const MAX_CACHED_ICONS: usize = 512;
+const MAX_CACHED_ICON_BYTES: usize = 2 * 1024 * 1024;
+
+struct CachedIcon {
+    pixels: Option<IconPixels>,
+    last_used: Instant,
 }
 
-impl IconRgba {
-    pub fn to_slint_image(&self) -> slint::Image {
-        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(self.width, self.height);
-        let dst = buf.make_mut_bytes();
-        if dst.len() == self.rgba.len() {
-            dst.copy_from_slice(&self.rgba);
+#[derive(Default)]
+struct IconCache {
+    entries: HashMap<String, CachedIcon>,
+    bytes: usize,
+}
+
+impl IconCache {
+    fn get(&mut self, key: &str) -> Option<Option<IconPixels>> {
+        let cached = self.entries.get_mut(key)?;
+        cached.last_used = Instant::now();
+        Some(cached.pixels.clone())
+    }
+
+    fn insert(&mut self, key: String, pixels: Option<IconPixels>) {
+        let bytes = pixels.as_ref().map_or(0, |icon| icon.as_bytes().len());
+        if bytes > MAX_CACHED_ICON_BYTES {
+            return;
         }
-        slint::Image::from_rgba8(buf)
+        while self.entries.len() >= MAX_CACHED_ICONS || self.bytes + bytes > MAX_CACHED_ICON_BYTES {
+            let Some((oldest, _)) = self.entries.iter().min_by_key(|(_, icon)| icon.last_used) else {
+                break;
+            };
+            let oldest = oldest.clone();
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes -= removed.pixels.map_or(0, |icon| icon.as_bytes().len());
+            }
+        }
+        self.bytes += bytes;
+        self.entries.insert(key, CachedIcon { pixels, last_used: Instant::now() });
     }
 }
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<IconRgba>>>>> = OnceLock::new();
-static DEFAULT_EXE_ICON: OnceLock<Option<Arc<IconRgba>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<IconCache>> = OnceLock::new();
+static DEFAULT_EXE_ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
 
-fn icon_cache() -> &'static Mutex<HashMap<String, Option<Arc<IconRgba>>>> {
-    ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn default_exe_icon() -> Option<Arc<IconRgba>> {
+fn default_exe_icon() -> Option<IconPixels> {
     DEFAULT_EXE_ICON
-        .get_or_init(|| extract_generic_exe_icon(32).map(Arc::new))
+        .get_or_init(|| extract_generic_exe_icon(32))
         .clone()
 }
 
-pub fn icon_for_exe_path(path: &str) -> Option<Arc<IconRgba>> {
+pub fn icon_for_exe_path(path: &str) -> Option<IconPixels> {
     let key = path.trim().to_ascii_lowercase();
     if key.is_empty() {
         return default_exe_icon();
     }
-    if let Some(cached) = icon_cache().lock().unwrap().get(&key) {
-        return cached.clone().or_else(default_exe_icon);
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(IconCache::default()));
+    if let Some(cached) = cache.lock().unwrap().get(&key) {
+        return cached.or_else(default_exe_icon);
     }
-    let extracted = extract_icon_from_path(path, 32).map(Arc::new);
-    icon_cache().lock().unwrap().insert(key, extracted.clone());
+    let extracted = extract_icon_from_path(path.trim(), 32);
+    let mut cache = cache.lock().unwrap();
+    if let Some(cached) = cache.get(&key) {
+        return cached.or_else(default_exe_icon);
+    }
+    cache.insert(key, extracted.clone());
     extracted.or_else(default_exe_icon)
+}
+
+pub fn ui_icon(exe_path: Option<&str>) -> Option<slint::Image> {
+    exe_path.map_or_else(default_exe_icon, icon_for_exe_path)
+        .map(slint::Image::from_rgba8)
 }
 
 #[cfg(windows)]
@@ -51,7 +81,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn extract_generic_exe_icon(size: i32) -> Option<IconRgba> {
+fn extract_generic_exe_icon(size: i32) -> Option<IconPixels> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows::Win32::UI::Shell::{
@@ -81,12 +111,12 @@ fn extract_generic_exe_icon(size: i32) -> Option<IconRgba> {
 }
 
 #[cfg(not(windows))]
-fn extract_generic_exe_icon(_size: i32) -> Option<IconRgba> {
+fn extract_generic_exe_icon(_size: i32) -> Option<IconPixels> {
     None
 }
 
 #[cfg(windows)]
-fn extract_icon_from_path(path: &str, size: i32) -> Option<IconRgba> {
+fn extract_icon_from_path(path: &str, size: i32) -> Option<IconPixels> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
@@ -114,7 +144,7 @@ fn extract_icon_from_path(path: &str, size: i32) -> Option<IconRgba> {
 }
 
 #[cfg(not(windows))]
-fn extract_icon_from_path(_path: &str, _size: i32) -> Option<IconRgba> {
+fn extract_icon_from_path(_path: &str, _size: i32) -> Option<IconPixels> {
     None
 }
 
@@ -175,7 +205,7 @@ fn render_hicon_on_bg(
 #[cfg(windows)]
 fn extract_native_argb_icon(
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
-) -> Option<IconRgba> {
+) -> Option<IconPixels> {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
@@ -263,11 +293,7 @@ fn extract_native_argb_icon(
             dst[3] = src[3];
         }
 
-        Some(IconRgba {
-            width: w as u32,
-            height: h as u32,
-            rgba,
-        })
+        Some(IconPixels::clone_from_slice(&rgba, w as u32, h as u32))
     }
 }
 
@@ -275,7 +301,7 @@ fn extract_native_argb_icon(
 fn hicon_to_rgba(
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
     size: i32,
-) -> Option<IconRgba> {
+) -> Option<IconPixels> {
     if let Some(native) = extract_native_argb_icon(hicon) {
         return Some(native);
     }
@@ -314,9 +340,5 @@ fn hicon_to_rgba(
         return None;
     }
 
-    Some(IconRgba {
-        width: size as u32,
-        height: size as u32,
-        rgba,
-    })
+    Some(IconPixels::clone_from_slice(&rgba, size as u32, size as u32))
 }

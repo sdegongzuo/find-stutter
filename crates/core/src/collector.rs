@@ -2,16 +2,17 @@ use crate::types::{ProcessBrief, Sample};
 use chrono::Utc;
 use log::{error, warn};
 use std::collections::HashMap;
-use sysinfo::{Networks, System};
+use sysinfo::System;
 use wmi::{Variant, WMIConnection};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HANDLE, LPARAM, SetLastError,
     WPARAM,
 };
 use windows::Win32::System::Threading::{
-    GetGuiResources, GetProcessHandleCount, GetProcessIoCounters, OpenProcess, GR_GDIOBJECTS,
-    GR_USEROBJECTS, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetGuiResources, GetProcessHandleCount, GetProcessIoCounters, OpenProcess,
+    QueryFullProcessImageNameW, GR_GDIOBJECTS, GR_USEROBJECTS, IO_COUNTERS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
@@ -185,6 +186,15 @@ impl ProcessFingerprintSampler {
     }
 
 
+    fn exe_path(h: HANDLE) -> Option<String> {
+        unsafe {
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
     fn io_bytes(h: HANDLE) -> Option<(u64, u64)> {
         unsafe {
             let mut io = IO_COUNTERS::default();
@@ -194,18 +204,15 @@ impl ProcessFingerprintSampler {
     }
 
 
-    fn sample(&mut self, sys: &System, pids: &[u32]) -> HashMap<u32, ProcessFingerprint> {
+    fn sample(&mut self, pids: &[u32]) -> HashMap<u32, ProcessFingerprint> {
         let now = std::time::Instant::now();
         let elapsed = self.io_last.map(|t| t.elapsed().as_secs_f64());
         let mut out = HashMap::new();
         for &pid in pids {
             let mut fp = ProcessFingerprint::default();
 
-            if let Some(proc) = sys.process(sysinfo::Pid::from_u32(pid)) {
-                fp.exe_path = proc.exe().map(|p| p.to_string_lossy().into_owned());
-            }
-
             if let Some(h) = Self::open_process(pid) {
+                fp.exe_path = Self::exe_path(h);
                 fp.handle_count = Self::handle_count(h);
                 fp.gdi_objects = Some(Self::gdi_objects(h));
                 fp.user_objects = Some(Self::user_objects(h));
@@ -225,103 +232,6 @@ impl ProcessFingerprintSampler {
         }
         self.io_last = Some(now);
         out
-    }
-}
-
-
-struct CommitPdh {
-    query: PDH_HQUERY,
-    committed_counter: PDH_HCOUNTER,
-    limit_counter: PDH_HCOUNTER,
-}
-
-impl CommitPdh {
-    fn new() -> Option<Self> {
-        unsafe {
-            let mut query: PDH_HQUERY = PDH_HQUERY::default();
-            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != ERROR_SUCCESS.0 {
-                warn!("PdhOpenQueryW (commit) failed");
-                return None;
-            }
-
-            let mut committed_counter: PDH_HCOUNTER = PDH_HCOUNTER::default();
-            let mut limit_counter: PDH_HCOUNTER = PDH_HCOUNTER::default();
-
-            let committed_path = w!(r"\Memory\Committed Bytes");
-            let limit_path = w!(r"\Memory\Commit Limit");
-
-            if PdhAddEnglishCounterW(query, committed_path, 0, &mut committed_counter)
-                != ERROR_SUCCESS.0
-            {
-                warn!("PdhAddEnglishCounterW (committed) failed");
-                PdhCloseQuery(query);
-                return None;
-            }
-            if PdhAddEnglishCounterW(query, limit_path, 0, &mut limit_counter) != ERROR_SUCCESS.0
-            {
-                warn!("PdhAddEnglishCounterW (limit) failed");
-                PdhCloseQuery(query);
-                return None;
-            }
-
-
-            PdhCollectQueryData(query);
-
-            Some(Self {
-                query,
-                committed_counter,
-                limit_counter,
-            })
-        }
-    }
-
-
-    fn sample(&self) -> (u64, u64) {
-        unsafe {
-            if PdhCollectQueryData(self.query) != ERROR_SUCCESS.0 {
-                return (0, 0);
-            }
-
-            let mut committed_val: PDH_FMT_COUNTERVALUE = PDH_FMT_COUNTERVALUE::default();
-            let mut limit_val: PDH_FMT_COUNTERVALUE = PDH_FMT_COUNTERVALUE::default();
-
-            if PdhGetFormattedCounterValue(
-                self.committed_counter,
-                PDH_FMT_LARGE,
-                None,
-                &mut committed_val,
-            ) != ERROR_SUCCESS.0
-            {
-                return (0, 0);
-            }
-            if PdhGetFormattedCounterValue(self.limit_counter, PDH_FMT_LARGE, None, &mut limit_val)
-                != ERROR_SUCCESS.0
-            {
-                return (0, 0);
-            }
-
-
-            let committed = if committed_val.CStatus == 0 {
-                committed_val.Anonymous.largeValue.max(0) as u64
-            } else {
-                0
-            };
-            let limit = if limit_val.CStatus == 0 {
-                limit_val.Anonymous.largeValue.max(0) as u64
-            } else {
-                0
-            };
-
-            (committed, limit)
-        }
-    }
-}
-
-impl Drop for CommitPdh {
-    fn drop(&mut self) {
-        unsafe {
-            PdhCloseQuery(self.query);
-        }
     }
 }
 
@@ -414,9 +324,34 @@ struct SysPdh {
     query: PDH_HQUERY,
     disk_time: Option<PDH_HCOUNTER>,
     disk_avg_io: Option<PDH_HCOUNTER>,
-    dpc_time: Option<PDH_HCOUNTER>,
-    interrupt_time: Option<PDH_HCOUNTER>,
     ctx_switch: Option<PDH_HCOUNTER>,
+}
+
+/// DPC / 中断占比：由各核累计时间求差得到，口径与 PDH 的 `Processor(_Total)\% DPC Time` 一致。
+#[derive(Default)]
+struct DpcInterrupt {
+    prev: Option<(u64, u64)>,
+    at: Option<std::time::Instant>,
+    cores: f64,
+}
+
+impl DpcInterrupt {
+    fn sample(&mut self) -> (f32, f32) {
+        let now = std::time::Instant::now();
+        let Some(cur) = crate::win32::dpc_interrupt_100ns() else { return (0.0, 0.0) };
+        let out = match (self.prev, self.at) {
+            (Some(prev), Some(at)) => {
+                let dt = now.saturating_duration_since(at).as_secs_f64();
+                let cores = self.cores;
+                let pct = |d: u64| (d as f64 / 1e7 / dt / cores * 100.0) as f32;
+                (pct(cur.0.saturating_sub(prev.0)), pct(cur.1.saturating_sub(prev.1)))
+            }
+            _ => (0.0, 0.0),
+        };
+        self.prev = Some(cur);
+        self.at = Some(now);
+        out
+    }
 }
 
 impl SysPdh {
@@ -431,8 +366,6 @@ impl SysPdh {
 
             let mut disk_time: Option<PDH_HCOUNTER> = None;
             let mut disk_avg_io: Option<PDH_HCOUNTER> = None;
-            let mut dpc_time: Option<PDH_HCOUNTER> = None;
-            let mut interrupt_time: Option<PDH_HCOUNTER> = None;
             let mut ctx_switch: Option<PDH_HCOUNTER> = None;
 
             let mut c: PDH_HCOUNTER;
@@ -453,22 +386,6 @@ impl SysPdh {
                 warn!("SysPdh: 计数器不可用（已禁用该字段）: \\PhysicalDisk(_Total)\\Avg. Disk sec/Transfer");
             }
             c = PDH_HCOUNTER::default();
-            if PdhAddEnglishCounterW(query, w!(r"\Processor(_Total)\% DPC Time"), 0, &mut c)
-                == ERROR_SUCCESS.0
-            {
-                dpc_time = Some(c);
-            } else {
-                warn!("SysPdh: 计数器不可用（已禁用该字段）: \\Processor(_Total)\\% DPC Time");
-            }
-            c = PDH_HCOUNTER::default();
-            if PdhAddEnglishCounterW(query, w!(r"\Processor(_Total)\% Interrupt Time"), 0, &mut c)
-                == ERROR_SUCCESS.0
-            {
-                interrupt_time = Some(c);
-            } else {
-                warn!("SysPdh: 计数器不可用（已禁用该字段）: \\Processor(_Total)\\% Interrupt Time");
-            }
-            c = PDH_HCOUNTER::default();
             if PdhAddEnglishCounterW(query, w!(r"\System\Context Switches/sec"), 0, &mut c)
                 == ERROR_SUCCESS.0
             {
@@ -478,12 +395,7 @@ impl SysPdh {
             }
 
 
-            if disk_time.is_none()
-                && disk_avg_io.is_none()
-                && dpc_time.is_none()
-                && interrupt_time.is_none()
-                && ctx_switch.is_none()
-            {
+            if disk_time.is_none() && disk_avg_io.is_none() && ctx_switch.is_none() {
                 warn!("SysPdh: 所有系统级计数器均不可用，放弃采集");
                 PdhCloseQuery(query);
                 return None;
@@ -496,8 +408,6 @@ impl SysPdh {
                 query,
                 disk_time,
                 disk_avg_io,
-                dpc_time,
-                interrupt_time,
                 ctx_switch,
             })
         }
@@ -525,16 +435,14 @@ impl SysPdh {
 
             let dt = get(self.disk_time);
             let dio = get(self.disk_avg_io);
-            let dpc = get(self.dpc_time);
-            let intr = get(self.interrupt_time);
             let ctx = get(self.ctx_switch);
 
             SysSample {
                 disk_busy_percent: dt,
 
                 disk_avg_io_ms: (dio * 1000.0),
-                dpc_percent: dpc,
-                interrupt_percent: intr,
+                dpc_percent: 0.0,
+                interrupt_percent: 0.0,
                 context_switches_per_sec: ctx,
             }
         }
@@ -638,12 +546,13 @@ impl NetRateBaseline {
 
 pub struct Collector {
     sys: System,
-    networks: Networks,
+
+    process_table: crate::win32::CpuUsageTable,
 
     net_baseline: NetRateBaseline,
     tick: u32,
     disk_pdh: Option<DiskPdh>,
-    commit_pdh: Option<CommitPdh>,
+    dpc_interrupt: DpcInterrupt,
     paging_pdh: Option<PagingPdh>,
 
     sys_pdh: Option<SysPdh>,
@@ -656,29 +565,25 @@ pub struct Collector {
 
 impl Collector {
     pub fn new() -> Self {
-        let mut sys = System::new_all().expect("System 初始化失败");
-        sys.refresh_all();
+        let mut sys = System::new().expect("System 初始化失败");
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let mut process_table = crate::win32::CpuUsageTable::default();
+        process_table.refresh();
 
 
         let net_baseline_at = std::time::Instant::now();
-        let networks = Networks::new_with_refreshed_list().expect("Networks 初始化失败");
 
 
         let mut net_baseline = NetRateBaseline::new();
 
-        let _ = net_baseline.sample(
-            net_baseline_at,
-            networks.iter().map(|(name, data)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    data.total_transmitted(),
-                    data.total_received(),
-                )
-            }),
-        );
+        let _ = net_baseline.sample(net_baseline_at, crate::win32::interface_octets());
 
         let disk_pdh = DiskPdh::new();
-        let commit_pdh = CommitPdh::new();
+        let dpc_interrupt = DpcInterrupt {
+            cores: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64,
+            ..Default::default()
+        };
         let paging_pdh = PagingPdh::new();
         let sys_pdh = SysPdh::new();
 
@@ -693,11 +598,11 @@ impl Collector {
 
         Self {
             sys,
-            networks,
+            process_table,
             net_baseline,
             tick: 0,
             disk_pdh,
-            commit_pdh,
+            dpc_interrupt,
             paging_pdh,
             sys_pdh,
             fingerprint: ProcessFingerprintSampler::new(),
@@ -712,9 +617,17 @@ impl Collector {
 
 
     pub fn collect_with(&mut self, need_processes: bool) -> Sample {
+        self.collect_with_process_refresh(need_processes, false)
+    }
+
+    pub fn collect_with_process_refresh(
+        &mut self,
+        need_processes: bool,
+        refresh_process_table: bool,
+    ) -> Sample {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.networks.refresh(true);
+        let interfaces = crate::win32::interface_octets();
 
 
         let net_sampled_at = std::time::Instant::now();
@@ -723,8 +636,8 @@ impl Collector {
         self.tick = self.tick.wrapping_add(1);
 
 
-        if need_processes || tick % PROCESS_REFRESH_EVERY_TICKS == 0 {
-            self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        if need_processes || refresh_process_table || tick % PROCESS_REFRESH_EVERY_TICKS == 0 {
+            self.process_table.refresh();
         }
 
         let cpu_usage = self.sys.global_cpu_usage();
@@ -753,26 +666,16 @@ impl Collector {
 
         let mut net_sent_total = 0u64;
         let mut net_recv_total = 0u64;
-        for (_name, data) in self.networks.iter() {
-            net_sent_total += data.total_transmitted();
-            net_recv_total += data.total_received();
+        for (_name, sent, recv) in &interfaces {
+            net_sent_total += sent;
+            net_recv_total += recv;
         }
 
 
         let (net_sent_bps, net_recv_bps, net_sent_bytes_delta, net_recv_bytes_delta) =
-            self.net_baseline.sample(
-            net_sampled_at,
-            self.networks.iter().map(|(name, data)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    data.total_transmitted(),
-                    data.total_received(),
-                )
-            }),
-        );
+            self.net_baseline.sample(net_sampled_at, interfaces);
 
-
-        let process_count = self.sys.processes().len();
+        let process_count = self.process_table.rows.len();
 
 
         let (disk_read_bps, disk_write_bps) = match &self.disk_pdh {
@@ -781,10 +684,7 @@ impl Collector {
         };
 
 
-        let (commit_bytes, commit_limit) = match &self.commit_pdh {
-            Some(c) => c.sample(),
-            None => (0, 0),
-        };
+        let (commit_bytes, commit_limit) = crate::win32::commit_bytes().unwrap_or((0, 0));
 
 
         let page_reads_per_sec = match &self.paging_pdh {
@@ -793,10 +693,11 @@ impl Collector {
         };
 
 
-        let sys = match &self.sys_pdh {
+        let mut sys = match &self.sys_pdh {
             Some(s) => s.sample(),
             None => SysSample::default(),
         };
+        (sys.dpc_percent, sys.interrupt_percent) = self.dpc_interrupt.sample();
 
 
         let (cpu_freq, cpu_temp) = if tick % SLOW_FREQ_TEMP_TICKS == 0 {
@@ -853,26 +754,36 @@ impl Collector {
     }
 
 
+    pub fn process_instances(&self) -> HashMap<u32, u64> {
+        if self.process_table.rows.is_empty() {
+            return crate::net_tracer::alive_instances();
+        }
+        self.process_table
+            .rows
+            .iter()
+            .map(|row| (row.pid, row.start_time_unix().unwrap_or_default()))
+            .collect()
+    }
+
     fn collect_top_processes(&mut self) -> Vec<ProcessBrief> {
         let picks: Vec<(u32, f32, u64)> = self
-            .sys
-            .processes()
+            .process_table
+            .rows
             .iter()
-            .map(|(pid, p)| (pid.as_u32(), p.cpu_usage(), p.memory() / (1024 * 1024)))
+            .map(|r| (r.pid, self.process_table.cpu.get(&r.pid).copied().unwrap_or(0.0), r.working_set / (1024 * 1024)))
             .collect();
         let chosen = select_top_pid_order(picks, 8, 8, 12);
 
 
-        let procs = self.sys.processes();
+        let table = &self.process_table;
         let mut top: Vec<ProcessBrief> = chosen
             .iter()
             .filter_map(|&pid| {
-                let p = procs.get(&sysinfo::Pid::from_u32(pid))?;
-                Some(ProcessBrief {
+                let r = table.rows.iter().find(|r| r.pid == pid)?;                Some(ProcessBrief {
                     pid,
-                    name: p.name().to_string_lossy().into_owned(),
-                    cpu_usage_percent: p.cpu_usage(),
-                    mem_used_mb: p.memory() / (1024 * 1024),
+                    name: r.name.clone(),
+                    cpu_usage_percent: table.cpu.get(&pid).copied().unwrap_or(0.0),
+                    mem_used_mb: r.working_set / (1024 * 1024),
                     ..Default::default()
                 })
             })
@@ -880,7 +791,7 @@ impl Collector {
 
 
         let pids: Vec<u32> = top.iter().map(|p| p.pid).collect();
-        let fps = self.fingerprint.sample(&self.sys, &pids);
+        let fps = self.fingerprint.sample(&pids);
         for p in top.iter_mut() {
             if let Some(fp) = fps.get(&p.pid) {
                 fp.apply_to(p);
@@ -1000,4 +911,27 @@ pub fn aggregate_gpu_utilization(per_engine: &[Option<u64>]) -> Option<f32> {
         .iter()
         .fold(0u64, |acc, v| acc.saturating_add(v.unwrap_or(0)));
     Some((sum as f32).min(100.0))
+}
+
+
+#[cfg(test)]
+mod tmp_loop_cost {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn tmp_collect_loop() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let mut c = Collector::new();
+        let n: u32 = std::env::var("TMP_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let mut worst = 0u128;
+        for i in 0..n {
+            let t = std::time::Instant::now();
+            let s = c.collect_with(i % 30 == 29);
+            worst = worst.max(t.elapsed().as_millis());
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            eprintln!("tick {i}: procs {} net {}/{} B/s commit {} dpc {:.2} intr {:.2} ctx {:.0} disk {}/{} busy {:.1}%", s.process_count, s.net_sent_bps, s.net_recv_bps, s.commit_bytes, s.dpc_percent, s.interrupt_percent, s.context_switches_per_sec, s.disk_read_bps, s.disk_write_bps, s.disk_busy_percent);
+        }
+        eprintln!("worst tick wall ms: {worst}");
+    }
 }

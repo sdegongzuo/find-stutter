@@ -1231,80 +1231,26 @@ fn query_object_type_names() -> HashMap<u16, String> {
 
 #[cfg(windows)]
 fn query_system_handle_types() -> Vec<(String, u32)> {
-    use windows::Wdk::System::SystemInformation::{
-        NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
-    };
-
-    const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
-        SYSTEM_INFORMATION_CLASS(64);
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SystemHandleTableEntryInfoEx {
-        object: *mut core::ffi::c_void,
-        unique_process_id: usize,
-        handle_value: usize,
-        granted_access: u32,
-        creator_back_trace_index: u16,
-        object_type_index: u16,
-        handle_attributes: u32,
-        reserved: u32,
-    }
-
     let type_names = query_object_type_names();
-    let mut buf_len: u32 = 24 * 1024 * 1024;
-    let mut buf = Vec::new();
-    for _ in 0..3 {
-        buf.resize(buf_len as usize, 0u8);
-        let mut need: u32 = 0;
-        let nt = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_EXTENDED_HANDLE_INFORMATION,
-                buf.as_mut_ptr() as _,
-                buf_len,
-                &mut need,
-            )
-        };
-        if nt.is_ok() {
-            let header = std::mem::size_of::<usize>() * 2;
-            let item_sz = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
-            if buf.len() < header {
-                return Vec::new();
-            }
-            let count = unsafe { (buf.as_ptr() as *const usize).read_unaligned() };
-            let max_items = buf.len().saturating_sub(header) / item_sz;
-            let n = count.min(max_items);
-            let mut counts: HashMap<u16, u32> = HashMap::new();
-            for i in 0..n {
-                let ptr = unsafe {
-                    buf.as_ptr().add(header + i * item_sz) as *const SystemHandleTableEntryInfoEx
-                };
-                let entry = unsafe { ptr.read_unaligned() };
-                if entry.unique_process_id == 4 {
-                    *counts.entry(entry.object_type_index).or_insert(0) += 1;
-                }
-            }
-            let mut pairs: Vec<(String, u32)> = counts
-                .into_iter()
-                .filter(|(_, c)| *c >= 20)
-                .map(|(idx, c)| {
-                    let label = type_names
-                        .get(&idx)
-                        .cloned()
-                        .unwrap_or_else(|| format!("Type#{idx}"));
-                    (label, c)
-                })
-                .collect();
-            pairs.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
-            return pairs;
-        } else if nt.0 == STATUS_INFO_LENGTH_MISMATCH && need > 0 {
-            buf_len = need.saturating_add(4 * 1024 * 1024).min(96 * 1024 * 1024);
-        } else {
-            return Vec::new();
+    let mut counts: HashMap<u16, u32> = HashMap::new();
+    find_stutter_core::win32::visit_system_handles(|pid, _, type_index| {
+        if pid == 4 {
+            *counts.entry(type_index).or_insert(0) += 1;
         }
-    }
-    Vec::new()
+    });
+    let mut pairs: Vec<(String, u32)> = counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 20)
+        .map(|(idx, count)| {
+            let label = type_names
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| format!("Type#{idx}"));
+            (label, count)
+        })
+        .collect();
+    pairs.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    pairs
 }
 
 #[cfg(not(windows))]

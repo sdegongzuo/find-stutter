@@ -89,7 +89,7 @@ pub fn apply_taskbar_metrics(ui: &crate::Taskbar, state: &OverlayState) {
     use slint::{Brush, SharedString};
 
 
-    let skin = &state.skin;
+    let skin = state.skin();
     ui.set_skin_bg(Brush::SolidColor(
         crate::overlay::parse_color(&skin.background_color)
             .unwrap_or(slint::Color::from_rgb_u8(0xf5, 0xf5, 0xf7)),

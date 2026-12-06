@@ -1,12 +1,14 @@
 //! 进程资源对比：对比项选择、多关键词筛选、走势采样与置顶对比浮窗。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer, SharedString};
+use slint::{ComponentHandle, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 /// 曲线保留窗口：默认 5 分钟，可配置在 1~5 分钟之间。
 pub const DEFAULT_WINDOW_SECS: u64 = 300;
@@ -561,6 +563,19 @@ fn fmt_total(v: u64) -> String {
     }
 }
 
+fn comparison_totals(a: &CompareStats, b: &CompareStats) -> [String; 5] {
+    if !a.has_current || !b.has_current {
+        return std::array::from_fn(|_| "—".to_string());
+    }
+    [
+        fmt_cpu(f64::from(a.cpu_pct) + f64::from(b.cpu_pct)),
+        crate::process_list::format_mem(a.private_working_set.saturating_add(b.private_working_set)),
+        crate::process_list::format_mem(a.commit.saturating_add(b.commit)),
+        fmt_rate(a.net_bps.saturating_add(b.net_bps) as f64),
+        fmt_total(a.net_total.saturating_add(b.net_total)),
+    ]
+}
+
 fn window_label(secs: u64) -> String {
     if secs % 60 == 0 {
         format!("近 {} 分钟", secs / 60)
@@ -581,22 +596,6 @@ const CHART_LOGICAL_H: u32 = 100;
 const WINDOW_LOGICAL_W: f32 = 402.0;
 const WINDOW_LOGICAL_H: f32 = 640.0;
 
-fn rgb_to_rgba8(rgb: &[u8], w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    {
-        let slice = buffer.make_mut_slice();
-        for i in 0..(w * h) as usize {
-            slice[i] = Rgba8Pixel {
-                r: rgb[i * 3],
-                g: rgb[i * 3 + 1],
-                b: rgb[i * 3 + 2],
-                a: 0xFF,
-            };
-        }
-    }
-    buffer
-}
-
 /// 画一条对比曲线图（多对象两色叠加，浅色底）。在后台线程调用。
 pub fn render_compare_chart(
     series: &[ChartSeries],
@@ -605,18 +604,19 @@ pub fn render_compare_chart(
     window_secs: u64,
     y_bytes: bool,
     scale: u32,
-) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
     if series.iter().all(|s| s.points.is_empty()) {
         return None;
     }
     let width = width.max(1);
     let height = height.max(1);
     let scale = scale.clamp(1, 3);
-    let mut rgb: Vec<u8> = vec![0xFF; (width * height * 3) as usize];
+    let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
 
     {
         use plotters::prelude::*;
-        let root = BitMapBackend::with_buffer(&mut rgb, (width, height)).into_drawing_area();
+        let root = BitMapBackend::with_buffer(pixels.make_mut_bytes(), (width, height))
+            .into_drawing_area();
         root.fill(&RGBColor(0xff, 0xff, 0xff)).ok();
 
         let max_y = series
@@ -683,7 +683,7 @@ pub fn render_compare_chart(
         root.present().ok();
     }
 
-    Some(rgb_to_rgba8(&rgb, width, height))
+    Some(pixels)
 }
 
 fn fmt_chart_bytes(b: f64) -> String {
@@ -724,24 +724,45 @@ struct Frame {
     rows: Vec<RowPayload>,
     show_diff: bool,
     diffs: [String; 5],
+    totals: [String; 5],
     hot: [bool; 5],
-    /// 本帧是否画出了曲线图（所有对象都还没有采样点时为 false）。
-    has_charts: bool,
-    cpu_chart: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    mem_chart: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    cpu_chart: Option<SharedPixelBuffer<Rgb8Pixel>>,
+    mem_chart: Option<SharedPixelBuffer<Rgb8Pixel>>,
 }
 
 struct Shared {
     targets: Mutex<Vec<CompareTarget>>,
     buffer: Mutex<SeriesBuffer>,
+    pending_frame: Mutex<Option<Frame>>,
     pinned: AtomicBool,
     paused: AtomicBool,
     closed: AtomicBool,
-    stop: AtomicBool,
+    worker: OnceLock<Thread>,
     /// 目标或重置变化时递增，用于丢弃过期的推送。
     epoch: AtomicU64,
     /// 窗口缩放比，由 UI 线程刷新，供后台线程按物理像素绘图。
     scale: AtomicU64,
+}
+
+impl Shared {
+    fn stop_worker(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+}
+
+fn close_compare(ui: &crate::CompareWindow, shared: &Shared, timer: &slint::Timer) {
+    timer.stop();
+    shared.stop_worker();
+    shared.pending_frame.lock().take();
+    shared.buffer.lock().retain_keys(&[]);
+    TARGET_ICONS.with(|cell| cell.borrow_mut().clear());
+    ui.set_targets(Default::default());
+    ui.set_cpu_chart(Default::default());
+    ui.set_memory_chart(Default::default());
+    ui.set_has_charts(false);
 }
 
 thread_local! {
@@ -762,7 +783,52 @@ fn sub_label(t: &CompareTarget) -> String {
     }
 }
 
-fn build_frame(shared: &Shared, now_ms: u64, scale: u32) -> Frame {
+#[derive(Default)]
+struct CachedChart {
+    series: Vec<ChartSeries>,
+    window_secs: u64,
+    scale: u32,
+    bytes: bool,
+    pixels: Option<SharedPixelBuffer<Rgb8Pixel>>,
+}
+
+impl CachedChart {
+    fn render(
+        &mut self,
+        series: Vec<ChartSeries>,
+        window_secs: u64,
+        scale: u32,
+        bytes: bool,
+    ) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
+        if self.window_secs != window_secs
+            || self.scale != scale
+            || self.bytes != bytes
+            || self.series != series
+        {
+            self.pixels = render_compare_chart(
+                &series,
+                CHART_LOGICAL_W * scale,
+                CHART_LOGICAL_H * scale,
+                window_secs,
+                bytes,
+                scale,
+            );
+            self.series = series;
+            self.window_secs = window_secs;
+            self.scale = scale;
+            self.bytes = bytes;
+        }
+        self.pixels.clone()
+    }
+}
+
+fn build_frame(
+    shared: &Shared,
+    epoch: u64,
+    now_ms: u64,
+    scale: u32,
+    charts: &mut [CachedChart; 2],
+) -> Frame {
     let targets = shared.targets.lock().clone();
     let (stats, window_secs) = {
         let buf = shared.buffer.lock();
@@ -820,6 +886,7 @@ fn build_frame(shared: &Shared, now_ms: u64, scale: u32) -> Frame {
 
     let show_diff = targets.len() == 2;
     let mut diffs: [String; 5] = Default::default();
+    let mut totals: [String; 5] = Default::default();
     let mut hot = [false; 5];
     if show_diff {
         let a = &rows[0];
@@ -827,6 +894,7 @@ fn build_frame(shared: &Shared, now_ms: u64, scale: u32) -> Frame {
         let sa = stats.iter().find(|s| s.key == a.key);
         let sb = stats.iter().find(|s| s.key == b.key);
         if let (Some(sa), Some(sb)) = (sa, sb) {
+            totals = comparison_totals(sa, sb);
             let pairs: [(f64, f64, &str); 5] = [
                 (sa.cpu_pct as f64, sb.cpu_pct as f64, "%"),
                 (
@@ -853,23 +921,22 @@ fn build_frame(shared: &Shared, now_ms: u64, scale: u32) -> Frame {
                 buf.chart_series(&targets, now_ms, |p| p.commit as f64),
             )
         };
-        let w = CHART_LOGICAL_W * scale;
-        let h = CHART_LOGICAL_H * scale;
+        let [cpu, mem] = charts;
         (
-            render_compare_chart(&cpu_series, w, h, window_secs, false, scale),
-            render_compare_chart(&mem_series, w, h, window_secs, true, scale),
+            cpu.render(cpu_series, window_secs, scale, false),
+            mem.render(mem_series, window_secs, scale, true),
         )
     };
 
     Frame {
-        epoch: shared.epoch.load(Ordering::Relaxed),
+        epoch,
         paused,
         window: window_label(window_secs),
         rows,
         show_diff,
         diffs,
+        totals,
         hot,
-        has_charts: cpu_chart.is_some() || mem_chart.is_some(),
         cpu_chart,
         mem_chart,
     }
@@ -910,13 +977,30 @@ fn apply_frame(ui: &crate::CompareWindow, frame: Frame) {
         })
         .collect();
 
-    ui.set_targets(slint::ModelRc::new(slint::VecModel::from(rows)));
+    let current = ui.get_targets();
+    match current.as_any().downcast_ref::<VecModel<crate::CompareTargetRow>>() {
+        Some(model) if model.row_count() == rows.len() => {
+            for (index, row) in rows.into_iter().enumerate() {
+                if model.row_data(index).as_ref() != Some(&row) {
+                    model.set_row_data(index, row);
+                }
+            }
+        }
+        _ => ui.set_targets(slint::ModelRc::new(VecModel::from(rows))),
+    }
     ui.set_show_diff(frame.show_diff);
-    ui.set_diff_cpu(SharedString::from(frame.diffs[0].clone()));
-    ui.set_diff_private_working_set(SharedString::from(frame.diffs[1].clone()));
-    ui.set_diff_memory(SharedString::from(frame.diffs[2].clone()));
-    ui.set_diff_net(SharedString::from(frame.diffs[3].clone()));
-    ui.set_diff_net_total(SharedString::from(frame.diffs[4].clone()));
+    let [cpu, private_working_set, memory, net, net_total] = frame.diffs.map(SharedString::from);
+    ui.set_diff_cpu(cpu);
+    ui.set_diff_private_working_set(private_working_set);
+    ui.set_diff_memory(memory);
+    ui.set_diff_net(net);
+    ui.set_diff_net_total(net_total);
+    let [cpu, private_working_set, memory, net, net_total] = frame.totals.map(SharedString::from);
+    ui.set_total_cpu(cpu);
+    ui.set_total_private_working_set(private_working_set);
+    ui.set_total_memory(memory);
+    ui.set_total_net(net);
+    ui.set_total_net_total(net_total);
     ui.set_diff_cpu_hot(frame.hot[0]);
     ui.set_diff_private_working_set_hot(frame.hot[1]);
     ui.set_diff_memory_hot(frame.hot[2]);
@@ -929,20 +1013,16 @@ fn apply_frame(ui: &crate::CompareWindow, frame: Frame) {
     } else {
         "采集中"
     }));
-    if let Some(buf) = frame.cpu_chart {
-        ui.set_cpu_chart(slint::Image::from_rgba8(buf));
-    }
-    if let Some(buf) = frame.mem_chart {
-        ui.set_memory_chart(slint::Image::from_rgba8(buf));
-    }
-    ui.set_has_charts(frame.has_charts);
+    ui.set_has_charts(frame.cpu_chart.is_some() || frame.mem_chart.is_some());
+    ui.set_cpu_chart(frame.cpu_chart.map(slint::Image::from_rgb8).unwrap_or_default());
+    ui.set_memory_chart(frame.mem_chart.map(slint::Image::from_rgb8).unwrap_or_default());
 }
 
 /// 紧凑、浅色、默认置顶的独立对比浮窗。
 pub struct CompareFloatWindow {
     ui: crate::CompareWindow,
     shared: Arc<Shared>,
-    _timer: slint::Timer,
+    timer: Rc<slint::Timer>,
 }
 
 impl CompareFloatWindow {
@@ -959,13 +1039,15 @@ impl CompareFloatWindow {
         let shared = Arc::new(Shared {
             targets: Mutex::new(targets),
             buffer: Mutex::new(buffer),
+            pending_frame: Mutex::new(None),
             pinned: AtomicBool::new(true),
             paused: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
+            worker: OnceLock::new(),
             epoch: AtomicU64::new(0),
             scale: AtomicU64::new(1),
         });
+        let timer = Rc::new(slint::Timer::default());
 
         ui.set_pinned(true);
         ui.set_paused(false);
@@ -995,8 +1077,9 @@ impl CompareFloatWindow {
         {
             let shared_reset = shared.clone();
             ui.on_reset_requested(move || {
-                shared_reset.buffer.lock().reset();
-                shared_reset.epoch.fetch_add(1, Ordering::Relaxed);
+                let mut buffer = shared_reset.buffer.lock();
+                buffer.reset();
+                shared_reset.epoch.fetch_add(1, Ordering::Release);
             });
         }
 
@@ -1023,34 +1106,42 @@ impl CompareFloatWindow {
         {
             let weak = ui.as_weak();
             let shared_close = shared.clone();
+            let timer = timer.clone();
             ui.on_close_requested(move || {
-                shared_close.closed.store(true, Ordering::Relaxed);
-                shared_close.stop.store(true, Ordering::Relaxed);
                 if let Some(ui) = weak.upgrade() {
+                    close_compare(&ui, &shared_close, &timer);
                     let _ = ui.hide();
                 }
             });
         }
 
         {
+            let weak = ui.as_weak();
             let shared_native = shared.clone();
+            let timer = timer.clone();
             ui.window().on_close_requested(move || {
-                shared_native.closed.store(true, Ordering::Relaxed);
-                shared_native.stop.store(true, Ordering::Relaxed);
+                if let Some(ui) = weak.upgrade() {
+                    close_compare(&ui, &shared_native, &timer);
+                }
                 slint::CloseRequestResponse::HideWindow
             });
         }
+
+        ui.show()?;
 
         // 采样与绘图都在后台线程，UI 线程只收结果
         {
             let shared_worker = shared.clone();
             let weak = ui.as_weak();
-            let spawned = std::thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name("compare-float".into())
                 .spawn(move || {
                     let started = Instant::now();
-                    while !shared_worker.stop.load(Ordering::Relaxed) {
+                    let interval = Duration::from_millis(SAMPLE_INTERVAL_MS);
+                    let mut charts = [CachedChart::default(), CachedChart::default()];
+                    while !shared_worker.closed.load(Ordering::Acquire) {
                         let t0 = Instant::now();
+                        let epoch = shared_worker.epoch.load(Ordering::Acquire);
                         let keys: Vec<String> = shared_worker
                             .targets
                             .lock()
@@ -1061,39 +1152,62 @@ impl CompareFloatWindow {
                         let now_ms = started.elapsed().as_millis() as u64;
                         {
                             let mut buf = shared_worker.buffer.lock();
-                            buf.retain_keys(&keys);
-                            buf.set_paused(shared_worker.paused.load(Ordering::Relaxed));
-                            buf.push(now_ms, &samples);
+                            if !shared_worker.closed.load(Ordering::Relaxed)
+                                && shared_worker.epoch.load(Ordering::Acquire) == epoch
+                            {
+                                buf.set_paused(shared_worker.paused.load(Ordering::Relaxed));
+                                buf.push(now_ms, &samples);
+                            }
                         }
                         let scale = shared_worker.scale.load(Ordering::Relaxed).clamp(1, 3) as u32;
-                        let frame = build_frame(&shared_worker, now_ms, scale);
-                        let weak_apply = weak.clone();
-                        let shared_apply = shared_worker.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if shared_apply.epoch.load(Ordering::Relaxed) != frame.epoch {
-                                return;
-                            }
-                            if let Some(ui) = weak_apply.upgrade() {
-                                apply_frame(&ui, frame);
-                            }
-                        });
-
-                        let interval = Duration::from_millis(SAMPLE_INTERVAL_MS);
-                        while t0.elapsed() < interval {
-                            if shared_worker.stop.load(Ordering::Relaxed) {
+                        let frame = build_frame(&shared_worker, epoch, now_ms, scale, &mut charts);
+                        let queue_callback = {
+                            let mut pending = shared_worker.pending_frame.lock();
+                            if shared_worker.closed.load(Ordering::Relaxed) {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(50));
+                            pending.replace(frame).is_none()
+                        };
+                        if queue_callback {
+                            let weak_apply = weak.clone();
+                            let shared_apply = shared_worker.clone();
+                            if slint::invoke_from_event_loop(move || {
+                                let frame = shared_apply.pending_frame.lock().take();
+                                if let Some(frame) = frame {
+                                    if !shared_apply.closed.load(Ordering::Relaxed)
+                                        && shared_apply.epoch.load(Ordering::Acquire) == frame.epoch
+                                    {
+                                        if let Some(ui) = weak_apply.upgrade() {
+                                            apply_frame(&ui, frame);
+                                        }
+                                    }
+                                }
+                            })
+                            .is_err()
+                            {
+                                shared_worker.pending_frame.lock().take();
+                                break;
+                            }
+                        }
+
+                        while !shared_worker.closed.load(Ordering::Acquire) {
+                            let remaining = interval.saturating_sub(t0.elapsed());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            thread::park_timeout(remaining);
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                log::warn!("对比浮窗后台线程启动失败: {e}");
+            match spawned {
+                Ok(worker) => {
+                    let _ = shared.worker.set(worker.thread().clone());
+                }
+                Err(e) => log::warn!("对比浮窗后台线程启动失败: {e}"),
             }
         }
 
         // 自带 Timer：窗口独立存活，置顶状态不被其他窗口抢走
-        let timer = slint::Timer::default();
         {
             let weak = ui.as_weak();
             let shared_tick = shared.clone();
@@ -1120,7 +1234,6 @@ impl CompareFloatWindow {
             );
         }
 
-        ui.show()?;
         crate::window::ensure_app_window_for(ui.window());
         // 落位：贴在光标所在屏幕右上角，避免挡住正在操作的软件。
         // 必须在 show() 之后做：窗口创建前设置的尺寸/位置会被 preferred 尺寸和
@@ -1149,7 +1262,7 @@ impl CompareFloatWindow {
         Ok(Self {
             ui,
             shared,
-            _timer: timer,
+            timer,
         })
     }
 
@@ -1159,10 +1272,19 @@ impl CompareFloatWindow {
 
     /// 对比条内容变化时同步浮窗对象。
     pub fn set_targets(&self, targets: Vec<CompareTarget>) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut buffer = self.shared.buffer.lock();
+        let mut current = self.shared.targets.lock();
+        if *current == targets {
+            return;
+        }
         let keys: Vec<String> = targets.iter().map(|t| t.key.clone()).collect();
-        self.shared.buffer.lock().retain_keys(&keys);
-        *self.shared.targets.lock() = targets;
-        self.shared.epoch.fetch_add(1, Ordering::Relaxed);
+        buffer.retain_keys(&keys);
+        *current = targets;
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+        TARGET_ICONS.with(|cell| cell.borrow_mut().retain(|key, _| keys.contains(key)));
     }
 
     /// 给某个对象设置图标（须在 UI 线程调用，下一帧生效）。
@@ -1174,14 +1296,16 @@ impl CompareFloatWindow {
 
     /// 清空曲线与均值/峰值（保留对象）。
     pub fn reset(&self) {
-        self.shared.buffer.lock().reset();
-        self.shared.epoch.fetch_add(1, Ordering::Relaxed);
+        let mut buffer = self.shared.buffer.lock();
+        buffer.reset();
+        self.shared.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// 曲线保留窗口秒数（1~5 分钟）。
     pub fn set_window_secs(&self, secs: u64) {
-        self.shared.buffer.lock().set_window_secs(secs);
-        self.shared.epoch.fetch_add(1, Ordering::Relaxed);
+        let mut buffer = self.shared.buffer.lock();
+        buffer.set_window_secs(secs);
+        self.shared.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// 窗口是否仍开着。
@@ -1192,14 +1316,49 @@ impl CompareFloatWindow {
 
 impl Drop for CompareFloatWindow {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.closed.store(true, Ordering::Relaxed);
+        self.timer.stop();
+        self.shared.stop_worker();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c18_totals_add_raw_metrics_and_wait_for_both_targets() {
+        let mib = 1024 * 1024;
+        let a = CompareStats {
+            has_current: true,
+            cpu_pct: 0.14,
+            private_working_set: 55 * mib + mib / 2,
+            commit: 61 * mib,
+            net_bps: 1024,
+            net_total: 4096,
+            ..CompareStats::default()
+        };
+        let mut b = CompareStats {
+            has_current: true,
+            cpu_pct: 0.14,
+            private_working_set: 13 * mib + mib / 2,
+            commit: 13 * mib,
+            net_bps: 2048,
+            net_total: 8192,
+            ..CompareStats::default()
+        };
+        assert_eq!(
+            comparison_totals(&a, &b),
+            [
+                "0.3%".to_string(),
+                fmt_mem((69 * mib) as f64),
+                fmt_mem((74 * mib) as f64),
+                fmt_rate(3072.0),
+                fmt_total(12288),
+            ]
+        );
+        b.has_current = false;
+        assert_eq!(comparison_totals(&a, &b), ["—", "—", "—", "—", "—"]);
+    }
 
     fn target(key: &str) -> CompareTarget {
         CompareTarget {
@@ -1345,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn series_dead_freezes_curve_and_peak() {
+    fn c12_series_dead_freezes_curve_and_reuses_chart() {
         let mut buf = SeriesBuffer::new();
         buf.push(0, &[sample("a", 10.0, 10, 10, 10)]);
         buf.push(1_000, &[sample("a", 40.0, 40, 40, 40)]);
@@ -1365,10 +1524,16 @@ mod tests {
         let before = buf.chart_series(&targets, 2_000, |p| p.cpu_pct as f64);
         let after = buf.chart_series(&targets, 120_000, |p| p.cpu_pct as f64);
         assert_eq!(before[0].points, after[0].points);
+        let mut chart = CachedChart::default();
+        let drawn = chart.render(before, buf.window_secs(), 1, false).unwrap();
+        let same = chart.render(after, buf.window_secs(), 1, false).unwrap();
+        assert_eq!(drawn.as_bytes().as_ptr(), same.as_bytes().as_ptr());
         // 存活对象的时间轴照常推进
         buf.push(121_000, &[sample("b", 1.0, 1, 1, 1)]);
         let live = buf.chart_series(&[target("b")], 121_000, |p| p.cpu_pct as f64);
         assert_eq!(live[0].points, vec![(0.0, 1.0)]);
+        let updated = chart.render(live, buf.window_secs(), 1, false).unwrap();
+        assert_ne!(drawn.as_bytes().as_ptr(), updated.as_bytes().as_ptr());
     }
 
     #[test]

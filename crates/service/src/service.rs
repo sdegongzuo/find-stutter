@@ -222,7 +222,11 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         }
 
 
-        let sample = collector.collect_with(detector.needs_process_snapshot());
+        let refresh_net_instances = count % net_instance_every == 0;
+        let sample = collector.collect_with_process_refresh(
+            detector.needs_process_snapshot(),
+            refresh_net_instances,
+        );
 
 
         for p in &sample.top_processes {
@@ -278,6 +282,8 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 Err(e) => warn!("write_event failed: {}", e),
             }
 
+        }
+        if !detector.needs_process_snapshot() {
             handle_history.clear();
         }
 
@@ -302,15 +308,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         if net_enabled {
 
 
-            let instance_snapshot = if count % net_instance_every == 0 {
-                Some(find_stutter_core::net_tracer::alive_instances())
-            } else {
-                None
-            };
+            let instance_snapshot = refresh_net_instances.then(|| collector.process_instances());
 
 
             let net_tick = net_tracer.take_rates(instance_snapshot.as_ref());
             if !net_tick.reused_pids.is_empty() {
+                net_process_names.retain(|(pid, _), _| !net_tick.reused_pids.contains(pid));
+                for pid in &net_tick.reused_pids {
+                    net_pid_names.remove(pid);
+                }
                 diag_log(&format!(
                     "run_foreground: tick={} 检测到 pid 复用（{} 个），已重置累计基线",
                     count,
@@ -367,27 +373,22 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                     warn!("write_net_tracer_status failed: {}", e);
                 }
             }
-        } else if count % net_instance_every == 0 {
+        } else if refresh_net_instances {
 
-            let alive = find_stutter_core::net_tracer::alive_instances();
+            let alive = collector.process_instances();
             net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
             net_process_names.retain(|(pid, start), _| alive.get(pid) == Some(start));
+            net_pid_names.retain(|pid, _| alive.contains_key(pid));
         }
 
 
-        if let Err(e) = logger.write_sample(&sample) {
+        if let Err(e) = logger.write_sample(sample) {
             warn!("write_sample failed: {}", e);
             if count <= 3 {
                 diag_log(&format!("run_foreground: tick={} write_sample failed: {}", count, e));
             }
         }
 
-        if count % 10 == 0 {
-            if let Err(e) = logger.flush() {
-                warn!("flush failed: {}", e);
-                diag_log(&format!("run_foreground: tick={} flush failed: {}", count, e));
-            }
-        }
         if count % 3600 == 0 {
             if let Err(e) = logger.cleanup() {
                 warn!("cleanup failed: {}", e);

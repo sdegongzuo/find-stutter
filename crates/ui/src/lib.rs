@@ -141,6 +141,14 @@ pub fn run() -> anyhow::Result<()> {
 
     let ui = Overlay::new()?;
 
+    // C19: 数字变长把悬浮窗撑宽后，贴边的那一侧留在屏幕内，避免新露出的数字被屏幕边缘裁掉
+    let weak_ui_for_layout = ui.as_weak();
+    ui.on_layout_resized(move |logical_w, logical_h| {
+        if let Some(ui) = weak_ui_for_layout.upgrade() {
+            crate::window::shift_overlay_for_size(&ui.window(), logical_w, logical_h);
+        }
+    });
+
 
     let dragged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dragged_for_move = dragged.clone();
@@ -308,7 +316,7 @@ pub fn run() -> anyhow::Result<()> {
                         if let Some(ui) = weak_ui.upgrade() {
                             {
                                 let mut s = state_for_pick.lock();
-                                s.skin = skin::SkinConfig::load(&id);
+                                s.set_skin(skin::SkinConfig::load(&id));
                                 log::info!("切换悬浮窗主题: {}", id);
                                 overlay::apply_metrics(&ui, &mut s);
                             }
@@ -427,7 +435,7 @@ pub fn run() -> anyhow::Result<()> {
                     open_analysis_for_menu();
                 }
                 Some(crate::window::NativeMenuCmd::Settings) => {
-                    let active = state_for_menu.lock().skin.id.clone();
+                    let active = state_for_menu.lock().skin().id.clone();
                     open_settings_for_menu(active);
                 }
                 Some(crate::window::NativeMenuCmd::HideOverlay) => {
@@ -496,13 +504,15 @@ pub fn run() -> anyhow::Result<()> {
         };
 
 
-    let (poll_tx, poll_rx) = std::sync::mpsc::channel::<PollResult>();
+    let pending_poll = Arc::new(Mutex::new(None::<PollResult>));
     {
+        let poll_slot = Arc::downgrade(&pending_poll);
         let reader_for_thread = reader.clone();
         let prof_thread = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
         let spawned = std::thread::Builder::new()
             .name("db-poller".into())
             .spawn(move || loop {
+                let Some(pending) = poll_slot.upgrade() else { break };
                 let t0 = std::time::Instant::now();
                 let poll = reader_for_thread.poll_light();
                 if prof_thread {
@@ -512,9 +522,8 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 }
 
-                if poll_tx.send(poll).is_err() {
-                    break;
-                }
+                *pending.lock() = Some(poll);
+                drop(pending);
                 let spent = t0.elapsed();
                 if spent < POLL_INTERVAL {
                     std::thread::sleep(POLL_INTERVAL - spent);
@@ -554,7 +563,7 @@ pub fn run() -> anyhow::Result<()> {
         let open_settings_for_test = open_settings.clone();
         let state_for_test = state.clone();
         slint::Timer::single_shot(Duration::from_millis(1000), move || {
-            let active = state_for_test.lock().skin.id.clone();
+            let active = state_for_test.lock().skin().id.clone();
             open_settings_for_test(active)
         });
     }
@@ -631,7 +640,7 @@ pub fn run() -> anyhow::Result<()> {
                             // 手改 config.toml 的 [ui] skin 即视为最新选择，顺手把设置页记住的选择同步过去
                             if new_config.ui.skin != config.ui.skin {
                                 let new_skin = skin::SkinConfig::load(&new_config.ui.skin);
-                                state_for_tick.lock().skin = new_skin;
+                                state_for_tick.lock().set_skin(new_skin);
                                 skin::save_skin(&new_config.ui.skin);
                             }
                             config = new_config;
@@ -639,11 +648,11 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     hotreload::HotReloadEvent::SkinChanged { skin_name, .. } => {
 
-                        let active = state_for_tick.lock().skin.id.clone();
+                        let active = state_for_tick.lock().skin().id.clone();
                         if skin_name == &active {
                             log::info!("skin.toml 热更新: {}", skin_name);
                             let new_skin = skin::SkinConfig::load(skin_name);
-                            state_for_tick.lock().skin = new_skin;
+                            state_for_tick.lock().set_skin(new_skin);
                         }
                     }
                 }
@@ -654,10 +663,7 @@ pub fn run() -> anyhow::Result<()> {
 
 
             let prof_a = std::time::Instant::now();
-            let mut latest: Option<PollResult> = None;
-            while let Ok(p) = poll_rx.try_recv() {
-                latest = Some(p);
-            }
+            let latest = pending_poll.lock().take();
             prof_poll = prof_a.elapsed().as_millis();
 
             let prof_b = std::time::Instant::now();

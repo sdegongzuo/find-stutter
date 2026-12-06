@@ -119,6 +119,12 @@ pub fn ensure_tool_window_for(win: &slint::Window) {
     }
 }
 
+/// 窗口是否已最小化到任务栏。Slint 的 `is_visible()` 对最小化的窗口仍返回 true，
+/// 调用方据此跳过对看不见的窗口的重绘。
+pub fn is_minimized(win: &slint::Window) -> bool {
+    extract_hwnd_from(win).is_some_and(|hwnd| unsafe { IsIconic(hwnd).as_bool() })
+}
+
 
 fn ensure_tool_window(hwnd: HWND) {
     apply_ex_style(hwnd, toggle_tool_window_bits);
@@ -970,6 +976,46 @@ pub fn place_popup_rect(
 }
 
 
+// C19: 悬浮窗变宽后只平移回工作区，不把窗口压窄，否则数字又会被屏幕边缘裁掉
+pub fn shift_origin_into_work(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (l, t, r, b) = work;
+    let nx = if w >= r - l {
+        l
+    } else {
+        x.clamp(l, r - w)
+    };
+    let ny = if h >= b - t {
+        t
+    } else {
+        y.clamp(t, b - h)
+    };
+    (nx, ny)
+}
+
+pub fn shift_overlay_for_size(win: &slint::Window, logical_w: f32, logical_h: f32) -> bool {
+    let scale = win.scale_factor().max(0.5);
+    let new_w = (logical_w * scale).round().max(1.0) as i32;
+    let new_h = (logical_h * scale).round().max(1.0) as i32;
+    let Some((x, y, _w, _h)) = native_rect(win) else {
+        return false;
+    };
+    let Some(work) = monitor_work_area_for_window(win) else {
+        return false;
+    };
+    let (nx, ny) = shift_origin_into_work(x, y, new_w, new_h, work);
+    if nx == x && ny == y {
+        return false;
+    }
+    win.set_position(slint::PhysicalPosition::new(nx, ny));
+    true
+}
+
 pub fn fit_window_to_work(win: &slint::Window) -> bool {
     let Some((x, y, w, h)) = native_rect(win) else {
         return false;
@@ -1715,6 +1761,32 @@ mod tests {
         assert!(got.0 >= work.0 && got.0 + got.2 <= work.2);
         assert!(got.1 >= work.1 && got.1 + got.3 <= work.3);
         assert!(got.2 >= 840 && got.3 >= 510);
+    }
+
+    // C19: 贴在屏幕右缘的悬浮窗变宽时，右缘不动，向左让出位置，宽度保持不变
+    #[test]
+    fn c19_right_edge_stays_when_overlay_grows() {
+        let work = (0, 0, 1920, 1032);
+        let (x, y) = shift_origin_into_work(1674, 40, 280, 48, work);
+        assert_eq!((x, y), (1640, 40));
+        assert_eq!(x + 280, work.2);
+    }
+
+    // C19: 贴在左缘或仍完整落在工作区内时，位置不因为变宽而被挪走
+    #[test]
+    fn c19_left_edge_and_interior_stay_put() {
+        let work = (0, 0, 1920, 1032);
+        assert_eq!(shift_origin_into_work(0, 40, 280, 48, work), (0, 40));
+        assert_eq!(shift_origin_into_work(400, 200, 280, 48, work), (400, 200));
+    }
+
+    // C19: 贴在下缘时变高只向上挪，不把窗口压矮
+    #[test]
+    fn c19_bottom_edge_stays_when_overlay_grows_taller() {
+        let work = (0, 0, 1920, 1032);
+        let (x, y) = shift_origin_into_work(1600, 984, 246, 66, work);
+        assert_eq!((x, y), (1600, 966));
+        assert_eq!(y + 66, work.3);
     }
 
     // C15: 悬浮窗在副屏时不影响主屏上的二级窗口落点

@@ -6,8 +6,8 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, T
 use log::warn;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 
 pub struct Logger {
@@ -17,7 +17,7 @@ pub struct Logger {
     last_flush: Instant,
 
 
-    heartbeat_last_ms: AtomicU64,
+    last_heartbeat: Option<Instant>,
 
     net_buffer: Vec<(i64, ProcessNetRow)>,
     daily_process_net: HashMap<(NaiveDate, String), (u64, u64)>,
@@ -94,7 +94,8 @@ pub fn daily_process_traffic(
 }
 
 
-const MIN_HEARTBEAT_INTERVAL_MS: u64 = 2000;
+const SAMPLE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const HEARTBEAT_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
 
 
 fn events_has_column(conn: &Connection, column: &str) -> bool {
@@ -112,6 +113,28 @@ fn events_has_column(conn: &Connection, column: &str) -> bool {
 pub fn ensure_root_cause_report_table(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS root_cause_reports (event_id INTEGER PRIMARY KEY REFERENCES stutter_events(id) ON DELETE CASCADE, algorithm_version TEXT NOT NULL, primary_cause TEXT NOT NULL, confidence REAL NOT NULL, cause_chain TEXT NOT NULL, software_root_cause TEXT NOT NULL, baseline_delta TEXT NOT NULL, computed_at TEXT NOT NULL)")?;
     Ok(())
+}
+
+pub(crate) fn ensure_sample_history_revision(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    // C2: Changes to stored samples invalidate cached aggregates in the same transaction.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sample_history_revision (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            database_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO sample_history_revision VALUES (1, random(), 0);
+         CREATE TRIGGER IF NOT EXISTS sample_history_delete AFTER DELETE ON samples
+         BEGIN
+             UPDATE sample_history_revision SET revision = revision + 1 WHERE id = 1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS sample_history_update AFTER UPDATE ON samples
+         BEGIN
+             UPDATE sample_history_revision SET revision = revision + 1 WHERE id = 1;
+         END;",
+    )?;
+    tx.commit()
 }
 
 
@@ -330,22 +353,24 @@ impl Logger {
             "CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(timestamp); \
              CREATE INDEX IF NOT EXISTS idx_events_ts ON stutter_events(timestamp);",
         )?;
+        ensure_sample_history_revision(&conn)?;
 
         Ok(Self {
             conn,
             buffer: Vec::new(),
             config: config.clone(),
             last_flush: Instant::now(),
-            heartbeat_last_ms: AtomicU64::new(0),
+            last_heartbeat: None,
             net_buffer: Vec::new(),
             daily_process_net: HashMap::new(),
             daily_local_net: HashMap::new(),
         })
     }
 
-    pub fn write_sample(&mut self, sample: &Sample) -> anyhow::Result<()> {
-        self.buffer.push(sample.clone());
-        if self.buffer.len() >= 10 || self.last_flush.elapsed() >= Duration::from_secs(5) {
+    pub fn write_sample(&mut self, mut sample: Sample) -> anyhow::Result<()> {
+        sample.top_processes = Vec::new();
+        self.buffer.push(sample);
+        if self.buffer.len() >= 10 || self.last_flush.elapsed() >= SAMPLE_FLUSH_INTERVAL {
             self.flush()?;
         }
         Ok(())
@@ -432,13 +457,15 @@ impl Logger {
                     context_switches_per_sec
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
             )?;
+            let mut core_str = String::new();
             for s in &self.buffer {
-                let core_str: String = s
-                    .cpu_per_core_percent
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                core_str.clear();
+                for (index, value) in s.cpu_per_core_percent.iter().enumerate() {
+                    if index > 0 {
+                        core_str.push(',');
+                    }
+                    write!(core_str, "{value}")?;
+                }
                 stmt.execute(params![
                     s.timestamp.to_rfc3339(),
                     s.cpu_usage_percent,
@@ -527,12 +554,15 @@ impl Logger {
 
         let cutoff = Utc::now().timestamp() - PROCESS_NET_RETENTION_SECS;
         tx.execute("DELETE FROM process_net WHERE ts < ?1", params![cutoff])?;
+        Self::write_heartbeat(&tx)?;
         tx.commit()?;
         self.buffer.clear();
         self.net_buffer.clear();
         self.daily_process_net.clear();
         self.daily_local_net.clear();
-        self.last_flush = Instant::now();
+        let now = Instant::now();
+        self.last_flush = now;
+        self.last_heartbeat = Some(now);
         Ok(())
     }
 
@@ -854,24 +884,16 @@ impl Logger {
     }
 
 
-    pub fn touch_heartbeat(&self) -> anyhow::Result<()> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let last = self.heartbeat_last_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) < MIN_HEARTBEAT_INTERVAL_MS {
-            return Ok(());
+    pub fn touch_heartbeat(&mut self) -> anyhow::Result<()> {
+        if self.last_heartbeat.is_none_or(|last| last.elapsed() >= HEARTBEAT_FALLBACK_INTERVAL) {
+            Self::write_heartbeat(&self.conn)?;
+            self.last_heartbeat = Some(Instant::now());
         }
+        Ok(())
+    }
 
-        if self
-            .heartbeat_last_ms
-            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return Ok(());
-        }
-        self.conn.execute(
+    fn write_heartbeat(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute(
             "INSERT INTO service_heartbeat (id, timestamp, pid) VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, pid = excluded.pid",
             params![Utc::now().to_rfc3339(), std::process::id() as i64],
@@ -1252,6 +1274,171 @@ pub struct DailyTrafficDetail {
 
 
     pub estimated: bool,
+}
+
+pub struct DailyTrafficCache {
+    rows: Vec<DailyTrafficDetail>,
+    first_sample: Option<String>,
+    last_id: i64,
+    reconciled_at: Instant,
+}
+
+impl DailyTrafficCache {
+    pub fn refresh(
+        cache: &mut Option<Self>,
+        conn: &Connection,
+        since: &str,
+    ) -> anyhow::Result<Vec<DailyTrafficDetail>> {
+        let tx = conn.unchecked_transaction()?;
+        let (first_sample, last_id): (Option<String>, i64) = tx.query_row(
+            "SELECT (SELECT MIN(timestamp) FROM samples), +                    (SELECT COALESCE(MAX(id), 0) FROM samples)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let since = normalize_bound(since);
+
+        if let Some(previous) = cache.as_mut().filter(|previous| {
+            previous
+                .first_sample
+                .as_ref()
+                .is_some_and(|first| first >= &since)
+                && previous.first_sample == first_sample
+                && previous.last_id <= last_id
+                && previous.reconciled_at.elapsed() < Duration::from_secs(30 * 60)
+        }) {
+            if previous.last_id == last_id {
+                tx.commit()?;
+                return Ok(previous.rows.clone());
+            }
+            if let Some(rows) = previous.append(&tx)? {
+                tx.commit()?;
+                previous.last_id = last_id;
+                previous.rows = rows;
+                return Ok(previous.rows.clone());
+            }
+        }
+
+        let rows = daily_network_traffic_detail(&tx, &since)?;
+        tx.commit()?;
+        *cache = Some(Self {
+            rows: rows.clone(),
+            first_sample,
+            last_id,
+            reconciled_at: Instant::now(),
+        });
+        Ok(rows)
+    }
+
+    fn append(&self, conn: &Connection) -> rusqlite::Result<Option<Vec<DailyTrafficDetail>>> {
+        let has_bytes = samples_has_column(conn, "net_sent_bytes");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT timestamp, {}, {} FROM samples WHERE id > ?1",
+            row_sent_bytes(has_bytes),
+            row_recv_bytes(has_bytes),
+        ))?;
+        let mut rows = self.rows.clone();
+        let mut fresh = stmt.query([self.last_id])?;
+        while let Some(sample) = fresh.next()? {
+            let timestamp: String = sample.get(0)?;
+            let sent: i64 = sample.get(1)?;
+            let recv: i64 = sample.get(2)?;
+            if timestamp.len() <= 19 || sent < 0 || recv < 0 {
+                return Ok(None);
+            }
+            let Some(timestamp) = parse_sample_timestamp(&timestamp) else {
+                return Ok(None);
+            };
+            let date = timestamp.with_timezone(&Local).date_naive();
+            match rows.binary_search_by_key(&date, |row| row.traffic.date) {
+                Ok(pos) => {
+                    let traffic = &mut rows[pos].traffic;
+                    traffic.sent_bytes = traffic.sent_bytes.saturating_add(sent as u64);
+                    traffic.recv_bytes = traffic.recv_bytes.saturating_add(recv as u64);
+                }
+                Err(pos) => rows.insert(
+                    pos,
+                    DailyTrafficDetail {
+                        traffic: DailyTraffic {
+                            date,
+                            sent_bytes: sent as u64,
+                            recv_bytes: recv as u64,
+                        },
+                        estimated: false,
+                    },
+                ),
+            }
+        }
+        Ok(Some(rows))
+    }
+}
+
+#[cfg(test)]
+mod daily_traffic_cache_tests {
+    use super::*;
+
+    #[test]
+    fn c2_cached_traffic_matches_history_after_inserts_downsampling_and_retention() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE samples (
+                id INTEGER PRIMARY KEY, timestamp TEXT, net_sent_bps INTEGER, net_recv_bps INTEGER,
+                net_sent_bytes INTEGER, net_recv_bytes INTEGER
+             );
+             CREATE INDEX idx_samples_ts ON samples(timestamp);
+             INSERT INTO samples VALUES (1, '2026-12-04T12:10:00+00:00', 0, 0, 10, 20),
+                                        (2, '2026-12-05T12:10:00+00:00', 0, 0, 30, 40);",
+        ).unwrap();
+        let since = "2026-12-01T00:00:00";
+        let mut cache = None;
+        let assert_history = |cache: &mut Option<DailyTrafficCache>| {
+            assert_eq!(
+                DailyTrafficCache::refresh(cache, &conn, since).unwrap(),
+                daily_network_traffic_detail(&conn, since).unwrap()
+            );
+        };
+        assert_history(&mut cache);
+        conn.execute_batch(
+            "INSERT INTO samples VALUES (3, '2026-12-05T12:10:01+00:00', 0, 0, 50, 60);",
+        ).unwrap();
+        assert_history(&mut cache);
+        conn.execute_batch(
+            "DELETE FROM samples WHERE id IN (2, 3);
+             INSERT INTO samples VALUES (4, '2026-12-05T12:10:00', 0, 0, 80, 100);",
+        ).unwrap();
+        assert_history(&mut cache);
+        conn.execute_batch("DELETE FROM samples WHERE id = 1;").unwrap();
+        assert_history(&mut cache);
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn c2_sample_and_heartbeat_advance_in_the_same_flush() {
+        let mut config = StorageConfig::default();
+        config.db_path = ":memory:".to_string();
+        let mut logger = Logger::new(&config).unwrap();
+        logger.touch_heartbeat().unwrap();
+        let original = logger.latest_heartbeat().unwrap().unwrap();
+
+        logger.write_sample(Sample::default()).unwrap();
+        assert_eq!(logger.latest_heartbeat().unwrap().as_deref(), Some(original.as_str()));
+        assert!(logger.latest_sample_summary().unwrap().is_none());
+
+        logger.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_heartbeat BEFORE INSERT ON service_heartbeat
+             BEGIN SELECT RAISE(ABORT, 'failed heartbeat'); END;",
+        ).unwrap();
+        assert!(logger.flush().is_err());
+        assert!(logger.latest_sample_summary().unwrap().is_none());
+        logger.conn.execute_batch("DROP TRIGGER fail_heartbeat").unwrap();
+
+        logger.flush().unwrap();
+        assert_ne!(logger.latest_heartbeat().unwrap().as_deref(), Some(original.as_str()));
+        assert!(logger.latest_sample_summary().unwrap().is_some());
+    }
 }
 
 

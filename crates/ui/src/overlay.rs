@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use find_stutter_core::{logger::LatestSampleSummary, StutterEvent};
-use slint::{Brush, Color, ComponentHandle, SharedString};
+use slint::{Brush, Color, SharedString};
 
 use crate::reader::ServiceHealth;
 use crate::skin::SkinConfig;
@@ -14,7 +14,7 @@ const RECENT_STUTTER_WINDOW_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct OverlayState {
-    pub skin: SkinConfig,
+    skin: SkinConfig,
     pub last_summary: Option<LatestSampleSummary>,
     pub last_event_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_event_summary: Option<String>,
@@ -26,8 +26,7 @@ pub struct OverlayState {
     pub week_net_bytes: (u64, u64),
     pub paused: bool,
     pub click_through: bool,
-    pub mascot_image: Option<slint::Image>,
-    pub mascot_key: String,
+    skin_dirty: bool,
     initialized: bool,
     stutter_flash_until: Option<Instant>,
 }
@@ -47,11 +46,19 @@ impl OverlayState {
             week_net_bytes: (0, 0),
             paused: false,
             click_through: false,
-            mascot_image: None,
-            mascot_key: String::new(),
+            skin_dirty: true,
             initialized: false,
             stutter_flash_until: None,
         }
+    }
+
+    pub fn skin(&self) -> &SkinConfig {
+        &self.skin
+    }
+
+    pub fn set_skin(&mut self, skin: SkinConfig) {
+        self.skin = skin;
+        self.skin_dirty = true;
     }
 
     pub fn update_from_poll(&mut self, poll: &crate::reader::PollResult) {
@@ -494,6 +501,22 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     let up_arrow_active = color_of(&skin.uplink_arrow_color, color_u8(0x2e, 0x85, 0x40));
     let down_arrow_active = color_of(&skin.downlink_arrow_color, color_u8(0x3b, 0x78, 0xb5));
 
+    if std::mem::take(&mut state.skin_dirty) {
+        apply_skin(ui, skin, text_color, label_color, up_arrow_active, down_arrow_active);
+    }
+    ui.set_event_color(event_count_color(state.today_event_count, muted_color));
+
+    apply_live_metrics(ui, state, text_color, muted_color, up_arrow_active, down_arrow_active);
+}
+
+fn apply_skin(
+    ui: &crate::Overlay,
+    skin: &SkinConfig,
+    text_color: Color,
+    label_color: Color,
+    up_arrow_active: Color,
+    down_arrow_active: Color,
+) {
     ui.set_skin_width(skin.width);
     ui.set_skin_height(skin.height);
     ui.set_text_size(skin.font_size);
@@ -521,49 +544,36 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     ui.set_downlink_arrow_color(down_arrow_active);
 
     ui.set_label_color(label_color);
-    ui.set_cpu_color(text_color);
-    ui.set_mem_color(text_color);
-    ui.set_event_color(event_count_color(state.today_event_count, muted_color));
-    ui.set_gpu_color(text_color);
     ui.set_net_color(text_color);
     ui.set_hb_color(label_color);
-
-    let mascot_key = skin
+    let mascot = skin
         .mascot_file
         .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    if state.mascot_key != mascot_key {
-        state.mascot_key = mascot_key.clone();
-        state.mascot_image = if mascot_key.is_empty() {
-            None
-        } else {
-            slint::Image::load_from_path(std::path::Path::new(&mascot_key)).ok()
-        };
-    }
-    match &state.mascot_image {
-        Some(img) => {
-            ui.set_mascot_visible(true);
-            ui.set_mascot_image(img.clone());
-        }
-        None => ui.set_mascot_visible(false),
-    }
+        .and_then(|path| slint::Image::load_from_path(path).ok());
+    ui.set_mascot_visible(mascot.is_some());
+    ui.set_mascot_image(mascot.unwrap_or_default());
+    ui.set_show_gpu(false);
+}
 
+fn apply_live_metrics(
+    ui: &crate::Overlay,
+    state: &OverlayState,
+    text_color: Color,
+    muted_color: Color,
+    up_arrow_active: Color,
+    down_arrow_active: Color,
+) {
     let (status_text, status_color) = format_service_status(state.service_health);
     ui.set_service_status(status_text);
     ui.set_service_status_color(status_color);
     ui.set_service_line_tip(SharedString::from(format_service_line_tip(state)));
 
     let show_alert = state.should_show_alert_bar();
-    let prev_alert = ui.get_show_alert_bar();
     let (alert_text, alert_bg, alert_fg) = format_alert_bar(state);
     ui.set_show_alert_bar(show_alert);
     ui.set_alert_bar_text(SharedString::from(alert_text));
     ui.set_alert_bar_bg(alert_bg);
     ui.set_alert_bar_fg(alert_fg);
-    if show_alert != prev_alert {
-        crate::window::fit_window_to_work(ui.window());
-    }
 
     match &state.last_summary {
         Some(s) => {
@@ -645,7 +655,6 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     )));
 
     ui.set_bubble_tip(SharedString::from(format_bubble_tip(state)));
-    ui.set_show_gpu(false);
     ui.set_paused(state.paused);
 }
 
@@ -729,6 +738,45 @@ mod tests {
         assert!(state.is_stutter_alert_active(t1));
         state.clear_stutter_flash();
         assert!(!state.is_stutter_alert_active(t1));
+    }
+
+    // C19: 今日流量数字变长时，该列和整窗跟着变宽，不再停在会打出省略号的固定宽度上
+    #[test]
+    fn c19_longer_traffic_figure_widens_its_column() {
+        let ui = crate::Overlay::new().expect("overlay");
+        ui.set_text_size(15.0);
+        ui.set_cpu_value("13".into());
+        ui.set_cpu_unit("%".into());
+        ui.set_mem_label("内存".into());
+        ui.set_mem_value("73".into());
+        ui.set_mem_unit("%".into());
+        ui.set_net_send_value("316".into());
+        ui.set_net_send_unit("B/s".into());
+        ui.set_net_recv_value("502".into());
+        ui.set_net_recv_unit("B/s".into());
+        ui.set_net_today_up_value("62.6".into());
+        ui.set_net_today_up_unit("M".into());
+        ui.set_net_today_down_value("62.6".into());
+        ui.set_net_today_down_unit("M".into());
+        ui.set_event_badge_text("2".into());
+        let short_col = ui.get_col2_min();
+        let short_metrics = ui.get_metrics_min();
+        ui.set_net_today_down_value("1023.9".into());
+        let long_col = ui.get_col2_min();
+        let long_metrics = ui.get_metrics_min();
+        assert!(
+            short_col > 1.0,
+            "today column should follow rendered text, got {short_col}"
+        );
+        assert!(
+            long_col > short_col + 4.0,
+            "1023.9 should take more room than 62.6 ({short_col} -> {long_col})"
+        );
+        assert!(long_metrics > short_metrics);
+        assert!(
+            long_col > 56.0,
+            "today column must exceed the old 56px that produced the ellipsis, got {long_col}"
+        );
     }
 
     // C16: 悬浮窗底色与边框相对纯白界面具备明显色差区分，避免与浅色页面融为一体

@@ -211,7 +211,7 @@ pub fn apply_command(
         }
         TrayCommand::ProcessList => open_process(),
         TrayCommand::Analysis => open_analysis(),
-        TrayCommand::Settings => open_settings(state.skin.id.clone()),
+        TrayCommand::Settings => open_settings(state.skin().id.clone()),
         TrayCommand::Quit => {
 
             log::info!("托盘：退出程序");

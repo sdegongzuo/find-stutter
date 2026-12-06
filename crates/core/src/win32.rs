@@ -1,4 +1,7 @@
 use crate::types::{ProcessModule, WindowsEventRecord};
+use std::collections::HashMap;
+use std::time::Instant;
+use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -18,6 +21,389 @@ const EVENT_READ_BUF: usize = 64 * 1024;
 
 const MAX_RECORDS: usize = 5000;
 
+/// 各物理网卡的累计收发字节数：`(别名, 已发送, 已接收)`。
+/// 只取一次接口表，不解析 IP 地址；筛选口径与 sysinfo 的 Networks 一致
+/// （无链路速率、未连接、无物理地址的接口，以及同一网卡拆成多个条目的软件接口都不计）。
+pub fn interface_octets() -> Vec<(String, u64, u64)> {
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2};
+    use windows::Win32::NetworkManagement::Ndis::MediaConnectStateDisconnected;
+
+    let mut out = Vec::new();
+    unsafe {
+        let mut table: *mut windows::Win32::NetworkManagement::IpHelper::MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table).is_err() {
+            return out;
+        }
+        let ptr = (*table).Table.as_ptr();
+        let count = (*table).NumEntries;
+        let mut groups: HashMap<Vec<u16>, u32> = HashMap::new();
+        let mut candidates: Vec<(&MIB_IF_ROW2, Vec<u16>)> = Vec::new();
+        for i in 0..count {
+            let r = &*ptr.offset(i as _);
+            if (r.TransmitLinkSpeed == 0 && r.ReceiveLinkSpeed == 0)
+                || r.MediaConnectState == MediaConnectStateDisconnected
+                || r.PhysicalAddressLength == 0
+            {
+                continue;
+            }
+            let g = &r.InterfaceGuid.data4;
+            let id = vec![
+                r.InterfaceGuid.data2,
+                r.InterfaceGuid.data3,
+                g[0] as u16, g[1] as u16, g[2] as u16, g[3] as u16,
+                g[4] as u16, g[5] as u16, g[6] as u16, g[7] as u16,
+            ];
+            *groups.entry(id.clone()).or_insert(0) += 1;
+            candidates.push((r, id));
+        }
+        for (r, id) in candidates {
+            if groups.get(&id).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            let len = r.Alias.iter().position(|&c| c == 0).unwrap_or(r.Alias.len());
+            out.push((String::from_utf16_lossy(&r.Alias[..len]), r.OutOctets, r.InOctets));
+        }
+        FreeMibTable(table as _);
+    }
+    out
+}
+
+/// 一次 NtQuerySystemInformation(SystemProcessInformation) 取回的一个进程。
+#[derive(Debug, Clone, Default)]
+pub struct TableProcess {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    /// 进程创建时间（Windows FILETIME 100ns 刻度）；System/Idle 等无创建时间的进程为 0。
+    pub created_at: u64,
+    /// 内核态+用户态 CPU 时间累计（100ns 刻度）。
+    pub cpu_time_100ns: u64,
+    pub working_set: u64,
+    pub commit_bytes: u64,
+    pub private_working_set: u64,
+    pub handle_count: u32,
+    pub thread_count: u32,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+impl TableProcess {
+    pub fn start_time_unix(&self) -> Option<u64> {
+        (self.created_at / 10_000_000).checked_sub(11_644_473_600)
+    }
+}
+
+/// 提交内存：(已提交字节, 提交上限字节)。
+pub fn commit_bytes() -> Option<(u64, u64)> {
+    let info = performance_info()?;
+    let page = info.PageSize as u64;
+    (page > 0).then(|| ((info.CommitTotal as u64) * page, (info.CommitLimit as u64) * page))
+}
+
+fn performance_info() -> Option<windows::Win32::System::ProcessStatus::PERFORMANCE_INFORMATION> {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+    let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    unsafe { GetPerformanceInfo(&mut info, size) }.ok()?;
+    Some(info)
+}
+
+pub fn visit_system_handles(mut visit: impl FnMut(u32, usize, u16)) -> Option<()> {
+    use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
+
+    #[repr(C)]
+    struct Entry {
+        object: *mut core::ffi::c_void,
+        pid: usize,
+        handle: usize,
+        granted_access: u32,
+        backtrace_index: u16,
+        type_index: u16,
+        attributes: u32,
+        reserved: u32,
+    }
+
+    const CLASS: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(64);
+    const LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const HEADER: usize = 2 * std::mem::size_of::<usize>();
+    const ENTRY_SIZE: usize = std::mem::size_of::<Entry>();
+    const LIMIT: usize = 128 * 1024 * 1024;
+    let padded = |length: usize| {
+        length
+            .saturating_add((length / 16).clamp(64 * 1024, 1024 * 1024))
+            .min(LIMIT)
+    };
+    let mut size = performance_info().map_or(1024 * 1024, |info| {
+        padded(HEADER.saturating_add((info.HandleCount as usize).saturating_mul(ENTRY_SIZE)))
+    });
+
+    for _ in 0..4 {
+        let mut buffer = Vec::<u8>::new();
+        buffer.try_reserve_exact(size).ok()?;
+        let start = buffer.as_mut_ptr();
+        let mut returned = 0u32;
+        let status =
+            unsafe { NtQuerySystemInformation(CLASS, start.cast(), size as u32, &mut returned) };
+        let returned = returned as usize;
+        if status.is_ok() {
+            if !(HEADER..=size).contains(&returned) {
+                return None;
+            }
+            // C7/C9: Windows initializes the header and the reported entries on success.
+            let count = unsafe { start.cast::<usize>().read_unaligned() };
+            if count > (returned - HEADER) / ENTRY_SIZE {
+                return None;
+            }
+            for i in 0..count {
+                let entry = unsafe {
+                    start.add(HEADER + i * ENTRY_SIZE).cast::<Entry>().read_unaligned()
+                };
+                visit(entry.pid as u32, entry.handle, entry.type_index);
+            }
+            return Some(());
+        }
+        if status.0 != LENGTH_MISMATCH || size == LIMIT {
+            return None;
+        }
+        size = padded(returned.max(size.saturating_add(1)));
+    }
+    None
+}
+
+/// 全部核心的 DPC 时间、中断时间累计（100ns 刻度）之和。
+pub fn dpc_interrupt_100ns() -> Option<(u64, u64)> {
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    };
+    use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
+
+    let count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // 多留几个槽位，核心数变化时也能一次取全
+    let mut rows = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); count + 16];
+    let mut need: u32 = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemProcessorPerformanceInformation,
+            rows.as_mut_ptr() as *mut _,
+            (rows.len() * std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()) as u32,
+            &mut need,
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let n = (need as usize / std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()).min(rows.len());
+    let mut dpc = 0u64;
+    let mut intr = 0u64;
+    for r in &rows[..n] {
+        // 紧跟 UserTime 之后的两项是 DpcTime、InterruptTime
+        dpc += r.Reserved1[0].max(0) as u64;
+        intr += r.Reserved1[1].max(0) as u64;
+    }
+    Some((dpc, intr))
+}
+
+/// 连续跟踪全系统进程的 CPU 占用：每次 `refresh` 只发一次系统调用，
+/// 再与上一次快照按创建时间配对求差（100% 表示占满一个核，与 sysinfo 口径一致）。
+#[derive(Default)]
+pub struct CpuUsageTable {
+    buf: Vec<u8>,
+    pub rows: Vec<TableProcess>,
+    prev: HashMap<u32, (u64, u64)>,
+    pub cpu: HashMap<u32, f32>,
+    at: Option<Instant>,
+}
+
+impl CpuUsageTable {
+    pub fn refresh(&mut self) {
+        let rows = process_table_snapshot(&mut self.buf);
+        update_process_cpu(
+            &mut self.prev,
+            &mut self.cpu,
+            &mut self.at,
+            Instant::now(),
+            rows.iter().map(|row| (row.pid, row.created_at, row.cpu_time_100ns)),
+        );
+        self.rows = rows;
+    }
+
+    pub fn refresh_cpu(&mut self) -> Option<()> {
+        let buffer = query_process_table(&mut self.buf)?;
+        update_process_cpu(
+            &mut self.prev,
+            &mut self.cpu,
+            &mut self.at,
+            Instant::now(),
+            process_entries(buffer).map(|(pid, entry)| cpu_counters(pid, &entry)),
+        );
+        Some(())
+    }
+
+    pub fn usage_for_instance(&self, pid: u32, created_at: Option<u64>) -> Option<f32> {
+        self.prev.get(&pid).filter(|(observed, _)| *observed == created_at.unwrap_or_default())?;
+        self.cpu.get(&pid).copied()
+    }
+}
+
+fn update_process_cpu(
+    previous: &mut HashMap<u32, (u64, u64)>,
+    cpu: &mut HashMap<u32, f32>,
+    sampled_at: &mut Option<Instant>,
+    now: Instant,
+    counters: impl Iterator<Item = (u32, u64, u64)>,
+) {
+    let elapsed = sampled_at
+        .map(|at| now.saturating_duration_since(at).as_secs_f64())
+        .filter(|&seconds| seconds > 0.0);
+    cpu.clear();
+    for (pid, created, total) in counters {
+        let prior = previous.insert(pid, (created, total));
+        let usage = match (prior, elapsed) {
+            (Some((old_created, old_total)), Some(seconds)) if old_created == created => {
+                (100.0 * total.saturating_sub(old_total) as f64 / seconds / 1e7) as f32
+            }
+            _ => 0.0,
+        };
+        cpu.insert(pid, usage);
+    }
+    previous.retain(|pid, _| cpu.contains_key(pid));
+    *sampled_at = Some(now);
+}
+
+fn cpu_counters(pid: u32, entry: &SYSTEM_PROCESS_INFORMATION) -> (u32, u64, u64) {
+    let created = u64::from_le_bytes(entry.Reserved1[24..32].try_into().unwrap());
+    let user = u64::from_le_bytes(entry.Reserved1[32..40].try_into().unwrap());
+    let kernel = u64::from_le_bytes(entry.Reserved1[40..48].try_into().unwrap());
+    (pid, created, user.saturating_add(kernel))
+}
+
+/// 一次系统调用取回全部进程的基础信息，代替逐进程 OpenProcess + 多次查询。
+/// `buf` 由调用方持有以便复用。
+pub fn process_table_snapshot(buf: &mut Vec<u8>) -> Vec<TableProcess> {
+    let Some(buffer) = query_process_table(buf) else {
+        return Vec::new();
+    };
+    process_entries(buffer)
+        .map(|(pid, entry)| {
+            let (pid, created_at, cpu_time_100ns) = cpu_counters(pid, &entry);
+            let name_ptr = entry.ImageName.Buffer.0 as *const u16;
+            let address = name_ptr.addr();
+            let start = buffer.as_ptr().addr();
+            let end = start + buffer.len();
+            let name_len = (entry.ImageName.Length / 2) as usize;
+            // C4: 进程名只在系统实际返回的进程表范围内读取。
+            let name = if name_len > 0 && (start..end).contains(&address) && address % 2 == 0 {
+                let length = name_len.min((end - address) / 2);
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name_ptr, length) })
+            } else {
+                String::new()
+            };
+            let io = entry.Reserved7;
+            TableProcess {
+                pid,
+                parent_pid: entry.Reserved2 as u32,
+                name,
+                created_at,
+                cpu_time_100ns,
+                working_set: entry.WorkingSetSize as u64,
+                commit_bytes: entry.PagefileUsage as u64,
+                private_working_set: i64::from_le_bytes(
+                    entry.Reserved1[..8].try_into().unwrap(),
+                ).max(0) as u64,
+                handle_count: entry.HandleCount,
+                thread_count: entry.NumberOfThreads,
+                read_bytes: io[3].max(0) as u64,
+                write_bytes: io[4].max(0) as u64,
+            }
+        })
+        .collect()
+}
+
+fn process_entries(buffer: &[u8]) -> impl Iterator<Item = (u32, SYSTEM_PROCESS_INFORMATION)> + '_ {
+    let entry_size = std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
+    let mut offset = 0usize;
+    std::iter::from_fn(move || {
+        let data = buffer.get(offset..offset.checked_add(entry_size)?)?;
+        let entry = unsafe { data.as_ptr().cast::<SYSTEM_PROCESS_INFORMATION>().read_unaligned() };
+        let next = entry.NextEntryOffset as usize;
+        offset = if next >= entry_size { offset.saturating_add(next) } else { buffer.len() };
+        Some((entry.UniqueProcessId.0 as u32, entry))
+    }).filter(|(pid, _)| *pid != 0)
+}
+
+fn query_process_table(buf: &mut Vec<u8>) -> Option<&[u8]> {
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    let mut buf_len = (buf.len() as u32).max(1024 * 1024);
+    for _ in 0..5 {
+        buf.resize(buf_len as usize, 0);
+        let mut need: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr() as _, buf_len, &mut need)
+        };
+        if status.is_err() {
+            if status.0 == STATUS_INFO_LENGTH_MISMATCH && need > buf_len {
+                buf_len = need.max(buf_len.saturating_mul(2)).min(64 * 1024 * 1024);
+                continue;
+            }
+            log::debug!("NtQuerySystemInformation(SystemProcessInformation) 失败: {:?}", status);
+            return None;
+        }
+
+        return buf.get(..need as usize);
+    }
+    None
+}
+
+#[cfg(test)]
+mod process_cpu_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn c8_c12_cpu_updates_follow_the_process_instance() {
+        let mut table = CpuUsageTable::default();
+        let start = Instant::now();
+        for (second, counters) in [
+            (0, [(5, 100, 10_000_000), (6, 200, 1_000_000)]),
+            (1, [(5, 100, 15_000_000), (6, 300, 2_000_000)]),
+            (2, [(5, 100, 17_500_000), (7, 400, 0)]),
+        ] {
+            update_process_cpu(
+                &mut table.prev,
+                &mut table.cpu,
+                &mut table.at,
+                start + Duration::from_secs(second),
+                counters.into_iter(),
+            );
+            if second == 1 {
+                assert_eq!(table.usage_for_instance(5, Some(100)), Some(50.0));
+                assert_eq!(table.usage_for_instance(6, Some(200)), None);
+                assert_eq!(table.usage_for_instance(6, Some(300)), Some(0.0));
+            }
+        }
+        assert_eq!(table.usage_for_instance(5, Some(100)), Some(25.0));
+        assert_eq!(table.usage_for_instance(6, Some(300)), None);
+    }
+
+    #[test]
+    fn c4_c12_light_windows_refresh_preserves_the_full_process_rows() {
+        let mut table = CpuUsageTable::default();
+        table.refresh();
+        let pid = std::process::id();
+        let row = table.rows.iter().find(|row| row.pid == pid).unwrap();
+        let created = row.created_at;
+        let rows = table.rows.as_ptr();
+        table.refresh_cpu().unwrap();
+        assert_eq!(table.rows.as_ptr(), rows);
+        assert!(table.usage_for_instance(pid, Some(created)).is_some());
+        table.refresh();
+        assert!(table.usage_for_instance(pid, Some(created)).is_some());
+    }
+}
 
 fn for_each_module(pid: u32, mut f: impl FnMut(&MODULEENTRY32W)) -> Option<()> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) }.ok()?;

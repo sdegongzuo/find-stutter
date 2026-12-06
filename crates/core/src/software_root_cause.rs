@@ -50,10 +50,10 @@ fn handle_trend(
     abs_threshold: u32,
     growth_threshold: u32,
 ) -> HandleTrend {
-    let values: Vec<u32> = if history.is_empty() {
-        vec![current]
+    let values = if history.is_empty() {
+        std::slice::from_ref(&current)
     } else {
-        history.to_vec()
+        history
     };
     let max = values.iter().copied().max().unwrap_or(0);
     if max <= abs_threshold {

@@ -6,7 +6,7 @@ use crate::{
     CauseKind, DetectionConfig, ProcessBrief, ProcessModule, RootCauseReport, Sample, Severity,
     StackSample, StutterEvent, WindowsEventRecord, BUILD_INDUCED_CAUSE_PREFIX,
 };
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -757,6 +757,7 @@ fn downsample_samples(
     start: &str,
     end: &str,
     width_px: u32,
+    cache: Option<(&mut ResourceSampleCache, bool)>,
 ) -> anyhow::Result<ResourceData> {
     let base_dt = DateTime::parse_from_rfc3339(start)
         .map(|d| d.with_timezone(&Utc))
@@ -764,74 +765,75 @@ fn downsample_samples(
     let end_dt = DateTime::parse_from_rfc3339(end)
         .map(|d| d.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
-    let base_secs = base_dt.timestamp();
-    let span_secs = (end_dt.timestamp() - base_secs).max(1);
-
+    let start_secs = base_dt.timestamp();
+    let requested_span = (end_dt.timestamp() - start_secs).max(1);
     let num_buckets = (width_px as i64).clamp(200, 2000);
-    let bucket_secs = ((span_secs + num_buckets - 1) / num_buckets).max(1);
+    let bucket_secs = ((requested_span + num_buckets - 1) / num_buckets).max(1);
+    let rolling = cache.as_ref().is_some_and(|(_, rolling)| *rolling);
+    let base_secs = if rolling {
+        start_secs - start_secs.rem_euclid(bucket_secs)
+    } else {
+        start_secs
+    };
+    let span_secs = (end_dt.timestamp() - base_secs).max(1);
     let n = ((span_secs + bucket_secs - 1) / bucket_secs) + 1;
+    let load_all_points = || {
+        if span_secs >= ChronoDuration::days(7).num_seconds() {
+            load_wide_sample_points(conn, start, end, base_secs, bucket_secs, 0..n)
+        } else {
+            load_sample_points(conn, start, end, base_secs, bucket_secs, n, None)
+        }
+    };
 
-
-    let mut stmt = conn.prepare(
-        "SELECT ((CAST(strftime('%s', timestamp) AS INTEGER) - ?3) / ?4) AS bucket,
-                AVG(cpu_usage)         AS cpu_avg,
-                MIN(cpu_usage)         AS cpu_min,
-                MAX(cpu_usage)         AS cpu_max,
-                AVG(mem_usage_percent) AS mem_avg,
-                MIN(mem_usage_percent) AS mem_min,
-                MAX(mem_usage_percent) AS mem_max,
-                AVG(disk_read_bps)     AS dr_avg,
-                MIN(disk_read_bps)     AS dr_min,
-                MAX(disk_read_bps)     AS dr_max,
-                AVG(disk_write_bps)    AS dw_avg,
-                MIN(disk_write_bps)    AS dw_min,
-                MAX(disk_write_bps)    AS dw_max,
-                AVG(gpu_usage)         AS gpu_avg
-         FROM samples
-         WHERE timestamp BETWEEN ?1 AND ?2
-         GROUP BY bucket ORDER BY bucket",
-    )?;
-    let rows = stmt.query_map(params![start, end, base_secs, bucket_secs], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<f64>>(1)?,
-            row.get::<_, Option<f64>>(2)?,
-            row.get::<_, Option<f64>>(3)?,
-            row.get::<_, Option<f64>>(4)?,
-            row.get::<_, Option<f64>>(5)?,
-            row.get::<_, Option<f64>>(6)?,
-            row.get::<_, Option<f64>>(7)?,
-            row.get::<_, Option<f64>>(8)?,
-            row.get::<_, Option<f64>>(9)?,
-            row.get::<_, Option<f64>>(10)?,
-            row.get::<_, Option<f64>>(11)?,
-            row.get::<_, Option<f64>>(12)?,
-            row.get::<_, Option<f64>>(13)?,
-        ))
-    })?;
-    let mut points: Vec<ResourcePoint> = Vec::new();
-    for r in rows {
-        let (b, ca, cmi, cma, ma, mmi, mma, dr, dr_min, dr_max, dw, dw_min, dw_max, ga) = r?;
-        let bucket_index = b.clamp(0, n - 1);
-        points.push(ResourcePoint {
-            bucket_index,
-            bucket_unix_secs: base_secs + bucket_index * bucket_secs,
-            cpu_avg_pct: ca.unwrap_or(0.0) as f32,
-            cpu_min_pct: cmi.unwrap_or(0.0) as f32,
-            cpu_max_pct: cma.unwrap_or(0.0) as f32,
-            mem_avg_pct: ma.unwrap_or(0.0) as f32,
-            mem_min_pct: mmi.unwrap_or(0.0) as f32,
-            mem_max_pct: mma.unwrap_or(0.0) as f32,
-            disk_read_avg_bps: dr.unwrap_or(0.0),
-            disk_read_min_bps: dr_min.unwrap_or(0.0),
-            disk_read_max_bps: dr_max.unwrap_or(0.0),
-            disk_write_avg_bps: dw.unwrap_or(0.0),
-            disk_write_min_bps: dw_min.unwrap_or(0.0),
-            disk_write_max_bps: dw_max.unwrap_or(0.0),
-            gpu_avg_pct: ga.map(|v| v as f32),
-        });
-    }
-
+    let points = match cache {
+        Some((cache, _)) if span_secs >= 600 => {
+            // C2: Re-read the partial first bucket as the requested start moves across the UTC grid.
+            let first_complete_bucket = i64::from(rolling);
+            let history_start = if rolling {
+                format_resource_boundary(base_secs + bucket_secs - 1)?
+            } else {
+                start.to_owned()
+            };
+            let tail_bucket = span_secs / bucket_secs - 2;
+            if let Some(prefix) = cache.prefix.as_mut().filter(|prefix| {
+                prefix.start == history_start
+                    && prefix.bucket_secs == bucket_secs
+                    && prefix.first_complete_bucket == first_complete_bucket
+                    && (prefix.tail_bucket..prefix.tail_bucket + 16).contains(&tail_bucket)
+            }) && prefix.is_current(conn)?
+            {
+                let mut points = if rolling {
+                    load_wide_sample_points(conn, start, end, base_secs, bucket_secs, 0..1)?
+                } else {
+                    Vec::new()
+                };
+                points.extend(prefix.points.iter().cloned());
+                points.extend(load_sample_points(
+                    conn,
+                    &prefix.tail_start,
+                    end,
+                    base_secs,
+                    bucket_secs,
+                    n,
+                    Some(prefix.tail_bucket),
+                )?);
+                points
+            } else {
+                let points = load_all_points()?;
+                cache.prefix = Some(ResourceSamplePrefix::new(
+                    conn,
+                    history_start,
+                    base_secs,
+                    bucket_secs,
+                    first_complete_bucket,
+                    tail_bucket,
+                    &points,
+                )?);
+                points
+            }
+        }
+        _ => load_all_points()?,
+    };
 
     let mut ev_stmt = conn.prepare(
         "SELECT CAST(strftime('%s', timestamp) AS INTEGER) AS t
@@ -854,13 +856,249 @@ fn downsample_samples(
     })
 }
 
+#[derive(Default)]
+pub struct ResourceSampleCache {
+    prefix: Option<ResourceSamplePrefix>,
+}
+
+impl ResourceSampleCache {
+    pub fn load(
+        &mut self,
+        read: &rusqlite::Transaction<'_>,
+        range: &TimeRange,
+        width_px: u32,
+        rolling: bool,
+    ) -> anyhow::Result<ResourceData> {
+        let (start, end) = range.bounds();
+        downsample_samples(read, &start, &end, width_px, Some((self, rolling)))
+    }
+}
+
+struct ResourceSamplePrefix {
+    start: String,
+    tail_start: String,
+    prefix_end: String,
+    first_complete_bucket: i64,
+    tail_bucket: i64,
+    bucket_secs: i64,
+    revision: ResourceSampleRevision,
+    points: Vec<ResourcePoint>,
+}
+
+enum ResourceSampleRevision {
+    Tracked { version: (i64, i64), newest_id: i64 },
+    Legacy { count: i64, newest_id: Option<i64> },
+}
+
+fn sample_history_version(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
+    let installed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sample_history_revision')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT database_id, revision FROM sample_history_revision WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()
+}
+
+fn newest_sample_id(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COALESCE(MAX(id), 0) FROM samples", [], |row| row.get(0))
+}
+
+fn legacy_sample_signature(conn: &Connection, start: &str, end: &str) -> rusqlite::Result<(i64, Option<i64>)> {
+    conn.query_row(
+        "SELECT COUNT(*), MAX(id) FROM samples WHERE timestamp >= ?1 AND timestamp < ?2",
+        params![start, end],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+impl ResourceSamplePrefix {
+    fn new(
+        conn: &Connection,
+        start: String,
+        base_secs: i64,
+        bucket_secs: i64,
+        first_complete_bucket: i64,
+        tail_bucket: i64,
+        points: &[ResourcePoint],
+    ) -> anyhow::Result<Self> {
+        let cutoff = base_secs + tail_bucket * bucket_secs;
+        let prefix_end = format_resource_boundary(cutoff)?;
+        let revision = if let Some(version) = sample_history_version(conn)? {
+            ResourceSampleRevision::Tracked { version, newest_id: newest_sample_id(conn)? }
+        } else {
+            let (count, newest_id) = legacy_sample_signature(conn, &start, &prefix_end)?;
+            ResourceSampleRevision::Legacy { count, newest_id }
+        };
+        Ok(Self {
+            start,
+            // C2: SQLite's epoch conversion can round fractional seconds into the next bucket.
+            tail_start: format_resource_boundary(cutoff - 1)?,
+            prefix_end,
+            first_complete_bucket,
+            tail_bucket,
+            bucket_secs,
+            revision,
+            points: points
+                .iter()
+                .skip_while(|point| point.bucket_index < first_complete_bucket)
+                .take_while(|point| point.bucket_index < tail_bucket)
+                .cloned()
+                .collect(),
+        })
+    }
+
+    fn is_current(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
+        let current_version = sample_history_version(conn)?;
+        match (&mut self.revision, current_version) {
+            (ResourceSampleRevision::Tracked { version, newest_id }, Some(current)) if *version == current => {
+                let max_id = newest_sample_id(conn)?;
+                if max_id < *newest_id {
+                    return Ok(false);
+                }
+                // C2: Use the rowid range to check only appended samples, including backdated ones.
+                let appended_to_prefix: bool = max_id > *newest_id && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM samples NOT INDEXED
+                     WHERE id > ?1 AND timestamp >= ?2 AND timestamp < ?3)",
+                    params![*newest_id, self.start, self.prefix_end],
+                    |row| row.get(0),
+                )?;
+                if appended_to_prefix {
+                    return Ok(false);
+                }
+                *newest_id = max_id;
+                Ok(true)
+            }
+            (ResourceSampleRevision::Legacy { count, newest_id }, None) => {
+                Ok(legacy_sample_signature(conn, &self.start, &self.prefix_end)? == (*count, *newest_id))
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+fn format_resource_boundary(secs: i64) -> anyhow::Result<String> {
+    DateTime::from_timestamp(secs, 0)
+        .map(|time| time.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .ok_or_else(|| anyhow::anyhow!("invalid resource sample boundary"))
+}
+
+const SAMPLE_STATISTICS: &str = "AVG(cpu_usage), MIN(cpu_usage), MAX(cpu_usage),
+    AVG(mem_usage_percent), MIN(mem_usage_percent), MAX(mem_usage_percent),
+    AVG(disk_read_bps), MIN(disk_read_bps), MAX(disk_read_bps),
+    AVG(disk_write_bps), MIN(disk_write_bps), MAX(disk_write_bps), AVG(gpu_usage)";
+
+fn load_sample_points(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    base_secs: i64,
+    bucket_secs: i64,
+    n: i64,
+    first_bucket: Option<i64>,
+) -> anyhow::Result<Vec<ResourcePoint>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ((CAST(strftime('%s', timestamp) AS INTEGER) - ?3) / ?4) AS bucket, {SAMPLE_STATISTICS}
+         FROM samples
+         WHERE timestamp BETWEEN ?1 AND ?2
+         GROUP BY bucket HAVING ?5 IS NULL OR bucket >= ?5 ORDER BY bucket",
+    ))?;
+    let rows = stmt.query_map(
+        params![start, end, base_secs, bucket_secs, first_bucket],
+        |row| {
+            let bucket = row.get::<_, i64>(0)?.clamp(0, n - 1);
+            sample_point(row, bucket, base_secs, bucket_secs)
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn load_wide_sample_points(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    base_secs: i64,
+    bucket_secs: i64,
+    buckets: std::ops::Range<i64>,
+) -> anyhow::Result<Vec<ResourcePoint>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ?6, {SAMPLE_STATISTICS}, COUNT(*) FROM samples
+         WHERE timestamp >= ?1 AND timestamp < ?2 AND timestamp <= ?3
+         AND ((timestamp >= ?7 AND timestamp < ?8)
+              OR ((CAST(strftime('%s', timestamp) AS INTEGER) - ?4) / ?5) = ?6)",
+    ))?;
+    let mut points = Vec::new();
+    for index in buckets {
+        let lower = base_secs + index * bucket_secs;
+        let upper = lower + bucket_secs;
+        // C2: Existing UTC rows use either whole seconds or RFC3339 subsecond timestamps.
+        // Include adjacent seconds in the index scan so SQLite still assigns rounded timestamps.
+        let scan_start = format_resource_boundary(lower - 1)?;
+        let scan_end = format_resource_boundary(upper)?;
+        let certain_start = format_resource_boundary(lower)?;
+        let certain_end = format_resource_boundary(upper - 1)?;
+        let point = stmt.query_row(
+            params![
+                scan_start.as_str().max(start),
+                scan_end,
+                end,
+                base_secs,
+                bucket_secs,
+                index,
+                certain_start,
+                certain_end,
+            ],
+            |row| {
+                if row.get::<_, i64>(14)? == 0 {
+                    return Ok(None);
+                }
+                sample_point(row, index, base_secs, bucket_secs).map(Some)
+            },
+        )?;
+        points.extend(point);
+    }
+    Ok(points)
+}
+
+fn sample_point(
+    row: &rusqlite::Row<'_>,
+    bucket_index: i64,
+    base_secs: i64,
+    bucket_secs: i64,
+) -> rusqlite::Result<ResourcePoint> {
+    let value = |index| Ok::<_, rusqlite::Error>(row.get::<_, Option<f64>>(index)?.unwrap_or(0.0));
+    Ok(ResourcePoint {
+        bucket_index,
+        bucket_unix_secs: base_secs + bucket_index * bucket_secs,
+        cpu_avg_pct: value(1)? as f32,
+        cpu_min_pct: value(2)? as f32,
+        cpu_max_pct: value(3)? as f32,
+        mem_avg_pct: value(4)? as f32,
+        mem_min_pct: value(5)? as f32,
+        mem_max_pct: value(6)? as f32,
+        disk_read_avg_bps: value(7)?,
+        disk_read_min_bps: value(8)?,
+        disk_read_max_bps: value(9)?,
+        disk_write_avg_bps: value(10)?,
+        disk_write_min_bps: value(11)?,
+        disk_write_max_bps: value(12)?,
+        gpu_avg_pct: row.get::<_, Option<f64>>(13)?.map(|value| value as f32),
+    })
+}
+
 pub fn load_resource_samples(
     conn: &Connection,
     range: &TimeRange,
     width_px: u32,
 ) -> anyhow::Result<ResourceData> {
     let (start, end) = range.bounds();
-    downsample_samples(conn, &start, &end, width_px)
+    downsample_samples(conn, &start, &end, width_px, None)
 }
 
 
@@ -881,7 +1119,184 @@ pub fn load_resource_samples_window(
         .single()
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
-    downsample_samples(conn, &start, &end, width_px)
+    downsample_samples(conn, &start, &end, width_px, None)
+}
+
+#[cfg(test)]
+mod resource_sample_cache_tests {
+    use super::*;
+
+    fn sample_history() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
+                cpu_usage REAL, mem_usage_percent REAL, disk_read_bps REAL,
+                disk_write_bps REAL, gpu_usage REAL
+             );
+             CREATE INDEX idx_samples_ts ON samples(timestamp);
+             CREATE TABLE stutter_events (timestamp TEXT NOT NULL);",
+        ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn c2_indexed_resource_buckets_match_grouped_utc_history() {
+        let conn = sample_history();
+        conn.execute_batch(
+            "INSERT INTO samples VALUES
+                (1, '2026-11-29T00:00:00.100000+00:00', 99, 1, 2, 3, 4),
+                (2, '2026-11-29T00:00:00.250+00:00', 11, 2, 3, 4, NULL),
+                (3, '2026-11-29T00:11:43.999999+00:00', 22, 3, 4, 5, 6),
+                (4, '2026-11-29T00:11:44', 33, 4, 5, 6, 7),
+                (5, '2026-11-29T00:11:44.500000+00:00', 44, 5, 6, 7, NULL),
+                (6, '2026-12-06T00:00:00.250+00:00', 55, 6, 7, 8, 9),
+                (7, '2026-12-06T00:00:00.900000+00:00', 99, 7, 8, 9, 10);
+             INSERT INTO stutter_events VALUES ('2026-11-29T00:11:44+00:00');",
+        ).unwrap();
+        let range = TimeRange::Custom(
+            "2026-11-29T00:00:00.250000+00:00".into(),
+            "2026-12-06T00:00:00.250000+00:00".into(),
+        );
+        let data = load_resource_samples(&conn, &range, 860).unwrap();
+        let (start, end) = range.bounds();
+        let n = (data.span_secs + data.bucket_secs - 1) / data.bucket_secs + 1;
+        let full = load_sample_points(&conn, &start, &end, data.start_unix_secs, data.bucket_secs, n, None).unwrap();
+        assert_eq!(data.points, full);
+        assert_eq!(data.event_bucket_indices, vec![1]);
+        assert_eq!(data.points.iter().map(|point| point.cpu_max_pct).fold(0.0, f32::max), 55.0);
+    }
+
+    #[test]
+    fn c2_cached_resource_buckets_match_full_reads_after_new_samples_and_maintenance() {
+        let mut conn = sample_history();
+        conn.execute_batch(
+            "INSERT INTO samples (timestamp, cpu_usage) VALUES
+                ('2026-12-06T00:01:02+00:00', 11),
+                ('2026-12-06T00:02:03+00:00', 22),
+                ('2026-12-06T00:59:49.999999+00:00', 33),
+                ('2026-12-06T00:59:50+00:00', 44),
+                ('2026-12-06T00:59:51', 55);",
+        ).unwrap();
+        let range_to = |end: &str| TimeRange::Custom("2026-12-06T00:00:00+00:00".into(), end.into());
+        let mut cache = ResourceSampleCache::default();
+        let first = range_to("2026-12-06T01:00:00+00:00");
+        let second = range_to("2026-12-06T01:00:06+00:00");
+        let compare = |conn: &mut Connection, cache: &mut ResourceSampleCache, range: &TimeRange| {
+            let tx = conn.transaction().unwrap();
+            let cached = cache.load(&tx, range, 860, false).unwrap();
+            let full = load_resource_samples(&tx, range, 860).unwrap();
+            assert_eq!(cached.points, full.points);
+            assert_eq!(cached.event_bucket_indices, full.event_bucket_indices);
+            assert_eq!(cached.bucket_secs, full.bucket_secs);
+            assert_eq!(cached.span_secs, full.span_secs);
+        };
+        compare(&mut conn, &mut cache, &first);
+        let initial_cutoff = cache.prefix.as_ref().unwrap().tail_bucket;
+
+        conn.execute_batch(
+            "INSERT INTO samples (timestamp, cpu_usage) VALUES ('2026-12-06T01:00:04+00:00', 66);
+             INSERT INTO stutter_events VALUES ('2026-12-06T01:00:04+00:00');",
+        ).unwrap();
+        compare(&mut conn, &mut cache, &second);
+        assert_eq!(cache.prefix.as_ref().unwrap().tail_bucket, initial_cutoff);
+
+        conn.execute_batch(
+            "DELETE FROM samples WHERE id = 1;
+             INSERT INTO samples (timestamp, cpu_usage) VALUES ('2026-12-06T00:01:00', 77);",
+        ).unwrap();
+        compare(&mut conn, &mut cache, &second);
+        assert_ne!(cache.prefix.as_ref().unwrap().tail_bucket, initial_cutoff);
+
+        conn.execute_batch("DELETE FROM samples WHERE id = 2;").unwrap();
+        compare(&mut conn, &mut cache, &second);
+    }
+
+    #[test]
+    fn c2_rolling_resource_cache_reloads_the_moving_edges() {
+        let mut conn = sample_history();
+        conn.execute_batch(
+            "INSERT INTO samples (timestamp, cpu_usage) VALUES
+                ('2026-12-06T00:00:01+00:00', 99),
+                ('2026-12-06T00:00:03+00:00', 13),
+                ('2026-12-06T00:00:07+00:00', 22),
+                ('2026-12-06T00:01:02+00:00', 33),
+                ('2026-12-06T00:59:49.999999+00:00', 44),
+                ('2026-12-06T00:59:51', 55),
+                ('2026-12-06T01:00:01+00:00', 66);",
+        ).unwrap();
+        let mut cache = ResourceSampleCache::default();
+        let mut read = |second: &str| {
+            let range = TimeRange::Custom(
+                format!("2026-12-06T00:00:{second}+00:00"),
+                format!("2026-12-06T01:00:{second}+00:00"),
+            );
+            let tx = conn.transaction().unwrap();
+            let cached = cache.load(&tx, &range, 860, true).unwrap();
+            let (start, end) = range.bounds();
+            let n = (cached.span_secs + cached.bucket_secs - 1) / cached.bucket_secs + 1;
+            let full = load_sample_points(
+                &tx, &start, &end, cached.start_unix_secs, cached.bucket_secs, n, None,
+            ).unwrap();
+            assert_eq!(cached.points, full);
+            cached
+        };
+        let first = read("00");
+        assert_eq!(first.points[0].cpu_max_pct, 99.0);
+        let second = read("02");
+        assert_eq!(first.start_unix_secs, second.start_unix_secs);
+        assert_eq!(second.points[0].cpu_max_pct, 13.0);
+        assert_eq!(second.points.last().unwrap().cpu_max_pct, 66.0);
+        assert!(read("08").start_unix_secs > second.start_unix_secs);
+    }
+
+    #[test]
+    fn c2_sample_history_revision_handles_edits_deletes_and_backdated_inserts() {
+        let mut conn = sample_history();
+        conn.execute_batch(
+            "INSERT INTO samples (timestamp, cpu_usage) VALUES
+                ('2026-12-06T00:01:00+00:00', 10),
+                ('2026-12-06T00:59:59+00:00', 20);",
+        ).unwrap();
+        let mut cache = ResourceSampleCache::default();
+        let range = TimeRange::Custom(
+            "2026-12-06T00:00:00+00:00".into(),
+            "2026-12-06T01:00:00+00:00".into(),
+        );
+        let compare = |conn: &mut Connection, cache: &mut ResourceSampleCache| {
+            let tx = conn.transaction().unwrap();
+            let data = cache.load(&tx, &range, 860, false).unwrap();
+            assert_eq!(data.points, load_resource_samples(&tx, &range, 860).unwrap().points);
+        };
+        compare(&mut conn, &mut cache);
+        assert!(matches!(cache.prefix.as_ref().unwrap().revision, ResourceSampleRevision::Legacy { .. }));
+        crate::logger::ensure_sample_history_revision(&conn).unwrap();
+        compare(&mut conn, &mut cache);
+        assert!(matches!(cache.prefix.as_ref().unwrap().revision, ResourceSampleRevision::Tracked { newest_id: 2, .. }));
+        let initial = sample_history_version(&conn).unwrap();
+
+        conn.execute_batch("INSERT INTO samples (timestamp, cpu_usage) VALUES ('2026-12-06T01:00:00+00:00', 30);").unwrap();
+        compare(&mut conn, &mut cache);
+        assert_eq!(sample_history_version(&conn).unwrap(), initial);
+        assert!(matches!(cache.prefix.as_ref().unwrap().revision, ResourceSampleRevision::Tracked { newest_id: 3, .. }));
+
+        conn.execute_batch("INSERT INTO samples (timestamp, cpu_usage) VALUES ('2026-12-06T00:01:01+00:00', 40);").unwrap();
+        compare(&mut conn, &mut cache);
+        assert_eq!(sample_history_version(&conn).unwrap(), initial);
+
+        conn.execute_batch("UPDATE samples SET cpu_usage = 50 WHERE id = 1;").unwrap();
+        compare(&mut conn, &mut cache);
+        assert_ne!(sample_history_version(&conn).unwrap(), initial);
+        let before_rolled_back_delete = sample_history_version(&conn).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute("DELETE FROM samples WHERE id = ?1", [1]).unwrap();
+            assert_ne!(sample_history_version(&tx).unwrap(), before_rolled_back_delete);
+        }
+        assert_eq!(sample_history_version(&conn).unwrap(), before_rolled_back_delete);
+        conn.execute_batch("DELETE FROM samples WHERE id = 1;").unwrap();
+        compare(&mut conn, &mut cache);
+    }
 }
 
 

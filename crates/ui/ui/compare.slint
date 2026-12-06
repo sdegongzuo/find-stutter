@@ -324,11 +324,17 @@ export component CompareWindow inherits Window {
     in property <bool> pinned: true;
     in property <bool> paused: false;
     in property <bool> show-diff: false;
+    property <bool> show-total: false;
     in property <string> diff-cpu: "";
     in property <string> diff-private-working-set: "";
     in property <string> diff-memory: "";
     in property <string> diff-net: "";
     in property <string> diff-net-total: "";
+    in property <string> total-cpu: "";
+    in property <string> total-private-working-set: "";
+    in property <string> total-memory: "";
+    in property <string> total-net: "";
+    in property <string> total-net-total: "";
     in property <bool> diff-cpu-hot: false;
     in property <bool> diff-private-working-set-hot: false;
     in property <bool> diff-memory-hot: false;
@@ -449,14 +455,16 @@ export component CompareWindow inherits Window {
 
                         for t in root.targets : TargetHeader { item: t; }
 
-                        if root.show-diff: Text {
+                        if root.show-diff: Rectangle {
                             width: 72px;
                             height: 38px;
-                            text: "差值";
-                            color: #98a2b3;
-                            font-size: 11px;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
+                            Chip {
+                                x: parent.width - self.width;
+                                y: (parent.height - self.height) / 2;
+                                label: root.show-total ? "总和" : "差值";
+                                active: root.show-total;
+                                clicked => { root.show-total = !root.show-total; }
+                            }
                         }
                     }
 
@@ -464,23 +472,33 @@ export component CompareWindow inherits Window {
 
                     MetricRow {
                         label: "CPU"; metric: 0; targets: root.targets;
-                        show-diff: root.show-diff; diff: root.diff-cpu; diff-hot: root.diff-cpu-hot;
+                        show-diff: root.show-diff;
+                        diff: root.show-total ? root.total-cpu : root.diff-cpu;
+                        diff-hot: !root.show-total && root.diff-cpu-hot;
                     }
                     MetricRow {
                         label: "专用工作集"; metric: 1; targets: root.targets;
-                        show-diff: root.show-diff; diff: root.diff-private-working-set; diff-hot: root.diff-private-working-set-hot;
+                        show-diff: root.show-diff;
+                        diff: root.show-total ? root.total-private-working-set : root.diff-private-working-set;
+                        diff-hot: !root.show-total && root.diff-private-working-set-hot;
                     }
                     MetricRow {
                         label: "内存"; metric: 2; targets: root.targets;
-                        show-diff: root.show-diff; diff: root.diff-memory; diff-hot: root.diff-memory-hot;
+                        show-diff: root.show-diff;
+                        diff: root.show-total ? root.total-memory : root.diff-memory;
+                        diff-hot: !root.show-total && root.diff-memory-hot;
                     }
                     MetricRow {
                         label: "实时网络"; metric: 3; targets: root.targets;
-                        show-diff: root.show-diff; diff: root.diff-net; diff-hot: root.diff-net-hot;
+                        show-diff: root.show-diff;
+                        diff: root.show-total ? root.total-net : root.diff-net;
+                        diff-hot: !root.show-total && root.diff-net-hot;
                     }
                     MetricRow {
                         label: "累计网络"; metric: 4; targets: root.targets;
-                        show-diff: root.show-diff; diff: root.diff-net-total; diff-hot: root.diff-net-total-hot;
+                        show-diff: root.show-diff;
+                        diff: root.show-total ? root.total-net-total : root.diff-net-total;
+                        diff-hot: !root.show-total && root.diff-net-total-hot;
                     }
 
                     Rectangle { height: 1px; background: #eef1f5; }

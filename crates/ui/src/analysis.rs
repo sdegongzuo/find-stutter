@@ -197,6 +197,8 @@ impl AnalysisWindow {
                     refresh_for_toggle.resource(&ui, range_for_toggle.lock().unwrap().clone());
                 } else {
                     refresh_for_toggle.resource_queue.invalidate();
+                    ui.set_resource_image(slint::Image::default());
+                    ui.set_has_resource(false);
                 }
             }
         });
@@ -594,6 +596,7 @@ impl AnalysisWindow {
                 let db_lead = db_for_row.clone();
                 let ts = e.ts_secs;
                 let report_id = e.id;
+                ui.set_rc_leading_image(slint::Image::default());
                 ui.set_rc_has_leading(false);
                 std::thread::Builder::new()
                     .name("rc-leading-chart".into())
@@ -612,9 +615,7 @@ impl AnalysisWindow {
                                             if let Some(ui) = weak_lead.upgrade() {
                                                 if ui.get_selected_event_key().parse::<i64>().ok() != Some(report_id) { return; }
                                                 if let Some(buf) = image {
-                                                    ui.set_rc_leading_image(slint::Image::from_rgba8(
-                                                        buf,
-                                                    ));
+                                                    ui.set_rc_leading_image(slint::Image::from_rgb8(buf));
                                                     ui.set_rc_has_leading(true);
                                                 } else {
                                                     ui.set_rc_has_leading(false);
@@ -1209,6 +1210,7 @@ struct AnalysisRefresh {
     resource_queue: Arc<RefreshQueue<(TimeRange, ResourceView)>>,
     table_queue: Arc<RefreshQueue<TableQuery>>,
     evidence_queue: Arc<RefreshQueue<i64>>,
+    resource_samples: Arc<Mutex<analytics::ResourceSampleCache>>,
     resource_view: Mutex<ResourceView>,
     hover: Arc<Mutex<ResourceHover>>,
     table_events: Arc<Mutex<Vec<EventRow>>>,
@@ -1222,6 +1224,7 @@ impl AnalysisRefresh {
             resource_queue: RefreshQueue::new("analysis-resource"),
             table_queue: RefreshQueue::new("analysis-events"),
             evidence_queue: RefreshQueue::new("analysis-event-evidence"),
+            resource_samples: Arc::new(Mutex::new(analytics::ResourceSampleCache::default())),
             resource_view: Mutex::new(ResourceView::default()),
             hover: Arc::new(Mutex::new(ResourceHover::default())),
             table_events: Arc::new(Mutex::new(Vec::new())),
@@ -1238,6 +1241,7 @@ impl AnalysisRefresh {
                 load_overview(weak, db, overview_range, advanced, bucket, token)
             });
         if changed {
+            ui.set_trend_image(slint::Image::default());
             ui.set_has_chart(false);
             ui.set_has_cause(false);
             ui.set_has_culprits(false);
@@ -1306,6 +1310,8 @@ impl AnalysisRefresh {
         let weak = ui.as_weak();
         let db = self.db.clone();
         let hover = self.hover.clone();
+        let samples = self.resource_samples.clone();
+        let rolling = matches!(range, TimeRange::Last7 | TimeRange::Last30);
         let changed = self
             .resource_queue
             .request((range.clone(), view), move |token| {
@@ -1314,7 +1320,7 @@ impl AnalysisRefresh {
                 let loaded = analytics::open_readonly(&db).and_then(|mut conn| {
 
                     let read = conn.transaction()?;
-                    let data = analytics::load_resource_samples(&read, &range, 860)?;
+                    let data = samples.lock().unwrap().load(&read, &range, 860, rolling)?;
                     if !token.is_current() {
                         return Ok(None);
                     }
@@ -1361,9 +1367,7 @@ impl AnalysisRefresh {
                                 set_resource_marker(ui, &hover.lock().unwrap());
                                 ui.set_resource_hover_info(SharedString::default());
                                 let has_resource = image.is_some();
-                                if let Some(buf) = image {
-                                    ui.set_resource_image(slint::Image::from_rgba8(buf));
-                                }
+                                ui.set_resource_image(image.map(slint::Image::from_rgb8).unwrap_or_default());
                                 ui.set_has_resource(has_resource);
                             });
                         });
@@ -1374,6 +1378,7 @@ impl AnalysisRefresh {
                         token.post(weak, move |ui| {
                             *hover.lock().unwrap() = ResourceHover::default();
                             ui.set_resource_hover_info(SharedString::default());
+                            ui.set_resource_image(slint::Image::default());
                             ui.set_has_resource(false);
                         });
                     }
@@ -1382,6 +1387,7 @@ impl AnalysisRefresh {
         if changed {
             *self.hover.lock().unwrap() = ResourceHover::default();
             ui.set_resource_hover_info(SharedString::default());
+            ui.set_resource_image(slint::Image::default());
             ui.set_has_resource(false);
         }
     }
@@ -1403,6 +1409,7 @@ fn load_overview(
                 set_kpi(ui, None, "无数据");
                 ui.set_has_culprits(false);
                 ui.set_culprit_conclusion(SharedString::from("无数据"));
+                ui.set_trend_image(slint::Image::default());
                 ui.set_has_chart(false);
                 ui.set_has_cause(false);
             });
@@ -1440,15 +1447,13 @@ fn load_overview(
         Vec::new()
     });
     let periods: Vec<String> = trend.iter().map(|p| p.bucket.clone()).collect();
-    let apply_trend = move |image: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>| {
+    let apply_trend = move |image: Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>| {
         trend_token.post(weak_trend, move |ui| {
             ui.set_trend_buckets(ModelRc::from(Rc::new(VecModel::from(
                 periods.into_iter().map(SharedString::from).collect::<Vec<_>>()
             ))));
             let has_chart = image.is_some();
-            if let Some(buf) = image {
-                ui.set_trend_image(slint::Image::from_rgba8(buf));
-            }
+            ui.set_trend_image(image.map(slint::Image::from_rgb8).unwrap_or_default());
             ui.set_has_chart(has_chart);
         });
     };
