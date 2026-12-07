@@ -210,6 +210,7 @@ pub fn dpc_interrupt_100ns() -> Option<(u64, u64)> {
 pub struct CpuUsageTable {
     buf: Vec<u8>,
     pub rows: Vec<TableProcess>,
+    pub last_count: usize,
     prev: HashMap<u32, (u64, u64)>,
     pub cpu: HashMap<u32, f32>,
     at: Option<Instant>,
@@ -218,6 +219,7 @@ pub struct CpuUsageTable {
 impl CpuUsageTable {
     pub fn refresh(&mut self) {
         let rows = process_table_snapshot(&mut self.buf);
+        self.last_count = rows.len();
         update_process_cpu(
             &mut self.prev,
             &mut self.cpu,
@@ -226,6 +228,30 @@ impl CpuUsageTable {
             rows.iter().map(|row| (row.pid, row.created_at, row.cpu_time_100ns)),
         );
         self.rows = rows;
+        shrink_process_buf(&mut self.buf);
+    }
+
+    pub fn refresh_counts_and_cpu(&mut self) -> usize {
+        let Some(buffer) = query_process_table(&mut self.buf) else {
+            return self.last_count;
+        };
+        let mut count = 0usize;
+        update_process_cpu(
+            &mut self.prev,
+            &mut self.cpu,
+            &mut self.at,
+            Instant::now(),
+            process_entries(buffer).map(|(pid, entry)| {
+                count += 1;
+                cpu_counters(pid, &entry)
+            }),
+        );
+        self.last_count = count;
+        if !self.rows.is_empty() {
+            self.rows = Vec::new();
+        }
+        shrink_process_buf(&mut self.buf);
+        count
     }
 
     pub fn refresh_cpu(&mut self) -> Option<()> {
@@ -237,12 +263,20 @@ impl CpuUsageTable {
             Instant::now(),
             process_entries(buffer).map(|(pid, entry)| cpu_counters(pid, &entry)),
         );
+        shrink_process_buf(&mut self.buf);
         Some(())
     }
 
     pub fn usage_for_instance(&self, pid: u32, created_at: Option<u64>) -> Option<f32> {
         self.prev.get(&pid).filter(|(observed, _)| *observed == created_at.unwrap_or_default())?;
         self.cpu.get(&pid).copied()
+    }
+}
+
+fn shrink_process_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > 768 * 1024 {
+        buf.truncate(512 * 1024);
+        buf.shrink_to(512 * 1024);
     }
 }
 
@@ -337,7 +371,7 @@ fn query_process_table(buf: &mut Vec<u8>) -> Option<&[u8]> {
         NtQuerySystemInformation, SystemProcessInformation,
     };
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-    let mut buf_len = (buf.len() as u32).max(1024 * 1024);
+    let mut buf_len = (buf.len() as u32).max(384 * 1024);
     for _ in 0..5 {
         buf.resize(buf_len as usize, 0);
         let mut need: u32 = 0;
@@ -346,7 +380,7 @@ fn query_process_table(buf: &mut Vec<u8>) -> Option<&[u8]> {
         };
         if status.is_err() {
             if status.0 == STATUS_INFO_LENGTH_MISMATCH && need > buf_len {
-                buf_len = need.max(buf_len.saturating_mul(2)).min(64 * 1024 * 1024);
+                buf_len = need.saturating_add(64 * 1024).min(64 * 1024 * 1024);
                 continue;
             }
             log::debug!("NtQuerySystemInformation(SystemProcessInformation) 失败: {:?}", status);
@@ -356,6 +390,277 @@ fn query_process_table(buf: &mut Vec<u8>) -> Option<&[u8]> {
         return buf.get(..need as usize);
     }
     None
+}
+
+pub fn process_instances_snapshot() -> HashMap<u32, u64> {
+    let mut buf = Vec::new();
+    let Some(buffer) = query_process_table(&mut buf) else {
+        return HashMap::new();
+    };
+    process_entries(buffer)
+        .map(|(pid, entry)| {
+            let (_, created_at, _) = cpu_counters(pid, &entry);
+            let unix = (created_at / 10_000_000).saturating_sub(11_644_473_600);
+            (pid, unix)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CoreTick {
+    pub idle: u64,
+    pub kernel: u64,
+    pub user: u64,
+    pub dpc: u64,
+    pub intr: u64,
+}
+
+pub fn processor_core_ticks() -> Vec<CoreTick> {
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    };
+    use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
+
+    let count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cap = (count + 8).min(256);
+    let mut rows = [SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 256];
+    let mut need: u32 = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemProcessorPerformanceInformation,
+            rows.as_mut_ptr() as *mut _,
+            (cap * std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()) as u32,
+            &mut need,
+        )
+    };
+    if status.is_err() {
+        return Vec::new();
+    }
+    let n = (need as usize / std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()).min(cap);
+    rows[..n]
+        .iter()
+        .map(|r| CoreTick {
+            idle: r.IdleTime.max(0) as u64,
+            kernel: r.KernelTime.max(0) as u64,
+            user: r.UserTime.max(0) as u64,
+            dpc: r.Reserved1[0].max(0) as u64,
+            intr: r.Reserved1[1].max(0) as u64,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SystemMemStats {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+}
+
+pub fn system_memory_stats() -> Option<SystemMemStats> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut ms).ok()? };
+    let total = ms.ullTotalPhys;
+    let avail = ms.ullAvailPhys;
+    let used = total.saturating_sub(avail);
+    let swap_total = ms.ullTotalPageFile.saturating_sub(total);
+    let commit_used = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
+    let swap_used = commit_used.saturating_sub(used).min(swap_total);
+    Some(SystemMemStats {
+        total_bytes: total,
+        available_bytes: avail,
+        used_bytes: used,
+        swap_total_bytes: swap_total,
+        swap_used_bytes: swap_used,
+    })
+}
+
+pub fn system_perf_counters() -> Option<(u32, u32)> {
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemPerformanceInformation,
+    };
+
+    let mut buf = [0u8; 512];
+    let mut ret: u32 = 0;
+    let st = unsafe {
+        NtQuerySystemInformation(
+            SystemPerformanceInformation,
+            buf.as_mut_ptr() as *mut _,
+            buf.len() as u32,
+            &mut ret,
+        )
+    };
+    if st.is_err() || (ret as usize) < 300 {
+        return None;
+    }
+    let page_read_ios = u32::from_le_bytes(buf[84..88].try_into().ok()?);
+    let context_switches = u32::from_le_bytes(buf[296..300].try_into().ok()?);
+    Some((page_read_ios, context_switches))
+}
+
+pub fn current_cpu_freq_mhz() -> Option<f32> {
+    use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ProcessorPowerInfo {
+        number: u32,
+        max_mhz: u32,
+        current_mhz: u32,
+        mhz_limit: u32,
+        max_idle_state: u32,
+        current_idle_state: u32,
+    }
+
+    let count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(256);
+    let mut infos = [ProcessorPowerInfo::default(); 256];
+    let out_len = (count * std::mem::size_of::<ProcessorPowerInfo>()) as u32;
+    let st = unsafe {
+        CallNtPowerInformation(
+            ProcessorInformation,
+            None,
+            0,
+            Some(infos.as_mut_ptr() as *mut _),
+            out_len,
+        )
+    };
+    if st.is_err() || count == 0 {
+        return None;
+    }
+    let sum: u64 = infos[..count].iter().map(|i| i.current_mhz as u64).sum();
+    (sum > 0).then_some((sum as f32) / (count as f32))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct RawDiskCounters {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub active_time_100ns: u64,
+    pub transfer_count: u64,
+    pub drive_count: u32,
+}
+
+pub fn raw_disk_counters() -> Option<RawDiskCounters> {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::IOCTL_DISK_PERFORMANCE;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DiskPerformance {
+        bytes_read: i64,
+        bytes_written: i64,
+        read_time: i64,
+        write_time: i64,
+        idle_time: i64,
+        read_count: u32,
+        write_count: u32,
+        queue_depth: u32,
+        split_count: u32,
+        query_time: i64,
+        storage_device_number: u32,
+        storage_manager_name: [u16; 8],
+    }
+
+    let mut acc = RawDiskCounters::default();
+    for idx in 0..16u32 {
+        let mut path = [0u16; 32];
+        let s = format!("\\\\.\\PhysicalDrive{idx}");
+        let mut len = 0usize;
+        for u in s.encode_utf16() {
+            path[len] = u;
+            len += 1;
+        }
+        let Ok(h) = (unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }) else {
+            if idx >= 4 && acc.drive_count > 0 {
+                break;
+            }
+            continue;
+        };
+        let mut dp = DiskPerformance::default();
+        let mut ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_DISK_PERFORMANCE,
+                None,
+                0,
+                Some(&mut dp as *mut _ as *mut _),
+                std::mem::size_of::<DiskPerformance>() as u32,
+                Some(&mut ret),
+                None,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if ok.is_ok() {
+            acc.drive_count += 1;
+            acc.read_bytes = acc.read_bytes.saturating_add(dp.bytes_read.max(0) as u64);
+            acc.write_bytes = acc.write_bytes.saturating_add(dp.bytes_written.max(0) as u64);
+            let rw_time = (dp.read_time.max(0) as u64).saturating_add(dp.write_time.max(0) as u64);
+            acc.active_time_100ns = acc.active_time_100ns.saturating_add(rw_time);
+            let ops = (dp.read_count as u64).saturating_add(dp.write_count as u64);
+            acc.transfer_count = acc.transfer_count.saturating_add(ops);
+        }
+    }
+    (acc.drive_count > 0).then_some(acc)
+}
+
+pub fn trim_process_memory() {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    compact_heaps();
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+pub fn compact_heaps() {
+    use windows::Win32::System::Memory::{
+        GetProcessHeap, HeapCompact, HeapOptimizeResources, HeapSetInformation, HEAP_FLAGS,
+    };
+
+    #[repr(C)]
+    struct HeapOptimizeInfo {
+        version: u32,
+        flags: u32,
+    }
+
+    unsafe {
+        if let Ok(h) = GetProcessHeap() {
+            let _ = HeapCompact(h, HEAP_FLAGS(0));
+        }
+        let info = HeapOptimizeInfo {
+            version: 1,
+            flags: 0,
+        };
+        let _ = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some(&info as *const _ as *const _),
+            std::mem::size_of::<HeapOptimizeInfo>(),
+        );
+    }
 }
 
 #[cfg(test)]

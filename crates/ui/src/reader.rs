@@ -242,8 +242,8 @@ impl DbReader {
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             ) {
                 Ok(c) => {
-
                     let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
+                    find_stutter_core::logger::tune_sqlite_memory(&c);
                     let events_build_induced = events_has_column(&c, "build_induced");
                     *guard = Some(LiveConn {
                         conn: c,
@@ -506,6 +506,7 @@ impl DbReader {
             drop(cursor);
             self.store_traffic_flags(today_estimated, week_estimated);
         }
+        find_stutter_core::logger::shrink_sqlite_memory(conn);
         Ok(())
     }
 

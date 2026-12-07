@@ -3,8 +3,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 type IconPixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
-const MAX_CACHED_ICONS: usize = 512;
-const MAX_CACHED_ICON_BYTES: usize = 2 * 1024 * 1024;
+const ICON_SIZE: i32 = 24;
+const MAX_CACHED_ICONS: usize = 256;
+const MAX_CACHED_ICON_BYTES: usize = 256 * 1024;
 
 struct CachedIcon {
     pixels: Option<IconPixels>,
@@ -48,8 +49,17 @@ static DEFAULT_EXE_ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
 
 fn default_exe_icon() -> Option<IconPixels> {
     DEFAULT_EXE_ICON
-        .get_or_init(|| extract_generic_exe_icon(32))
+        .get_or_init(|| extract_generic_exe_icon(ICON_SIZE))
         .clone()
+}
+
+pub fn clear_cache() {
+    if let Some(cache) = ICON_CACHE.get() {
+        let mut guard = cache.lock().unwrap();
+        guard.entries.clear();
+        guard.entries.shrink_to_fit();
+        guard.bytes = 0;
+    }
 }
 
 pub fn icon_for_exe_path(path: &str) -> Option<IconPixels> {
@@ -61,7 +71,7 @@ pub fn icon_for_exe_path(path: &str) -> Option<IconPixels> {
     if let Some(cached) = cache.lock().unwrap().get(&key) {
         return cached.or_else(default_exe_icon);
     }
-    let extracted = extract_icon_from_path(path.trim(), 32);
+    let extracted = extract_icon_from_path(path.trim(), ICON_SIZE);
     let mut cache = cache.lock().unwrap();
     if let Some(cached) = cache.get(&key) {
         return cached.or_else(default_exe_icon);
@@ -82,32 +92,13 @@ fn wide(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn extract_generic_exe_icon(size: i32) -> Option<IconPixels> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
-    use windows::Win32::UI::Shell::{
-        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
 
-    let ext = wide(".exe");
-    let mut info = SHFILEINFOW::default();
-    let ok = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(ext.as_ptr()),
-            FILE_ATTRIBUTE_NORMAL,
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
-        )
-    };
-    if ok == 0 || info.hIcon.is_invalid() {
+    let hicon = unsafe { LoadIconW(None, IDI_APPLICATION).ok()? };
+    if hicon.is_invalid() {
         return None;
     }
-    let rgba = hicon_to_rgba(info.hIcon, size);
-    unsafe {
-        let _ = DestroyIcon(info.hIcon);
-    }
-    rgba
+    hicon_to_rgba(hicon, size)
 }
 
 #[cfg(not(windows))]
@@ -117,28 +108,43 @@ fn extract_generic_exe_icon(_size: i32) -> Option<IconPixels> {
 
 #[cfg(windows)]
 fn extract_icon_from_path(path: &str, size: i32) -> Option<IconPixels> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrivateExtractIconsW(
+            lpszfile: *const u16,
+            niconindex: i32,
+            cxicon: i32,
+            cyicon: i32,
+            phicon: *mut HICON,
+            piconid: *mut u32,
+            nicons: u32,
+            flags: u32,
+        ) -> u32;
+    }
 
     let path_w = wide(path);
-    let mut info = SHFILEINFOW::default();
-    let ok = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(path_w.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
+    let mut hicon = HICON::default();
+    let mut icon_id: u32 = 0;
+    let count = unsafe {
+        PrivateExtractIconsW(
+            path_w.as_ptr(),
+            0,
+            size,
+            size,
+            &mut hicon,
+            &mut icon_id,
+            1,
+            0,
         )
     };
-    if ok == 0 || info.hIcon.is_invalid() {
+    if count != 1 || hicon.is_invalid() {
         return None;
     }
-    let rgba = hicon_to_rgba(info.hIcon, size);
+    let rgba = hicon_to_rgba(hicon, size);
     unsafe {
-        let _ = DestroyIcon(info.hIcon);
+        let _ = DestroyIcon(hicon);
     }
     rgba
 }
@@ -205,6 +211,7 @@ fn render_hicon_on_bg(
 #[cfg(windows)]
 fn extract_native_argb_icon(
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    size: i32,
 ) -> Option<IconPixels> {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -237,7 +244,7 @@ fn extract_native_argb_icon(
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bm as *mut _ as *mut _),
         );
-        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmBitsPixel < 32 {
+        if got == 0 || bm.bmWidth != size || bm.bmHeight != size || bm.bmBitsPixel < 32 {
             cleanup(&ii);
             return None;
         }
@@ -302,7 +309,7 @@ fn hicon_to_rgba(
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
     size: i32,
 ) -> Option<IconPixels> {
-    if let Some(native) = extract_native_argb_icon(hicon) {
+    if let Some(native) = extract_native_argb_icon(hicon, size) {
         return Some(native);
     }
     let blk = render_hicon_on_bg(hicon, size, 0x00)?;

@@ -5,9 +5,7 @@ edition = "2024"
 description = "System stutter monitor - core library"
 
 [dependencies]
-sysinfo = "0.40"
 windows = { version = "0.101", features = [
-    "Win32_System_Performance",
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
@@ -19,6 +17,10 @@ windows = { version = "0.101", features = [
     "Win32_System_Pipes",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Memory",
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_Security_Authorization",
@@ -29,14 +31,11 @@ windows = { version = "0.101", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_System_ProcessStatus",
 ] }
-wmi = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }
 csv = "1.4"
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
-env_logger = "0.11"
-windows-service = "0.8"
 anyhow = "1"
 serde_json = "1"

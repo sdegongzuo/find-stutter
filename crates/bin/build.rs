@@ -21,4 +21,5 @@ fn main() {
         .expect("run Windows resource compiler");
     assert!(status.success(), "compile find-stutter icon resource");
     println!("cargo:rustc-link-arg-bin=find-stutter={}", output.display());
+    println!("cargo:rustc-link-arg-bin=find-stutter=/STACK:1048576,16384");
 }

@@ -2,7 +2,7 @@ use find_stutter_core::software_root_cause::{
     enrich_software_causes, is_whitelisted_win_event, merge_software_causes,
 };
 use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
-use find_stutter_core::types::{ProcessBrief, ProcessModule, WindowsEventRecord};
+use find_stutter_core::types::{ProcessModule, WindowsEventRecord};
 use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
 use std::collections::HashMap;
@@ -113,36 +113,9 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
 
     diag_log("run_foreground: creating StackSampler（按需探测，首个卡顿事件时才启动内核会话）");
-    let stack_sampler = StackSampler::new();
+    let stack_sampler = std::sync::Arc::new(StackSampler::new());
     diag_log(&format!("run_foreground: StackSampler created, enabled={}", stack_sampler.enabled()));
-    let (etw_tx, etw_rx) = std::sync::mpsc::channel::<(i64, Vec<ProcessBrief>)>();
     let worker_db = config.storage.db_path.clone();
-    std::thread::Builder::new()
-        .name("etw-worker".into())
-        .spawn(move || {
-
-            while let Ok((event_id, culprits)) = etw_rx.recv() {
-                let (samples, stats) = stack_sampler.sample_with_stats(&culprits);
-
-
-                let mut line = format!(
-                    "etw-worker: event={} culprits={} raw_frames={} hotspots={}",
-                    event_id, stats.culprits, stats.raw_frames, stats.hotspots
-                );
-                if let Some(reason) = stack_sampler.disabled_reason() {
-                    line.push_str(&format!(" reason={}", reason));
-                }
-                diag_log(&line);
-                if samples.is_empty() {
-                    continue;
-                }
-                if let Err(e) = Logger::write_stack_samples(&worker_db, event_id, &samples) {
-                    warn!("ETW worker: write_stack_samples failed: {}", e);
-                }
-            }
-        })
-        .map_err(|e| anyhow::anyhow!("ETW worker thread spawn failed: {}", e))?;
-    diag_log("run_foreground: ETW worker started");
 
     // C3: 启动 LocalSystem 进程终止控制管道，使 UI 结束高权限进程免重复 UAC
     let ctrl_stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -151,6 +124,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         let stop_flag = ctrl_stop.clone();
         let _ = std::thread::Builder::new()
             .name("service-control-pipe".into())
+            .stack_size(128 * 1024)
             .spawn(move || {
                 find_stutter_core::process_control::serve_control_pipe(
                     find_stutter_core::process_control::SERVICE_CONTROL_PIPE,
@@ -200,6 +174,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     } else {
         diag_log("run_foreground: initial touch_heartbeat ok");
     }
+    find_stutter_core::win32::trim_process_memory();
 
     let tick = Duration::from_millis(config.sampling.interval_ms);
     let mut count: u64 = 0;
@@ -266,10 +241,29 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             );
             match logger.write_event(&merged) {
                 Ok(event_id) => {
-
-                    if etw_tx.send((event_id, culprits)).is_err() {
-                        warn!("ETW worker 通道已关闭，跳过本次调用栈采样");
-                    }
+                    let sampler = std::sync::Arc::clone(&stack_sampler);
+                    let db_for_etw = worker_db.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("etw-sample".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let (samples, stats) = sampler.sample_with_stats(&culprits);
+                            let mut line = format!(
+                                "etw-worker: event={} culprits={} raw_frames={} hotspots={}",
+                                event_id, stats.culprits, stats.raw_frames, stats.hotspots
+                            );
+                            if let Some(reason) = sampler.disabled_reason() {
+                                line.push_str(&format!(" reason={}", reason));
+                            }
+                            diag_log(&line);
+                            if !samples.is_empty() {
+                                if let Err(e) =
+                                    Logger::write_stack_samples(&db_for_etw, event_id, &samples)
+                                {
+                                    warn!("ETW worker: write_stack_samples failed: {}", e);
+                                }
+                            }
+                        });
                     if let Err(e) = logger.write_software_root_cause_data(
                         event_id,
                         &modules,

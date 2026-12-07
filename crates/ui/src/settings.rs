@@ -8,6 +8,7 @@ const SETTINGS_LOGICAL_H: f32 = 252.0;
 
 pub struct SettingsWindow {
     ui: crate::Settings,
+    on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
 }
 
 impl SettingsWindow {
@@ -50,13 +51,27 @@ impl SettingsWindow {
             });
         }
 
+        let on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
         {
-            // 关闭即隐藏，再次从菜单打开时直接找回同一个设置页
             let weak_close = ui.as_weak();
+            let on_closed_cb = on_closed.clone();
             ui.on_close_requested(move || {
                 if let Some(ui) = weak_close.upgrade() {
                     let _ = ui.hide();
                 }
+                if let Some(cb) = on_closed_cb.borrow().as_ref() {
+                    cb();
+                }
+            });
+        }
+        {
+            let on_native_close = on_closed.clone();
+            ui.window().on_close_requested(move || {
+                if let Some(cb) = on_native_close.borrow().as_ref() {
+                    cb();
+                }
+                slint::CloseRequestResponse::HideWindow
             });
         }
 
@@ -85,7 +100,7 @@ impl SettingsWindow {
         crate::window::install_native_resize(ui.window());
         crate::window::bring_to_front_ex(ui.window(), false);
 
-        Ok(Self { ui })
+        Ok(Self { ui, on_closed })
     }
 
     pub fn window(&self) -> &slint::Window {
@@ -113,15 +128,12 @@ impl SettingsWindow {
         self.ui.on_theme_picked(move |id: SharedString| cb(id.to_string()));
     }
 
-    // 关闭回调：先隐藏窗口（下次从菜单打开直接找回），再通知调用方
+    pub fn set_on_closed(&self, f: impl Fn() + 'static) {
+        *self.on_closed.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn on_close(&self, cb: impl Fn() + 'static) {
-        let weak = self.ui.as_weak();
-        self.ui.on_close_requested(move || {
-            if let Some(ui) = weak.upgrade() {
-                let _ = ui.hide();
-            }
-            cb();
-        });
+        self.set_on_closed(cb);
     }
 
     // 由 id 定位并高亮当前主题；找不到时退回第一项

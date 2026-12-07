@@ -60,24 +60,21 @@ pub struct ProcessRow {
 
 
 pub struct ProcessSampler {
-    sys: sysinfo::System,
-
     cpu_table: find_stutter_core::win32::CpuUsageTable,
 
     prev_io: HashMap<(u32, u64), IoSnapshot>,
 
     prev_time: Option<Instant>,
 
-
     last_refresh_at: Option<Instant>,
 
     total_mem: u64,
 
-
     port_cache: HashMap<u32, Vec<u16>>,
 
-
     name_cache: HashMap<u32, (String, String, Option<String>)>,
+
+    role_cache: HashMap<(u32, u64), Option<ChromiumRole>>,
 
     net: ProcessNetReader,
 }
@@ -128,11 +125,13 @@ struct ProcessNetReader {
 
 fn open_read_only(path: Option<&std::path::Path>) -> Option<rusqlite::Connection> {
     let path = path?;
-    rusqlite::Connection::open_with_flags(
+    let conn = rusqlite::Connection::open_with_flags(
         path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()
+    .ok()?;
+    find_stutter_core::logger::tune_sqlite_memory(&conn);
+    Some(conn)
 }
 
 impl ProcessNetReader {
@@ -174,51 +173,44 @@ impl ProcessNetReader {
 
         let since = now.timestamp() - TOTAL_WINDOW_SECS;
         let rate_since = now.timestamp() - NET_WINDOW_SECS;
-        let mut stmt = match conn.prepare(
-
-
-            "SELECT pid, sent_bps, recv_bps, sent_total, recv_total, ts, session_id, pid_start \
-             FROM process_net WHERE ts >= ?1 ORDER BY ts",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-
-
-                log::warn!("process_net 查询准备失败，网络列降级显示「—」: {e}");
+        let (all_rows, max_session) = {
+            let mut stmt = match conn.prepare(
+                "SELECT pid, sent_bps, recv_bps, sent_total, recv_total, ts, session_id, pid_start \
+                 FROM process_net WHERE ts >= ?1 ORDER BY ts",
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("process_net 查询准备失败，网络列降级显示「—」: {e}");
+                    return (HashMap::new(), false);
+                }
+            };
+            let rows = stmt.query_map(rusqlite::params![since], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?.max(0) as u64,
+                    r.get::<_, i64>(7)?.max(0) as u64,
+                ))
+            });
+            let Ok(rows) = rows else {
                 return (HashMap::new(), false);
+            };
+            let mut all_rows: Vec<(u32, u64, u64, u64, u64, i64, u64, u64)> = Vec::new();
+            let mut max_session: u64 = 0;
+            for row in rows.flatten() {
+                max_session = max_session.max(row.6);
+                all_rows.push(row);
             }
+            (all_rows, max_session)
         };
 
         let mut acc: HashMap<u32, (u64, u32, u64, u64, i64, u64)> = HashMap::new();
-
-
         let mut legacy_total: HashMap<u32, (i64, u64)> = HashMap::new();
-
         let mut max_ts: Option<i64> = None;
-        let rows = stmt.query_map(rusqlite::params![since], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u32,
-                r.get::<_, i64>(1)?.max(0) as u64,
-                r.get::<_, i64>(2)?.max(0) as u64,
-                r.get::<_, i64>(3)?.max(0) as u64,
-                r.get::<_, i64>(4)?.max(0) as u64,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?.max(0) as u64,
-                r.get::<_, i64>(7)?.max(0) as u64,
-            ))
-        });
-        let Ok(rows) = rows else {
-            return (HashMap::new(), false);
-        };
-
-
-        let mut all_rows: Vec<(u32, u64, u64, u64, u64, i64, u64, u64)> = Vec::new();
-        let mut max_session: u64 = 0;
-        for row in rows.flatten() {
-            let (pid, sent, recv, sent_total, recv_total, ts, session_id, pid_start) = row;
-            max_session = max_session.max(session_id);
-            all_rows.push((pid, sent, recv, sent_total, recv_total, ts, session_id, pid_start));
-        }
         for (pid, sent, recv, sent_total, recv_total, ts, session_id, pid_start) in all_rows {
             let bps = sent.saturating_add(recv);
             let total = sent_total.saturating_add(recv_total);
@@ -305,7 +297,7 @@ impl ProcessNetReader {
             out.entry(pid)
                 .or_insert(ProcessNetStat { bps: 0, total });
         }
-
+        find_stutter_core::logger::shrink_sqlite_memory(conn);
 
         (out, true)
     }
@@ -345,11 +337,11 @@ fn is_chromium_family(name: &str) -> bool {
 }
 
 
-fn chromium_role_from_args(args: &[std::ffi::OsString]) -> ChromiumRole {
+fn chromium_role_from_cmdline(cmdline: &str) -> ChromiumRole {
     let mut type_val: Option<String> = None;
     let mut sub: Option<String> = None;
-    for a in args {
-        let s = a.to_string_lossy();
+    for raw_tok in cmdline.split_whitespace() {
+        let s = raw_tok.trim_matches('"');
         if let Some(v) = s.strip_prefix("--type=") {
             type_val = Some(v.to_string());
         } else if let Some(v) = s.strip_prefix("--utility-sub-type=") {
@@ -440,75 +432,72 @@ fn annotate_chromium_rows(rows: &mut [ProcessRow], roles: &HashMap<u32, Chromium
 
 
 impl ProcessSampler {
-
-
     pub fn new(db_path: Option<&std::path::Path>) -> Self {
-        let mut sys = sysinfo::System::new().expect("System 初始化失败");
-        sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing().with_cpu().with_memory(),
-        );
-        sys.refresh_cpu_all();
-        sys.refresh_memory();
+        let total_mem = find_stutter_core::win32::system_memory_stats()
+            .map(|m| m.total_bytes)
+            .unwrap_or(1)
+            .max(1);
+        let mut cpu_table = find_stutter_core::win32::CpuUsageTable::default();
+        cpu_table.refresh();
         Self {
-            total_mem: sys.total_memory().max(1),
-            cpu_table: Default::default(),
-            sys,
+            total_mem,
+            cpu_table,
             prev_io: HashMap::new(),
             prev_time: None,
-
             last_refresh_at: Some(Instant::now()),
             port_cache: HashMap::new(),
             name_cache: HashMap::new(),
+            role_cache: HashMap::new(),
             net: ProcessNetReader::new(db_path),
         }
     }
 
-
     fn initial_rows(&mut self) -> Vec<ProcessRow> {
         self.prev_time = Some(Instant::now());
-        self.cpu_table.refresh();
-        let kernel: HashMap<_, _> = self.cpu_table.rows.iter().map(|row| (row.pid, row)).collect();
-        self.sys
-            .processes()
-            .iter()
-            .map(|(pid, process)| {
-                let pid = pid.as_u32();
-                let name = process.name().to_string_lossy().into_owned();
-                let native = kernel.get(&pid).copied().filter(|row| {
-                    process.start_time() == 0 || row.start_time_unix() == Some(process.start_time())
-                });
-                let (io, memory) = process_counters(pid, native, process.memory());
-                let start = native.map_or(process.start_time(), |row| row.created_at);
-                self.prev_io.insert((pid, start), io);
-                let (memory_bytes, physical_mem_bytes) = memory;
-                ProcessRow {
-                    pid,
-                    created_at: native.map(|p| p.created_at).filter(|&at| at != 0),
-                    handle_count: native.map(|p| p.handle_count),
-                    thread_count: native.map(|p| p.thread_count),
-                    parent_pid: process.parent().map(|pid| pid.as_u32()).unwrap_or(0),
-                    display_name: name.clone(),
-                    exe_path: None,
-                    name,
-                    cpu_usage: 0.0,
-                    memory_bytes,
-                    physical_mem_bytes,
-                    memory_pct: mem_pct(memory_bytes, self.total_mem),
-                    physical_mem_pct: mem_pct(physical_mem_bytes, self.total_mem),
-                    disk_read_bps: 0,
-                    disk_write_bps: 0,
-                    net_bps: 0,
-                    net_total_bytes: 0,
-                    net_known: false,
-                    ports: Vec::new(),
-                    status: format_status(process.status()),
-                }
-            })
-            .collect()
+        if self.cpu_table.rows.is_empty() {
+            self.cpu_table.refresh();
+            self.last_refresh_at = Some(Instant::now());
+        }
+        let total_mem = self.total_mem;
+        let mut out = Vec::with_capacity(self.cpu_table.rows.len());
+        for row in &self.cpu_table.rows {
+            let io = IoSnapshot {
+                read: row.read_bytes,
+                write: row.write_bytes,
+            };
+            self.prev_io.insert((row.pid, row.created_at), io);
+            let name = if row.name.is_empty() {
+                format!("PID {}", row.pid)
+            } else {
+                row.name.clone()
+            };
+            let memory_bytes = row.commit_bytes;
+            let physical_mem_bytes = row.private_working_set;
+            out.push(ProcessRow {
+                pid: row.pid,
+                created_at: (row.created_at != 0).then_some(row.created_at),
+                handle_count: Some(row.handle_count),
+                thread_count: Some(row.thread_count),
+                parent_pid: row.parent_pid,
+                display_name: name.clone(),
+                exe_path: None,
+                name,
+                cpu_usage: 0.0,
+                memory_bytes,
+                physical_mem_bytes,
+                memory_pct: mem_pct(memory_bytes, total_mem),
+                physical_mem_pct: mem_pct(physical_mem_bytes, total_mem),
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_bps: 0,
+                net_total_bytes: 0,
+                net_known: false,
+                ports: Vec::new(),
+                status: "运行中".into(),
+            });
+        }
+        out
     }
-
 
     pub fn refresh_cpu_only(&mut self) -> Option<&find_stutter_core::win32::CpuUsageTable> {
         self.cpu_table.refresh_cpu()?;
@@ -516,10 +505,7 @@ impl ProcessSampler {
         Some(&self.cpu_table)
     }
 
-
     pub fn sample(&mut self) -> Vec<ProcessRow> {
-
-
         if let Some(t) = self.last_refresh_at {
             let elapsed = t.elapsed();
             if elapsed < MIN_CPU_UPDATE {
@@ -527,46 +513,33 @@ impl ProcessSampler {
             }
         }
 
-
-        self.sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing().with_memory(),
-        );
-        self.sys.refresh_memory();
-        // 记下本次全量采样的时刻，下一次 CPU 轻量刷新从这里求差
         self.cpu_table.refresh();
         self.last_refresh_at = Some(Instant::now());
 
         let now = Instant::now();
         let dt = self.prev_time.map(|t| now.duration_since(t).as_secs_f64());
 
-
-        self.total_mem = self.sys.total_memory().max(1);
+        if let Some(ms) = find_stutter_core::win32::system_memory_stats() {
+            self.total_mem = ms.total_bytes.max(1);
+        }
         let total_mem = self.total_mem;
-
 
         self.port_cache = port_map();
 
-
         let (net_map, net_known) = self.net.read();
 
-        let mut rows: Vec<ProcessRow> = Vec::with_capacity(self.sys.processes().len());
-        let mut next_io = HashMap::with_capacity(self.sys.processes().len());
-
+        let mut rows: Vec<ProcessRow> = Vec::with_capacity(self.cpu_table.rows.len());
+        let mut next_io = HashMap::with_capacity(self.cpu_table.rows.len());
         let mut roles: HashMap<u32, ChromiumRole> = HashMap::new();
 
-
-        let kernel: HashMap<_, _> = self.cpu_table.rows.iter().map(|row| (row.pid, row)).collect();
-
-        for (pid, p) in self.sys.processes() {
-            let pid_u32 = pid.as_u32();
-
-            let native = kernel.get(&pid_u32).copied().filter(|row| {
-                p.start_time() == 0 || row.start_time_unix() == Some(p.start_time())
-            });
-            let (cur, (mem, pws)) = process_counters(pid_u32, native, p.memory());
-            let instance = (pid_u32, native.map_or(p.start_time(), |row| row.created_at));
+        for p in &self.cpu_table.rows {
+            let pid_u32 = p.pid;
+            let cur = IoSnapshot {
+                read: p.read_bytes,
+                write: p.write_bytes,
+            };
+            let (mem, pws) = (p.commit_bytes, p.private_working_set);
+            let instance = (pid_u32, p.created_at);
 
             let (read_bps, write_bps) = match (self.prev_io.get(&instance), dt) {
                 (Some(prev), Some(dt)) if dt > 0.0 => (
@@ -577,27 +550,35 @@ impl ProcessSampler {
             };
             next_io.insert(instance, cur);
 
-
-            let exe_name = p.name().to_string_lossy();
-            if is_chromium_family(&exe_name) && !p.cmd().is_empty() {
-                roles.insert(pid_u32, chromium_role_from_args(p.cmd()));
+            let name = if p.name.is_empty() {
+                format!("PID {pid_u32}")
+            } else {
+                p.name.clone()
+            };
+            if is_chromium_family(&name) {
+                let role_opt = self
+                    .role_cache
+                    .entry(instance)
+                    .or_insert_with(|| {
+                        process_cmdline(pid_u32).map(|cmd| chromium_role_from_cmdline(&cmd))
+                    });
+                if let Some(role) = role_opt {
+                    roles.insert(pid_u32, role.clone());
+                }
             }
 
             let ports = self.port_cache.get(&pid_u32).cloned().unwrap_or_default();
             let net_stat = net_map.get(&pid_u32).copied().unwrap_or_default();
             rows.push(ProcessRow {
                 pid: pid_u32,
-                created_at: native.map(|p| p.created_at).filter(|&at| at != 0),
-                handle_count: native.map(|p| p.handle_count),
-                thread_count: native.map(|p| p.thread_count),
-                parent_pid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
-                name: p.name().to_string_lossy().into_owned(),
-
+                created_at: (p.created_at != 0).then_some(p.created_at),
+                handle_count: Some(p.handle_count),
+                thread_count: Some(p.thread_count),
+                parent_pid: p.parent_pid,
+                name,
                 display_name: String::new(),
                 exe_path: None,
-                cpu_usage: native
-                    .and_then(|_| self.cpu_table.cpu.get(&pid_u32).copied())
-                    .unwrap_or_default(),
+                cpu_usage: self.cpu_table.cpu.get(&pid_u32).copied().unwrap_or_default(),
                 memory_bytes: mem,
                 physical_mem_bytes: pws,
                 memory_pct: mem_pct(mem, total_mem),
@@ -608,13 +589,13 @@ impl ProcessSampler {
                 net_total_bytes: net_stat.total,
                 net_known,
                 ports,
-                status: format_status(p.status()),
+                status: "运行中".into(),
             });
         }
 
         self.prev_io = next_io;
         self.prev_time = Some(now);
-
+        self.role_cache.retain(|k, _| self.prev_io.contains_key(k));
 
         for r in &mut rows {
             let (display, exe_path) = self.cached_display_info(r.pid, &r.name);
@@ -622,11 +603,9 @@ impl ProcessSampler {
             r.exe_path = exe_path;
         }
 
-
         if !roles.is_empty() {
             annotate_chromium_rows(&mut rows, &roles);
         }
-
 
         let present: std::collections::HashSet<u32> =
             rows.iter().map(|r| r.pid).collect();
@@ -634,7 +613,6 @@ impl ProcessSampler {
 
         rows
     }
-
 
     fn cached_display_info(&mut self, pid: u32, exe_name: &str) -> (String, Option<String>) {
         if let Some((cached_exe, cached_display, cached_path)) = self.name_cache.get(&pid) {
@@ -657,36 +635,19 @@ impl ProcessSampler {
         (display, exe_path)
     }
 
-
     pub fn ports_of(&self, pid: u32) -> Vec<u16> {
         self.port_cache.get(&pid).cloned().unwrap_or_default()
     }
 
-
     pub fn cpu_count(&self) -> usize {
-        self.sys.cpus().len()
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
     }
-
 
     pub fn total_memory(&self) -> u64 {
         self.total_mem
     }
-}
-
-
-fn process_counters(
-    pid: u32,
-    native: Option<&find_stutter_core::win32::TableProcess>,
-    working_set: u64,
-) -> (IoSnapshot, (u64, u64)) {
-    if let Some(row) = native {
-        return (
-            IoSnapshot { read: row.read_bytes, write: row.write_bytes },
-            (row.commit_bytes, row.private_working_set),
-        );
-    }
-    let (io, memory) = process_io_and_memory(pid);
-    (io, memory.unwrap_or((working_set, working_set)))
 }
 
 
@@ -1045,22 +1006,7 @@ pub fn resource_sort(kind: &str) -> Option<ResourceSort> {
 }
 
 
-pub fn format_status(status: sysinfo::ProcessStatus) -> String {
-    use sysinfo::ProcessStatus as S;
-    match status {
-        S::Idle => "空闲".into(),
-        S::Run => "运行中".into(),
-        S::Sleep => "睡眠".into(),
-        S::Stop => "已停止".into(),
-        S::Zombie => "僵尸".into(),
-        S::Dead => "已结束".into(),
-        S::Tracing => "追踪".into(),
-        S::Parked => "驻留".into(),
-        S::UninterruptibleDiskSleep => "磁盘等待".into(),
-        S::Waking => "唤醒中".into(),
-        _ => "未知".into(),
-    }
-}
+
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1410,18 +1356,85 @@ fn open_process_detail(
 
 #[cfg(windows)]
 fn process_cmdline(pid: u32) -> Option<String> {
-    let mut sys = sysinfo::System::new().expect("System 初始化失败");
-    sys.refresh_processes(
-        sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
-        true,
-    );
-    let p = sys.process(sysinfo::Pid::from_u32(pid))?;
-    let args: Vec<String> = p.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
-    if args.is_empty() {
-        None
-    } else {
-        Some(args.join(" "))
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut core::ffi::c_void,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
     }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u8; 1024];
+        let mut ret_len: u32 = 0;
+        let mut st = NtQueryInformationProcess(
+            handle.0,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut ret_len,
+        );
+        if (st == STATUS_INFO_LENGTH_MISMATCH
+            || st == STATUS_BUFFER_TOO_SMALL
+            || st == STATUS_BUFFER_OVERFLOW)
+            && (ret_len as usize) > buf.len()
+            && (ret_len as usize) <= 256 * 1024
+        {
+            buf.resize(ret_len as usize, 0);
+            st = NtQueryInformationProcess(
+                handle.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret_len,
+            );
+        }
+        let _ = CloseHandle(handle);
+        if st < 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        let us = buf.as_ptr().cast::<UnicodeString>().read_unaligned();
+        let byte_len = us.length as usize;
+        if byte_len == 0 {
+            return None;
+        }
+        let start = buf.as_ptr().addr();
+        let end = start + buf.len();
+        let ptr_addr = us.buffer.addr();
+        if !(start..end).contains(&ptr_addr)
+            || ptr_addr + byte_len > end
+            || ptr_addr % 2 != 0
+        {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
+        let text = String::from_utf16_lossy(slice).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_cmdline(_pid: u32) -> Option<String> {
+    None
 }
 
 
@@ -2087,52 +2100,6 @@ fn ip4_text(addr: u32) -> String {
     )
 }
 
-
-#[cfg(windows)]
-fn process_io_and_memory(pid: u32) -> (IoSnapshot, Option<(u64, u64)>) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows::Win32::System::Threading::{
-        GetProcessIoCounters, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => h,
-            Err(_) => return (IoSnapshot { read: 0, write: 0 }, None),
-        };
-        let mut counters: windows::Win32::System::Threading::IO_COUNTERS =
-            std::mem::zeroed();
-        let io = if GetProcessIoCounters(handle, &mut counters).is_ok() {
-            IoSnapshot {
-                read: counters.ReadTransferCount,
-                write: counters.WriteTransferCount,
-            }
-        } else {
-            IoSnapshot { read: 0, write: 0 }
-        };
-
-        let mut mc: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
-        mc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-        let p = &mut mc as *mut PROCESS_MEMORY_COUNTERS_EX2 as *mut PROCESS_MEMORY_COUNTERS;
-        let mem = if GetProcessMemoryInfo(handle, p, mc.cb).is_ok() {
-            Some((
-                mc.PagefileUsage as u64,
-                mc.PrivateWorkingSetSize as u64,
-            ))
-        } else {
-            None
-        };
-        let _ = CloseHandle(handle);
-        (io, mem)
-    }
-}
-
-#[cfg(not(windows))]
-fn process_io_and_memory(_pid: u32) -> (IoSnapshot, Option<(u64, u64)>) {
-    (IoSnapshot { read: 0, write: 0 }, None)
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SystemMemSummary {
@@ -3012,6 +2979,7 @@ struct SharedSamplerRegistry {
     hubs: Mutex<HashMap<Option<PathBuf>, Weak<SharedProcessSampler>>>,
     factory: SnapshotSourceFactory,
     timing: SamplerTiming,
+    split: Arc<Mutex<SplitSettings>>,
 }
 
 impl SharedSamplerRegistry {
@@ -3020,6 +2988,7 @@ impl SharedSamplerRegistry {
             hubs: Mutex::new(HashMap::new()),
             factory,
             timing,
+            split: Arc::new(Mutex::new(SplitSettings::load())),
         }
     }
 
@@ -3029,10 +2998,11 @@ impl SharedSamplerRegistry {
         if let Some(existing) = hubs.get(&db_path).and_then(Weak::upgrade) {
             return existing;
         }
-        let hub = SharedProcessSampler::new(
+        let hub = SharedProcessSampler::new_with_split(
             db_path.clone(),
             Arc::clone(&self.factory),
             self.timing,
+            Arc::clone(&self.split),
         );
         hubs.insert(db_path, Arc::downgrade(&hub));
         hub
@@ -3121,6 +3091,20 @@ impl SharedProcessSampler {
         factory: SnapshotSourceFactory,
         timing: SamplerTiming,
     ) -> Arc<Self> {
+        Self::new_with_split(
+            db_path,
+            factory,
+            timing,
+            Arc::new(Mutex::new(SplitSettings::load())),
+        )
+    }
+
+    fn new_with_split(
+        db_path: Option<PathBuf>,
+        factory: SnapshotSourceFactory,
+        timing: SamplerTiming,
+        split: Arc<Mutex<SplitSettings>>,
+    ) -> Arc<Self> {
         let initial = recent_process_snapshot(db_path.as_deref());
         Arc::new(Self {
             db_path,
@@ -3129,7 +3113,7 @@ impl SharedProcessSampler {
             wake: Condvar::new(),
             factory,
             timing,
-            split: Arc::new(Mutex::new(SplitSettings::load())),
+            split,
         })
     }
 
@@ -3801,10 +3785,12 @@ fn row_menu_context(
 }
 
 /// C12: 浮窗数据源——按当前分组结果给出整应用或单个子进程的实时指标。
+#[cfg(test)]
 struct SnapshotCompareSource {
     subscription: SamplerSubscription,
 }
 
+#[cfg(test)]
 impl crate::compare::CompareSource for SnapshotCompareSource {
     fn sample(&self, keys: &[String]) -> Vec<crate::compare::CompareSample> {
         let hub = &self.subscription.hub;
@@ -3877,6 +3863,279 @@ impl crate::compare::CompareSource for SnapshotCompareSource {
     }
 }
 
+struct LightweightCompareState {
+    cpu_table: find_stutter_core::win32::CpuUsageTable,
+    prev_io: HashMap<(u32, u64), IoSnapshot>,
+    prev_time: Option<Instant>,
+    last_refresh_at: Option<Instant>,
+    net: ProcessNetReader,
+    cached_services: HashMap<u32, Vec<String>>,
+    services_at: Option<Instant>,
+}
+
+/// C8/C12/C20: 独立轻量对比采样源，在进程详情主窗口关闭销毁后无需全量端口/图标采集即可继续运行。
+struct LightweightCompareSource {
+    state: Mutex<LightweightCompareState>,
+    split: Arc<Mutex<SplitSettings>>,
+    nb_cpus: f32,
+}
+
+impl LightweightCompareSource {
+    fn new(db_path: Option<&std::path::Path>, split: Arc<Mutex<SplitSettings>>) -> Self {
+        let nb_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1) as f32;
+        Self {
+            state: Mutex::new(LightweightCompareState {
+                cpu_table: Default::default(),
+                prev_io: HashMap::new(),
+                prev_time: None,
+                last_refresh_at: None,
+                net: ProcessNetReader::new(db_path),
+                cached_services: HashMap::new(),
+                services_at: None,
+            }),
+            split,
+            nb_cpus,
+        }
+    }
+}
+
+impl crate::compare::CompareSource for LightweightCompareSource {
+    fn sample(&self, keys: &[String]) -> Vec<crate::compare::CompareSample> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut st = self.state.lock().unwrap();
+        let now = Instant::now();
+        let do_refresh = st
+            .last_refresh_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= MIN_CPU_UPDATE);
+        let dt = if do_refresh {
+            st.cpu_table.refresh();
+            st.last_refresh_at = Some(now);
+            let prev = st.prev_time.replace(now);
+            prev.map(|t| now.saturating_duration_since(t).as_secs_f64())
+        } else {
+            None
+        };
+
+        let (net_map, net_known) = st.net.read();
+        let mut disk_bps_by_pid: HashMap<u32, (u64, u64)> =
+            HashMap::with_capacity(st.cpu_table.rows.len());
+        let mut next_io = if do_refresh {
+            Some(HashMap::with_capacity(st.cpu_table.rows.len()))
+        } else {
+            None
+        };
+        for p in &st.cpu_table.rows {
+            let instance = (p.pid, p.created_at);
+            let cur = IoSnapshot {
+                read: p.read_bytes,
+                write: p.write_bytes,
+            };
+            let (r_bps, w_bps) = match (st.prev_io.get(&instance), dt) {
+                (Some(prev), Some(dt)) if dt > 0.0 => {
+                    (rate(prev.read, cur.read, dt), rate(prev.write, cur.write, dt))
+                }
+                _ => (0, 0),
+            };
+            disk_bps_by_pid.insert(p.pid, (r_bps, w_bps));
+            if let Some(map) = next_io.as_mut() {
+                map.insert(instance, cur);
+            }
+        }
+        if let Some(map) = next_io {
+            st.prev_io = map;
+        }
+
+        let nb_cpus = self.nb_cpus;
+        let has_group_keys = keys.iter().any(|k| k.starts_with("g:"));
+        if !has_group_keys {
+            let by_pid: HashMap<u32, &find_stutter_core::win32::TableProcess> =
+                st.cpu_table.rows.iter().map(|r| (r.pid, r)).collect();
+            return keys
+                .iter()
+                .map(|key| {
+                    let Some(pid) = key.strip_prefix("p:").and_then(|s| s.parse::<u32>().ok()) else {
+                        return crate::compare::CompareSample {
+                            key: key.clone(),
+                            alive: false,
+                            ..Default::default()
+                        };
+                    };
+                    let Some(p) = by_pid.get(&pid).copied() else {
+                        return crate::compare::CompareSample {
+                            key: key.clone(),
+                            alive: false,
+                            ..Default::default()
+                        };
+                    };
+                    let cpu_raw = st.cpu_table.cpu.get(&pid).copied().unwrap_or_default();
+                    let cpu_pct = (cpu_raw / nb_cpus).clamp(0.0, 100.0);
+                    let net_stat = net_map.get(&pid).copied().unwrap_or_default();
+                    let (r_bps, w_bps) = disk_bps_by_pid.get(&pid).copied().unwrap_or((0, 0));
+                    let disk_bps = r_bps.saturating_add(w_bps);
+                    let pm = crate::compare::PidMetric {
+                        pid,
+                        cpu_pct,
+                        private_working_set: p.private_working_set,
+                        commit: p.commit_bytes,
+                        net_bps: net_stat.bps,
+                        net_total: net_stat.total,
+                        disk_bps,
+                    };
+                    crate::compare::CompareSample {
+                        key: key.clone(),
+                        alive: true,
+                        cpu_pct,
+                        private_working_set: p.private_working_set,
+                        commit: p.commit_bytes,
+                        net_bps: net_stat.bps,
+                        net_total: net_stat.total,
+                        disk_bps,
+                        pids: vec![pid],
+                        pid_metrics: vec![pm],
+                    }
+                })
+                .collect();
+        }
+
+        if st
+            .services_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
+        {
+            st.cached_services = service_map();
+            st.services_at = Some(now);
+        }
+        let rows: Vec<ProcessRow> = st
+            .cpu_table
+            .rows
+            .iter()
+            .map(|p| {
+                let pid = p.pid;
+                let net_stat = net_map.get(&pid).copied().unwrap_or_default();
+                let (r_bps, w_bps) = disk_bps_by_pid.get(&pid).copied().unwrap_or((0, 0));
+                let name = if p.name.is_empty() {
+                    format!("PID {pid}")
+                } else {
+                    p.name.clone()
+                };
+                ProcessRow {
+                    pid,
+                    created_at: (p.created_at != 0).then_some(p.created_at),
+                    handle_count: Some(p.handle_count),
+                    thread_count: Some(p.thread_count),
+                    parent_pid: p.parent_pid,
+                    name,
+                    display_name: String::new(),
+                    exe_path: None,
+                    cpu_usage: st.cpu_table.cpu.get(&pid).copied().unwrap_or_default(),
+                    memory_bytes: p.commit_bytes,
+                    physical_mem_bytes: p.private_working_set,
+                    memory_pct: 0.0,
+                    physical_mem_pct: 0.0,
+                    disk_read_bps: r_bps,
+                    disk_write_bps: w_bps,
+                    net_bps: net_stat.bps,
+                    net_total_bytes: net_stat.total,
+                    net_known,
+                    ports: Vec::new(),
+                    status: String::new(),
+                }
+            })
+            .collect();
+        let services = st.cached_services.clone();
+        drop(st);
+
+        let windows = crate::window::visible_windows_by_pid();
+        let groups = {
+            let settings = self.split.lock().unwrap().clone();
+            group_processes_with(&rows, &services, &windows, &settings)
+        };
+        let to_pid_metric = |r: &ProcessRow| crate::compare::PidMetric {
+            pid: r.pid,
+            cpu_pct: (r.cpu_usage / nb_cpus).clamp(0.0, 100.0),
+            private_working_set: r.physical_mem_bytes,
+            commit: r.memory_bytes,
+            net_bps: r.net_bps,
+            net_total: r.net_total_bytes,
+            disk_bps: r.disk_read_bps.saturating_add(r.disk_write_bps),
+        };
+
+        keys.iter()
+            .map(|key| {
+                let agg = if let Some(gkey) = key.strip_prefix("g:") {
+                    groups
+                        .iter()
+                        .find(|g| group_key(g) == gkey)
+                        .map(|g| {
+                            let mut result = g.root.clone();
+                            let mut pids = Vec::with_capacity(1 + g.children.len());
+                            let mut pid_metrics = Vec::with_capacity(1 + g.children.len());
+                            pids.push(g.root.pid);
+                            pid_metrics.push(to_pid_metric(&g.root));
+                            for child in &g.children {
+                                accumulate_group_row(&mut result, child);
+                                pids.push(child.pid);
+                                pid_metrics.push(to_pid_metric(child));
+                            }
+                            (result, pids, pid_metrics)
+                        })
+                } else {
+                    key.strip_prefix("p:")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|pid| {
+                            rows.iter()
+                                .find(|r| r.pid == pid)
+                                .map(|r| (r.clone(), vec![r.pid], vec![to_pid_metric(r)]))
+                        })
+                };
+                match agg {
+                    Some((r, pids, pid_metrics)) => crate::compare::CompareSample {
+                        key: key.clone(),
+                        alive: true,
+                        cpu_pct: (r.cpu_usage / nb_cpus).clamp(0.0, 100.0),
+                        private_working_set: r.physical_mem_bytes,
+                        commit: r.memory_bytes,
+                        net_bps: r.net_bps,
+                        net_total: r.net_total_bytes,
+                        disk_bps: r.disk_read_bps.saturating_add(r.disk_write_bps),
+                        pids,
+                        pid_metrics,
+                    },
+                    None => crate::compare::CompareSample {
+                        key: key.clone(),
+                        alive: false,
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect()
+    }
+}
+
+/// C5/C11/C20: 窗口关闭销毁后保留检索词、展开项与多组对比会话，下次唤起完整恢复。
+#[derive(Clone, Default)]
+struct PersistedProcessSession {
+    search: String,
+    expanded: std::collections::HashSet<String>,
+    compare: CompareSelection,
+    compare_only: bool,
+}
+
+static PERSISTED_PROCESS_SESSION: OnceLock<Mutex<PersistedProcessSession>> = OnceLock::new();
+
+fn persisted_session() -> &'static Mutex<PersistedProcessSession> {
+    PERSISTED_PROCESS_SESSION.get_or_init(|| Mutex::new(PersistedProcessSession::default()))
+}
+
+pub fn release_closed_process_list_memory() {
+    recent_snapshot_store().lock().unwrap().clear();
+    crate::process_icons::clear_cache();
+}
+
 /// C11/C20: 加入或移出对比（跨搜索保留，多组不设 4 项上限，列表与浮窗同步）。
 #[allow(clippy::too_many_arguments)]
 fn toggle_compare_item(
@@ -3929,10 +4188,16 @@ fn sync_compare_ui(ui: &crate::ProcessList, shared: &RenderShared) {
             });
         }
     }
+    let compare_only = shared.compare_only.load(Ordering::Relaxed);
+    {
+        let mut ps = persisted_session().lock().unwrap();
+        ps.compare = selection.clone();
+        ps.compare_only = compare_only;
+    }
     let count = chips.len() as i32;
     ui.set_compare_chips(slint::ModelRc::new(slint::VecModel::from(chips)));
     ui.set_compare_count(count);
-    ui.set_compare_only(shared.compare_only.load(Ordering::Relaxed));
+    ui.set_compare_only(compare_only);
     ui.set_compare_float_open(compare_float_alive());
     COMPARE_FLOAT.with(|slot| {
         if let Some(w) = slot.borrow().as_ref() {
@@ -4046,7 +4311,7 @@ pub struct ProcessListWindow {
     subscription: SamplerSubscription,
     _timer: slint::Timer,
     id: usize,
-    on_closed: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
+    on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
 }
 
 impl ProcessListWindow {
@@ -4095,11 +4360,13 @@ impl ProcessListWindow {
                 .set_size(slint::PhysicalSize::new(rect.2.max(1) as u32, rect.3.max(1) as u32));
         }
 
+        // C5/C11/C20: 恢复上次关闭前的检索词、展开项与多组对比选择
+        let prev_session = persisted_session().lock().unwrap().clone();
         let sort: Arc<Mutex<(String, bool)>> =
             Arc::new(Mutex::new((init_sort_col, init_sort_asc)));
-        let search: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let search: Arc<Mutex<String>> = Arc::new(Mutex::new(prev_session.search.clone()));
         let expanded: Arc<Mutex<std::collections::HashSet<String>>> =
-            Arc::new(Mutex::new(std::collections::HashSet::new()));
+            Arc::new(Mutex::new(prev_session.expanded));
         let selection: Arc<Mutex<SelectionState>> =
             Arc::new(Mutex::new(SelectionState::default()));
         let pinned = Arc::new(AtomicBool::new(false));
@@ -4111,6 +4378,9 @@ impl ProcessListWindow {
 
         ui.set_show_dev_columns(initial_dev);
         ui.set_pinned(false);
+        if !prev_session.search.is_empty() {
+            ui.set_search_text(SharedString::from(prev_session.search.as_str()));
+        }
 
         let hub = shared_process_sampler(db_path);
         let cache = hub.cache();
@@ -4123,13 +4393,14 @@ impl ProcessListWindow {
             render_pending: AtomicBool::new(false),
             split: hub.split.clone(),
             last_split_observation: Mutex::default(),
-            compare: Mutex::new(CompareSelection::new()),
-            compare_only: AtomicBool::new(false),
+            compare: Mutex::new(prev_session.compare),
+            compare_only: AtomicBool::new(prev_session.compare_only),
         });
 
         let detail_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let diag_plain_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let on_closed: Arc<Mutex<Option<Box<dyn Fn() + Send>>>> = Arc::new(Mutex::new(None));
+        let on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
 
         let weak_render = ui.as_weak();
         let cache_render = cache_tick.clone();
@@ -4239,7 +4510,17 @@ impl ProcessListWindow {
             let sort_ref = sort.clone();
             let rect_ref = saved_rect.clone();
             let pre_max_persist = pre_maximize_rect.clone();
+            let search_persist = search.clone();
+            let expanded_persist = expanded.clone();
+            let shared_persist = shared.clone();
             Arc::new(move |win: &slint::Window| {
+                {
+                    let mut ps = persisted_session().lock().unwrap();
+                    ps.search = search_persist.lock().unwrap().clone();
+                    ps.expanded = expanded_persist.lock().unwrap().clone();
+                    ps.compare = shared_persist.compare.lock().unwrap().clone();
+                    ps.compare_only = shared_persist.compare_only.load(Ordering::Relaxed);
+                }
                 let rect = (*pre_max_persist.lock().unwrap())
                     .or_else(|| crate::window::native_rect(win));
                 if let Some(r) = rect {
@@ -4277,7 +4558,7 @@ impl ProcessListWindow {
                 persist_close(ui.window());
                 let _ = ui.hide();
             }
-            if let Some(cb) = on_closed_for_close.lock().unwrap().as_ref() {
+            if let Some(cb) = on_closed_for_close.borrow().as_ref() {
                 cb();
             }
         });
@@ -4291,7 +4572,7 @@ impl ProcessListWindow {
             if let Some(ui) = weak_native_close.upgrade() {
                 persist_native_close(ui.window());
             }
-            if let Some(callback) = on_native_close.lock().unwrap().as_ref() {
+            if let Some(callback) = on_native_close.borrow().as_ref() {
                 callback();
             }
             slint::CloseRequestResponse::HideWindow
@@ -4611,12 +4892,11 @@ impl ProcessListWindow {
             });
         }
 
-        // C12/C20: 打开紧凑置顶对比浮窗（主窗口可关闭，浮窗继续运行；浮窗内挪组双向同步）
+        // C12/C20: 打开紧凑置顶对比浮窗（主窗口可关闭，浮窗用轻量采样源继续独立运行；浮窗内挪组双向同步）
         {
             let weak_fl = ui.as_weak();
             let shared_fl = shared.clone();
             let hub_fl = hub.clone();
-            let refresh_fl = refresh_ms_atomic.clone();
             let cache_fl = cache_tick.clone();
             let sort_fl = sort.clone();
             let search_fl = search.clone();
@@ -4637,11 +4917,10 @@ impl ProcessListWindow {
                     sync_compare_ui(&ui, &shared_fl);
                     return;
                 }
-                let Ok(subscription) = hub_fl.subscribe_compare(refresh_fl.load(Ordering::Relaxed)) else {
-                    log::warn!("无法启动对比浮窗的进程采样");
-                    return;
-                };
-                let source = Arc::new(SnapshotCompareSource { subscription });
+                let source = Arc::new(LightweightCompareSource::new(
+                    hub_fl.db_path.as_deref(),
+                    hub_fl.split.clone(),
+                ));
                 let weak_back = ui.as_weak();
                 let back: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let weak = weak_back.clone();
@@ -4668,6 +4947,7 @@ impl ProcessListWindow {
                 let selection_sync = selection_fl.clone();
                 let on_sel_changed: Arc<dyn Fn(CompareSelection) + Send + Sync> =
                     Arc::new(move |next_sel| {
+                        persisted_session().lock().unwrap().compare = next_sel.clone();
                         *shared_sync.compare.lock().unwrap() = next_sel;
                         let weak = weak_sync.clone();
                         let shared_cb = shared_sync.clone();
@@ -4691,11 +4971,27 @@ impl ProcessListWindow {
                             }
                         });
                     });
+                let weak_close_fl = ui.as_weak();
+                let shared_close_fl = shared_fl.clone();
+                let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let weak = weak_close_fl.clone();
+                    let shared_cb = shared_close_fl.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        slint::Timer::single_shot(Duration::from_millis(10), move || {
+                            COMPARE_FLOAT.with(|slot| *slot.borrow_mut() = None);
+                            if let Some(ui) = weak.upgrade() {
+                                sync_compare_ui(&ui, &shared_cb);
+                            }
+                            find_stutter_core::win32::trim_process_memory();
+                        });
+                    });
+                });
                 match crate::compare::CompareFloatWindow::show(
                     compare_sel,
                     source,
                     back,
                     on_sel_changed,
+                    on_closed,
                 ) {
                     Ok(win) => {
                         COMPARE_FLOAT.with(|slot| *slot.borrow_mut() = Some(win));
@@ -4713,6 +5009,7 @@ impl ProcessListWindow {
                 let Some(ui) = weak_fc.upgrade() else { return };
                 COMPARE_FLOAT.with(|slot| *slot.borrow_mut() = None);
                 sync_compare_ui(&ui, &shared_fc);
+                find_stutter_core::win32::trim_process_memory();
             });
         }
 
@@ -5577,6 +5874,7 @@ impl ProcessListWindow {
         });
 
         subscription.prepare_if_idle();
+        sync_compare_ui(&ui, &shared);
         render(&ui, &cache, &sort, &search, &expanded, &selection, &shared);
         ui.show()?;
         if let Some(rect) = initial_rect {
@@ -5751,8 +6049,8 @@ impl ProcessListWindow {
         self.id
     }
 
-    pub fn set_on_closed(&self, f: impl Fn() + Send + 'static) {
-        *self.on_closed.lock().unwrap() = Some(Box::new(f));
+    pub fn set_on_closed(&self, f: impl Fn() + 'static) {
+        *self.on_closed.borrow_mut() = Some(Box::new(f));
     }
 
     #[allow(dead_code)]

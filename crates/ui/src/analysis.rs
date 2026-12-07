@@ -25,6 +25,7 @@ pub struct AnalysisWindow {
     bucket: Arc<Mutex<TrendBucket>>,
     auto_refresh_timer: Arc<Mutex<Timer>>,
     auto_interval: Arc<Mutex<Option<u64>>>,
+    on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
 }
 
 impl AnalysisWindow {
@@ -55,6 +56,8 @@ impl AnalysisWindow {
 
         let auto_interval: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(Some(30)));
         let refresh = Arc::new(AnalysisRefresh::new(db_path.clone()));
+        let on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+            Rc::new(std::cell::RefCell::new(None));
 
         let wi_sample: Arc<Mutex<Option<Sample>>> = Arc::new(Mutex::new(None));
         let rc_current: Arc<Mutex<Option<(i64, StutterEvent)>>> = Arc::new(Mutex::new(None));
@@ -153,11 +156,25 @@ impl AnalysisWindow {
 
         let weak_close = ui.as_weak();
         let timer_for_close = auto_refresh_timer.clone();
+        let on_closed_for_close = on_closed.clone();
         ui.on_close_requested(move || {
             timer_for_close.lock().unwrap().stop();
             if let Some(ui) = weak_close.upgrade() {
                 let _ = ui.hide();
             }
+            if let Some(cb) = on_closed_for_close.borrow().as_ref() {
+                cb();
+            }
+        });
+
+        let timer_for_native_close = auto_refresh_timer.clone();
+        let on_native_close = on_closed.clone();
+        ui.window().on_close_requested(move || {
+            timer_for_native_close.lock().unwrap().stop();
+            if let Some(cb) = on_native_close.borrow().as_ref() {
+                cb();
+            }
+            slint::CloseRequestResponse::HideWindow
         });
 
         let weak_clear_sel = ui.as_weak();
@@ -985,7 +1002,12 @@ impl AnalysisWindow {
             bucket,
             auto_refresh_timer,
             auto_interval,
+            on_closed,
         })
+    }
+
+    pub fn set_on_closed(&self, f: impl Fn() + 'static) {
+        *self.on_closed.borrow_mut() = Some(Box::new(f));
     }
 
 
@@ -1028,6 +1050,12 @@ impl AnalysisWindow {
 
     pub fn window(&self) -> &slint::Window {
         self.ui.window()
+    }
+}
+
+impl Drop for AnalysisWindow {
+    fn drop(&mut self) {
+        self.auto_refresh_timer.lock().unwrap().stop();
     }
 }
 

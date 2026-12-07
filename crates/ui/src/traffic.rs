@@ -154,6 +154,7 @@ pub struct TrafficStatsWindow {
     history: Arc<TrafficHistory>,
 
     refresh_timer: Arc<Mutex<Timer>>,
+    on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
 }
 
 
@@ -192,6 +193,8 @@ impl TrafficStatsWindow {
         let scale_mode = Arc::new(Mutex::new(ui.get_scale_mode()));
         let month: Arc<Mutex<(i32, u32)>> = Arc::new(Mutex::new(current_month()));
         let refresh_timer: Arc<Mutex<Timer>> = Arc::new(Mutex::new(Timer::default()));
+        let on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+            Rc::new(std::cell::RefCell::new(None));
 
 
         recompute_from_cache(&ui, &history.daily, &stats_mode, &scale_mode, &month);
@@ -292,13 +295,32 @@ impl TrafficStatsWindow {
         let weak_close = ui.as_weak();
         let timer_for_close = refresh_timer.clone();
         let history_for_close = Arc::clone(&history);
+        let on_closed_for_close = on_closed.clone();
         ui.on_close_requested(move || {
             timer_for_close.lock().unwrap().stop();
-            log::info!("历史流量统计：窗口隐藏，停止低频刷新");
+            log::info!("历史流量统计：窗口关闭，停止低频刷新");
             if let Some(ui) = weak_close.upgrade() {
                 history_for_close.close_detail(&ui);
                 let _ = ui.hide();
             }
+            if let Some(cb) = on_closed_for_close.borrow().as_ref() {
+                cb();
+            }
+        });
+
+        let weak_native_close = ui.as_weak();
+        let timer_for_native_close = refresh_timer.clone();
+        let history_for_native_close = Arc::clone(&history);
+        let on_native_close = on_closed.clone();
+        ui.window().on_close_requested(move || {
+            timer_for_native_close.lock().unwrap().stop();
+            if let Some(ui) = weak_native_close.upgrade() {
+                history_for_native_close.close_detail(&ui);
+            }
+            if let Some(cb) = on_native_close.borrow().as_ref() {
+                cb();
+            }
+            slint::CloseRequestResponse::HideWindow
         });
 
 
@@ -445,6 +467,7 @@ impl TrafficStatsWindow {
             ui,
             history,
             refresh_timer,
+            on_closed,
         };
 
         win.start_auto_refresh();
@@ -500,6 +523,16 @@ impl TrafficStatsWindow {
     pub fn window(&self) -> &slint::Window {
         self.ui.window()
     }
+
+    pub fn set_on_closed(&self, f: impl Fn() + 'static) {
+        *self.on_closed.borrow_mut() = Some(Box::new(f));
+    }
+}
+
+impl Drop for TrafficStatsWindow {
+    fn drop(&mut self) {
+        self.refresh_timer.lock().unwrap().stop();
+    }
 }
 
 impl TrafficHistory {
@@ -517,6 +550,14 @@ impl TrafficHistory {
 
     pub fn prewarm(self: &Arc<Self>) {
         self.load(LoadSource::Prewarm);
+    }
+
+    pub fn release_memory(&self) {
+        *self.view.lock().unwrap() = None;
+        *self.query_cache.lock().unwrap() = None;
+        *self.daily.lock().unwrap() = CacheState::default();
+        *self.detail.lock().unwrap() = Default::default();
+        self.gate.lock().unwrap().last_started = None;
     }
 
     fn load(self: &Arc<Self>, source: LoadSource) {

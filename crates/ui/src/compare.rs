@@ -99,7 +99,6 @@ const CHART_LOGICAL_H: u32 = 100;
 const WINDOW_LOGICAL_W: f32 = 402.0;
 const WINDOW_LOGICAL_H: f32 = 640.0;
 
-/// 画一条对比曲线图（差值模式多组叠加；总和模式粗紫合线 + 淡色分组细线）。在后台线程调用。
 pub fn render_compare_chart(
     series: &[ChartSeries],
     width: u32,
@@ -108,98 +107,7 @@ pub fn render_compare_chart(
     y_bytes: bool,
     scale: u32,
 ) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
-    if series.iter().all(|s| s.points.is_empty()) {
-        return None;
-    }
-    let width = width.max(1);
-    let height = height.max(1);
-    let scale = scale.clamp(1, 3);
-    let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
-
-    {
-        use plotters::prelude::*;
-        let root = BitMapBackend::with_buffer(pixels.make_mut_bytes(), (width, height))
-            .into_drawing_area();
-        root.fill(&RGBColor(0xff, 0xff, 0xff)).ok();
-
-        let max_y = series
-            .iter()
-            .flat_map(|s| s.points.iter().map(|p| p.1))
-            .fold(0.0, f64::max);
-        let top = if max_y <= 0.0 { 1.0 } else { max_y * 1.15 };
-        let span = window_secs.max(1) as f64;
-        let font = (10 * scale) as i32;
-        let mut chart = ChartBuilder::on(&root)
-            .margin(6 * scale as i32)
-            .x_label_area_size(16 * scale as i32)
-            .y_label_area_size(46 * scale as i32)
-            .build_cartesian_2d(-span..0f64, 0f64..top)
-            .ok()?;
-
-        chart
-            .configure_mesh()
-            .disable_x_mesh()
-            .max_light_lines(1)
-            .x_labels(4)
-            .y_labels(3)
-            .label_style(("sans-serif", font))
-            .x_label_formatter(&|x: &f64| {
-                let secs = (-*x).round();
-                if secs <= 0.0 {
-                    "now".to_string()
-                } else if secs >= 60.0 {
-                    format!("-{}m", (secs / 60.0).round())
-                } else {
-                    format!("-{secs:.0}s")
-                }
-            })
-            .y_label_formatter(&|y: &f64| {
-                if y_bytes {
-                    fmt_chart_bytes(*y)
-                } else {
-                    format!("{y:.0}")
-                }
-            })
-            .draw()
-            .ok();
-
-        for s in series {
-            let color = RGBColor(s.color[0], s.color[1], s.color[2]);
-            let stroke = s.stroke_width.max(1) * scale;
-            if s.points.len() >= 2 {
-                chart
-                    .draw_series(LineSeries::new(
-                        s.points.iter().copied(),
-                        color.stroke_width(stroke),
-                    ))
-                    .ok();
-            } else if let Some(p) = s.points.first() {
-                chart
-                    .draw_series(std::iter::once(Circle::new(
-                        *p,
-                        (stroke + 1) as i32,
-                        color.filled(),
-                    )))
-                    .ok();
-            }
-        }
-
-        root.present().ok();
-    }
-
-    Some(pixels)
-}
-
-fn fmt_chart_bytes(b: f64) -> String {
-    if b >= 1e9 {
-        format!("{:.1}G", b / 1e9)
-    } else if b >= 1e6 {
-        format!("{:.1}M", b / 1e6)
-    } else if b >= 1e3 {
-        format!("{:.1}K", b / 1e3)
-    } else {
-        format!("{b:.0}")
-    }
+    crate::chart::render_compare_series_chart(series, width, height, window_secs, y_bytes, scale)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -481,13 +389,13 @@ struct Shared {
     pending_frame: Mutex<Option<Frame>>,
     pinned: AtomicBool,
     paused: AtomicBool,
-    /// 0 = Diff, 1 = Total
     view_mode: AtomicU8,
     closed: AtomicBool,
     worker: OnceLock<Thread>,
     epoch: AtomicU64,
     scale: AtomicU64,
     on_selection_changed: Arc<dyn Fn(CompareSelection) + Send + Sync>,
+    on_closed: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
@@ -522,6 +430,40 @@ fn close_compare(ui: &crate::CompareWindow, shared: &Shared, timer: &slint::Time
     ui.set_cpu_chart(Default::default());
     ui.set_memory_chart(Default::default());
     ui.set_has_charts(false);
+    (shared.on_closed)();
+}
+
+// C20/C21: 多组或展开成员抽屉时按内容自适应浮窗高度，保持 402px 宽度且底部图表与按钮零裁切
+fn sync_compare_window_height(ui: &crate::CompareWindow) {
+    let group_count = ui.get_groups().row_count();
+    let member_count = ui.get_members().row_count();
+    let expanded = ui.get_members_expanded() && member_count > 0;
+    let drawer_h = if expanded {
+        ((member_count as f32) * 23.0 + 18.0).min(122.0)
+    } else {
+        0.0
+    };
+    let base_h = if group_count >= 3 {
+        let extra_groups = group_count.saturating_sub(2) as f32;
+        640.0 + extra_groups * 49.0
+    } else {
+        WINDOW_LOGICAL_H
+    };
+    let target_logical_h = (base_h + drawer_h).clamp(WINDOW_LOGICAL_H, 860.0);
+    let scale = ui.window().scale_factor().max(1.0);
+    let target_w = (WINDOW_LOGICAL_W * scale).round() as i32;
+    let mut target_h = (target_logical_h * scale).round() as i32;
+    if let Some((_, wt, _, wb)) = crate::window::monitor_work_area_for_window(ui.window()) {
+        target_h = target_h.min((wb - wt - 16).max(400));
+    }
+    if let Some((x, y, cur_w, cur_h)) = crate::window::native_rect(ui.window()) {
+        if (cur_h - target_h).abs() >= 2 || (cur_w - target_w).abs() >= 2 {
+            let clamped = crate::window::clamp_rect_to_nearest_monitor(x, y, target_w, target_h);
+            crate::window::set_window_rect(ui.window(), clamped.0, clamped.1, clamped.2, clamped.3);
+            ui.window()
+                .set_size(slint::PhysicalSize::new(clamped.2 as u32, clamped.3 as u32));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -752,6 +694,7 @@ fn apply_frame(ui: &crate::CompareWindow, frame: Frame) {
             .map(slint::Image::from_rgb8)
             .unwrap_or_default(),
     );
+    sync_compare_window_height(ui);
 }
 
 /// 紧凑、浅色、默认置顶的独立对比浮窗。
@@ -767,6 +710,7 @@ impl CompareFloatWindow {
         source: Arc<dyn CompareSource>,
         on_back_to_detail: Arc<dyn Fn() + Send + Sync>,
         on_selection_changed: Arc<dyn Fn(CompareSelection) + Send + Sync>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<Self> {
         let ui = crate::CompareWindow::new()?;
 
@@ -784,6 +728,7 @@ impl CompareFloatWindow {
             epoch: AtomicU64::new(0),
             scale: AtomicU64::new(1),
             on_selection_changed,
+            on_closed,
         });
         let timer = Rc::new(slint::Timer::default());
 
@@ -947,6 +892,7 @@ impl CompareFloatWindow {
             let weak = ui.as_weak();
             let spawned = thread::Builder::new()
                 .name("compare-float".into())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     let started = Instant::now();
                     let interval = Duration::from_millis(SAMPLE_INTERVAL_MS);
@@ -984,7 +930,7 @@ impl CompareFloatWindow {
                             }
                             last_epoch = epoch;
 
-                            let scale = shared_worker.scale.load(Ordering::Relaxed).clamp(1, 3)
+                            let scale = shared_worker.scale.load(Ordering::Relaxed).clamp(1, 2)
                                 as u32;
                             let frame =
                                 build_frame(&shared_worker, epoch, now_ms, scale, &mut charts);
@@ -1054,9 +1000,10 @@ impl CompareFloatWindow {
                     }
                     if let Some(ui) = weak.upgrade() {
                         shared_tick.scale.store(
-                            ui.window().scale_factor().round().clamp(1.0, 3.0) as u64,
+                            ui.window().scale_factor().round().clamp(1.0, 2.0) as u64,
                             Ordering::Relaxed,
                         );
+                        sync_compare_window_height(&ui);
                         if ui.window().is_visible()
                             && shared_tick.pinned.load(Ordering::Relaxed)
                             && !crate::window::size_move_active()

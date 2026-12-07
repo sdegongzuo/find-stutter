@@ -93,8 +93,7 @@ pub fn open_readonly(db_path: &Path) -> anyhow::Result<Connection> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-
-    let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
+    crate::logger::tune_sqlite_memory(&conn);
     Ok(conn)
 }
 
@@ -107,6 +106,7 @@ pub fn open_report_writer(db_path: &Path) -> anyhow::Result<Connection> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    crate::logger::tune_sqlite_memory(&conn);
     let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
     Ok(conn)
 }

@@ -286,7 +286,7 @@ component MetricRow inherits Rectangle {
         }
 
         if root.show-summary: Rectangle {
-            width: 106px;
+            width: 86px;
             height: 20px;
             border-radius: 4px;
             background: (!root.show-total && root.summary-hot) ? #fff4e5 : transparent;
@@ -340,7 +340,7 @@ component StatRow inherits Rectangle {
         }
 
         if root.show-summary: Rectangle {
-            width: 106px;
+            width: 86px;
             height: 28px;
             StatCell {
                 width: 100%;
@@ -697,7 +697,7 @@ export component CompareWindow inherits Window {
                             }
 
                             if root.show-summary: Rectangle {
-                                width: 106px;
+                                width: 86px;
                                 height: 38px;
                                 Chip {
                                     x: parent.width - self.width;
@@ -732,16 +732,23 @@ export component CompareWindow inherits Window {
                         }
                     }
 
-                    // C20: 折叠式成员管理抽屉（展开后可直接点组标签挪组、拆新组或移除）
+                    // C20: 折叠式成员管理抽屉（展开后可直接点组标签挪组、拆新组或移除；限高滚动防止挤出底部图表）
                     if root.members-expanded && root.members.length > 0: Rectangle {
                         background: #f8fafc;
                         border-radius: 6px;
                         border-width: 1px;
                         border-color: #e5e9f0;
+                        height: min(116px, root.members.length * 23px + (root.dedup-hint != "" ? 24px : 8px));
+                        clip: true;
 
-                        VerticalLayout {
-                            padding: 5px;
-                            spacing: 3px;
+                        Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-height: drawer-box.preferred-height;
+
+                            drawer-box := VerticalLayout {
+                                padding: 5px;
+                                spacing: 3px;
 
                             for m in root.members : HorizontalLayout {
                                 height: 20px;
@@ -842,6 +849,7 @@ export component CompareWindow inherits Window {
                                 color: #b54708;
                                 vertical-alignment: center;
                                 overflow: elide;
+                            }
                             }
                         }
                     }

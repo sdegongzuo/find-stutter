@@ -155,13 +155,33 @@ pub fn upsert_root_cause_report(conn: &Connection, report: &RootCauseReport) -> 
     Ok(())
 }
 
+pub fn tune_sqlite_memory(conn: &Connection) {
+    unsafe {
+        let _ = rusqlite::ffi::sqlite3_db_config(
+            conn.handle(),
+            1001,
+            std::ptr::null_mut::<core::ffi::c_void>(),
+            0i32,
+            0i32,
+        );
+    }
+    let _ = conn.execute_batch(
+        "PRAGMA cache_size=-64; PRAGMA temp_store=FILE; PRAGMA mmap_size=0; PRAGMA shrink_memory;",
+    );
+}
+
+pub fn shrink_sqlite_memory(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+}
+
 impl Logger {
     pub fn new(config: &StorageConfig) -> anyhow::Result<Self> {
         let conn = Connection::open(&config.db_path)?;
-
+        tune_sqlite_memory(&conn);
 
         let _ = conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; \
+             PRAGMA wal_autocheckpoint=128; PRAGMA journal_size_limit=524288;",
         );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS samples (
@@ -354,6 +374,7 @@ impl Logger {
              CREATE INDEX IF NOT EXISTS idx_events_ts ON stutter_events(timestamp);",
         )?;
         ensure_sample_history_revision(&conn)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
 
         Ok(Self {
             conn,
@@ -556,8 +577,15 @@ impl Logger {
         tx.execute("DELETE FROM process_net WHERE ts < ?1", params![cutoff])?;
         Self::write_heartbeat(&tx)?;
         tx.commit()?;
+        shrink_sqlite_memory(&self.conn);
         self.buffer.clear();
+        if self.buffer.capacity() > 32 {
+            self.buffer.shrink_to(16);
+        }
         self.net_buffer.clear();
+        if self.net_buffer.capacity() > 128 {
+            self.net_buffer.shrink_to(64);
+        }
         self.daily_process_net.clear();
         self.daily_local_net.clear();
         let now = Instant::now();

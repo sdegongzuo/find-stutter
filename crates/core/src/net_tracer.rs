@@ -552,6 +552,7 @@ mod backtrace_impl {
             let shared_enabled = enabled.clone();
             let consumer = std::thread::Builder::new()
                 .name("etw-net".into())
+                .stack_size(128 * 1024)
                 .spawn(move || {
                     {
 
@@ -629,9 +630,10 @@ mod backtrace_impl {
             (*props).Wnode.Guid = GUID::zeroed();
             (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
 
-            (*props).BufferSize = 64;
-            (*props).MinimumBuffers = 16;
-            (*props).MaximumBuffers = 128;
+            (*props).BufferSize = 16;
+            (*props).MinimumBuffers = 4;
+            (*props).MaximumBuffers = 24;
+            (*props).FlushTimer = 1;
             (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
             (*props).EnableFlags = Default::default();
             (*props).LoggerNameOffset = props_size as u32;
@@ -738,56 +740,75 @@ fn current_totals() -> HashMap<u32, PidBytes> {
 
 
 pub fn alive_instances() -> HashMap<u32, u64> {
-    let mut sys = sysinfo::System::new().expect("System 初始化失败");
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-    start_times_of(&sys, sys.processes().keys().copied())
+    crate::win32::process_instances_snapshot()
 }
-
 
 pub fn start_times_for(pids: &[u32]) -> HashMap<u32, u64> {
-    let (sys, wanted) = refresh_selected_processes(pids);
-    start_times_of(&sys, wanted)
+    pids.iter()
+        .copied()
+        .filter_map(|pid| pid_start_and_name(pid, false).map(|(start, _)| (pid, start)))
+        .collect()
 }
-
 
 pub fn process_names_for(pids: &[u32]) -> HashMap<(u32, u64), String> {
-    let (sys, wanted) = refresh_selected_processes(pids);
-    wanted
-        .into_iter()
+    pids.iter()
+        .copied()
         .filter_map(|pid| {
-            let process = sys.process(pid)?;
-            let name = process.name().to_string_lossy();
-            (!name.is_empty()).then(|| ((pid.as_u32(), process.start_time()), name.into_owned()))
+            let (start, name) = pid_start_and_name(pid, true)?;
+            (!name.is_empty()).then_some(((pid, start), name))
         })
         .collect()
 }
 
-fn refresh_selected_processes(pids: &[u32]) -> (sysinfo::System, Vec<sysinfo::Pid>) {
-    let wanted: Vec<_> = pids.iter().map(|pid| sysinfo::Pid::from_u32(*pid)).collect();
-    let mut sys = sysinfo::System::new().expect("System 初始化失败");
-    if !wanted.is_empty() {
-        sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::Some(&wanted),
-            true,
-            sysinfo::ProcessRefreshKind::nothing(),
-        );
+#[cfg(windows)]
+fn pid_start_and_name(pid: u32, want_name: bool) -> Option<(u64, String)> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
     }
-    (sys, wanted)
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut create = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let times_ok = GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user).is_ok();
+        let start = if times_ok {
+            let raw = ((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64);
+            (raw / 10_000_000).saturating_sub(11_644_473_600)
+        } else {
+            0
+        };
+        let mut name = String::new();
+        if want_name {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+                .is_ok()
+            {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                name = full
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&full)
+                    .to_string();
+            }
+        }
+        let _ = CloseHandle(h);
+        if !times_ok && name.is_empty() {
+            return None;
+        }
+        Some((start, name))
+    }
 }
 
-
-fn start_times_of(
-    sys: &sysinfo::System,
-    pids: impl IntoIterator<Item = sysinfo::Pid>,
-) -> HashMap<u32, u64> {
-    pids.into_iter()
-        .filter_map(|pid| {
-            sys.process(pid)
-                .map(|p| (pid.as_u32(), p.start_time()))
-        })
-        .collect()
+#[cfg(not(windows))]
+fn pid_start_and_name(_pid: u32, _want_name: bool) -> Option<(u64, String)> {
+    None
 }

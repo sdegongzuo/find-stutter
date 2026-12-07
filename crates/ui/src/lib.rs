@@ -216,12 +216,12 @@ pub fn run() -> anyhow::Result<()> {
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
     // C5: 统一复用单一「进程详情」主窗口，任何入口唤起都直接找回并带到最前，避免生成多个被压住的重复窗口
     let open_process = {
-        let slot = process_win.clone();
+        let slot_holder = process_win.clone();
         let anchor = ui.as_weak();
         Rc::new(move |sort_col: Option<&str>, current_name: Option<&str>| {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
-            let mut slot = slot.lock().unwrap();
+            let mut slot = slot_holder.lock().unwrap();
             if let Some(window) = slot.as_ref() {
                 if let Some(name) = current_name {
                     window.navigate_current_process(name, anchor_win);
@@ -244,8 +244,23 @@ pub fn run() -> anyhow::Result<()> {
                     if let Some(name) = current_name {
                         window.navigate_current_process(name, anchor_win);
                     }
+                    let window_arc = Arc::new(window);
+                    let closed_id = window_arc.id();
+                    let slot_for_close = slot_holder.clone();
+                    window_arc.set_on_closed(move || {
+                        let slot_drop = slot_for_close.clone();
+                        slint::Timer::single_shot(Duration::from_millis(10), move || {
+                            let mut guard = slot_drop.lock().unwrap();
+                            if guard.as_ref().is_some_and(|w| w.id() == closed_id) {
+                                *guard = None;
+                                drop(guard);
+                                crate::process_list::release_closed_process_list_memory();
+                                find_stutter_core::win32::trim_process_memory();
+                            }
+                        });
+                    });
                     log::info!("进程详情窗口已打开");
-                    *slot = Some(Arc::new(window));
+                    *slot = Some(window_arc);
                 }
                 Err(e) => log::warn!("进程详情窗口打开失败: {}", e),
             }
@@ -262,13 +277,13 @@ pub fn run() -> anyhow::Result<()> {
         std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
     let open_analysis = {
-        let slot = analysis_win.clone();
+        let slot_holder = analysis_win.clone();
         let open_process = open_process.clone();
         let anchor = ui.as_weak();
         Rc::new(move || {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
-            let mut slot = slot.lock().unwrap();
+            let mut slot = slot_holder.lock().unwrap();
             if let Some(window) = slot.as_ref() {
                 window.refresh_with_anchor(anchor_win);
                 return;
@@ -277,8 +292,27 @@ pub fn run() -> anyhow::Result<()> {
                 Ok(window) => {
                     let open_process = open_process.clone();
                     window.on_open_current_process(move |name| open_process(None, Some(&name)));
+                    let window_arc = Arc::new(window);
+                    let weak_closed = Arc::downgrade(&window_arc);
+                    let slot_for_close = slot_holder.clone();
+                    window_arc.set_on_closed(move || {
+                        let slot_drop = slot_for_close.clone();
+                        let weak_ref = weak_closed.clone();
+                        slint::Timer::single_shot(Duration::from_millis(10), move || {
+                            let mut guard = slot_drop.lock().unwrap();
+                            if let (Some(cur), Some(target)) = (guard.as_ref(), weak_ref.upgrade())
+                            {
+                                if Arc::ptr_eq(cur, &target) {
+                                    *guard = None;
+                                    drop(target);
+                                    drop(guard);
+                                    find_stutter_core::win32::trim_process_memory();
+                                }
+                            }
+                        });
+                    });
                     log::info!("卡顿分析窗口已打开");
-                    *slot = Some(Arc::new(window));
+                    *slot = Some(window_arc);
                 }
                 Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
             }
@@ -291,14 +325,14 @@ pub fn run() -> anyhow::Result<()> {
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
     // 主题清单在窗口打开时从 skins 目录现读，新增皮肤不用改这里
     let open_settings = {
-        let slot = settings_win.clone();
+        let slot_holder = settings_win.clone();
         let state_holder = state.clone();
         let anchor = ui.as_weak();
         // 当前主题由调用方带进来，避免在这里抢 OverlayState 的锁与调用方互相等待
         Rc::new(move |active: String| {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
-            let mut slot = slot.lock().unwrap();
+            let mut slot = slot_holder.lock().unwrap();
             if let Some(window) = slot.as_ref() {
                 window.set_current(&active);
                 window.focus_with_anchor(anchor_win);
@@ -326,7 +360,26 @@ pub fn run() -> anyhow::Result<()> {
                         }
                     });
                     log::info!("设置窗口已打开");
-                    *slot = Some(std::sync::Arc::new(window));
+                    let window_arc = std::sync::Arc::new(window);
+                    let weak_closed = Arc::downgrade(&window_arc);
+                    let slot_for_close = slot_holder.clone();
+                    window_arc.set_on_closed(move || {
+                        let slot_drop = slot_for_close.clone();
+                        let weak_ref = weak_closed.clone();
+                        slint::Timer::single_shot(Duration::from_millis(10), move || {
+                            let mut guard = slot_drop.lock().unwrap();
+                            if let (Some(cur), Some(target)) = (guard.as_ref(), weak_ref.upgrade())
+                            {
+                                if Arc::ptr_eq(cur, &target) {
+                                    *guard = None;
+                                    drop(target);
+                                    drop(guard);
+                                    find_stutter_core::win32::trim_process_memory();
+                                }
+                            }
+                        });
+                    });
+                    *slot = Some(window_arc);
                 }
                 Err(e) => log::warn!("设置窗口打开失败: {}", e),
             }
@@ -376,7 +429,32 @@ pub fn run() -> anyhow::Result<()> {
                     history.clone(),
                     anchor_win,
                 ) {
-                    Ok(w) => *guard = Some(std::sync::Arc::new(w)),
+                    Ok(w) => {
+                        let window_arc = std::sync::Arc::new(w);
+                        let weak_closed = Arc::downgrade(&window_arc);
+                        let slot_for_close = traffic_win_for_event.clone();
+                        let history_for_close = history.clone();
+                        window_arc.set_on_closed(move || {
+                            let slot_drop = slot_for_close.clone();
+                            let weak_ref = weak_closed.clone();
+                            let hist = history_for_close.clone();
+                            slint::Timer::single_shot(Duration::from_millis(10), move || {
+                                let mut guard = slot_drop.lock().unwrap();
+                                if let (Some(cur), Some(target)) =
+                                    (guard.as_ref(), weak_ref.upgrade())
+                                {
+                                    if Arc::ptr_eq(cur, &target) {
+                                        *guard = None;
+                                        drop(target);
+                                        drop(guard);
+                                        hist.release_memory();
+                                        find_stutter_core::win32::trim_process_memory();
+                                    }
+                                }
+                            });
+                        });
+                        *guard = Some(window_arc);
+                    }
                     Err(e) => {
                         log::warn!("历史流量统计窗口打开失败: {}", e);
                         return;
@@ -511,6 +589,7 @@ pub fn run() -> anyhow::Result<()> {
         let prof_thread = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
         let spawned = std::thread::Builder::new()
             .name("db-poller".into())
+            .stack_size(128 * 1024)
             .spawn(move || loop {
                 let Some(pending) = poll_slot.upgrade() else { break };
                 let t0 = std::time::Instant::now();
@@ -716,11 +795,7 @@ pub fn run() -> anyhow::Result<()> {
     );
 
 
-    slint::Timer::single_shot(Duration::from_millis(750), move || {
-        traffic_history.prewarm();
-    });
-
-
+    find_stutter_core::win32::trim_process_memory();
     slint::run_event_loop_until_quit()?;
 
 
