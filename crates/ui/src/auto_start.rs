@@ -112,7 +112,7 @@ pub fn ensure_service_running_with_exe(
                         "SCM 标记 Running 但 db {} 缺 service_heartbeat，疑似旧版本 service，主动 stop + start 升级",
                         db_path.display()
                     );
-                    restart_via_elevation(&exe)
+                    restart_via_elevation(&exe, db_path)
                 }
                 HeartbeatStatus::NoDb | HeartbeatStatus::DbError => {
 
@@ -121,8 +121,8 @@ pub fn ensure_service_running_with_exe(
                 }
             }
         }
-        status_code::NOT_FOUND => install_and_start_via_elevation(&exe),
-        status_code::STOPPED => start_via_elevation(&exe),
+        status_code::NOT_FOUND => install_and_start_via_elevation(&exe, db_path),
+        status_code::STOPPED => start_via_elevation(&exe, db_path),
         _ => AutoStartResult::StartFailed(format!(
             "service status 退出码 {} (非预期状态)",
             initial_code
@@ -144,9 +144,11 @@ enum HeartbeatStatus {
 }
 
 
-fn restart_via_elevation(exe: &Path) -> AutoStartResult {
+fn restart_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
 
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-install"], ELEVATE_TIMEOUT);
+    let db_arg = db_path.to_string_lossy().into_owned();
+    let outcome =
+        elevate::spawn_elevated_and_wait(exe, &["service-install", "--db", &db_arg], ELEVATE_TIMEOUT);
     log::info!("install (升级) 提权结果: {}", outcome.message());
 
     match outcome {
@@ -224,9 +226,14 @@ fn read_heartbeat_status(db_path: &Path) -> HeartbeatStatus {
 }
 
 
-fn install_and_start_via_elevation(exe: &Path) -> AutoStartResult {
+fn install_and_start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 未注册，请求 UAC 提权以执行 install-start");
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-install-start"], ELEVATE_TIMEOUT);
+    let db_arg = db_path.to_string_lossy().into_owned();
+    let outcome = elevate::spawn_elevated_and_wait(
+        exe,
+        &["service-install-start", "--db", &db_arg],
+        ELEVATE_TIMEOUT,
+    );
     log::info!("install-start 提权结果: {}", outcome.message());
 
     match outcome {
@@ -261,9 +268,11 @@ fn install_and_start_via_elevation(exe: &Path) -> AutoStartResult {
 }
 
 
-fn start_via_elevation(exe: &Path) -> AutoStartResult {
+fn start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 已注册但未运行，请求 UAC 提权以执行 start");
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-start"], ELEVATE_TIMEOUT);
+    let db_arg = db_path.to_string_lossy().into_owned();
+    let outcome =
+        elevate::spawn_elevated_and_wait(exe, &["service-start", "--db", &db_arg], ELEVATE_TIMEOUT);
     log::info!("start 提权结果: {}", outcome.message());
 
     match outcome {

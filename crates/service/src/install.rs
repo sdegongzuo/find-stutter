@@ -51,13 +51,17 @@ fn ensure_failure_recovery() {
 
 
 pub fn install() -> ScmResult<()> {
-    install_with(&std::env::current_exe()?, &[])
+    install_with(&std::env::current_exe()?, &[], None)
 }
 
 
 /// C?: 以指定 exe 注册服务。单 exe 发行：GUI 把自身副本安装为服务进程，
 /// 并用 launch_arguments 把 db 绝对路径带进 SCM 拉起的服务进程。
-pub fn install_with(exe_path: &std::path::Path, launch_args: &[&str]) -> ScmResult<()> {
+pub fn install_with(
+    exe_path: &std::path::Path,
+    launch_args: &[&str],
+    refresh_copy: Option<&dyn Fn() -> anyhow::Result<()>>,
+) -> ScmResult<()> {
     #[cfg(windows)]
     {
         use std::time::Duration;
@@ -124,7 +128,9 @@ pub fn install_with(exe_path: &std::path::Path, launch_args: &[&str]) -> ScmResu
 
                 let current_cfg = existing.query_config()?;
                 let current_path = current_cfg.executable_path.clone();
-                let need_upgrade = !paths_equal(&current_path, &exe_path);
+                // 总是 change_config(幂等):crate 的 query_config 不回传启动参数,
+                // 只对比路径会漏掉参数变化(如首次加 service-scm 前缀)
+                let need_upgrade = true;
 
                 if need_upgrade {
                     log::info!(
@@ -132,6 +138,27 @@ pub fn install_with(exe_path: &std::path::Path, launch_args: &[&str]) -> ScmResu
                         current_path.display(),
                         exe_path.display()
                     );
+                    // 先停服务:副本 exe 可能正是运行中的服务进程,不先停无法替换文件
+                    let status_before = existing.query_status()?;
+                    if matches!(status_before.current_state, ServiceState::Running) {
+                        log::info!("service 在跑，先停再换 binary");
+                        let _ = existing.stop();
+                        for _ in 0..10 {
+                            std::thread::sleep(Duration::from_millis(500));
+                            let s = existing.query_status()?;
+                            if matches!(s.current_state, ServiceState::Stopped) {
+                                break;
+                            }
+                        }
+                    }
+                    // 服务已停,副本文件此刻不被锁定,调用方传入的刷新回调可安全替换
+                    if let Some(refresh) = refresh_copy {
+                        refresh().map_err(|e| {
+                            ScmError::Io(std::io::Error::other(format!(
+                                "服务副本替换失败: {e}"
+                            )))
+                        })?;
+                    }
                     existing.change_config(&info).map_err(|e| {
                         ScmError::Io(std::io::Error::other(format!(
                             "change_config 失败(旧={} 新={}): {e}",

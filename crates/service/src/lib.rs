@@ -77,17 +77,30 @@ pub fn service_cmd_dispatch(cmd: &str, rest: &[std::ffi::OsString]) -> anyhow::R
 
     match sub {
         "install" | "install-start" => {
-            let copy = ensure_service_copy()?;
-            let launch_args: Vec<String> = db_arg
-                .iter()
-                .flat_map(|db| vec!["--db".to_string(), db.clone()])
-                .collect();
+            // 预复制:服务锁着旧副本时失败不阻断,install_with 停服后经 refresh 回调强制替换
+            let copy = match ensure_service_copy() {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = std::fs::create_dir_all(service_copy_dir());
+                    let p = service_copy_path();
+                    if !p.exists() {
+                        std::fs::copy(std::env::current_exe()?, &p)?;
+                    }
+                    p
+                }
+            };
+            // SCM 拉起副本时第一个参数必须是 service-scm,否则副本会按无参数 GUI 启动
+            let mut launch_args: Vec<String> = vec!["service-scm".to_string()];
+            if let Some(db) = db_arg {
+                launch_args.push("--db".to_string());
+                launch_args.push(db);
+            }
             let launch_refs: Vec<&str> = launch_args.iter().map(|s| s.as_str()).collect();
             if sub == "install" {
-                install::install_with(&copy, &launch_refs).map_err(anyhow::Error::from)?;
+                install::install_with(&copy, &launch_refs, Some(&refresh_copy_fn)).map_err(anyhow::Error::from)?;
                 println!("Service installed: {}", service::SERVICE_NAME);
             } else {
-                install::install_with(&copy, &launch_refs).map_err(anyhow::Error::from)?;
+                install::install_with(&copy, &launch_refs, Some(&refresh_copy_fn)).map_err(anyhow::Error::from)?;
                 println!("Service installed and started: {}", service::SERVICE_NAME);
             }
             Ok(())
@@ -138,4 +151,16 @@ fn parse_db_arg(rest: &[std::ffi::OsString]) -> Option<String> {
         }
     }
     None
+}
+
+/// 服务停止后由 install_with 调用:此刻副本文件不再被服务进程锁定,强制刷新
+fn refresh_copy_fn() -> anyhow::Result<()> {
+    let me = std::env::current_exe()?;
+    let dst = service_copy_path();
+    let tmp = service_copy_dir().join("find-stutter-service.new.exe");
+    std::fs::copy(&me, &tmp)?;
+    let _ = std::fs::remove_file(&dst);
+    std::fs::rename(&tmp, &dst)?;
+    log::info!("服务副本已强制刷新: {}", dst.display());
+    Ok(())
 }
