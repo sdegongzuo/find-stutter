@@ -18,6 +18,7 @@ slint = { version = "1", default-features = false, features = [
     "raw-window-handle-06",
     "backend-winit",
     "system-testing",
+    "accessibility",
 ] }
 
 rusqlite = { version = "0.43", features = ["bundled"] }

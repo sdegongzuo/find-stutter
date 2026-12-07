@@ -1,12 +1,11 @@
-// 进程资源对比浮窗：紧凑、浅色、默认置顶（C12）
+// 进程资源对比浮窗：紧凑（402px）、浅色、默认置顶（C12、C18、C20、C21、C22）
 // no-frame 自绘标题栏，组件不依赖 overlay.slint
 
-export struct CompareTargetRow {
-    key: string,
+export struct CompareGroupRow {
+    group-id: string,
     name: string,
     sub: string,
-    icon: image,
-    has-icon: bool,
+    member-count: int,
     alive: bool,
     series-color: color,
     cpu: string,
@@ -22,10 +21,25 @@ export struct CompareTargetRow {
     net-peak: string,
 }
 
+export struct CompareMemberRow {
+    key: string,
+    group-id: string,
+    group-color: color,
+    name: string,
+    sub: string,
+    alive: bool,
+    deduplicated: bool,
+    can-split: bool,
+}
+
 component CaptionButton inherits Rectangle {
     in property <string> symbol: "";
     in property <bool> is-close: false;
     callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.is-close ? "关闭" : root.symbol;
+    accessible-action-default => { root.clicked(); }
 
     width: 26px;
     height: 24px;
@@ -71,6 +85,10 @@ component Chip inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
     height: 22px;
     width: chip-text.preferred-width + 14px;
     border-radius: 5px;
@@ -87,7 +105,7 @@ component Chip inherits Rectangle {
         width: 100%;
         height: 100%;
         text: root.label;
-        font-size: 11.5px;
+        font-size: 11px;
         font-weight: root.active ? 600 : 500;
         color: root.active ? #1668dc : #263140;
         horizontal-alignment: center;
@@ -120,6 +138,7 @@ component StatCell inherits Rectangle {
     in property <string> avg;
     in property <string> peak;
     in property <bool> dead: false;
+    in property <bool> accent: false;
 
     height: 28px;
     horizontal-stretch: 1;
@@ -131,7 +150,7 @@ component StatCell inherits Rectangle {
         height: 14px;
         text: "均 " + root.avg;
         font-size: 10.5px;
-        color: #667085;
+        color: root.accent ? #3b6fd8 : #667085;
         horizontal-alignment: right;
         vertical-alignment: center;
         overflow: elide;
@@ -145,18 +164,27 @@ component StatCell inherits Rectangle {
         text: "峰 " + root.peak;
         font-size: 10.5px;
         font-weight: 600;
-        color: root.dead ? #a0aab8 : #344054;
+        color: root.dead ? #a0aab8 : (root.accent ? #1668dc : #344054);
         horizontal-alignment: right;
         vertical-alignment: center;
         overflow: elide;
     }
 }
 
-component TargetHeader inherits Rectangle {
-    in property <CompareTargetRow> item;
+component GroupHeader inherits Rectangle {
+    in property <CompareGroupRow> item;
+    in property <bool> expanded: false;
+    callback clicked();
 
     height: 38px;
     horizontal-stretch: 1;
+    border-radius: 5px;
+    background: hdr-ta.has-hover ? #f4f7fb : transparent;
+
+    hdr-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
 
     VerticalLayout {
         padding-left: 4px;
@@ -181,30 +209,34 @@ component TargetHeader inherits Rectangle {
                 }
             }
 
-            if root.item.has-icon: Rectangle {
-                width: 14px;
-                height: 18px;
-
-                Image {
-                    x: 0px;
-                    y: 2px;
-                    width: 14px;
-                    height: 14px;
-                    source: root.item.icon;
-                    image-fit: contain;
-                }
-            }
-
             Text {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 height: 18px;
-                text: root.item.name;
+                text: root.item.member-count > 1
+                    ? root.item.name + " (" + root.item.member-count + ")"
+                    : root.item.name;
                 color: root.item.alive ? #18202c : #98a2b3;
                 font-size: 12px;
                 font-weight: 600;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+
+            Rectangle {
+                width: 10px;
+                height: 18px;
+                Path {
+                    x: 1px;
+                    y: 5px;
+                    width: 8px;
+                    height: 8px;
+                    viewbox-width: 8;
+                    viewbox-height: 8;
+                    stroke: #667085;
+                    stroke-width: 1.3px;
+                    commands: root.expanded ? "M 1 5.5 L 4 2.5 L 7 5.5" : "M 1 2.5 L 4 5.5 L 7 2.5";
+                }
             }
         }
 
@@ -212,7 +244,7 @@ component TargetHeader inherits Rectangle {
             height: 14px;
             text: root.item.alive ? root.item.sub : root.item.sub + " · 已退出";
             color: root.item.alive ? #667085 : #98a2b3;
-            font-size: 10.5px;
+            font-size: 10px;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -222,11 +254,12 @@ component TargetHeader inherits Rectangle {
 // metric: 0=CPU 1=专用工作集 2=内存 3=实时网络 4=累计网络
 component MetricRow inherits Rectangle {
     in property <string> label;
-    in property <[CompareTargetRow]> targets;
+    in property <[CompareGroupRow]> groups;
     in property <int> metric: 0;
-    in property <bool> show-diff: false;
-    in property <string> diff: "";
-    in property <bool> diff-hot: false;
+    in property <bool> show-summary: false;
+    in property <bool> show-total: false;
+    in property <string> summary: "";
+    in property <bool> summary-hot: false;
 
     height: 20px;
 
@@ -234,7 +267,7 @@ component MetricRow inherits Rectangle {
         height: 20px;
 
         Text {
-            width: 58px;
+            width: 60px;
             height: 20px;
             text: root.label;
             color: #526071;
@@ -243,29 +276,30 @@ component MetricRow inherits Rectangle {
             overflow: elide;
         }
 
-        for t in root.targets : ValueCell {
-            text: root.metric == 0 ? t.cpu
-                : root.metric == 1 ? t.private-working-set
-                : root.metric == 2 ? t.memory
-                : root.metric == 3 ? t.net
-                : t.net-total;
-            dead: !t.alive;
+        for g in root.groups : ValueCell {
+            text: root.metric == 0 ? g.cpu
+                : root.metric == 1 ? g.private-working-set
+                : root.metric == 2 ? g.memory
+                : root.metric == 3 ? g.net
+                : g.net-total;
+            dead: !g.alive;
         }
 
-        if root.show-diff: Rectangle {
-            width: 72px;
+        if root.show-summary: Rectangle {
+            width: 106px;
             height: 20px;
             border-radius: 4px;
-            background: root.diff-hot ? #fff4e5 : transparent;
+            background: (!root.show-total && root.summary-hot) ? #fff4e5 : transparent;
             Text {
                 x: 2px;
                 y: 0px;
                 width: parent.width - 4px;
                 height: 20px;
-                text: root.diff;
+                text: root.summary;
                 font-size: 11.5px;
-                font-weight: root.diff-hot ? 700 : 500;
-                color: root.diff-hot ? #b54708 : #667085;
+                font-weight: (root.show-total || root.summary-hot) ? 700 : 500;
+                color: root.show-total ? #1668dc
+                    : root.summary-hot ? #b54708 : #667085;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 overflow: elide;
@@ -277,8 +311,12 @@ component MetricRow inherits Rectangle {
 // metric: 0=CPU 1=内存 2=实时网络
 component StatRow inherits Rectangle {
     in property <string> label;
-    in property <[CompareTargetRow]> targets;
+    in property <[CompareGroupRow]> groups;
     in property <int> metric: 0;
+    in property <bool> show-summary: false;
+    in property <bool> show-total: false;
+    in property <string> summary-avg: "—";
+    in property <string> summary-peak: "—";
 
     height: 28px;
 
@@ -286,7 +324,7 @@ component StatRow inherits Rectangle {
         height: 28px;
 
         Text {
-            width: 58px;
+            width: 60px;
             height: 28px;
             text: root.label;
             color: #526071;
@@ -295,16 +333,200 @@ component StatRow inherits Rectangle {
             overflow: elide;
         }
 
-        for t in root.targets : StatCell {
-            avg: root.metric == 0 ? t.cpu-avg : root.metric == 1 ? t.mem-avg : t.net-avg;
-            peak: root.metric == 0 ? t.cpu-peak : root.metric == 1 ? t.mem-peak : t.net-peak;
-            dead: !t.alive;
+        for g in root.groups : StatCell {
+            avg: root.metric == 0 ? g.cpu-avg : root.metric == 1 ? g.mem-avg : g.net-avg;
+            peak: root.metric == 0 ? g.cpu-peak : root.metric == 1 ? g.mem-peak : g.net-peak;
+            dead: !g.alive;
         }
 
-        // 与差值列对齐
-        if root.targets.length == 2: Rectangle {
-            width: 72px;
+        if root.show-summary: Rectangle {
+            width: 106px;
             height: 28px;
+            StatCell {
+                width: 100%;
+                height: 100%;
+                avg: root.summary-avg;
+                peak: root.summary-peak;
+                accent: root.show-total;
+            }
+        }
+    }
+}
+
+// 3+ 组紧凑纵排单行（每组一行，零截断）
+component MultiGroupMetricRow inherits Rectangle {
+    in property <string> title;
+    in property <color> dot-color: transparent;
+    in property <bool> has-dot: true;
+    in property <bool> dead: false;
+    in property <bool> accent: false;
+    in property <string> cpu;
+    in property <string> pws;
+    in property <string> mem;
+    in property <string> net;
+    in property <string> net-total;
+    callback clicked();
+
+    height: 21px;
+    border-radius: 4px;
+    background: row-ta.has-hover ? #f4f7fb : transparent;
+
+    row-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        height: 21px;
+
+        Rectangle {
+            width: 76px;
+            height: 21px;
+            if root.has-dot: Rectangle {
+                x: 2px;
+                y: 6.5px;
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.dot-color;
+            }
+            Text {
+                x: root.has-dot ? 13px : 2px;
+                width: parent.width - (root.has-dot ? 15px : 4px);
+                height: 21px;
+                text: root.title;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.dead ? #98a2b3 : (root.accent ? #1668dc : #18202c);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            width: 48px;
+            height: 21px;
+            text: root.cpu;
+            font-size: 11px;
+            font-weight: root.accent ? 600 : 400;
+            color: root.dead ? #a0aab8 : (root.accent ? #1668dc : #18202c);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 64px;
+            height: 21px;
+            text: root.pws;
+            font-size: 11px;
+            font-weight: root.accent ? 600 : 400;
+            color: root.dead ? #a0aab8 : (root.accent ? #1668dc : #18202c);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 64px;
+            height: 21px;
+            text: root.mem;
+            font-size: 11px;
+            font-weight: root.accent ? 600 : 400;
+            color: root.dead ? #a0aab8 : (root.accent ? #1668dc : #18202c);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 58px;
+            height: 21px;
+            text: root.net;
+            font-size: 10.5px;
+            font-weight: root.accent ? 600 : 400;
+            color: root.dead ? #a0aab8 : (root.accent ? #1668dc : #18202c);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 60px;
+            height: 21px;
+            text: root.net-total;
+            font-size: 10.5px;
+            font-weight: root.accent ? 600 : 400;
+            color: root.dead ? #a0aab8 : (root.accent ? #1668dc : #18202c);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// 3+ 组紧凑纵排均/峰行
+component MultiGroupStatRow inherits Rectangle {
+    in property <string> title;
+    in property <color> dot-color: transparent;
+    in property <bool> has-dot: true;
+    in property <bool> dead: false;
+    in property <bool> accent: false;
+    in property <string> cpu-avg;
+    in property <string> cpu-peak;
+    in property <string> mem-avg;
+    in property <string> mem-peak;
+    in property <string> net-avg;
+    in property <string> net-peak;
+
+    height: 26px;
+
+    HorizontalLayout {
+        height: 26px;
+
+        Rectangle {
+            width: 76px;
+            height: 26px;
+            if root.has-dot: Rectangle {
+                x: 2px;
+                y: 9.5px;
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.dot-color;
+            }
+            Text {
+                x: root.has-dot ? 13px : 2px;
+                width: parent.width - (root.has-dot ? 15px : 4px);
+                height: 26px;
+                text: root.title;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.dead ? #98a2b3 : (root.accent ? #1668dc : #344054);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        StatCell {
+            width: 98px;
+            horizontal-stretch: 0;
+            avg: root.cpu-avg;
+            peak: root.cpu-peak;
+            dead: root.dead;
+            accent: root.accent;
+        }
+        StatCell {
+            width: 98px;
+            horizontal-stretch: 0;
+            avg: root.mem-avg;
+            peak: root.mem-peak;
+            dead: root.dead;
+            accent: root.accent;
+        }
+        StatCell {
+            width: 98px;
+            horizontal-stretch: 0;
+            avg: root.net-avg;
+            peak: root.net-peak;
+            dead: root.dead;
+            accent: root.accent;
         }
     }
 }
@@ -320,36 +542,47 @@ export component CompareWindow inherits Window {
     min-width: 402px;
     min-height: 640px;
 
-    in property <[CompareTargetRow]> targets: [];
+    in property <[CompareGroupRow]> groups: [];
+    in property <[CompareMemberRow]> members: [];
+    in property <string> dedup-hint: "";
     in property <bool> pinned: true;
     in property <bool> paused: false;
-    in property <bool> show-diff: false;
-    property <bool> show-total: false;
-    in property <string> diff-cpu: "";
-    in property <string> diff-private-working-set: "";
-    in property <string> diff-memory: "";
-    in property <string> diff-net: "";
-    in property <string> diff-net-total: "";
-    in property <string> total-cpu: "";
-    in property <string> total-private-working-set: "";
-    in property <string> total-memory: "";
-    in property <string> total-net: "";
-    in property <string> total-net-total: "";
-    in property <bool> diff-cpu-hot: false;
-    in property <bool> diff-private-working-set-hot: false;
-    in property <bool> diff-memory-hot: false;
-    in property <bool> diff-net-hot: false;
-    in property <bool> diff-net-total-hot: false;
+    in property <bool> show-summary: false;
+    in property <bool> show-total: false;
+    in property <string> summary-label: "差值 A−B";
+    in property <string> summary-cpu: "—";
+    in property <string> summary-private-working-set: "—";
+    in property <string> summary-memory: "—";
+    in property <string> summary-net: "—";
+    in property <string> summary-net-total: "—";
+    in property <bool> summary-cpu-hot: false;
+    in property <bool> summary-private-working-set-hot: false;
+    in property <bool> summary-memory-hot: false;
+    in property <bool> summary-net-hot: false;
+    in property <bool> summary-net-total-hot: false;
+    in property <string> summary-cpu-avg: "—";
+    in property <string> summary-cpu-peak: "—";
+    in property <string> summary-mem-avg: "—";
+    in property <string> summary-mem-peak: "—";
+    in property <string> summary-net-avg: "—";
+    in property <string> summary-net-peak: "—";
     in property <image> cpu-chart;
     in property <image> memory-chart;
     in property <bool> has-charts: false;
     in property <string> window-label: "近 5 分钟";
     in property <string> status-text: "采集中";
+    in property <string> cpu-chart-title: "CPU 走势（近 5 分钟）";
+    in property <string> memory-chart-title: "内存走势（近 5 分钟）";
+    in-out property <bool> members-expanded: false;
 
     callback close-requested();
     callback toggle-pin();
     callback reset-requested();
     callback toggle-pause();
+    callback toggle-view-mode();
+    callback member-cycle-group(string);
+    callback member-new-group(string);
+    callback member-remove(string);
     callback back-to-detail();
     callback drag-started();
 
@@ -430,7 +663,7 @@ export component CompareWindow inherits Window {
                 }
             }
 
-            // 实时指标与差值
+            // 实时指标与均/峰（1~2 组用经典 3 列并排；3+ 组自动切每组一行紧凑纵排）
             Rectangle {
                 background: #ffffff;
                 border-radius: 8px;
@@ -441,71 +674,317 @@ export component CompareWindow inherits Window {
                     padding: 8px;
                     spacing: 2px;
 
-                    HorizontalLayout {
-                        height: 38px;
+                    // --- 1~2 组视图 ---
+                    if root.groups.length <= 2: VerticalLayout {
+                        spacing: 2px;
 
-                        Text {
-                            width: 58px;
+                        HorizontalLayout {
                             height: 38px;
-                            text: "对象";
-                            color: #98a2b3;
-                            font-size: 11px;
-                            vertical-alignment: center;
+
+                            Text {
+                                width: 60px;
+                                height: 38px;
+                                text: root.members.length > root.groups.length ? "对比组" : "对象";
+                                color: #98a2b3;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            for g in root.groups : GroupHeader {
+                                item: g;
+                                expanded: root.members-expanded;
+                                clicked => { root.members-expanded = !root.members-expanded; }
+                            }
+
+                            if root.show-summary: Rectangle {
+                                width: 106px;
+                                height: 38px;
+                                Chip {
+                                    x: parent.width - self.width;
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.summary-label;
+                                    active: root.show-total;
+                                    clicked => { root.toggle-view-mode(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // --- 3+ 组顶部控制行 ---
+                    if root.groups.length >= 3: HorizontalLayout {
+                        height: 24px;
+                        spacing: 6px;
+
+                        Chip {
+                            label: root.members-expanded
+                                ? "收起成员 (" + root.members.length + ")"
+                                : "成员分组 (" + root.members.length + ")";
+                            active: root.members-expanded;
+                            clicked => { root.members-expanded = !root.members-expanded; }
                         }
 
-                        for t in root.targets : TargetHeader { item: t; }
+                        Rectangle { horizontal-stretch: 1; }
 
-                        if root.show-diff: Rectangle {
-                            width: 72px;
-                            height: 38px;
-                            Chip {
-                                x: parent.width - self.width;
-                                y: (parent.height - self.height) / 2;
-                                label: root.show-total ? "总和" : "差值";
-                                active: root.show-total;
-                                clicked => { root.show-total = !root.show-total; }
+                        Chip {
+                            label: root.summary-label;
+                            active: root.show-total;
+                            clicked => { root.toggle-view-mode(); }
+                        }
+                    }
+
+                    // C20: 折叠式成员管理抽屉（展开后可直接点组标签挪组、拆新组或移除）
+                    if root.members-expanded && root.members.length > 0: Rectangle {
+                        background: #f8fafc;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #e5e9f0;
+
+                        VerticalLayout {
+                            padding: 5px;
+                            spacing: 3px;
+
+                            for m in root.members : HorizontalLayout {
+                                height: 20px;
+                                spacing: 4px;
+
+                                // 点一下切换所在组
+                                Rectangle {
+                                    width: 24px;
+                                    height: 18px;
+                                    y: 1px;
+                                    border-radius: 4px;
+                                    background: grp-ta.has-hover ? #e0ecff : #eef2f6;
+                                    border-width: 1px;
+                                    border-color: m.group-color;
+
+                                    grp-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.member-cycle-group(m.key); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: m.group-id;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        color: m.group-color;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    height: 20px;
+                                    text: m.name + (m.sub != "" ? " · " + m.sub : "");
+                                    font-size: 10.5px;
+                                    color: !m.alive ? #98a2b3 : (m.deduplicated ? #b54708 : #344054);
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if m.can-split: Rectangle {
+                                    width: 30px;
+                                    height: 18px;
+                                    y: 1px;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: #d5dbe3;
+                                    background: split-ta.has-hover ? #e8f2ff : #ffffff;
+
+                                    split-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.member-new-group(m.key); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "+组";
+                                        font-size: 9.5px;
+                                        font-weight: 600;
+                                        color: #1668dc;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 18px;
+                                    height: 18px;
+                                    y: 1px;
+                                    border-radius: 4px;
+                                    background: rm-ta.has-hover ? #fee4e2 : transparent;
+
+                                    rm-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.member-remove(m.key); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "×";
+                                        font-size: 11px;
+                                        color: rm-ta.has-hover ? #d92d20 : #667085;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            if root.dedup-hint != "": Text {
+                                height: 14px;
+                                text: root.dedup-hint;
+                                font-size: 9.5px;
+                                color: #b54708;
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
                         }
                     }
 
                     Rectangle { height: 1px; background: #eef1f5; }
 
-                    MetricRow {
-                        label: "CPU"; metric: 0; targets: root.targets;
-                        show-diff: root.show-diff;
-                        diff: root.show-total ? root.total-cpu : root.diff-cpu;
-                        diff-hot: !root.show-total && root.diff-cpu-hot;
-                    }
-                    MetricRow {
-                        label: "专用工作集"; metric: 1; targets: root.targets;
-                        show-diff: root.show-diff;
-                        diff: root.show-total ? root.total-private-working-set : root.diff-private-working-set;
-                        diff-hot: !root.show-total && root.diff-private-working-set-hot;
-                    }
-                    MetricRow {
-                        label: "内存"; metric: 2; targets: root.targets;
-                        show-diff: root.show-diff;
-                        diff: root.show-total ? root.total-memory : root.diff-memory;
-                        diff-hot: !root.show-total && root.diff-memory-hot;
-                    }
-                    MetricRow {
-                        label: "实时网络"; metric: 3; targets: root.targets;
-                        show-diff: root.show-diff;
-                        diff: root.show-total ? root.total-net : root.diff-net;
-                        diff-hot: !root.show-total && root.diff-net-hot;
-                    }
-                    MetricRow {
-                        label: "累计网络"; metric: 4; targets: root.targets;
-                        show-diff: root.show-diff;
-                        diff: root.show-total ? root.total-net-total : root.diff-net-total;
-                        diff-hot: !root.show-total && root.diff-net-total-hot;
+                    // --- 1~2 组指标与均/峰 ---
+                    if root.groups.length <= 2: VerticalLayout {
+                        spacing: 2px;
+
+                        MetricRow {
+                            label: "CPU"; metric: 0; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary: root.summary-cpu;
+                            summary-hot: root.summary-cpu-hot;
+                        }
+                        MetricRow {
+                            label: "专用工作集"; metric: 1; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary: root.summary-private-working-set;
+                            summary-hot: root.summary-private-working-set-hot;
+                        }
+                        MetricRow {
+                            label: "内存"; metric: 2; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary: root.summary-memory;
+                            summary-hot: root.summary-memory-hot;
+                        }
+                        MetricRow {
+                            label: "实时网络"; metric: 3; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary: root.summary-net;
+                            summary-hot: root.summary-net-hot;
+                        }
+                        MetricRow {
+                            label: "累计网络"; metric: 4; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary: root.summary-net-total;
+                            summary-hot: root.summary-net-total-hot;
+                        }
+
+                        Rectangle { height: 1px; background: #eef1f5; }
+
+                        StatRow {
+                            label: "CPU 均/峰"; metric: 0; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary-avg: root.summary-cpu-avg;
+                            summary-peak: root.summary-cpu-peak;
+                        }
+                        StatRow {
+                            label: "内存 均/峰"; metric: 1; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary-avg: root.summary-mem-avg;
+                            summary-peak: root.summary-mem-peak;
+                        }
+                        StatRow {
+                            label: "网络 均/峰"; metric: 2; groups: root.groups;
+                            show-summary: root.show-summary;
+                            show-total: root.show-total;
+                            summary-avg: root.summary-net-avg;
+                            summary-peak: root.summary-net-peak;
+                        }
                     }
 
-                    Rectangle { height: 1px; background: #eef1f5; }
+                    // --- 3+ 组紧凑纵排指标与均/峰 ---
+                    if root.groups.length >= 3: VerticalLayout {
+                        spacing: 2px;
 
-                    StatRow { label: "CPU 均/峰"; metric: 0; targets: root.targets; }
-                    StatRow { label: "内存 均/峰"; metric: 1; targets: root.targets; }
-                    StatRow { label: "网络 均/峰"; metric: 2; targets: root.targets; }
+                        HorizontalLayout {
+                            height: 16px;
+                            Text { width: 76px; text: "分组"; font-size: 10px; color: #98a2b3; vertical-alignment: center; }
+                            Text { width: 48px; text: "CPU"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 64px; text: "专用集"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 64px; text: "内存"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 58px; text: "网速"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 60px; text: "累计"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+
+                        for g in root.groups : MultiGroupMetricRow {
+                            title: g.member-count > 1 ? g.name + "(" + g.member-count + ")" : g.name;
+                            dot-color: g.series-color;
+                            dead: !g.alive;
+                            cpu: g.cpu;
+                            pws: g.private-working-set;
+                            mem: g.memory;
+                            net: g.net;
+                            net-total: g.net-total;
+                            clicked => { root.members-expanded = !root.members-expanded; }
+                        }
+
+                        MultiGroupMetricRow {
+                            title: root.summary-label;
+                            has-dot: false;
+                            accent: root.show-total;
+                            cpu: root.summary-cpu;
+                            pws: root.summary-private-working-set;
+                            mem: root.summary-memory;
+                            net: root.summary-net;
+                            net-total: root.summary-net-total;
+                            clicked => { root.toggle-view-mode(); }
+                        }
+
+                        Rectangle { height: 1px; background: #eef1f5; }
+
+                        HorizontalLayout {
+                            height: 16px;
+                            Text { width: 76px; text: "窗口均/峰"; font-size: 10px; color: #98a2b3; vertical-alignment: center; }
+                            Text { width: 98px; text: "CPU"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 98px; text: "内存"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 98px; text: "网络"; font-size: 10px; color: #98a2b3; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+
+                        for g in root.groups : MultiGroupStatRow {
+                            title: g.member-count > 1 ? g.name + "(" + g.member-count + ")" : g.name;
+                            dot-color: g.series-color;
+                            dead: !g.alive;
+                            cpu-avg: g.cpu-avg;
+                            cpu-peak: g.cpu-peak;
+                            mem-avg: g.mem-avg;
+                            mem-peak: g.mem-peak;
+                            net-avg: g.net-avg;
+                            net-peak: g.net-peak;
+                        }
+
+                        MultiGroupStatRow {
+                            title: root.summary-label;
+                            has-dot: false;
+                            accent: root.show-total;
+                            cpu-avg: root.summary-cpu-avg;
+                            cpu-peak: root.summary-cpu-peak;
+                            mem-avg: root.summary-mem-avg;
+                            mem-peak: root.summary-mem-peak;
+                            net-avg: root.summary-net-avg;
+                            net-peak: root.summary-net-peak;
+                        }
+                    }
                 }
             }
 
@@ -522,11 +1001,12 @@ export component CompareWindow inherits Window {
 
                     Text {
                         height: 16px;
-                        text: "CPU 走势（" + root.window-label + "）";
+                        text: root.cpu-chart-title;
                         color: #475467;
                         font-size: 11px;
                         font-weight: 600;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
 
                     Rectangle {
@@ -569,11 +1049,12 @@ export component CompareWindow inherits Window {
 
                     Text {
                         height: 16px;
-                        text: "内存走势（" + root.window-label + "）";
+                        text: root.memory-chart-title;
                         color: #475467;
                         font-size: 11px;
                         font-weight: 600;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
 
                     Rectangle {

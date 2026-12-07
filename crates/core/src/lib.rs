@@ -11,6 +11,7 @@ pub mod win32;
 
 
 pub mod analytics;
+pub mod compare;
 
 pub mod elevate;
 pub mod process_control;

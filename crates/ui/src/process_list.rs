@@ -3814,25 +3814,47 @@ impl crate::compare::CompareSource for SnapshotCompareSource {
             snapshot.memberships(&hub.split.lock().unwrap())
         });
 
+        let to_pid_metric = |r: &ProcessRow| crate::compare::PidMetric {
+            pid: r.pid,
+            cpu_pct: (r.cpu_usage / nb_cpus).clamp(0.0, 100.0),
+            private_working_set: r.physical_mem_bytes,
+            commit: r.memory_bytes,
+            net_bps: r.net_bps,
+            net_total: r.net_total_bytes,
+            disk_bps: r.disk_read_bps.saturating_add(r.disk_write_bps),
+        };
+
         keys.iter()
             .map(|key| {
                 let agg = if let Some(gkey) = key.strip_prefix("g:") {
-                    groups.as_ref()
+                    groups
+                        .as_ref()
                         .and_then(|groups| groups.iter().find(|group| group.key == gkey))
                         .map(|group| {
                             let mut result = snapshot.rows[group.root].clone();
+                            let mut pids = Vec::with_capacity(1 + group.children.len());
+                            let mut pid_metrics = Vec::with_capacity(1 + group.children.len());
+                            pids.push(snapshot.rows[group.root].pid);
+                            pid_metrics.push(to_pid_metric(&snapshot.rows[group.root]));
                             for &index in &group.children {
-                                accumulate_group_row(&mut result, &snapshot.rows[index]);
+                                let child = &snapshot.rows[index];
+                                accumulate_group_row(&mut result, child);
+                                pids.push(child.pid);
+                                pid_metrics.push(to_pid_metric(child));
                             }
-                            result
+                            (result, pids, pid_metrics)
                         })
                 } else {
                     key.strip_prefix("p:")
                         .and_then(|s| s.parse::<u32>().ok())
-                        .and_then(|pid| snapshot.rows.iter().find(|r| r.pid == pid).cloned())
+                        .and_then(|pid| {
+                            snapshot.rows.iter().find(|r| r.pid == pid).map(|r| {
+                                (r.clone(), vec![r.pid], vec![to_pid_metric(r)])
+                            })
+                        })
                 };
                 match agg {
-                    Some(r) => crate::compare::CompareSample {
+                    Some((r, pids, pid_metrics)) => crate::compare::CompareSample {
                         key: key.clone(),
                         alive: true,
                         cpu_pct: (r.cpu_usage / nb_cpus).clamp(0.0, 100.0),
@@ -3841,6 +3863,8 @@ impl crate::compare::CompareSource for SnapshotCompareSource {
                         net_bps: r.net_bps,
                         net_total: r.net_total_bytes,
                         disk_bps: r.disk_read_bps.saturating_add(r.disk_write_bps),
+                        pids,
+                        pid_metrics,
                     },
                     None => crate::compare::CompareSample {
                         key: key.clone(),
@@ -3853,7 +3877,7 @@ impl crate::compare::CompareSource for SnapshotCompareSource {
     }
 }
 
-/// C11: 加入或移出对比（跨搜索保留，列表与浮窗同步）。
+/// C11/C20: 加入或移出对比（跨搜索保留，多组不设 4 项上限，列表与浮窗同步）。
 #[allow(clippy::too_many_arguments)]
 fn toggle_compare_item(
     ui: &crate::ProcessList,
@@ -3873,48 +3897,46 @@ fn toggle_compare_item(
             show_transient_feedback(ui, feedback_gen, 3, "该行无法加入对比".into());
             return;
         };
-        let added = shared.compare.lock().unwrap().toggle(target);
-        if !added {
-            show_transient_feedback(
-                ui,
-                feedback_gen,
-                3,
-                format!("对比项最多 {} 个", CompareSelection::MAX),
-            );
-            return;
-        }
+        let _ = shared.compare.lock().unwrap().toggle(target);
     } else {
         shared.compare.lock().unwrap().remove(row_key);
     }
     sync_compare_ui(ui, shared);
 }
 
-/// 把对比选择同步到控制条、行标记与浮窗。
+/// 把对比选择与多组分组同步到控制条、行标记与浮窗。
 fn sync_compare_ui(ui: &crate::ProcessList, shared: &RenderShared) {
-    let items: Vec<CompareTarget> = shared.compare.lock().unwrap().items().to_vec();
-    let chips: Vec<crate::CompareChipData> = items
-        .iter()
-        .enumerate()
-        .map(|(i, t)| crate::CompareChipData {
-            key: t.key.clone().into(),
-            label: t.name.clone().into(),
-            sub_label: if t.is_group {
-                SharedString::new()
-            } else {
-                format!("{} · PID {}", t.app_name, t.pid).into()
-            },
-            has_icon: false,
-            icon: slint::Image::default(),
-            order: i as i32 + 1,
-        })
-        .collect();
+    let selection = shared.compare.lock().unwrap().clone();
+    let mut chips: Vec<crate::CompareChipData> = Vec::with_capacity(selection.len());
+    let mut order = 0i32;
+    for (g_idx, group) in selection.groups().iter().enumerate() {
+        let color = crate::compare::group_color_slint(g_idx);
+        for t in &group.members {
+            order += 1;
+            chips.push(crate::CompareChipData {
+                key: t.key.clone().into(),
+                label: t.name.clone().into(),
+                sub_label: if t.is_group {
+                    SharedString::new()
+                } else {
+                    format!("{} · PID {}", t.app_name, t.pid).into()
+                },
+                group_id: group.id.clone().into(),
+                group_color: color,
+                has_icon: false,
+                icon: slint::Image::default(),
+                order,
+            });
+        }
+    }
+    let count = chips.len() as i32;
     ui.set_compare_chips(slint::ModelRc::new(slint::VecModel::from(chips)));
-    ui.set_compare_count(items.len() as i32);
+    ui.set_compare_count(count);
     ui.set_compare_only(shared.compare_only.load(Ordering::Relaxed));
     ui.set_compare_float_open(compare_float_alive());
     COMPARE_FLOAT.with(|slot| {
         if let Some(w) = slot.borrow().as_ref() {
-            w.set_targets(items);
+            w.set_selection(selection);
         }
     });
 }
@@ -4557,23 +4579,59 @@ impl ProcessListWindow {
             });
         }
 
-        // C12: 打开紧凑置顶对比浮窗（主窗口可关闭，浮窗继续运行）
+        // C20: 点击对比条里的组标签，在 A / B / C… 组间切换或拆新组
+        {
+            let weak_cg = ui.as_weak();
+            let shared_cg = shared.clone();
+            let cache_cg = cache_tick.clone();
+            let sort_cg = sort.clone();
+            let search_cg = search.clone();
+            let expanded_cg = expanded.clone();
+            let selection_cg = selection.clone();
+            ui.on_compare_cycle_group(move |key| {
+                let Some(ui) = weak_cg.upgrade() else { return };
+                let changed = shared_cg
+                    .compare
+                    .lock()
+                    .unwrap()
+                    .cycle_member_group(key.as_str())
+                    .is_some();
+                if changed {
+                    sync_compare_ui(&ui, &shared_cg);
+                    render(
+                        &ui,
+                        &cache_cg,
+                        &sort_cg,
+                        &search_cg,
+                        &expanded_cg,
+                        &selection_cg,
+                        &shared_cg,
+                    );
+                }
+            });
+        }
+
+        // C12/C20: 打开紧凑置顶对比浮窗（主窗口可关闭，浮窗继续运行；浮窗内挪组双向同步）
         {
             let weak_fl = ui.as_weak();
             let shared_fl = shared.clone();
             let hub_fl = hub.clone();
             let refresh_fl = refresh_ms_atomic.clone();
+            let cache_fl = cache_tick.clone();
+            let sort_fl = sort.clone();
+            let search_fl = search.clone();
+            let expanded_fl = expanded.clone();
+            let selection_fl = selection.clone();
             ui.on_compare_float_requested(move || {
                 let Some(ui) = weak_fl.upgrade() else { return };
-                let targets: Vec<CompareTarget> =
-                    shared_fl.compare.lock().unwrap().items().to_vec();
-                if targets.is_empty() {
+                let compare_sel = shared_fl.compare.lock().unwrap().clone();
+                if compare_sel.is_empty() {
                     return;
                 }
                 if compare_float_alive() {
                     COMPARE_FLOAT.with(|slot| {
                         if let Some(w) = slot.borrow().as_ref() {
-                            w.set_targets(targets);
+                            w.set_selection(compare_sel);
                         }
                     });
                     sync_compare_ui(&ui, &shared_fl);
@@ -4588,7 +4646,6 @@ impl ProcessListWindow {
                 let back: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let weak = weak_back.clone();
                     let _ = slint::invoke_from_event_loop(move || {
-                        // 统一走唤起点：主窗口被关掉时能重新创建，而不是对隐藏窗口做原生显示
                         if reveal_process_list() {
                             return;
                         }
@@ -4602,7 +4659,44 @@ impl ProcessListWindow {
                         }
                     });
                 });
-                match crate::compare::CompareFloatWindow::show(targets, source, back) {
+                let weak_sync = ui.as_weak();
+                let shared_sync = shared_fl.clone();
+                let cache_sync = cache_fl.clone();
+                let sort_sync = sort_fl.clone();
+                let search_sync = search_fl.clone();
+                let expanded_sync = expanded_fl.clone();
+                let selection_sync = selection_fl.clone();
+                let on_sel_changed: Arc<dyn Fn(CompareSelection) + Send + Sync> =
+                    Arc::new(move |next_sel| {
+                        *shared_sync.compare.lock().unwrap() = next_sel;
+                        let weak = weak_sync.clone();
+                        let shared_cb = shared_sync.clone();
+                        let cache_cb = cache_sync.clone();
+                        let sort_cb = sort_sync.clone();
+                        let search_cb = search_sync.clone();
+                        let expanded_cb = expanded_sync.clone();
+                        let selection_cb = selection_sync.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                sync_compare_ui(&ui, &shared_cb);
+                                render(
+                                    &ui,
+                                    &cache_cb,
+                                    &sort_cb,
+                                    &search_cb,
+                                    &expanded_cb,
+                                    &selection_cb,
+                                    &shared_cb,
+                                );
+                            }
+                        });
+                    });
+                match crate::compare::CompareFloatWindow::show(
+                    compare_sel,
+                    source,
+                    back,
+                    on_sel_changed,
+                ) {
                     Ok(win) => {
                         COMPARE_FLOAT.with(|slot| *slot.borrow_mut() = Some(win));
                         sync_compare_ui(&ui, &shared_fl);
@@ -6358,8 +6452,12 @@ fn render(
     ui.set_sort_column(SharedString::from(column.clone()));
     ui.set_sort_ascending(ascending);
 
-    // C11: 对比项固定在顶部且不随搜索/筛选/排序丢失——先从完整列表里定位它们所属的应用
-    let (compare_keys, compare_order): (Vec<String>, HashMap<String, i32>) = {
+    // C11/C20: 对比项固定在顶部且不随搜索/筛选/排序丢失——先从完整列表里定位它们所属的应用
+    let (compare_keys, compare_order, compare_group_map): (
+        Vec<String>,
+        HashMap<String, i32>,
+        HashMap<String, String>,
+    ) = {
         let cmp = shared.compare.lock().unwrap();
         let keys = cmp.keys();
         let order = keys
@@ -6367,7 +6465,13 @@ fn render(
             .enumerate()
             .map(|(i, k)| (k.clone(), i as i32 + 1))
             .collect();
-        (keys, order)
+        let mut gmap = HashMap::new();
+        for g in cmp.groups() {
+            for m in &g.members {
+                gmap.insert(m.key.clone(), g.id.clone());
+            }
+        }
+        (keys, order, gmap)
     };
     let pinned_groups: Vec<GroupedProcess> = if compare_order.is_empty() {
         Vec::new()
@@ -6477,6 +6581,11 @@ fn render(
         );
         item.located = target.is_some_and(|t| t.matches(r));
         item.compare_order = compare_order.get(item.row_key.as_str()).copied().unwrap_or(0);
+        item.compare_group = compare_group_map
+            .get(item.row_key.as_str())
+            .cloned()
+            .unwrap_or_default()
+            .into();
         item.compare_on = item.compare_order > 0;
         item
     };
@@ -6516,6 +6625,11 @@ fn render(
                 );
             }
             group.compare_order = compare_order.get(group.row_key.as_str()).copied().unwrap_or(0);
+            group.compare_group = compare_group_map
+                .get(group.row_key.as_str())
+                .cloned()
+                .unwrap_or_default()
+                .into();
             group.compare_on = group.compare_order > 0;
             items.push(group);
             if is_expanded {

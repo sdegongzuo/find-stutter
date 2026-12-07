@@ -1,3 +1,4 @@
+pub mod compare;
 pub mod elevate;
 pub mod maintenance;
 pub mod process_snapshot;
@@ -89,6 +90,42 @@ pub enum Commands {
 
         #[arg(short, long, default_value_t = 10)]
         limit: usize,
+    },
+
+
+    /// 无头多组资源对比（支持 --a/--b 或 --group NAME=SPEC，或 --from-window 读取当前浮窗）
+    Compare {
+        /// A 组目标（可重复，支持应用名、进程名、pid:1234、app:chrome、proc:node.exe）
+        #[arg(long = "a", action = clap::ArgAction::Append)]
+        group_a: Vec<String>,
+
+        /// B 组目标（可重复）
+        #[arg(long = "b", action = clap::ArgAction::Append)]
+        group_b: Vec<String>,
+
+        /// 任意多组目标，格式 NAME=SPEC（可重复，例如 --group C=docker --group C=wsl）
+        #[arg(short = 'g', long = "group", action = clap::ArgAction::Append)]
+        groups: Vec<String>,
+
+        /// 采样时长（如 3s、10s、500ms、1m）
+        #[arg(short = 'd', long, default_value = "3s")]
+        duration: String,
+
+        /// 采样间隔（如 1s、500ms）
+        #[arg(short = 'i', long, default_value = "1s")]
+        interval: String,
+
+        /// 输出视角（diff 或 total）
+        #[arg(long, default_value = "diff")]
+        mode: String,
+
+        /// 在 JSON 中包含完整的时间对齐原始序列
+        #[arg(long)]
+        series: bool,
+
+        /// 读取当前正在运行的对比浮窗快照，不启动新采样
+        #[arg(long)]
+        from_window: bool,
     },
 
 
@@ -195,6 +232,35 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
         Some(Commands::Process { limit }) => {
             let v = process_snapshot::snapshot_json(*limit)?;
             println_json(&v);
+            Ok(DispatchOutcome::Done)
+        }
+
+        Some(Commands::Compare {
+            group_a,
+            group_b,
+            groups,
+            duration,
+            interval,
+            mode,
+            series,
+            from_window,
+        }) => {
+            let opts = compare::CompareCliOptions {
+                group_a: group_a.clone(),
+                group_b: group_b.clone(),
+                groups: groups.clone(),
+                duration: duration.clone(),
+                interval: interval.clone(),
+                mode: mode.clone(),
+                series: *series,
+                from_window: *from_window,
+                window_snapshot_path: None,
+            };
+            let (v, exit_code) = compare::run_compare(&opts)?;
+            println_json(&v);
+            if exit_code != compare::EXIT_OK {
+                std::process::exit(exit_code);
+            }
             Ok(DispatchOutcome::Done)
         }
 

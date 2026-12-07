@@ -1,6 +1,6 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, StandardListView } from "std-widgets.slint";
 import { TrafficDailyDetail, TrafficProcessRow } from "traffic-detail.slint";
-export { CompareWindow, CompareTargetRow } from "compare.slint";
+export { CompareWindow, CompareGroupRow, CompareMemberRow } from "compare.slint";
 
 
 component MetricRowCell inherits Rectangle {
@@ -15,6 +15,9 @@ component MetricRowCell inherits Rectangle {
     in property <int> value-weight: 600;
     in property <bool> hovered: false;
     in property <string> tooltip-text: "";
+
+    accessible-role: button;
+    accessible-label: root.tooltip-text != "" ? root.tooltip-text : (root.prefix + " " + root.value + root.unit);
 
     property <length> pad-x: 3px;
     property <length> unit-gap: root.unit != "" ? 1.5px : 0px;
@@ -379,6 +382,7 @@ export component Overlay inherits Window {
                     value-weight: 700;
                     tooltip-text: "点击查看占用 CPU 最高的进程";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    accessible-action-default => { root.resource-clicked("cpu"); }
                 }
 
                 mem-cell := MetricRowCell {
@@ -395,6 +399,7 @@ export component Overlay inherits Window {
                     value-weight: 700;
                     tooltip-text: "点击查看占用内存最高的进程";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    accessible-action-default => { root.resource-clicked("mem"); }
                 }
             }
 
@@ -429,6 +434,7 @@ export component Overlay inherits Window {
                     value-weight: 600;
                     tooltip-text: root.net-up-tip;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    accessible-action-default => { root.traffic-clicked(); }
                 }
 
                 today-down-cell := MetricRowCell {
@@ -446,6 +452,7 @@ export component Overlay inherits Window {
                     value-weight: 600;
                     tooltip-text: root.net-down-tip;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    accessible-action-default => { root.traffic-clicked(); }
                 }
             }
 
@@ -480,6 +487,7 @@ export component Overlay inherits Window {
                     value-weight: 600;
                     tooltip-text: "点击查看实时网络占用最高的进程";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    accessible-action-default => { root.resource-clicked("net"); }
                 }
 
                 live-recv-cell := MetricRowCell {
@@ -497,6 +505,7 @@ export component Overlay inherits Window {
                     value-weight: 600;
                     tooltip-text: "点击查看实时网络占用最高的进程";
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                    accessible-action-default => { root.resource-clicked("net"); }
                 }
             }
 
@@ -515,6 +524,10 @@ export component Overlay inherits Window {
                 y: 8px;
                 width: root.badge-min;
                 height: parent.height - 16px;
+
+                accessible-role: button;
+                accessible-label: "今日卡顿 " + root.event-count-num + " 次，点击打开卡顿分析";
+                accessible-action-default => { root.event-count-clicked(); }
                 border-radius: 7px;
                 border-width: root.stutter-alert-active ? 1px : 0px;
                 border-color: root.stutter-alert-active ? root.badge-active-border : transparent;
@@ -576,6 +589,8 @@ export component Overlay inherits Window {
                 color: root.alert-bar-fg;
                 font-size: 10.5px;
                 font-weight: 600;
+                accessible-role: text;
+                accessible-label: root.alert-bar-text;
             }
         }
     }
@@ -629,13 +644,13 @@ export component Taskbar inherits Window {
         HorizontalLayout {
             padding: 4px;
             spacing: 10px;
-            Text { text: root.cpu-text; color: root.cpu-color; font-size: root.text-size; }
-            Text { text: root.mem-text; color: root.mem-color; font-size: root.text-size; }
-            Text { text: root.gpu-text; color: root.gpu-color; font-size: root.text-size; }
-            Text { text: root.net-text; color: root.net-color; font-size: root.text-size; }
-            Text { text: root.disk-text; color: root.disk-color; font-size: root.text-size; }
-            Text { text: root.event-text; color: root.event-color; font-size: root.text-size; }
-            Text { text: root.service-text; color: root.service-color; font-size: root.text-size; }
+            Text { text: root.cpu-text; color: root.cpu-color; font-size: root.text-size; accessible-role: text; accessible-label: root.cpu-text; }
+            Text { text: root.mem-text; color: root.mem-color; font-size: root.text-size; accessible-role: text; accessible-label: root.mem-text; }
+            Text { text: root.gpu-text; color: root.gpu-color; font-size: root.text-size; accessible-role: text; accessible-label: root.gpu-text; }
+            Text { text: root.net-text; color: root.net-color; font-size: root.text-size; accessible-role: text; accessible-label: root.net-text; }
+            Text { text: root.disk-text; color: root.disk-color; font-size: root.text-size; accessible-role: text; accessible-label: root.disk-text; }
+            Text { text: root.event-text; color: root.event-color; font-size: root.text-size; accessible-role: text; accessible-label: root.event-text; }
+            Text { text: root.service-text; color: root.service-color; font-size: root.text-size; accessible-role: text; accessible-label: root.service-text; }
         }
     }
 }
@@ -686,9 +701,10 @@ struct ProcessRowData {
     handle-high: bool,
     handle-badge: string,
     located: bool,
-    // C11: 该行已加入对比；compare-order 为在对比条里的序号（0 表示未加入）
+    // C11/C20: 该行已加入对比；compare-group 为所属组标签（如 A/B/C）
     compare-on: bool = false,
     compare-order: int = 0,
+    compare-group: string = "",
 }
 
 // 对比控制条上的一个已选对象标签
@@ -696,6 +712,8 @@ export struct CompareChipData {
     key: string,
     label: string,
     sub-label: string,
+    group-id: string,
+    group-color: color,
     has-icon: bool,
     icon: image,
     order: int,
@@ -709,6 +727,11 @@ component ToolbarChip inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> primary-active: false;
     callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.tip != "" ? root.tip : root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
 
     height: 28px;
     width: chip-text.preferred-width + 20px;
@@ -768,6 +791,10 @@ component WinCaptionButton inherits Rectangle {
     in property <bool> is-max-box: false;
     in property <bool> is-restore-box: false;
     callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
 
     width: 30px;
     height: 28px;
@@ -958,6 +985,10 @@ component SortHeaderCell inherits Rectangle {
     in property <length> pad-left: 6px;
     callback sort-requested(string);
 
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.sort-requested(root.col-key); }
+
     property <bool> is-active: root.sort-column == root.col-key;
     height: 100%;
     background: hdr-ta.has-hover ? #edf2f8 : transparent;
@@ -1002,6 +1033,9 @@ component ProcessRow inherits Rectangle {
     in property <bool> show-dev-columns: false;
     in property <string> sort-column: "cpu";
     in property <bool> selected: false;
+
+    accessible-role: list-item;
+    accessible-label: root.data.name;
 
     callback group-toggle(string);
     callback context-menu(string, int, string, bool, int);
@@ -1310,7 +1344,9 @@ component ProcessRow inherits Rectangle {
                         Text {
                             width: 100%;
                             height: 100%;
-                            text: "对比 \{root.data.compare-order}";
+                            text: root.data.compare-group != ""
+                                ? "对比 " + root.data.compare-group
+                                : "对比 \{root.data.compare-order}";
                             color: #1668dc;
                             font-size: 10.5px;
                             font-weight: 600;
@@ -1611,6 +1647,7 @@ export component ProcessList inherits Window {
     callback detail-locate-origin();
     callback compare-toggle(string, int, string, bool, int);
     callback compare-remove(string);
+    callback compare-cycle-group(string);
     callback compare-clear();
     callback compare-only-toggled();
     callback compare-float-requested();
@@ -1812,6 +1849,8 @@ export component ProcessList inherits Window {
                                     vertical-alignment: center;
                                     selection-background-color: #cfe4ff;
                                     selection-foreground-color: #18202c;
+                                    accessible-role: text-input;
+                                    accessible-label: "搜索名称 / PID / 端口";
                                     edited => { root.search-changed(self.text); }
                                 }
                             }
@@ -2193,11 +2232,11 @@ export component ProcessList inherits Window {
 
                     for chip[index] in root.compare-chips: Rectangle {
                         y: (parent.height - 22px) / 2;
-                        // C11: 最多显示 4 个，多出的不占位、不接收点击
-                        width: index < 4 ? 148px : 0px;
+                        // C20: 支持多组多对象，对比条紧凑展示前 6 个，其余以 +N 提示并在浮窗抽屉完整管理
+                        width: index < 6 ? 132px : 0px;
                         height: 22px;
 
-                        if index < 4: Rectangle {
+                        if index < 6: Rectangle {
                             width: 100%;
                             height: 100%;
                             border-radius: 5px;
@@ -2206,20 +2245,40 @@ export component ProcessList inherits Window {
                             background: #ffffff;
                             clip: true;
 
-                            if chip.has-icon: Image {
-                                x: 5px;
-                                y: (parent.height - 14px) / 2;
-                                width: 14px;
-                                height: 14px;
-                                source: chip.icon;
-                                image-fit: contain;
+                            // C20: 点击组标签可在 A/B/C… 间切换或建新组
+                            Rectangle {
+                                x: 2px;
+                                y: 2px;
+                                width: 20px;
+                                height: 18px;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: chip.group-color;
+                                background: chip-grp-ta.has-hover ? #e8f2ff : #f4f7fb;
+
+                                chip-grp-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.compare-cycle-group(chip.key); }
+                                }
+
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: chip.group-id;
+                                    color: chip.group-color;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                Tooltip { text: @markdown("点击切换所属对比组（A / B / C…）"); }
                             }
 
                             // 名称与「所属应用 · PID」上下两行，各自省略，互不遮挡
                             Text {
-                                x: chip.has-icon ? 23px : 6px;
+                                x: 26px;
                                 y: chip.sub-label != "" ? 1px : 0px;
-                                width: parent.width - (chip.has-icon ? 23px : 6px) - 18px;
+                                width: parent.width - 26px - 18px;
                                 height: chip.sub-label != "" ? 12px : parent.height;
                                 text: chip.label;
                                 color: #18202c;
@@ -2230,9 +2289,9 @@ export component ProcessList inherits Window {
                             }
 
                             if chip.sub-label != "": Text {
-                                x: chip.has-icon ? 23px : 6px;
+                                x: 26px;
                                 y: 11px;
-                                width: parent.width - (chip.has-icon ? 23px : 6px) - 18px;
+                                width: parent.width - 26px - 18px;
                                 height: 10px;
                                 text: chip.sub-label;
                                 color: #667085;
@@ -2265,13 +2324,13 @@ export component ProcessList inherits Window {
                                 Tooltip { text: @markdown("移出对比"); }
                             }
 
-                            Tooltip { text: @markdown("\{chip.label}"); }
+                            Tooltip { text: @markdown("\{chip.group-id} 组 · \{chip.label}"); }
                         }
                     }
 
-                    if root.compare-count > 4: Text {
+                    if root.compare-count > 6: Text {
                         y: (parent.height - 16px) / 2;
-                        text: "+\{root.compare-count - 4}";
+                        text: "+\{root.compare-count - 6}";
                         color: #667085;
                         font-size: 11px;
                         vertical-alignment: center;
@@ -2990,6 +3049,10 @@ component SegmentedPill inherits Rectangle {
     in property <length> pill-height: 24px;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
     height: root.pill-height;
     width: txt.preferred-width + root.pad-h * 2;
     border-radius: 5px;
@@ -3021,6 +3084,14 @@ component MetricTogglePill inherits Rectangle {
     in property <bool> show-dot: true;
     in-out property <bool> active: true;
     callback toggled(bool);
+
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        root.active = !root.active;
+        root.toggled(root.active);
+    }
 
     height: 24px;
     width: lbl.preferred-width + (root.show-dot ? 26px : 16px);
