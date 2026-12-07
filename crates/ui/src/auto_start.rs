@@ -42,16 +42,16 @@ impl AutoStartResult {
             Self::AlreadyRunning => "服务已在运行".to_string(),
             Self::Started => "已自动启动后台服务".to_string(),
             Self::InstalledAndStarted => "已自动注册并启动后台服务".to_string(),
-            Self::NotRegistered => {
-                "服务未注册且 UAC 提权被拒绝（请手动以管理员身份运行 find-stutter-service install）"
+        Self::NotRegistered => {
+                "服务未注册且 UAC 提权被拒绝（请手动以管理员身份运行 find-stutter service-install）"
                     .to_string()
             }
             Self::Skipped => "服务自动启动已关闭（跳过）".to_string(),
             Self::ExeNotFound => {
-                "找不到 find-stutter-service.exe（未构建？请运行 cargo build --release -p find-stutter-service）"
+                "无法定位主程序自身（current_exe 失败）"
                     .to_string()
             }
-            Self::StartFailed(r) => format!("自动启动服务失败: {}（请手动运行 find-stutter-service start）", r),
+            Self::StartFailed(r) => format!("自动启动服务失败: {}（请手动运行 find-stutter service-start）", r),
         }
     }
 
@@ -81,7 +81,9 @@ pub fn ensure_service_running(db_path: &Path) -> AutoStartResult {
         return AutoStartResult::Skipped;
     }
 
-    ensure_service_running_with_exe(find_service_exe(), db_path)
+    // 单 exe 发行:提权目标就是主 exe 自身,服务子命令前缀 service-
+    let exe = std::env::current_exe().ok();
+    ensure_service_running_with_exe(exe, db_path)
 }
 
 
@@ -94,7 +96,7 @@ pub fn ensure_service_running_with_exe(
     };
 
 
-    let initial_code = match run_service_cmd(&exe, &["status"]) {
+    let initial_code = match run_service_cmd(&exe, &["service-status"]) {
         Ok(c) => c,
         Err(e) => return AutoStartResult::StartFailed(format!("status 调用失败: {}", e)),
     };
@@ -144,13 +146,13 @@ enum HeartbeatStatus {
 
 fn restart_via_elevation(exe: &Path) -> AutoStartResult {
 
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["install"], ELEVATE_TIMEOUT);
+    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-install"], ELEVATE_TIMEOUT);
     log::info!("install (升级) 提权结果: {}", outcome.message());
 
     match outcome {
         ElevateOutcome::Ok(0) => {
             std::thread::sleep(POST_START_POLL);
-            match run_service_cmd(exe, &["status"]) {
+            match run_service_cmd(exe, &["service-status"]) {
                 Ok(0) => {
 
 
@@ -224,13 +226,13 @@ fn read_heartbeat_status(db_path: &Path) -> HeartbeatStatus {
 
 fn install_and_start_via_elevation(exe: &Path) -> AutoStartResult {
     log::info!("service 未注册，请求 UAC 提权以执行 install-start");
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["install-start"], ELEVATE_TIMEOUT);
+    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-install-start"], ELEVATE_TIMEOUT);
     log::info!("install-start 提权结果: {}", outcome.message());
 
     match outcome {
         ElevateOutcome::Ok(0) => {
             std::thread::sleep(POST_START_POLL);
-            match run_service_cmd(exe, &["status"]) {
+            match run_service_cmd(exe, &["service-status"]) {
                 Ok(0) => AutoStartResult::InstalledAndStarted,
                 Ok(c) => AutoStartResult::StartFailed(format!(
                     "install-start 退出 0 但 status 仍非 0 (code={})",
@@ -261,13 +263,13 @@ fn install_and_start_via_elevation(exe: &Path) -> AutoStartResult {
 
 fn start_via_elevation(exe: &Path) -> AutoStartResult {
     log::info!("service 已注册但未运行，请求 UAC 提权以执行 start");
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["start"], ELEVATE_TIMEOUT);
+    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-start"], ELEVATE_TIMEOUT);
     log::info!("start 提权结果: {}", outcome.message());
 
     match outcome {
         ElevateOutcome::Ok(0) => {
             std::thread::sleep(POST_START_POLL);
-            match run_service_cmd(exe, &["status"]) {
+            match run_service_cmd(exe, &["service-status"]) {
                 Ok(0) => AutoStartResult::Started,
                 Ok(c) => AutoStartResult::StartFailed(format!(
                     "start 退出 0 但 status 仍非 0 (code={})",
@@ -296,34 +298,6 @@ fn start_via_elevation(exe: &Path) -> AutoStartResult {
 }
 
 
-fn find_service_exe() -> Option<PathBuf> {
-    let candidates = collect_exe_candidates();
-    candidates.into_iter().find(|p| p.exists())
-}
-
-fn collect_exe_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            out.push(dir.join("find-stutter-service.exe"));
-            out.push(dir.join("find-stutter-service"));
-        }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        out.push(cwd.join("find-stutter-service.exe"));
-        out.push(cwd.join("find-stutter-service"));
-    }
-
-    if let Some(p) = which_service_exe() {
-        out.push(p);
-    }
-
-    out
-}
-
-
 fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[allow(unused_mut)]
     let mut cmd = std::process::Command::new(program);
@@ -335,33 +309,6 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command
     }
     cmd
 }
-
-#[cfg(windows)]
-fn which_service_exe() -> Option<PathBuf> {
-    let output = hidden_command("where")
-        .arg("find-stutter-service")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&output.stdout);
-    s.lines().next().map(|l| PathBuf::from(l.trim()))
-}
-
-#[cfg(not(windows))]
-fn which_service_exe() -> Option<PathBuf> {
-    let output = hidden_command("which")
-        .arg("find-stutter-service")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&output.stdout);
-    s.lines().next().map(|l| PathBuf::from(l.trim()))
-}
-
 
 fn run_service_cmd(exe: &Path, args: &[&str]) -> std::io::Result<i32> {
     let output = hidden_command(exe)

@@ -7,6 +7,29 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> anyhow::Result<()> {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // 单 exe 发行:SCM 以无参数拉起本 exe 的服务副本 → 进 SCM dispatcher;
+    // 服务子命令(install/start/stop/status/...) → 服务管理模式
+    if let Some(first) = raw_args.first() {
+        let f = first.to_string_lossy();
+        if f == "service-scm" {
+            // SCM dispatcher 入口(SCM launch_arguments 带 --db <绝对路径> 继续传给 service_main)
+            let rest: Vec<std::ffi::OsString> = raw_args[1..].to_vec();
+            return find_stutter_service::service_scm_dispatch(rest);
+        }
+        let fs: &str = &f;
+        if matches!(
+            fs,
+            "service-install"
+                | "service-uninstall"
+                | "service-start"
+                | "service-stop"
+                | "service-status"
+                | "service-install-start"
+                | "service-restart"
+        ) {
+            return find_stutter_service::service_cmd_dispatch(&f, &raw_args[1..]);
+        }
+    }
     // C3: 静默运行会话级常驻提权进程终止助手，退出时随宿主 GUI 自动销毁
     if find_stutter_core::process_control::run_elevated_helper_from_args(&raw_args) {
         return Ok(());

@@ -55,7 +55,7 @@ pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
         "file_mb": before.file_mb,
         "minute_rows_before": before.minute_rows,
         "service_running": svc_running,
-        "hint": if svc_running { "服务运行中：降采样可与写库并发；VACUUM 需独占，失败请以管理员执行 find-stutter-service stop 后重跑" } else { "" },
+        "hint": if svc_running { "服务运行中：降采样可与写库并发；VACUUM 需独占，失败请以管理员执行 find-stutter service-stop 后重跑" } else { "" },
     }));
 
     let logger = Logger::new(&config.storage)?;
@@ -84,7 +84,7 @@ pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
 
                 json(serde_json::json!({
                     "phase": "vacuum", "status": "failed", "error": e.to_string(),
-                    "hint": "服务并发写库导致独占失败：以管理员执行 find-stutter-service stop 后重跑本命令",
+                    "hint": "服务并发写库导致独占失败：以管理员执行 find-stutter service-stop 后重跑本命令",
                 }));
             }
         }

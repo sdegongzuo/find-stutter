@@ -51,6 +51,13 @@ fn ensure_failure_recovery() {
 
 
 pub fn install() -> ScmResult<()> {
+    install_with(&std::env::current_exe()?, &[])
+}
+
+
+/// C?: 以指定 exe 注册服务。单 exe 发行：GUI 把自身副本安装为服务进程，
+/// 并用 launch_arguments 把 db 绝对路径带进 SCM 拉起的服务进程。
+pub fn install_with(exe_path: &std::path::Path, launch_args: &[&str]) -> ScmResult<()> {
     #[cfg(windows)]
     {
         use std::time::Duration;
@@ -58,8 +65,6 @@ pub fn install() -> ScmResult<()> {
             ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState,
         };
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-
-        let exe_path = std::env::current_exe()?;
 
         let manager = ServiceManager::local_computer(
             None::<&str>,
@@ -72,8 +77,8 @@ pub fn install() -> ScmResult<()> {
             service_type: windows_service::service::ServiceType::OWN_PROCESS,
             start_type: ServiceStartType::AutoStart,
             error_control: ServiceErrorControl::Normal,
-            executable_path: exe_path.clone(),
-            launch_arguments: vec![],
+            executable_path: exe_path.to_path_buf(),
+            launch_arguments: launch_args.iter().map(std::ffi::OsString::from).collect(),
             dependencies: vec![],
             account_name: None,
             account_password: None,
@@ -97,7 +102,10 @@ pub fn install() -> ScmResult<()> {
             }
             Err(e) => {
                 if !is_service_exists_error(&e) {
-                    return Err(e.into());
+                    return Err(ScmError::Io(std::io::Error::other(format!(
+                        "create_service 失败(exe={}): {e}",
+                        exe_path.display()
+                    ))));
                 }
 
 
@@ -108,7 +116,11 @@ pub fn install() -> ScmResult<()> {
                         | ServiceAccess::QUERY_STATUS
                         | ServiceAccess::START
                         | ServiceAccess::STOP,
-                )?;
+                ).map_err(|e| {
+                    ScmError::Io(std::io::Error::other(format!(
+                        "open_service 失败: {e}"
+                    )))
+                })?;
 
                 let current_cfg = existing.query_config()?;
                 let current_path = current_cfg.executable_path.clone();
@@ -120,7 +132,13 @@ pub fn install() -> ScmResult<()> {
                         current_path.display(),
                         exe_path.display()
                     );
-                    existing.change_config(&info)?;
+                    existing.change_config(&info).map_err(|e| {
+                        ScmError::Io(std::io::Error::other(format!(
+                            "change_config 失败(旧={} 新={}): {e}",
+                            current_path.display(),
+                            exe_path.display()
+                        )))
+                    })?;
 
                     let status = existing.query_status()?;
                     if matches!(status.current_state, ServiceState::Running) {

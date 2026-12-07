@@ -1254,13 +1254,14 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "find-stutter"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "cc",
  "env_logger",
  "find-stutter-cli",
  "find-stutter-core",
+ "find-stutter-service",
  "find-stutter-ui",
  "log",
  "mimalloc",
@@ -1314,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "find-stutter-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",

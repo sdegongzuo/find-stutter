@@ -23,10 +23,10 @@ impl UpgradeStep {
 
     pub fn describe(&self) -> &'static str {
         match self {
-            UpgradeStep::StopService => "停服（UAC 提权：find-stutter-service stop）",
+            UpgradeStep::StopService => "停服（UAC 提权：find-stutter service-stop）",
             UpgradeStep::BuildRelease => "构建（rtk cargo build --release）",
-            UpgradeStep::InstallStart => "重装启动（UAC 提权：find-stutter-service install-start）",
-            UpgradeStep::VerifyStatus => "校验（find-stutter-service status 退出码 0 = Running）",
+            UpgradeStep::InstallStart => "重装启动（UAC 提权：find-stutter service-install-start）",
+            UpgradeStep::VerifyStatus => "校验（find-stutter service-status 退出码 0 = Running）",
         }
     }
 }
@@ -82,24 +82,8 @@ pub fn find_repo_root() -> PathBuf {
 
 
 pub fn find_service_exe() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            candidates.push(dir.join("find-stutter-service.exe"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("find-stutter-service.exe"));
-    }
-    let which = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(out) = std::process::Command::new(which).arg("find-stutter-service").output() {
-        if out.status.success() {
-            if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                candidates.push(PathBuf::from(line.trim()));
-            }
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    // 单 exe 发行:服务操作都通过主 exe 自调用的 service-* 子命令完成
+    std::env::current_exe().ok().filter(|p| p.is_file())
 }
 
 
@@ -117,7 +101,7 @@ pub fn plan_upgrade(
         ))?;
     let service_exe = service_exe_override
         .or_else(find_service_exe)
-        .ok_or_else(|| anyhow::anyhow!("找不到 find-stutter-service.exe（exe 同目录 / CWD / PATH 均无；请先构建）"))?;
+        .ok_or_else(|| anyhow::anyhow!("无法定位主程序自身（current_exe 失败）"))?;
     let repo_root = repo_root_override.unwrap_or_else(find_repo_root);
 
     let mut steps = vec![UpgradeStep::StopService];
@@ -145,7 +129,7 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
             UpgradeStep::StopService => {
                 let out = elevate::spawn_elevated_and_wait(
                     &plan.service_exe,
-                    &["stop"],
+                    &["service-stop"],
                     ELEVATE_TIMEOUT,
                 );
                 eprintln!("[upgrade] stop 提权结果: {}", out.message());
@@ -183,7 +167,7 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
             UpgradeStep::InstallStart => {
                 let out = elevate::spawn_elevated_and_wait(
                     &plan.service_exe,
-                    &["install-start"],
+                    &["service-install-start"],
                     ELEVATE_TIMEOUT,
                 );
                 eprintln!("[upgrade] install-start 提权结果: {}", out.message());
@@ -194,7 +178,7 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
             UpgradeStep::VerifyStatus => {
 
                 let code = std::process::Command::new(&plan.service_exe)
-                    .arg("status")
+                    .arg("service-status")
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .output()

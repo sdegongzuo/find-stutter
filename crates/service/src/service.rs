@@ -413,17 +413,36 @@ pub fn request_stop() {
 define_windows_service!(ffi_service_main, scm_service_entry);
 
 #[cfg(windows)]
-fn scm_service_entry(_arguments: Vec<OsString>) {
+fn scm_service_entry(arguments: Vec<OsString>) {
     diag_log("scm_service_entry: entered");
-    if let Err(e) = scm_loop() {
+    // 单 exe 发行:SCM 拉起参数可带 --db <绝对路径> 覆盖 db 位置
+    // (服务进程 cwd=System32,相对 db_path 无法定位用户配置的 db)
+    let db_override = parse_scm_db_override(&arguments);
+    diag_log(&format!("scm_service_entry: db_override={:?}", db_override));
+    if let Err(e) = scm_loop(db_override.as_deref()) {
         error!("SCM service entry failed: {}", e);
         diag_log(&format!("scm_service_entry: FAILED: {}", e));
     }
 }
 
+#[cfg(windows)]
+fn parse_scm_db_override(arguments: &[OsString]) -> Option<String> {
+    let mut it = arguments.iter();
+    while let Some(a) = it.next() {
+        let a = a.to_string_lossy();
+        if a == "--db" {
+            return it.next().map(|v| v.to_string_lossy().into_owned());
+        }
+        if let Some(v) = a.strip_prefix("--db=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 
 #[cfg(windows)]
-fn scm_loop() -> anyhow::Result<()> {
+fn scm_loop(db_override: Option<&str>) -> anyhow::Result<()> {
     diag_log("scm_loop: entering");
 
 
@@ -469,11 +488,19 @@ fn scm_loop() -> anyhow::Result<()> {
         process_id: None,
     })?;
 
-    let config = Config::load("config.toml").unwrap_or_else(|e| {
+    let mut config = Config::load("config.toml").unwrap_or_else(|e| {
         warn!("config load failed ({}), using defaults", e);
         diag_log(&format!("scm_loop: config load failed: {}", e));
-        Config::default()
+        let mut c = Config::default();
+        if let Some(db) = db_override {
+            c.storage.db_path = db.to_string();
+        }
+        c
     });
+    if let Some(db) = db_override {
+        config.storage.db_path = db.to_string();
+        log::info!("scm_loop: db overridden by launch argument: {}", db);
+    }
     diag_log(&format!(
         "scm_loop: config loaded, db={}, interval={}ms",
         config.storage.db_path, config.sampling.interval_ms
@@ -512,6 +539,28 @@ pub fn run_scm() -> anyhow::Result<()> {
             run_foreground(config)
         }
     }
+}
+
+/// 带 launch 参数的 SCM 入口(单 exe 发行:参数里可带 --db <绝对路径>)
+#[cfg(windows)]
+pub fn run_scm_with_args(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
+    match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // 非 SCM 上下文(手动运行调试):按前台跑,尊重 --db
+            let db_override = parse_scm_db_override(&arguments);
+            let mut config = Config::load("config.toml").unwrap_or_default();
+            if let Some(db) = db_override {
+                config.storage.db_path = db;
+            }
+            run_foreground(config)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_scm_with_args(_arguments: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
+    run_scm()
 }
 
 #[cfg(not(windows))]

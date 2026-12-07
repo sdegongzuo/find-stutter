@@ -1,6 +1,6 @@
 [package]
 name = "find-stutter"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "系统卡顿监控：GUI 悬浮窗 + agent CLI 二合一入口（无参数 = GUI；子命令 = JSON 查询 / CSV 导出 / 升级）"
 default-run = "find-stutter"
@@ -17,6 +17,7 @@ path = "src/lib.rs"
 find-stutter-core = { path = "../core" }
 find-stutter-ui = { path = "../ui" }
 find-stutter-cli = { path = "../cli" }
+find-stutter-service = { path = "../service" }
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"

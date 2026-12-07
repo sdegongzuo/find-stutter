@@ -140,7 +140,7 @@ pub fn format_service_status(health: ServiceHealth) -> (SharedString, Brush) {
         ServiceHealth::Stale => SharedString::from("● 数据延迟"),
         ServiceHealth::Stopped => SharedString::from("● 服务已停止"),
         ServiceHealth::NoDatabase => {
-            SharedString::from("● 服务未注册（请运行 find-stutter-service install）")
+            SharedString::from("● 服务未注册（请以管理员运行 find-stutter service-install）")
         }
     };
     (text, color)
