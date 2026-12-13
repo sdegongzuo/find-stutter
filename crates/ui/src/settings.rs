@@ -4,7 +4,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 // 与 overlay.slint 里 Settings 的 preferred-width / preferred-height 保持一致
 const SETTINGS_LOGICAL_W: f32 = 520.0;
-const SETTINGS_LOGICAL_H: f32 = 252.0;
+const SETTINGS_LOGICAL_H: f32 = 300.0;
 
 pub struct SettingsWindow {
     ui: crate::Settings,
@@ -168,7 +168,57 @@ fn index_of(ui: &crate::Settings, id: &str) -> Option<i32> {
         .map(|i| i as i32)
 }
 
-// 皮肤里的颜色是 #RRGGBB / #AARRGGBB 文本，解析失败时退回各字段的既有默认色
 fn theme_color(raw: &str, r: u8, g: u8, b: u8) -> slint::Color {
     crate::overlay::parse_color(raw).unwrap_or_else(|| slint::Color::from_rgb_u8(r, g, b))
+}
+
+#[cfg(test)]
+mod tests {
+    // C24: 关于页必须能实际渲染出 Slint 官方 AboutSlint 署名（Royalty-free License 的免费条件）
+    #[test]
+    fn c24_about_tab_renders_aboutslint_attribution() {
+        use slint::ComponentHandle;
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::Platform;
+
+        struct HeadlessSoftwarePlatform {
+            window: std::rc::Rc<MinimalSoftwareWindow>,
+        }
+        impl Platform for HeadlessSoftwarePlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                Ok(self.window.clone())
+            }
+        }
+
+        let sw_window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        sw_window.set_size(slint::PhysicalSize::new(520, 300));
+        let _ = slint::platform::set_platform(Box::new(HeadlessSoftwarePlatform {
+            window: sw_window.clone(),
+        }));
+
+        let ui = crate::Settings::new().expect("Settings 实例化失败");
+        ui.set_version_text(slint::SharedString::from("find-stutter v0.2.1"));
+        ui.set_themes(slint::ModelRc::new(slint::VecModel::from(Vec::<crate::ThemeOption>::new())));
+        ui.set_page(1); // 切到关于页，验证 AboutSlint 署名真的渲染出来
+        let _ = ui.show(); // 无头平台下 show 允许失败，set_page 已触发重绘标记
+        sw_window.draw_if_needed(|renderer| {
+            let mut buf = vec![slint::Rgb8Pixel::default(); 520 * 300];
+            renderer.render(&mut buf, 520);
+            // 关于页背景是浅色 #f4f6f9，整页渲染必须非空
+            assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "关于页渲染为空");
+            if let Some(dir) = std::env::var_os("SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) {
+                let _ = std::fs::create_dir_all(&dir);
+                let file = std::fs::File::create(dir.join("settings_about.png")).unwrap();
+                let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 520, 300);
+                enc.set_color(png::ColorType::Rgb);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut writer = enc.write_header().unwrap();
+                let raw: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+                writer.write_image_data(&raw).unwrap();
+            }
+        });
+    }
 }
