@@ -923,6 +923,127 @@ fn default_gdi_leak_threshold() -> u32 {
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceTrackConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_resource_retain_secs")]
+    pub retain_secs: u64,
+    #[serde(default = "default_resource_post_secs")]
+    pub post_secs: u64,
+    #[serde(default = "default_system_handle_growth")]
+    pub system_handle_growth: u32,
+    #[serde(default = "default_window_5s")]
+    pub system_handle_window_ms: u64,
+    #[serde(default = "default_process_handle_growth")]
+    pub process_handle_growth: u32,
+    #[serde(default = "default_window_5s")]
+    pub process_handle_window_ms: u64,
+    #[serde(default = "default_process_handle_high")]
+    pub process_handle_high: u32,
+    #[serde(default = "default_commit_growth_bytes")]
+    pub process_commit_growth_bytes: u64,
+    #[serde(default = "default_window_10s")]
+    pub process_commit_window_ms: u64,
+    #[serde(default = "default_avail_drop_bytes")]
+    pub system_avail_drop_bytes: u64,
+    #[serde(default = "default_window_10s")]
+    pub system_avail_window_ms: u64,
+    #[serde(default = "default_thread_growth")]
+    pub process_thread_growth: u32,
+    #[serde(default = "default_window_5s")]
+    pub process_thread_window_ms: u64,
+    #[serde(default = "default_system_handle_drop")]
+    pub system_handle_drop: u32,
+    #[serde(default = "default_window_5s")]
+    pub system_handle_drop_window_ms: u64,
+    #[serde(default = "default_process_handle_growth")]
+    pub app_handle_growth: u32,
+    #[serde(default = "default_commit_growth_bytes")]
+    pub app_commit_growth_bytes: u64,
+    #[serde(default = "default_sustained_windows")]
+    pub sustained_windows: u32,
+    #[serde(default = "default_window_10s")]
+    pub sustained_window_ms: u64,
+    #[serde(default = "default_recovery_ratio")]
+    pub recovery_ratio: f32,
+    #[serde(default = "default_merge_gap_ms")]
+    pub merge_gap_ms: u64,
+    #[serde(default = "default_max_sample_gap_ms")]
+    pub max_sample_gap_ms: u64,
+    #[serde(default = "default_max_event_secs")]
+    pub max_event_secs: u64,
+    #[serde(default = "default_detail_retention_days")]
+    pub detail_retention_days: u32,
+    #[serde(default = "default_summary_retention_days")]
+    pub summary_retention_days: u32,
+    #[serde(default = "default_max_series_bytes")]
+    pub max_series_bytes: u64,
+    #[serde(default = "default_max_queue")]
+    pub max_queue: u32,
+    #[serde(default = "default_flush_interval_ms")]
+    pub flush_interval_ms: u64,
+}
+
+fn default_resource_retain_secs() -> u64 { 120 }
+fn default_resource_post_secs() -> u64 { 60 }
+fn default_system_handle_growth() -> u32 { 20_000 }
+fn default_window_5s() -> u64 { 5_000 }
+fn default_process_handle_growth() -> u32 { 5_000 }
+fn default_process_handle_high() -> u32 { 20_000 }
+fn default_commit_growth_bytes() -> u64 { 512 * 1024 * 1024 }
+fn default_window_10s() -> u64 { 10_000 }
+fn default_avail_drop_bytes() -> u64 { 1024 * 1024 * 1024 }
+fn default_thread_growth() -> u32 { 100 }
+fn default_system_handle_drop() -> u32 { 100_000 }
+fn default_sustained_windows() -> u32 { 3 }
+fn default_recovery_ratio() -> f32 { 0.7 }
+fn default_merge_gap_ms() -> u64 { 30_000 }
+fn default_max_sample_gap_ms() -> u64 { 5_000 }
+fn default_max_event_secs() -> u64 { 600 }
+fn default_detail_retention_days() -> u32 { 7 }
+fn default_summary_retention_days() -> u32 { 30 }
+fn default_max_series_bytes() -> u64 { 64 * 1024 * 1024 }
+fn default_max_queue() -> u32 { 8 }
+fn default_flush_interval_ms() -> u64 { 5_000 }
+
+impl Default for ResourceTrackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retain_secs: default_resource_retain_secs(),
+            post_secs: default_resource_post_secs(),
+            system_handle_growth: default_system_handle_growth(),
+            system_handle_window_ms: default_window_5s(),
+            process_handle_growth: default_process_handle_growth(),
+            process_handle_window_ms: default_window_5s(),
+            process_handle_high: default_process_handle_high(),
+            process_commit_growth_bytes: default_commit_growth_bytes(),
+            process_commit_window_ms: default_window_10s(),
+            system_avail_drop_bytes: default_avail_drop_bytes(),
+            system_avail_window_ms: default_window_10s(),
+            process_thread_growth: default_thread_growth(),
+            process_thread_window_ms: default_window_5s(),
+            system_handle_drop: default_system_handle_drop(),
+            system_handle_drop_window_ms: default_window_5s(),
+            app_handle_growth: default_process_handle_growth(),
+            app_commit_growth_bytes: default_commit_growth_bytes(),
+            sustained_windows: default_sustained_windows(),
+            sustained_window_ms: default_window_10s(),
+            recovery_ratio: default_recovery_ratio(),
+            merge_gap_ms: default_merge_gap_ms(),
+            max_sample_gap_ms: default_max_sample_gap_ms(),
+            max_event_secs: default_max_event_secs(),
+            detail_retention_days: default_detail_retention_days(),
+            summary_retention_days: default_summary_retention_days(),
+            max_series_bytes: default_max_series_bytes(),
+            max_queue: default_max_queue(),
+            flush_interval_ms: default_flush_interval_ms(),
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplingConfig {
     pub interval_ms: u64,
     pub slow_interval_factor: u32,
@@ -1085,6 +1206,8 @@ pub struct Config {
     pub storage: StorageConfig,
     pub notifications: NotificationConfig,
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub resource_track: ResourceTrackConfig,
 }
 
 impl Default for Config {
@@ -1096,6 +1219,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             notifications: NotificationConfig::default(),
             logging: LoggingConfig::default(),
+            resource_track: ResourceTrackConfig::default(),
         }
     }
 }

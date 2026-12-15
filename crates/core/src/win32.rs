@@ -1,5 +1,5 @@
 use crate::types::{ProcessModule, WindowsEventRecord};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows::core::PCWSTR;
@@ -146,6 +146,32 @@ pub fn kernel_pool_sample() -> Option<KernelPoolSample> {
     None
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SystemPressure {
+    pub commit_bytes: u64,
+    pub commit_limit_bytes: u64,
+    pub paged_bytes: u64,
+    pub nonpaged_bytes: u64,
+    pub handle_count: u32,
+    pub process_count: u32,
+}
+
+pub fn system_pressure() -> Option<SystemPressure> {
+    let info = performance_info()?;
+    let page = info.PageSize as u64;
+    if page == 0 {
+        return None;
+    }
+    Some(SystemPressure {
+        commit_bytes: (info.CommitTotal as u64).saturating_mul(page),
+        commit_limit_bytes: (info.CommitLimit as u64).saturating_mul(page),
+        paged_bytes: (info.KernelPaged as u64).saturating_mul(page),
+        nonpaged_bytes: (info.KernelNonpaged as u64).saturating_mul(page),
+        handle_count: info.HandleCount,
+        process_count: info.ProcessCount,
+    })
+}
+
 pub fn visit_system_handles(mut visit: impl FnMut(u32, usize, u16)) -> Option<()> {
     use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 
@@ -248,34 +274,49 @@ pub struct CpuUsageTable {
     buf: Vec<u8>,
     pub rows: Vec<TableProcess>,
     pub last_count: usize,
+    pub last_ok: bool,
     prev: HashMap<u32, (u64, u64)>,
     pub cpu: HashMap<u32, f32>,
+    pub cpu_known: HashSet<u32>,
     at: Option<Instant>,
 }
 
 impl CpuUsageTable {
-    pub fn refresh(&mut self) {
-        let rows = process_table_snapshot(&mut self.buf);
+    pub fn refresh(&mut self) -> bool {
+        let Some(buffer) = query_process_table(&mut self.buf) else {
+            self.last_ok = false;
+            self.rows.clear();
+            self.cpu.clear();
+            self.cpu_known.clear();
+            shrink_process_buf(&mut self.buf);
+            return false;
+        };
+        let rows = parse_process_table(buffer);
+        self.last_ok = true;
         self.last_count = rows.len();
         update_process_cpu(
             &mut self.prev,
             &mut self.cpu,
+            &mut self.cpu_known,
             &mut self.at,
             Instant::now(),
             rows.iter().map(|row| (row.pid, row.created_at, row.cpu_time_100ns)),
         );
         self.rows = rows;
         shrink_process_buf(&mut self.buf);
+        true
     }
 
     pub fn refresh_counts_and_cpu(&mut self) -> usize {
         let Some(buffer) = query_process_table(&mut self.buf) else {
+            self.last_ok = false;
             return self.last_count;
         };
         let mut count = 0usize;
         update_process_cpu(
             &mut self.prev,
             &mut self.cpu,
+            &mut self.cpu_known,
             &mut self.at,
             Instant::now(),
             process_entries(buffer).map(|(pid, entry)| {
@@ -283,6 +324,7 @@ impl CpuUsageTable {
                 cpu_counters(pid, &entry)
             }),
         );
+        self.last_ok = true;
         self.last_count = count;
         if !self.rows.is_empty() {
             self.rows = Vec::new();
@@ -296,10 +338,12 @@ impl CpuUsageTable {
         update_process_cpu(
             &mut self.prev,
             &mut self.cpu,
+            &mut self.cpu_known,
             &mut self.at,
             Instant::now(),
             process_entries(buffer).map(|(pid, entry)| cpu_counters(pid, &entry)),
         );
+        self.last_ok = true;
         shrink_process_buf(&mut self.buf);
         Some(())
     }
@@ -320,6 +364,7 @@ fn shrink_process_buf(buf: &mut Vec<u8>) {
 fn update_process_cpu(
     previous: &mut HashMap<u32, (u64, u64)>,
     cpu: &mut HashMap<u32, f32>,
+    known: &mut HashSet<u32>,
     sampled_at: &mut Option<Instant>,
     now: Instant,
     counters: impl Iterator<Item = (u32, u64, u64)>,
@@ -328,10 +373,12 @@ fn update_process_cpu(
         .map(|at| now.saturating_duration_since(at).as_secs_f64())
         .filter(|&seconds| seconds > 0.0);
     cpu.clear();
+    known.clear();
     for (pid, created, total) in counters {
         let prior = previous.insert(pid, (created, total));
         let usage = match (prior, elapsed) {
             (Some((old_created, old_total)), Some(seconds)) if old_created == created => {
+                known.insert(pid);
                 (100.0 * total.saturating_sub(old_total) as f64 / seconds / 1e7) as f32
             }
             _ => 0.0,
@@ -352,9 +399,13 @@ fn cpu_counters(pid: u32, entry: &SYSTEM_PROCESS_INFORMATION) -> (u32, u64, u64)
 /// 一次系统调用取回全部进程的基础信息，代替逐进程 OpenProcess + 多次查询。
 /// `buf` 由调用方持有以便复用。
 pub fn process_table_snapshot(buf: &mut Vec<u8>) -> Vec<TableProcess> {
-    let Some(buffer) = query_process_table(buf) else {
-        return Vec::new();
-    };
+    match query_process_table(buf) {
+        Some(buffer) => parse_process_table(buffer),
+        None => Vec::new(),
+    }
+}
+
+fn parse_process_table(buffer: &[u8]) -> Vec<TableProcess> {
     process_entries(buffer)
         .map(|(pid, entry)| {
             let (pid, created_at, cpu_time_100ns) = cpu_counters(pid, &entry);
@@ -771,6 +822,7 @@ mod process_cpu_tests {
             update_process_cpu(
                 &mut table.prev,
                 &mut table.cpu,
+                &mut table.cpu_known,
                 &mut table.at,
                 start + Duration::from_secs(second),
                 counters.into_iter(),

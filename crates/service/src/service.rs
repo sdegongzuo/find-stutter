@@ -3,6 +3,7 @@ use find_stutter_core::software_root_cause::{
 };
 use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
 use find_stutter_core::types::{ProcessModule, WindowsEventRecord};
+use find_stutter_core::resource_track::{IngestInput, ResourceTracker};
 use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
 use std::collections::HashMap;
@@ -178,6 +179,22 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
     let tick = Duration::from_millis(config.sampling.interval_ms);
     let mut count: u64 = 0;
+    let track_enabled = config.resource_track.enabled;
+    let (resource_tx, resource_thread) = if track_enabled {
+        if let Err(e) = logger.prepare_resource_track() {
+            warn!("prepare resource track failed: {}", e);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(config.resource_track.max_queue.max(1) as usize);
+        let db = config.storage.db_path.clone();
+        let handle = std::thread::Builder::new()
+            .name("resource-writer".into())
+            .spawn(move || find_stutter_core::resource_store::run_resource_writer(db, rx))
+            .ok();
+        (Some(tx), handle)
+    } else {
+        (None, None)
+    };
+    let mut resource_tracker = ResourceTracker::new(config.resource_track.clone());
 
 
     let mut handle_history: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
@@ -198,10 +215,43 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
 
         let refresh_net_instances = count % net_instance_every == 0;
-        let sample = collector.collect_with_process_refresh(
-            detector.needs_process_snapshot(),
-            refresh_net_instances,
-        );
+        let sample = if track_enabled {
+            collector.collect_tracking(detector.needs_process_snapshot(), refresh_net_instances)
+        } else {
+            collector.collect_with_process_refresh(
+                detector.needs_process_snapshot(),
+                refresh_net_instances,
+            )
+        };
+        if track_enabled {
+            resource_tracker.ingest(IngestInput {
+                ts_ms: sample.timestamp.timestamp_millis(),
+                processes_ok: collector.processes_ok(),
+                rows: collector.process_rows(),
+                cpu: collector.process_cpu(),
+                cpu_known: collector.process_cpu_known(),
+                sys_handles: collector.sys_handles(),
+                sys_avail_bytes: collector.sys_avail_bytes(),
+                sys_commit_bytes: collector.sys_commit_bytes(),
+                process_count: collector.sampled_process_count(),
+            });
+            if let Some(tx) = &resource_tx {
+                let batch = resource_tracker.take_snapshots();
+                let mut ok = Vec::new();
+                let mut failed = Vec::new();
+                for snap in batch {
+                    let key = snap.track_key.clone();
+                    match tx.try_send(snap) {
+                        Ok(()) => ok.push(key),
+                        Err(std::sync::mpsc::TrySendError::Full(snap) | std::sync::mpsc::TrySendError::Disconnected(snap)) => {
+                            failed.push(snap);
+                        }
+                    }
+                }
+                resource_tracker.ack_sent(&ok);
+                resource_tracker.return_unsent(failed);
+            }
+        }
 
 
         for p in &sample.top_processes {
@@ -390,6 +440,11 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             if let Err(e) = logger.cleanup() {
                 warn!("cleanup failed: {}", e);
             }
+            if track_enabled {
+                if let Err(e) = logger.cleanup_resource(&config.resource_track) {
+                    warn!("resource cleanup failed: {}", e);
+                }
+            }
         }
 
         std::thread::sleep(tick);
@@ -399,6 +454,20 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     ctrl_stop.store(true, Ordering::SeqCst);
 
 
+    if track_enabled {
+        resource_tracker.shutdown(chrono::Utc::now().timestamp_millis());
+        if let Some(tx) = resource_tx {
+            for snap in resource_tracker.take_snapshots() {
+                let _ = tx.send(snap);
+            }
+        }
+        if let Some(handle) = resource_thread {
+            let _ = handle.join();
+        }
+        if let Err(e) = logger.cleanup_resource(&config.resource_track) {
+            warn!("resource cleanup failed: {}", e);
+        }
+    }
     logger.flush()?;
     logger.cleanup()?;
     info!("find-stutter-service stopped");

@@ -66,3 +66,34 @@ min_severity = "major"
 
 [logging]
 level = "info"
+
+[resource_track]
+enabled = true
+retain_secs = 120
+post_secs = 60
+system_handle_growth = 20000
+system_handle_window_ms = 5000
+process_handle_growth = 5000
+process_handle_window_ms = 5000
+process_handle_high = 20000
+process_commit_growth_bytes = 536870912
+process_commit_window_ms = 10000
+system_avail_drop_bytes = 1073741824
+system_avail_window_ms = 10000
+process_thread_growth = 100
+process_thread_window_ms = 5000
+system_handle_drop = 100000
+system_handle_drop_window_ms = 5000
+app_handle_growth = 5000
+app_commit_growth_bytes = 536870912
+sustained_windows = 3
+sustained_window_ms = 10000
+recovery_ratio = 0.7
+merge_gap_ms = 30000
+max_sample_gap_ms = 5000
+max_event_secs = 600
+detail_retention_days = 7
+summary_retention_days = 30
+max_series_bytes = 67108864
+max_queue = 8
+flush_interval_ms = 5000

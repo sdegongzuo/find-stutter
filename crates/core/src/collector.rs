@@ -1,10 +1,11 @@
 use crate::types::{ProcessBrief, Sample};
 use crate::win32::{
-    commit_bytes, current_cpu_freq_mhz, interface_octets, processor_core_ticks, raw_disk_counters,
-    system_memory_stats, system_perf_counters, CoreTick, CpuUsageTable, RawDiskCounters,
+    current_cpu_freq_mhz, interface_octets, processor_core_ticks, raw_disk_counters,
+    system_memory_stats, system_perf_counters, system_pressure, CoreTick, CpuUsageTable,
+    RawDiskCounters, TableProcess,
 };
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{
@@ -368,6 +369,11 @@ pub struct Collector {
     // C2: 最近一次选中的 top pid，用于卡顿发生前就建立 IO 基线（否则首个 tick 的 IO 速率必为 None）
     last_top_pids: Vec<u32>,
     last_fingerprint_refresh: Option<Instant>,
+    last_processes_ok: bool,
+    last_sys_handles: Option<u32>,
+    last_sys_avail: Option<u64>,
+    last_sys_commit: Option<u64>,
+    last_process_count: u32,
 }
 
 impl Collector {
@@ -392,6 +398,11 @@ impl Collector {
             fingerprint: ProcessFingerprintSampler::new(),
             last_top_pids: Vec::new(),
             last_fingerprint_refresh: None,
+            last_processes_ok: false,
+            last_sys_handles: None,
+            last_sys_avail: None,
+            last_sys_commit: None,
+            last_process_count: 0,
         }
     }
 
@@ -408,22 +419,81 @@ impl Collector {
         need_processes: bool,
         refresh_process_table: bool,
     ) -> Sample {
+        self.collect_inner(need_processes, refresh_process_table, false)
+    }
+
+    pub fn collect_tracking(
+        &mut self,
+        need_processes: bool,
+        refresh_process_table: bool,
+    ) -> Sample {
+        self.collect_inner(need_processes, refresh_process_table, true)
+    }
+
+    pub fn process_rows(&self) -> &[TableProcess] {
+        &self.process_table.rows
+    }
+
+    pub fn process_cpu(&self) -> &HashMap<u32, f32> {
+        &self.process_table.cpu
+    }
+
+    pub fn process_cpu_known(&self) -> &HashSet<u32> {
+        &self.process_table.cpu_known
+    }
+
+    pub fn processes_ok(&self) -> bool {
+        self.last_processes_ok
+    }
+
+    pub fn sys_handles(&self) -> Option<u32> {
+        self.last_sys_handles
+    }
+
+    pub fn sys_avail_bytes(&self) -> Option<u64> {
+        self.last_sys_avail
+    }
+
+    pub fn sys_commit_bytes(&self) -> Option<u64> {
+        self.last_sys_commit
+    }
+
+    pub fn sampled_process_count(&self) -> u32 {
+        self.last_process_count
+    }
+
+    fn collect_inner(
+        &mut self,
+        need_processes: bool,
+        refresh_process_table: bool,
+        track_all: bool,
+    ) -> Sample {
         let (cpu_usage, cpu_per_core, dpc_percent, interrupt_percent) = self.cpu.sample();
-        let mem = system_memory_stats().unwrap_or_default();
+        let mem_stats = system_memory_stats();
+        self.last_sys_avail = mem_stats.map(|m| m.available_bytes);
+        let mem = mem_stats.unwrap_or_default();
         let interfaces = interface_octets();
         let net_sampled_at = Instant::now();
 
         let tick = self.tick;
         self.tick = self.tick.wrapping_add(1);
 
-        let process_count = if need_processes || refresh_process_table {
-            self.process_table.refresh();
-            self.process_table.rows.len()
+        let process_count = if need_processes || refresh_process_table || track_all {
+            let ok = self.process_table.refresh();
+            self.last_processes_ok = ok && track_all;
+            if ok {
+                self.process_table.rows.len()
+            } else {
+                self.process_table.last_count
+            }
         } else if tick % 5 == 0 {
+            self.last_processes_ok = false;
             self.process_table.refresh_counts_and_cpu()
         } else {
+            self.last_processes_ok = false;
             self.process_table.last_count
         };
+        self.last_process_count = process_count as u32;
 
         let mem_total_mb = mem.total_bytes / (1024 * 1024);
         let mem_used_mb = mem.used_bytes / (1024 * 1024);
@@ -449,10 +519,20 @@ impl Collector {
             self.net_baseline.sample(net_sampled_at, interfaces);
 
         let (disk_read_bps, disk_write_bps, disk_busy_percent, disk_avg_io_ms) = self.disk.sample();
-        let (commit, commit_limit) = commit_bytes().unwrap_or((0, 0));
+        let pressure = system_pressure();
+        self.last_sys_handles = pressure.map(|p| p.handle_count);
+        self.last_sys_commit = pressure.map(|p| p.commit_bytes);
+        let (commit, commit_limit, pool_paged, pool_nonpaged, pool_handles) = match pressure {
+            Some(p) => (
+                p.commit_bytes,
+                p.commit_limit_bytes,
+                p.paged_bytes,
+                p.nonpaged_bytes,
+                p.handle_count,
+            ),
+            None => (0, 0, 0, 0, 0),
+        };
         let (page_reads_per_sec, context_switches_per_sec) = self.perf.sample();
-        // C2: 内核池与句柄一并采样，诊断才有「当时」的历史可查
-        let pool = crate::win32::kernel_pool_sample().unwrap_or_default();
 
         let cpu_freq = if tick % SLOW_FREQ_TEMP_TICKS == 0 {
             current_cpu_freq_mhz()
@@ -498,9 +578,9 @@ impl Collector {
             gpu_temp_celsius: None,
             process_count,
             thread_count: 0,
-            kernel_paged_bytes: pool.paged_bytes,
-            kernel_nonpaged_bytes: pool.nonpaged_bytes,
-            handle_count: pool.handle_count,
+            kernel_paged_bytes: pool_paged,
+            kernel_nonpaged_bytes: pool_nonpaged,
+            handle_count: pool_handles,
             top_processes,
         }
     }

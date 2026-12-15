@@ -1,5 +1,6 @@
 pub mod compare;
 pub mod diagnose;
+pub mod resource_cmd;
 pub mod elevate;
 pub mod maintenance;
 pub mod process_snapshot;
@@ -137,6 +138,65 @@ pub enum Commands {
 
     /// 无头系统资源诊断：读取当前内核池/System 句柄，给出归因与可执行处置建议（JSON）
     Diagnose,
+
+    /// C2: 最近的资源异常。不带 --from/--to 时为最近 24 小时；不带时区按本机本地时间（Asia/Shanghai）解析
+    ResourceEvents {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 一次资源异常的进程、父子关系和起止峰值
+    ResourceEvent {
+        id: i64,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 一次资源异常里各进程的增长排名
+    ResourceRank {
+        id: i64,
+        #[arg(long, default_value = "handles")]
+        metric: String,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 一次资源异常的进程树。子树峰值按同一采样时刻相加
+    ResourceTree {
+        id: i64,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 某个进程实例在异常期间的资源曲线
+    ResourceSeries {
+        id: i64,
+        #[arg(long)]
+        instance: Option<i64>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        created: Option<u64>,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 异常结束后资源有没有恢复、进程是否已经退出
+    ResourceRecovery {
+        id: i64,
+        #[arg(long)]
+        db: Option<String>,
+    },
 
 
     Export {
@@ -282,6 +342,39 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
             if code != 0 {
                 std::process::exit(code);
             }
+            Ok(DispatchOutcome::Done)
+        }
+
+        Some(Commands::ResourceEvents { from, to, name, kind, limit, db }) => {
+            let v = resource_cmd::events(resource_cmd::EventsArgs {
+                from: from.as_deref(),
+                to: to.as_deref(),
+                name: name.as_deref(),
+                kind: kind.as_deref(),
+                limit: *limit,
+                db: db.as_deref(),
+            })?;
+            println_json(&v);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceEvent { id, db }) => {
+            println_json(&resource_cmd::event(*id, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceRank { id, metric, db }) => {
+            println_json(&resource_cmd::rank(*id, metric, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceTree { id, db }) => {
+            println_json(&resource_cmd::tree(*id, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceSeries { id, instance, pid, created, db }) => {
+            println_json(&resource_cmd::series(*id, *instance, *pid, *created, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceRecovery { id, db }) => {
+            println_json(&resource_cmd::recovery(*id, db.as_deref())?);
             Ok(DispatchOutcome::Done)
         }
 

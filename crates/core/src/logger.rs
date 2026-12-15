@@ -508,6 +508,10 @@ impl Logger {
              CREATE INDEX IF NOT EXISTS idx_events_ts ON stutter_events(timestamp);",
         )?;
         ensure_sample_history_revision(&conn)?;
+        // C2: 资源异常表与旧库并存，缺表时补上，不改 samples / stutter_events
+        if let Err(err) = crate::resource_store::ensure_schema(&conn) {
+            warn!("资源异常表初始化失败：{err}");
+        }
         // C2: 每日流量汇总准备失败不阻断服务启动，历史查询会退回原始样本扫描。
         if let Err(err) = ensure_traffic_day_agg(&conn) {
             warn!("每日流量汇总初始化失败，将退回原始样本扫描：{err}");
@@ -917,6 +921,15 @@ impl Logger {
         }
         wtr.flush()?;
         Ok(())
+    }
+
+    pub fn prepare_resource_track(&self) -> anyhow::Result<usize> {
+        crate::resource_store::ensure_schema(&self.conn)?;
+        crate::resource_store::finalize_interrupted(&self.conn)
+    }
+
+    pub fn cleanup_resource(&self, cfg: &crate::types::ResourceTrackConfig) -> anyhow::Result<()> {
+        crate::resource_store::cleanup(&self.conn, cfg)
     }
 
     pub fn cleanup(&self) -> anyhow::Result<()> {
