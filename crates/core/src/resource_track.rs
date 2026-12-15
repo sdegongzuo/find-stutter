@@ -240,6 +240,8 @@ pub struct PersistActor {
     pub tree_commit_peak_ms: Option<i64>,
     pub tree_commit_growth: Option<i64>,
     pub rank_handles: Option<i64>,
+    /// 这次异常真正触发的进程。树根和子进程角色不能拿来代替它。
+    pub subject: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2293,6 +2295,7 @@ fn actor_row(actor: &EvActor, name: &str, ratio: f32) -> PersistActor {
         tree_commit_peak_ms: None,
         tree_commit_growth: None,
         rank_handles: None,
+        subject: actor.subject,
     }
 }
 

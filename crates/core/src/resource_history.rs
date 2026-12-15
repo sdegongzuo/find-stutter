@@ -389,6 +389,7 @@ impl MinuteHistory {
     }
 
     fn note_trees(&mut self, ts: i64, present: &[InstKey], missing: &[InstKey]) {
+        // C2: 每一层父进程都记自己这棵子树的同时峰值。继续追到祖先进程会答不上「这对父子合计多少」。
         let mut groups: HashMap<InstKey, Vec<InstKey>> = HashMap::new();
         let keys: Vec<InstKey> = self.live.keys().copied().collect();
         for key in keys {
@@ -396,8 +397,26 @@ impl MinuteHistory {
             if live.exited {
                 continue;
             }
-            let root = self.root_of(key);
-            groups.entry(root).or_default().push(key);
+            let mut cur = key;
+            let mut guard = 0;
+            loop {
+                groups.entry(cur).or_default().push(key);
+                guard += 1;
+                if guard >= 16 {
+                    break;
+                }
+                let Some(node) = self.live.get(&cur) else { break };
+                if !node.parent_known {
+                    break;
+                }
+                let Some(pid) = node.parent_pid else { break };
+                let Some(created) = node.parent_created_at else { break };
+                let parent = InstKey { pid, created_at: created, generation: 0 };
+                if parent == cur || !self.live.contains_key(&parent) {
+                    break;
+                }
+                cur = parent;
+            }
         }
         for (root, members) in groups {
             let acc = self.trees.entry(root).or_insert_with(|| TreeAcc {
@@ -439,25 +458,6 @@ impl MinuteHistory {
                 acc.skipped += 1;
             }
         }
-    }
-
-    fn root_of(&self, mut key: InstKey) -> InstKey {
-        let mut guard = 0;
-        while guard < 16 {
-            guard += 1;
-            let Some(live) = self.live.get(&key) else { break };
-            if !live.parent_known {
-                break;
-            }
-            let Some(pid) = live.parent_pid else { break };
-            let Some(created) = live.parent_created_at else { break };
-            let parent = InstKey { pid, created_at: created, generation: 0 };
-            if parent == key || !self.live.contains_key(&parent) {
-                break;
-            }
-            key = parent;
-        }
-        key
     }
 
     fn take(&mut self, complete: bool) -> Option<ClosedMinute> {
@@ -1132,6 +1132,49 @@ mod tests {
         let parent_peak = cur.procs.iter().find(|p| p.key.pid == 1).unwrap().handles.max.unwrap();
         let child_peak = cur.procs.iter().find(|p| p.key.pid == 2).unwrap().handles.max.unwrap();
         assert!(tree.handles.unwrap() < parent_peak + child_peak);
+    }
+
+    #[test]
+    // C2: 父进程上面还有祖先时，仍要能读出以这个父进程为根的同时峰值，不能只剩最顶上那棵。
+    fn parent_tree_peak_stays_when_a_grandparent_exists() {
+        let mut h = hist();
+        let grand = proc(1, 10, 10, 100);
+        let mut parent = proc(2, 20, 10, 100);
+        parent.parent_pid = Some(1);
+        parent.parent_created_at = Some(10);
+        parent.parent_known = true;
+        let mut child = proc(3, 30, 1, 50);
+        child.parent_pid = Some(2);
+        child.parent_created_at = Some(20);
+        child.parent_known = true;
+        let push = |h: &mut MinuteHistory, ts: i64, g: u32, p: u32, c: u32| {
+            let mut grand = grand.clone();
+            let mut parent = parent.clone();
+            let mut child = child.clone();
+            grand.handles = Some(g);
+            parent.handles = Some(p);
+            child.handles = Some(c);
+            h.push(&HistoryTick {
+                ts_ms: ts,
+                gap: false,
+                procs: vec![grand, parent, child],
+                sys_handles: None,
+                sys_avail: None,
+                sys_commit: None,
+            });
+        };
+        push(&mut h, 1_000, 10, 10, 1);
+        push(&mut h, 2_000, 10, 10, 100);
+        push(&mut h, 3_000, 10, 80, 10);
+        let cur = h.preview().unwrap();
+        let parent_tree = cur.trees.iter().find(|t| t.root.pid == 2).unwrap();
+        let grand_tree = cur.trees.iter().find(|t| t.root.pid == 1).unwrap();
+        assert_eq!(parent_tree.handles, Some(110));
+        assert_eq!(grand_tree.handles, Some(120));
+        assert_ne!(parent_tree.handles, grand_tree.handles);
+        let parent_peak = cur.procs.iter().find(|p| p.key.pid == 2).unwrap().handles.max.unwrap();
+        let child_peak = cur.procs.iter().find(|p| p.key.pid == 3).unwrap().handles.max.unwrap();
+        assert!(parent_tree.handles.unwrap() < parent_peak + child_peak);
     }
 
     #[test]

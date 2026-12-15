@@ -722,37 +722,110 @@ pub(crate) fn render_history_line(
     w: u32,
     h: u32,
     rgb: [u8; 3],
+    label: &str,
 ) -> SharedPixelBuffer<Rgb8Pixel> {
     let mut canvas = Canvas::new(w, h, [0xff, 0xff, 0xff]);
-    let left = 8;
+    let left = 52;
     let right = (w as i32 - 8).max(left + 10);
-    let top = 12;
-    let bot = (h as i32 - 14).max(top + 10);
+    let top = 18;
+    let bot = (h as i32 - 16).max(top + 10);
     canvas.hline(left, right, bot, [0x98, 0xa2, 0xb3], 1.0);
+    canvas.vline(left, top, bot, [0xe5, 0xe9, 0xf0], 1.0);
     let known: Vec<f64> = values.iter().copied().flatten().collect();
-    if known.len() >= 2 {
+    let mut labels = Vec::new();
+    let caption = if values.iter().any(|v| v.is_none()) {
+        format!("{label} · 有中断")
+    } else if known.len() == 1 {
+        format!("{label} · 1 个点")
+    } else {
+        label.to_string()
+    };
+    labels.push(TextItem {
+        x: right,
+        y: 10,
+        font_px: 11,
+        color: [0x47, 0x54, 0x67],
+        align: TextAlign::Right,
+        text: caption,
+    });
+    if !known.is_empty() {
         let min = known.iter().cloned().fold(f64::INFINITY, f64::min);
         let max = known.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let span = (max - min).max(1.0);
-        let n = (values.len() - 1) as f32;
-        let mut seg = Vec::new();
+        let flat = (max - min).abs() < f64::EPSILON;
+        let span = if flat { 1.0 } else { max - min };
+        labels.push(TextItem {
+            x: 4,
+            y: top + 4,
+            font_px: 11,
+            color: [0x47, 0x54, 0x67],
+            align: TextAlign::Left,
+            text: fmt_axis(max),
+        });
+        if !flat {
+            labels.push(TextItem {
+                x: 4,
+                y: bot - 2,
+                font_px: 11,
+                color: [0x47, 0x54, 0x67],
+                align: TextAlign::Left,
+                text: fmt_axis(min),
+            });
+        }
+        let n = (values.len().saturating_sub(1)).max(1) as f32;
+        let mut seg: Vec<(f32, f32, f64)> = Vec::new();
+        let flush = |canvas: &mut Canvas, labels: &mut Vec<TextItem>, seg: &mut Vec<(f32, f32, f64)>| {
+            if seg.len() >= 2 {
+                let pts: Vec<(f32, f32)> = seg.iter().map(|(x, y, _)| (*x, *y)).collect();
+                canvas.draw_polyline(&pts, rgb, 1.6);
+            } else if let Some((x, y, value)) = seg.first().copied() {
+                canvas.draw_polyline(&[(x, y)], rgb, 4.0);
+                labels.push(TextItem {
+                    x: (x as i32 + 8).min(right - 4),
+                    y: (y as i32).clamp(top + 10, bot - 6),
+                    font_px: 12,
+                    color: rgb,
+                    align: TextAlign::Left,
+                    text: fmt_axis(value),
+                });
+            }
+            seg.clear();
+        };
         for (i, value) in values.iter().enumerate() {
             let Some(value) = value else {
-                if seg.len() >= 2 {
-                    canvas.draw_polyline(&seg, rgb, 1.6);
-                }
-                seg.clear();
+                flush(&mut canvas, &mut labels, &mut seg);
                 continue;
             };
-            let x = left as f32 + (i as f32 / n) * (right - left) as f32;
-            let y = bot as f32 - ((*value - min) / span) as f32 * (bot - top) as f32;
-            seg.push((x, y));
+            let x = if values.len() == 1 {
+                (left + right) as f32 / 2.0
+            } else {
+                left as f32 + (i as f32 / n) * (right - left) as f32
+            };
+            let y = if flat {
+                (top + bot) as f32 / 2.0
+            } else {
+                bot as f32 - ((value - min) / span) as f32 * (bot - top) as f32
+            };
+            seg.push((x, y, *value));
         }
-        if seg.len() >= 2 {
-            canvas.draw_polyline(&seg, rgb, 1.6);
-        }
+        flush(&mut canvas, &mut labels, &mut seg);
     }
-    canvas.finish_with_labels(&[])
+    canvas.finish_with_labels(&labels)
+}
+
+fn fmt_axis(v: f64) -> String {
+    let sign = if v < 0.0 { "-" } else { "" };
+    let v = v.abs();
+    if v >= 1_000_000_000.0 {
+        format!("{sign}{:.1}G", v / 1_000_000_000.0)
+    } else if v >= 1_000_000.0 {
+        format!("{sign}{:.1}M", v / 1_000_000.0)
+    } else if v >= 10_000.0 {
+        format!("{sign}{:.1}K", v / 1_000.0)
+    } else if v.fract() < 0.05 {
+        format!("{sign}{:.0}", v)
+    } else {
+        format!("{sign}{:.1}", v)
+    }
 }
 
 pub(crate) fn fmt_bytes(b: f64) -> String {

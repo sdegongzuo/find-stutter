@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS resource_anomaly_actors (
     event_id INTEGER NOT NULL REFERENCES resource_anomaly_events(id) ON DELETE CASCADE,
     instance_id INTEGER NOT NULL,
     role TEXT NOT NULL,
+    subject INTEGER NOT NULL DEFAULT 0,
     parent_instance_id INTEGER,
     parent_link TEXT NOT NULL,
     exited INTEGER NOT NULL,
@@ -132,19 +133,30 @@ CREATE TABLE IF NOT EXISTS resource_minute_blocks (
 pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(SCHEMA)?;
     // C2: 旧库升级时补上新语义列，历史事件保留为空而不是丢库。
-    ensure_column(conn, "last_triggered_ms", "INTEGER")?;
-    ensure_column(conn, "peak_metric", "TEXT")?;
-    ensure_column(conn, "recovered_ms", "INTEGER")?;
-    ensure_column(conn, "coverage_start_ms", "INTEGER")?;
-    ensure_column(conn, "coverage_end_ms", "INTEGER")?;
+    ensure_column(conn, "resource_anomaly_events", "last_triggered_ms", "INTEGER")?;
+    ensure_column(conn, "resource_anomaly_events", "peak_metric", "TEXT")?;
+    ensure_column(conn, "resource_anomaly_events", "recovered_ms", "INTEGER")?;
+    ensure_column(conn, "resource_anomaly_events", "coverage_start_ms", "INTEGER")?;
+    ensure_column(conn, "resource_anomaly_events", "coverage_end_ms", "INTEGER")?;
+    ensure_column(conn, "resource_anomaly_actors", "subject", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 
-fn ensure_column(conn: &Connection, column: &str, decl: &str) -> anyhow::Result<()> {
-    if conn.prepare(&format!("SELECT {column} FROM resource_anomaly_events LIMIT 1")).is_ok() {
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == column)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> anyhow::Result<()> {
+    if has_column(conn, table, column) {
         return Ok(());
     }
-    conn.execute_batch(&format!("ALTER TABLE resource_anomaly_events ADD COLUMN {column} {decl}"))?;
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     Ok(())
 }
 
@@ -262,7 +274,7 @@ pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Resu
         let parent_instance_id = parent_instance_id(&tx, actor, &ids)?;
         tx.execute(
             "INSERT INTO resource_anomaly_actors (
-                event_id, instance_id, role, parent_instance_id, parent_link,
+                event_id, instance_id, role, subject, parent_instance_id, parent_link,
                 exited, recovered, born_in_window, data_complete, attribution,
                 handles_start, handles_peak, handles_end, handles_peak_ms, handles_growth, handles_released, handles_released_on_exit,
                 commit_start, commit_peak, commit_end, commit_peak_ms, commit_growth, commit_released, commit_released_on_exit,
@@ -270,11 +282,12 @@ pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Resu
                 ws_start, ws_peak, ws_end, private_ws_start, private_ws_peak, private_ws_end,
                 cpu_peak_x100, tree_handles_peak, tree_handles_peak_ms, tree_handles_growth,
                 tree_commit_peak, tree_commit_peak_ms, tree_commit_growth, rank_handles
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 event_id,
                 instance_id,
                 actor.role,
+                i64::from(actor.subject),
                 parent_instance_id,
                 actor.parent_link,
                 actor.exited as i64,
@@ -675,31 +688,87 @@ fn upsert_proc(conn: &Connection, proc: &crate::resource_history::ProcMinute, se
     )?)
 }
 
-fn load_minutes(conn: &Connection, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<DecodedMinute>> {
-    let mut stmt = conn.prepare(
-        "SELECT blob FROM resource_minute_blocks WHERE minute_ms >= ?1 AND minute_ms < ?2 ORDER BY minute_ms",
-    )?;
-    let rows = stmt.query_map(params![from_ms, to_ms], |r| r.get::<_, Vec<u8>>(0))?;
-    let mut out = Vec::new();
-    for blob in rows {
-        if let Some(minute) = decode_minute(&blob?) {
-            out.push(minute);
-        }
-    }
-    Ok(out)
+/// C2: 查询 `14:44:01`–`14:44:59` 时，这一分钟的块记在 `14:44:00`，起点早于查询起点也不能整分钟丢掉。
+/// 起点不足一分钟时不能钳成 0，否则第 0 分钟会被比较条件整段丢掉。
+pub fn minute_query_bounds(from_ms: i64, to_ms: i64) -> (i64, i64) {
+    (from_ms.checked_sub(60_000).unwrap_or(i64::MIN), to_ms)
 }
 
-fn instance_meta(conn: &Connection) -> anyhow::Result<std::collections::HashMap<i64, (String, u32, i64, u32)>> {
-    let mut stmt = conn.prepare("SELECT id, name, pid, created_at, generation FROM process_instances")?;
+fn minute_overlaps(start_ms: i64, from_ms: i64, to_ms: i64) -> bool {
+    start_ms < to_ms && start_ms.saturating_add(60_000) > from_ms
+}
+
+fn each_minute(conn: &Connection, from_ms: i64, to_ms: i64, mut visit: impl FnMut(DecodedMinute)) -> anyhow::Result<usize> {
+    let (low, high) = minute_query_bounds(from_ms, to_ms);
+    let mut stmt = conn.prepare(
+        "SELECT blob FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms",
+    )?;
+    let rows = stmt.query_map(params![low, high], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut n = 0usize;
+    for blob in rows {
+        let Some(minute) = decode_minute(&blob?) else { continue };
+        if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+            n += 1;
+            visit(minute);
+        }
+    }
+    Ok(n)
+}
+
+struct InstanceMeta {
+    name: String,
+    pid: u32,
+    created: i64,
+    generation: u32,
+    parent_pid: Option<i64>,
+    parent_created: Option<i64>,
+    parent_known: bool,
+}
+
+fn instance_meta(conn: &Connection) -> anyhow::Result<std::collections::HashMap<i64, InstanceMeta>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, pid, created_at, generation, parent_pid, parent_created_at, parent_known FROM process_instances",
+    )?;
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u32, r.get::<_, i64>(3)?, r.get::<_, i64>(4)? as u32))
+        Ok((
+            r.get::<_, i64>(0)?,
+            InstanceMeta {
+                name: r.get(1)?,
+                pid: r.get::<_, i64>(2)? as u32,
+                created: r.get(3)?,
+                generation: r.get::<_, i64>(4)? as u32,
+                parent_pid: r.get(5)?,
+                parent_created: r.get(6)?,
+                parent_known: r.get::<_, i64>(7)? != 0,
+            },
+        ))
     })?;
     let mut map = std::collections::HashMap::new();
     for row in rows {
-        let (id, name, pid, created, generation) = row?;
-        map.insert(id, (name, pid, created, generation));
+        let (id, meta) = row?;
+        map.insert(id, meta);
     }
     Ok(map)
+}
+
+fn parent_json(meta: &InstanceMeta) -> Value {
+    json!({
+        "pid": meta.parent_pid,
+        "created_at": meta.parent_created,
+        "known": meta.parent_known,
+    })
+}
+
+fn tree_metric_json(peak: Option<i64>, peak_ms: Option<i64>, skipped: u32) -> Value {
+    match peak {
+        Some(peak) => json!({
+            "peak": peak,
+            "peak_ms": peak_ms,
+            "skipped": skipped,
+            "basis": "aligned_sum",
+        }),
+        None => Value::Null,
+    }
 }
 
 fn metric_level<'a>(proc: &'a DecodedProc, metric: &str) -> &'a Level {
@@ -785,47 +854,86 @@ pub fn history_rank_json(
     if !minutes_ready(conn) {
         return Ok(no_minutes("history_rank"));
     }
-    let minutes = load_minutes(conn, from_ms, to_ms)?;
     let meta = instance_meta(conn)?;
-    let mut merged: std::collections::HashMap<u32, (Level, u32, bool)> = std::collections::HashMap::new();
-    for minute in &minutes {
+    struct RankAcc {
+        level: Level,
+        samples: u32,
+        exited: bool,
+        tree_handles: Option<i64>,
+        tree_handles_ms: Option<i64>,
+        tree_commit: Option<i64>,
+        tree_commit_ms: Option<i64>,
+        tree_skipped: u32,
+    }
+    let mut merged: std::collections::HashMap<u32, RankAcc> = std::collections::HashMap::new();
+    // C2: 逐分钟解码后立刻并进累计值再丢掉，避免把一整天所有进程同时展开在内存里。
+    let minutes = each_minute(conn, from_ms, to_ms, |minute| {
         for proc in &minute.procs {
             let level = metric_level(proc, metric).clone();
-            let entry = merged.entry(proc.instance_id).or_insert_with(|| (Level::absent(), 0, false));
-            let combined = crate::resource_history::merge_levels(&[entry.0.clone(), level]);
-            entry.0 = combined;
-            entry.1 += proc.samples;
-            entry.2 |= proc.exited;
+            let entry = merged.entry(proc.instance_id).or_insert_with(|| RankAcc {
+                level: Level::absent(),
+                samples: 0,
+                exited: false,
+                tree_handles: None,
+                tree_handles_ms: None,
+                tree_commit: None,
+                tree_commit_ms: None,
+                tree_skipped: 0,
+            });
+            entry.level = crate::resource_history::merge_levels(&[entry.level.clone(), level]);
+            entry.samples += proc.samples;
+            entry.exited |= proc.exited;
         }
-    }
+        for tree in &minute.trees {
+            let Some(entry) = merged.get_mut(&tree.root_instance) else { continue };
+            if let Some(peak) = tree.handles {
+                if entry.tree_handles.is_none_or(|v| peak >= v) {
+                    entry.tree_handles = Some(peak);
+                    entry.tree_handles_ms = tree.handles_ms;
+                }
+            }
+            if let Some(peak) = tree.commit {
+                if entry.tree_commit.is_none_or(|v| peak >= v) {
+                    entry.tree_commit = Some(peak);
+                    entry.tree_commit_ms = tree.commit_ms;
+                }
+            }
+            entry.tree_skipped = entry.tree_skipped.saturating_add(tree.skipped);
+        }
+    })?;
     let mut rows: Vec<Value> = Vec::new();
-    for (id, (level, samples, exited)) in &merged {
-        let Some((name_s, pid, created, generation)) = meta.get(&(*id as i64)) else { continue };
+    for (id, acc) in &merged {
+        let Some(info) = meta.get(&(*id as i64)) else { continue };
         if let Some(filter) = name {
-            if !name_s.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) && pid.to_string() != filter {
+            if !info.name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) && info.pid.to_string() != filter {
                 continue;
             }
         }
-        if level.samples == 0 {
+        if acc.level.samples == 0 {
             continue;
         }
         rows.push(json!({
             "instance_id": id,
-            "pid": pid,
-            "created_at": created,
-            "generation": generation,
-            "name": name_s,
-            "samples": samples,
-            "exited": exited,
-            "metric": level_json(level),
+            "pid": info.pid,
+            "created_at": info.created,
+            "generation": info.generation,
+            "name": info.name,
+            "parent": parent_json(info),
+            "samples": acc.samples,
+            "exited": acc.exited,
+            "metric": level_json(&acc.level),
+            "tree_handles": tree_metric_json(acc.tree_handles, acc.tree_handles_ms, acc.tree_skipped),
+            "tree_commit": tree_metric_json(acc.tree_commit, acc.tree_commit_ms, acc.tree_skipped),
         }));
     }
     rows.sort_by(|a, b| {
         let ga = a["metric"]["max_growth"].as_i64().unwrap_or(i64::MIN);
         let gb = b["metric"]["max_growth"].as_i64().unwrap_or(i64::MIN);
-        gb.cmp(&ga)
+        gb.cmp(&ga).then_with(|| a["pid"].as_i64().unwrap_or(0).cmp(&b["pid"].as_i64().unwrap_or(0)))
     });
-    rows.truncate(limit.max(1));
+    if limit > 0 {
+        rows.truncate(limit);
+    }
     Ok(json!({
         "precision": "minute",
         "from_ms": from_ms,
@@ -835,7 +943,7 @@ pub fn history_rank_json(
         "aggregation": "weight_ms",
         "sort": "max_growth",
         "includes_exited": true,
-        "minutes": minutes.len(),
+        "minutes": minutes,
         "rows": rows,
     }))
 }
@@ -848,7 +956,13 @@ fn metric_unit(metric: &str) -> &'static str {
     }
 }
 
-pub fn history_at_json(conn: &Connection, ts_ms: i64, limit: usize) -> anyhow::Result<Value> {
+pub fn history_at_json(
+    conn: &Connection,
+    ts_ms: i64,
+    limit: usize,
+    sort: &str,
+    name: Option<&str>,
+) -> anyhow::Result<Value> {
     if !minutes_ready(conn) {
         return Ok(no_minutes("history_at"));
     }
@@ -866,21 +980,34 @@ pub fn history_at_json(conn: &Connection, ts_ms: i64, limit: usize) -> anyhow::R
             "minute_ms": minute_ms,
             "available": false,
             "rows": [],
+            "process_count": 0,
         }));
     };
     let Some(minute) = decode_minute(&blob) else {
         anyhow::bail!("minute blob cannot be read");
     };
     let meta = instance_meta(conn)?;
+    let mut children: std::collections::HashMap<(u32, i64), u32> = std::collections::HashMap::new();
+    for proc in &minute.procs {
+        let Some(info) = meta.get(&(proc.instance_id as i64)) else { continue };
+        if info.parent_known {
+            if let (Some(pid), Some(created)) = (info.parent_pid, info.parent_created) {
+                *children.entry((pid as u32, created)).or_default() += 1;
+            }
+        }
+    }
     let mut rows = Vec::new();
     for proc in &minute.procs {
-        let Some((name, pid, created, generation)) = meta.get(&(proc.instance_id as i64)) else { continue };
+        let Some(info) = meta.get(&(proc.instance_id as i64)) else { continue };
+        let tree = minute.trees.iter().find(|t| t.root_instance == proc.instance_id);
         rows.push(json!({
             "instance_id": proc.instance_id,
-            "pid": pid,
-            "created_at": created,
-            "generation": generation,
-            "name": name,
+            "pid": info.pid,
+            "created_at": info.created,
+            "generation": info.generation,
+            "name": info.name,
+            "parent": parent_json(info),
+            "children_in_minute": children.get(&(info.pid, info.created)).copied().unwrap_or(0),
             "samples": proc.samples,
             "exited": proc.exited,
             "gap": proc.gap,
@@ -890,20 +1017,64 @@ pub fn history_at_json(conn: &Connection, ts_ms: i64, limit: usize) -> anyhow::R
             "commit": level_json(&proc.commit),
             "working_set": level_json(&proc.working_set),
             "private_ws": level_json(&proc.private_ws),
+            "tree_handles": tree.map(|t| tree_metric_json(t.handles, t.handles_ms, t.skipped)).unwrap_or(Value::Null),
+            "tree_commit": tree.map(|t| tree_metric_json(t.commit, t.commit_ms, t.skipped)).unwrap_or(Value::Null),
             "read_bytes": if proc.io_reset && proc.read_bytes == 0 { Value::Null } else { json!(proc.read_bytes) },
             "write_bytes": if proc.io_reset && proc.write_bytes == 0 { Value::Null } else { json!(proc.write_bytes) },
         }));
     }
-    rows.truncate(limit.max(1));
+    let process_count = rows.len();
+    if let Some(filter) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = filter.to_ascii_lowercase();
+        rows.retain(|row| {
+            let proc_name = row["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            proc_name.contains(&needle) || row["pid"].as_i64().unwrap_or(0).to_string() == needle
+        });
+    }
+    sort_minute_rows(&mut rows, sort);
+    let matched = rows.len();
+    if limit > 0 {
+        rows.truncate(limit);
+    }
     Ok(json!({
         "precision": "minute",
         "minute_ms": minute.start_ms,
         "complete": minute.complete,
         "gap": minute.gap,
         "available": true,
-        "note": "这是这一分钟的统计，不是某一秒的进程快照。",
+        "sort": sort,
+        "process_count": process_count,
+        "matched": matched,
+        "truncated": limit > 0 && rows.len() < matched,
+        "note": "这是这一分钟的统计，不是某一秒的进程快照。树峰值是这一分钟里以该进程为根、同一采样时刻相加的峰值；没有子进程或没有单独记下时为 null。",
         "rows": rows,
     }))
+}
+
+fn sort_minute_rows(rows: &mut [Value], sort: &str) {
+    match sort {
+        "name" => rows.sort_by(|a, b| {
+            let na = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            let nb = b["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            na.cmp(&nb).then(a["pid"].as_i64().unwrap_or(0).cmp(&b["pid"].as_i64().unwrap_or(0)))
+        }),
+        "pid" => rows.sort_by_key(|row| row["pid"].as_i64().unwrap_or(0)),
+        "growth" => rows.sort_by(|a, b| {
+            let ga = a.pointer("/handles/max_growth").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            let gb = b.pointer("/handles/max_growth").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            gb.cmp(&ga).then(a["pid"].as_i64().unwrap_or(0).cmp(&b["pid"].as_i64().unwrap_or(0)))
+        }),
+        "memory" | "private" | "private_ws" => rows.sort_by(|a, b| {
+            let ga = a.pointer("/private_ws/last").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            let gb = b.pointer("/private_ws/last").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            gb.cmp(&ga).then(a["pid"].as_i64().unwrap_or(0).cmp(&b["pid"].as_i64().unwrap_or(0)))
+        }),
+        _ => rows.sort_by(|a, b| {
+            let ga = a.pointer("/handles/last").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            let gb = b.pointer("/handles/last").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            gb.cmp(&ga).then(a["pid"].as_i64().unwrap_or(0).cmp(&b["pid"].as_i64().unwrap_or(0)))
+        }),
+    }
 }
 
 pub fn history_series_json(
@@ -932,9 +1103,8 @@ pub fn history_series_json(
             "points": [],
         }));
     };
-    let minutes = load_minutes(conn, from_ms, to_ms)?;
     let mut points = Vec::new();
-    for minute in &minutes {
+    let _minutes = each_minute(conn, from_ms, to_ms, |minute| {
         if let Some(proc) = minute.procs.iter().find(|p| p.instance_id == instance_id as u32) {
             let level = metric_level(proc, metric);
             points.push(json!({
@@ -945,7 +1115,7 @@ pub fn history_series_json(
                 "metric": level_json(level),
             }));
         }
-    }
+    })?;
     Ok(json!({
         "precision": "minute",
         "pid": pid,
@@ -991,7 +1161,7 @@ pub fn history_compare_json(
     for id in ids {
         let left = a.as_ref().and_then(|minute| minute.procs.iter().find(|p| p.instance_id == id));
         let right = b.as_ref().and_then(|minute| minute.procs.iter().find(|p| p.instance_id == id));
-        let Some((name, pid, created, generation)) = meta.get(&(id as i64)) else { continue };
+        let Some(info) = meta.get(&(id as i64)) else { continue };
         let status = match (left, right) {
             (Some(p), None) if p.exited => "exited",
             (Some(_), None) => "missing",
@@ -1007,10 +1177,11 @@ pub fn history_compare_json(
         };
         rows.push(json!({
             "instance_id": id,
-            "pid": pid,
-            "created_at": created,
-            "generation": generation,
-            "name": name,
+            "pid": info.pid,
+            "created_at": info.created,
+            "generation": info.generation,
+            "name": info.name,
+            "parent": parent_json(info),
             "status": status,
             "a_last": left_last,
             "b_last": right_last,
@@ -1142,21 +1313,27 @@ pub fn events_json(conn: &Connection, filter: &EventFilter) -> anyhow::Result<Va
     for row in rows {
         events.push(row?);
     }
+    let subject_known = has_column(conn, "resource_anomaly_actors", "subject");
     for event in &mut events {
         let id = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-        let subject: Option<String> = conn
-            .query_row(
-                "SELECT i.name FROM resource_anomaly_actors a
+        // C2: 列表上的名字必须是触发主体。没有记下主体时留空，不能改用实例号最小或句柄最高的进程。
+        let subject: Option<(String, i64)> = if subject_known {
+            conn.query_row(
+                "SELECT i.name, i.pid FROM resource_anomaly_actors a
                  JOIN process_instances i ON i.id = a.instance_id
-                 WHERE a.event_id=?1
-                 ORDER BY CASE a.role WHEN 'subject' THEN 0 ELSE 1 END, a.instance_id
+                 WHERE a.event_id=?1 AND a.subject=1
+                 ORDER BY a.instance_id
                  LIMIT 1",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
+            .optional()?
+        } else {
+            None
+        };
         if let Some(obj) = event.as_object_mut() {
-            obj.insert("subject".into(), json!(subject));
+            obj.insert("subject".into(), json!(subject.as_ref().map(|(name, _)| name.clone())));
+            obj.insert("subject_pid".into(), json!(subject.as_ref().map(|(_, pid)| *pid)));
         }
     }
     Ok(json!({
@@ -1196,24 +1373,28 @@ pub fn rank_json(conn: &Connection, id: i64, metric: &str) -> anyhow::Result<Val
     if actors.is_empty() && !event_exists(conn, id)? {
         return Ok(json!({"ok": true, "query": "resource_rank", "found": false, "id": id, "units": units()}));
     }
-    let key = match metric {
-        "commit" | "commit_bytes" => "commit_growth",
-        "threads" => "threads_growth",
-        "private_working_set" | "private_ws" => "private_ws_peak",
-        _ => "handles_growth",
+    let pointer = match metric {
+        "commit" | "commit_bytes" => "/commit_bytes/growth",
+        "threads" => "/threads/growth",
+        "private_working_set" | "private_ws" => "/private_working_set_bytes/peak",
+        _ => "/handles/growth",
     };
     let mut ranked = actors;
+    // C2: 增长写在 handles.growth 里。按不存在的顶层字段排会保持句柄名次，把没增长的进程排到主体前面。
     ranked.sort_by(|a, b| {
-        let av = a.get(key).and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
-        let bv = b.get(key).and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
-        bv.cmp(&av)
+        let av = a.pointer(pointer).and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+        let bv = b.pointer(pointer).and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+        bv.cmp(&av).then_with(|| {
+            a.pointer("/identity/pid").and_then(|v| v.as_i64()).unwrap_or(0)
+                .cmp(&b.pointer("/identity/pid").and_then(|v| v.as_i64()).unwrap_or(0))
+        })
     });
     Ok(json!({
         "ok": true,
         "query": "resource_rank",
         "found": true,
         "id": id,
-        "metric": if key == "handles_growth" { "handles" } else { metric },
+        "metric": if pointer == "/handles/growth" { "handles" } else { metric },
         "units": units(),
         "complete": ranked.iter().all(|a| a.get("data_complete").and_then(|v| v.as_bool()).unwrap_or(false)),
         "ranking_basis": "growth_over_the_event_not_sum_of_unaligned_peaks",
@@ -1250,13 +1431,19 @@ pub fn series_json(conn: &Connection, id: i64, instance: Option<i64>, pid: Optio
     if !event_exists(conn, id)? {
         return Ok(json!({"ok": true, "query": "resource_series", "found": false, "id": id, "units": units()}));
     }
+    let explicit = instance.is_some() || pid.is_some();
+    let subject_expr = if has_column(conn, "resource_anomaly_actors", "subject") {
+        "a.subject"
+    } else {
+        "0"
+    };
     let mut matches: Vec<(i64, String, i64, i64, i64)> = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT i.id, i.name, i.pid, i.created_at, i.generation, i.creation_known
+    let mut stmt = conn.prepare(&format!(
+        "SELECT i.id, i.name, i.pid, i.created_at, i.generation, {subject_expr}
          FROM resource_anomaly_actors a
          JOIN process_instances i ON i.id = a.instance_id
          WHERE a.event_id = ?1",
-    )?;
+    ))?;
     let rows = stmt.query_map([id], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1264,24 +1451,42 @@ pub fn series_json(conn: &Connection, id: i64, instance: Option<i64>, pid: Optio
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
             r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(5)? != 0,
         ))
     })?;
     for row in rows {
-        let (iid, name, ipid, created, generation, known) = row?;
-        let hit = instance.is_some_and(|v| v == iid)
-            || (instance.is_none() && pid.is_some_and(|p| p as i64 == ipid) && created_at.map(|c| c == created).unwrap_or(true));
+        let (iid, name, ipid, created, generation, subject) = row?;
+        // C2: 不指定进程时只返回触发主体。句柄更高的其他进程不能顶上。
+        let hit = if let Some(v) = instance {
+            v == iid
+        } else if let Some(p) = pid {
+            p as i64 == ipid && created_at.map(|c| c == created).unwrap_or(true)
+        } else {
+            subject
+        };
         if hit {
-            matches.push((iid, name.clone(), ipid, created, generation));
-            let _ = known;
+            matches.push((iid, name, ipid, created, generation));
         }
     }
-    if pid.is_some() && created_at.is_none() && matches.len() > 1 {
+    if !explicit && matches.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_series",
+            "found": false,
+            "reason": "no_subject",
+            "id": id,
+            "units": units(),
+            "complete": true,
+            "note": "这次异常没有记下主体进程。",
+        }));
+    }
+    if matches.len() > 1 && ((pid.is_some() && created_at.is_none()) || !explicit) {
         return Ok(json!({
             "ok": true,
             "query": "resource_series",
             "found": true,
             "ambiguous": true,
+            "reason": if explicit { "pid" } else { "subject" },
             "id": id,
             "units": units(),
             "candidates": matches.iter().map(|(iid, name, ipid, created, generation)| json!({
@@ -1330,6 +1535,57 @@ pub fn series_json(conn: &Connection, id: i64, instance: Option<i64>, pid: Optio
         },
         "points": points.iter().map(series_point_json).collect::<Vec<_>>(),
         "system_points": system.map(|rows| rows.iter().map(sys_point_json).collect::<Vec<_>>()),
+    }))
+}
+
+pub fn event_id_for_instance(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    pid: u32,
+    created_at: i64,
+) -> anyhow::Result<Option<i64>> {
+    if !tables_ready(conn) {
+        return Ok(None);
+    }
+    let order = if has_column(conn, "resource_anomaly_actors", "subject") {
+        "a.subject DESC, e.triggered_ms DESC"
+    } else {
+        "e.triggered_ms DESC"
+    };
+    let sql = format!(
+        "SELECT e.id FROM resource_anomaly_events e
+         JOIN resource_anomaly_actors a ON a.event_id = e.id
+         JOIN process_instances i ON i.id = a.instance_id
+         WHERE i.pid=?1 AND i.created_at=?2
+           AND e.triggered_ms>=?3 AND e.triggered_ms<=?4
+         ORDER BY {order}
+         LIMIT 1"
+    );
+    Ok(conn
+        .query_row(&sql, params![pid, created_at, from_ms, to_ms], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn instance_identity(conn: &Connection, instance_id: i64) -> anyhow::Result<Option<Value>> {
+    if !minutes_ready(conn) && !tables_ready(conn) {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT name, pid, created_at, generation FROM process_instances WHERE id=?1",
+            [instance_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(name, pid, created, generation)| {
+        json!({
+            "instance_id": instance_id,
+            "name": name,
+            "pid": pid,
+            "created_at": created,
+            "generation": generation,
+        })
     }))
 }
 
@@ -1474,22 +1730,29 @@ fn metric_triplet(start: Option<i64>, peak: Option<i64>, end: Option<i64>) -> Va
 }
 
 fn load_actors(conn: &Connection, event_id: i64) -> anyhow::Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
-        "SELECT i.id, i.pid, i.created_at, i.generation, i.creation_known, i.name,
-                i.parent_pid, i.parent_created_at, i.parent_known, i.first_seen_ms, i.last_seen_ms,
-                a.role, a.parent_instance_id, a.parent_link, a.exited, a.recovered, a.born_in_window,
-                a.data_complete, a.attribution,
-                a.handles_start, a.handles_peak, a.handles_end, a.handles_peak_ms, a.handles_growth, a.handles_released, a.handles_released_on_exit,
-                a.commit_start, a.commit_peak, a.commit_end, a.commit_peak_ms, a.commit_growth, a.commit_released, a.commit_released_on_exit,
-                a.threads_start, a.threads_peak, a.threads_end, a.threads_peak_ms, a.threads_growth, a.threads_released,
-                a.ws_start, a.ws_peak, a.ws_end, a.private_ws_start, a.private_ws_peak, a.private_ws_end,
-                a.cpu_peak_x100, a.tree_handles_peak, a.tree_handles_peak_ms, a.tree_handles_growth,
-                a.tree_commit_peak, a.tree_commit_peak_ms, a.tree_commit_growth, a.rank_handles
-         FROM resource_anomaly_actors a
-         JOIN process_instances i ON i.id = a.instance_id
-         WHERE a.event_id = ?1
-         ORDER BY COALESCE(a.rank_handles, 100000), i.pid",
-    )?;
+    let subject_expr = if has_column(conn, "resource_anomaly_actors", "subject") {
+        "a.subject"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT i.id, i.pid, i.created_at, i.generation, i.creation_known, i.name, \
+                i.parent_pid, i.parent_created_at, i.parent_known, i.first_seen_ms, i.last_seen_ms, \
+                a.role, a.parent_instance_id, a.parent_link, a.exited, a.recovered, a.born_in_window, \
+                a.data_complete, a.attribution, \
+                a.handles_start, a.handles_peak, a.handles_end, a.handles_peak_ms, a.handles_growth, a.handles_released, a.handles_released_on_exit, \
+                a.commit_start, a.commit_peak, a.commit_end, a.commit_peak_ms, a.commit_growth, a.commit_released, a.commit_released_on_exit, \
+                a.threads_start, a.threads_peak, a.threads_end, a.threads_peak_ms, a.threads_growth, a.threads_released, \
+                a.ws_start, a.ws_peak, a.ws_end, a.private_ws_start, a.private_ws_peak, a.private_ws_end, \
+                a.cpu_peak_x100, a.tree_handles_peak, a.tree_handles_peak_ms, a.tree_handles_growth, \
+                a.tree_commit_peak, a.tree_commit_peak_ms, a.tree_commit_growth, a.rank_handles, \
+                {subject_expr} \
+         FROM resource_anomaly_actors a \
+         JOIN process_instances i ON i.id = a.instance_id \
+         WHERE a.event_id = ?1 \
+         ORDER BY COALESCE(a.rank_handles, 100000), i.pid"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([event_id], |r| {
         let created = r.get::<_, i64>(2)?;
         let known = r.get::<_, i64>(4)? != 0;
@@ -1514,6 +1777,7 @@ fn load_actors(conn: &Connection, event_id: i64) -> anyhow::Result<Vec<Value>> {
                 "link": r.get::<_, String>(13)?,
             },
             "role": r.get::<_, String>(11)?,
+            "subject": r.get::<_, i64>(53)? != 0,
             "parent_link": r.get::<_, String>(13)?,
             "exited": r.get::<_, i64>(14)? != 0,
             "recovered": r.get::<_, i64>(15)? != 0,
@@ -1863,6 +2127,7 @@ mod tests {
         assert_eq!(actor["handles"]["peak"], peak);
         assert_eq!(actor["handles"]["end"], end);
         assert_eq!(actor["identity"]["name"], name);
+        assert_eq!(actor["subject"], true);
         assert_eq!(actor["exited"], true);
         let listed = events_json(
             &conn,
@@ -1883,6 +2148,10 @@ mod tests {
         let series = series_json(&conn, id, None, Some(50), Some(100)).unwrap();
         assert_eq!(series["found"], true);
         assert!(series["points"].as_array().unwrap().len() >= 3);
+        assert_eq!(listed["events"][0]["subject"], "quiet.exe");
+        let bare = series_json(&conn, id, None, None, None).unwrap();
+        assert_eq!(bare["identity"]["name"], "quiet.exe");
+        assert!(bare["points"].as_array().unwrap().len() >= 3);
         let recovery = recovery_json(&conn, id).unwrap();
         assert_eq!(recovery["exited"], true);
         let empty = Connection::open_in_memory().unwrap();
@@ -2006,7 +2275,161 @@ mod tests {
         let missing = history_series_json(&conn, 4, 41, 0, 0, 120_000, "handles").unwrap();
         assert_eq!(missing["available"], false);
         assert!(missing["points"].as_array().unwrap().is_empty());
+        let inside = history_rank_json(&conn, 1_000, 59_000, "handles", None, 10).unwrap();
+        assert_eq!(inside["minutes"], 1, "a range that starts after the minute boundary still includes that minute");
         drop(conn);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    // C2: 秒级曲线不带身份时只能是触发主体；同名的另一个实例不能被句柄排行顶替。
+    fn series_without_identity_is_the_subject_not_the_highest_handle() {
+        let conn = mem_conn();
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 1_700_000_000_000i64;
+        let host = |handles: u32| TableProcess {
+            pid: 7,
+            parent_pid: 0,
+            name: "host.exe".into(),
+            created_at: 70,
+            cpu_time_100ns: 0,
+            working_set: 1024,
+            commit_bytes: 2048,
+            private_working_set: 1024,
+            handle_count: handles,
+            thread_count: 4,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        let child = |handles: u32| TableProcess {
+            pid: 8,
+            parent_pid: 7,
+            name: "twin.exe".into(),
+            created_at: 80,
+            cpu_time_100ns: 0,
+            working_set: 1024,
+            commit_bytes: 2048,
+            private_working_set: 1024,
+            handle_count: handles,
+            thread_count: 2,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        let other = TableProcess {
+            pid: 9,
+            parent_pid: 0,
+            name: "twin.exe".into(),
+            created_at: 90,
+            cpu_time_100ns: 0,
+            working_set: 1024,
+            commit_bytes: 2048,
+            private_working_set: 1024,
+            handle_count: 9_000,
+            thread_count: 2,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        for (i, handles) in [10u32, 10, 10, 80].into_iter().enumerate() {
+            feed(&mut tr, t0 + i as i64 * 1000, &[host(2_000), child(handles), other.clone()]);
+        }
+        let snap = tr.take_snapshots().into_iter().last().expect("subject event");
+        let subject = snap.actors.iter().find(|a| a.subject).expect("subject flag");
+        assert_eq!(subject.name, "twin.exe");
+        assert_eq!(subject.pid, 8);
+        let id = apply_snapshot(&conn, &snap).unwrap();
+        let bare = series_json(&conn, id, None, None, None).unwrap();
+        assert_eq!(bare["found"], true);
+        assert_eq!(bare["ambiguous"], false);
+        assert_eq!(bare["identity"]["pid"], 8);
+        assert_eq!(bare["identity"]["name"], "twin.exe");
+        assert!(bare["points"].as_array().unwrap().len() >= 3);
+        let listed = events_json(
+            &conn,
+            &EventFilter { from_ms: 0, to_ms: i64::MAX, name: None, kind: None, limit: 10 },
+        )
+        .unwrap();
+        let event = listed["events"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap();
+        assert_eq!(event["subject"], "twin.exe");
+        assert_eq!(event["subject_pid"], 8);
+        let matched = event_id_for_instance(&conn, 0, i64::MAX, 8, 80).unwrap();
+        assert_eq!(matched, Some(id));
+        let other_id = event_id_for_instance(&conn, 0, i64::MAX, 9, 90).unwrap();
+        assert_eq!(other_id, None);
+        let rank = rank_json(&conn, id, "handles").unwrap();
+        assert_eq!(rank["actors"][0]["identity"]["pid"], 8);
+        assert!(rank["actors"][0]["handles"]["growth"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    // C2: 以父进程为根的树峰值要能从分钟查询里读到，即使它上面还有祖先进程。
+    fn history_keeps_parent_link_and_parent_rooted_tree_peak() {
+        let conn = mem_conn();
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let grand = crate::resource_history::ProcSample {
+            key: crate::resource_history::InstKey { pid: 1, created_at: 10, generation: 0 },
+            name: "grand.exe".into(),
+            parent_pid: None,
+            parent_created_at: None,
+            parent_known: false,
+            cpu_x100: Some(1),
+            handles: Some(10),
+            threads: Some(1),
+            commit: Some(100),
+            working_set: Some(80),
+            private_ws: Some(70),
+            read_delta: Some(0),
+            write_delta: Some(0),
+        };
+        let mut parent = grand.clone();
+        parent.key.pid = 2;
+        parent.key.created_at = 20;
+        parent.name = "parent.exe".into();
+        parent.parent_pid = Some(1);
+        parent.parent_created_at = Some(10);
+        parent.parent_known = true;
+        let mut child = grand.clone();
+        child.key.pid = 3;
+        child.key.created_at = 30;
+        child.name = "child.exe".into();
+        child.parent_pid = Some(2);
+        child.parent_created_at = Some(20);
+        child.parent_known = true;
+        let push = |hist: &mut crate::resource_history::MinuteHistory, ts: i64, g: u32, p: u32, c: u32| {
+            let mut grand = grand.clone();
+            let mut parent = parent.clone();
+            let mut child = child.clone();
+            grand.handles = Some(g);
+            parent.handles = Some(p);
+            child.handles = Some(c);
+            hist.push(&crate::resource_history::HistoryTick {
+                ts_ms: ts,
+                gap: false,
+                procs: vec![grand, parent, child],
+                sys_handles: Some(100),
+                sys_avail: None,
+                sys_commit: None,
+            });
+        };
+        push(&mut hist, 1_000, 10, 10, 1);
+        push(&mut hist, 2_000, 10, 10, 100);
+        push(&mut hist, 3_000, 10, 80, 10);
+        let minute = hist.preview().unwrap();
+        write_minute(&conn, &minute).unwrap();
+        let at = history_at_json(&conn, 2_500, 0, "handles", None).unwrap();
+        assert_eq!(at["process_count"], 3);
+        assert_eq!(at["rows"].as_array().unwrap().len(), 3);
+        let parent_row = at["rows"].as_array().unwrap().iter().find(|row| row["name"] == "parent.exe").unwrap();
+        assert_eq!(parent_row["parent"]["pid"], 1);
+        assert_eq!(parent_row["parent"]["known"], true);
+        assert_eq!(parent_row["children_in_minute"], 1);
+        assert_eq!(parent_row["tree_handles"]["peak"], 110);
+        assert_eq!(parent_row["tree_handles"]["basis"], "aligned_sum");
+        let grand_row = at["rows"].as_array().unwrap().iter().find(|row| row["name"] == "grand.exe").unwrap();
+        assert_eq!(grand_row["tree_handles"]["peak"], 120);
+        assert_ne!(parent_row["tree_handles"]["peak"], grand_row["tree_handles"]["peak"]);
+        let top = history_at_json(&conn, 2_500, 1, "pid", None).unwrap();
+        assert_eq!(top["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(top["truncated"], true);
+        assert_eq!(top["rows"][0]["pid"], 1);
     }
 }

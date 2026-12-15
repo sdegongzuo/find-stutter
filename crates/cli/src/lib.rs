@@ -220,12 +220,17 @@ pub enum Commands {
         db: Option<String>,
     },
 
-    /// C2: 某一分钟里各进程的资源统计，不是那一秒的快照
+    /// C2: 某一分钟里各进程的资源统计，不是那一秒的快照。--limit 0 返回这一分钟的全部进程
     HistoryAt {
         #[arg(long)]
         at: String,
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
+        /// handles、memory、growth、name 或 pid。默认按句柄从高到低，避免只剩 PID 最小的一段
+        #[arg(long, default_value = "handles")]
+        sort: String,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         db: Option<String>,
     },
@@ -454,8 +459,8 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
             })?);
             Ok(DispatchOutcome::Done)
         }
-        Some(Commands::HistoryAt { at, limit, db }) => {
-            println_json(&resource_cmd::history_at(at, *limit, db.as_deref())?);
+        Some(Commands::HistoryAt { at, limit, sort, name, db }) => {
+            println_json(&resource_cmd::history_at(at, *limit, sort, name.as_deref(), db.as_deref())?);
             Ok(DispatchOutcome::Done)
         }
         Some(Commands::HistorySeries { pid, created, generation, from, to, metric, db }) => {

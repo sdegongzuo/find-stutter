@@ -80,10 +80,16 @@ pub fn history_rank(args: HistoryRangeArgs<'_>) -> anyhow::Result<serde_json::Va
     resource_store::history_rank_json(&conn, from_ms, to_ms, args.metric, args.name, args.limit)
 }
 
-pub fn history_at(at: &str, limit: usize, db: Option<&str>) -> anyhow::Result<serde_json::Value> {
+pub fn history_at(
+    at: &str,
+    limit: usize,
+    sort: &str,
+    name: Option<&str>,
+    db: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
     let ts = parse_time_arg(at).ok_or_else(|| anyhow::anyhow!("无法解析 --at \"{at}\""))?;
     let conn = open(db)?;
-    resource_store::history_at_json(&conn, ts.timestamp_millis(), limit)
+    resource_store::history_at_json(&conn, ts.timestamp_millis(), limit, sort, name)
 }
 
 pub fn history_series(

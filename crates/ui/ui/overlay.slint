@@ -3342,6 +3342,8 @@ export component Analysis inherits Window {
     in property <int> rh-view: 0;
     in property <int> rh-range: 3;
     in property <int> rh-filter: 0;
+    in property <int> rh-lens: 0;
+    in property <int> rh-sort: 0;
     in property <int> rh-selected: -1;
     in-out property <string> rh-query: "";
     in property <string> rh-coverage: "";
@@ -3356,8 +3358,11 @@ export component Analysis inherits Window {
     callback resource-mode-changed(bool);
     callback rh-range-picked(int);
     callback rh-filter-picked(int);
+    callback rh-lens-picked(int);
+    callback rh-sort-picked(int);
     callback rh-search-changed(string);
     callback rh-row-picked(int);
+    callback rh-subrow-picked(int);
     callback rh-back();
     callback rh-open-minute(int);
     callback rh-open-process(int);
@@ -3797,6 +3802,8 @@ export component Analysis inherits Window {
                 view: root.rh-view;
                 range-index: root.rh-range;
                 filter-index: root.rh-filter;
+                lens-index: root.rh-lens;
+                sort-index: root.rh-sort;
                 selected-id: root.rh-selected;
                 query <=> root.rh-query;
                 coverage: root.rh-coverage;
@@ -3809,8 +3816,11 @@ export component Analysis inherits Window {
                 subrows: root.rh-subrows;
                 range-picked(i) => { root.rh-range-picked(i); }
                 filter-picked(i) => { root.rh-filter-picked(i); }
+                lens-picked(i) => { root.rh-lens-picked(i); }
+                sort-picked(i) => { root.rh-sort-picked(i); }
                 search-changed(text) => { root.rh-search-changed(text); }
                 row-picked(id) => { root.rh-row-picked(id); }
+                subrow-picked(id) => { root.rh-subrow-picked(id); }
                 back => { root.rh-back(); }
                 open-minute(id) => { root.rh-open-minute(id); }
                 open-process(id) => { root.rh-open-process(id); }
