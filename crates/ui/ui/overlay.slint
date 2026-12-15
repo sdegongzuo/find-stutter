@@ -3350,6 +3350,10 @@ export component Analysis inherits Window {
     in property <string> rh-banner: "";
     in property <string> rh-detail-title: "";
     in property <string> rh-detail-note: "";
+    in property <string> rh-diag-trend: "";
+    in property <string> rh-diag-context: "";
+    in property <string> rh-diag-deep: "";
+    in property <bool> rh-can-inspect: false;
     in property <image> rh-chart;
     in property <bool> rh-has-chart: false;
     in property <[HistEvent]> rh-rows: [];
@@ -3366,6 +3370,7 @@ export component Analysis inherits Window {
     callback rh-back();
     callback rh-open-minute(int);
     callback rh-open-process(int);
+    callback rh-inspect-live(int);
 
     in-out property <bool> pinned: false;
     in-out property <bool> is-maximized: false;
@@ -3810,6 +3815,10 @@ export component Analysis inherits Window {
                 banner: root.rh-banner;
                 detail-title: root.rh-detail-title;
                 detail-note: root.rh-detail-note;
+                diag-trend: root.rh-diag-trend;
+                diag-context: root.rh-diag-context;
+                diag-deep: root.rh-diag-deep;
+                can-inspect: root.rh-can-inspect;
                 chart: root.rh-chart;
                 has-chart: root.rh-has-chart;
                 rows: root.rh-rows;
@@ -3824,6 +3833,7 @@ export component Analysis inherits Window {
                 back => { root.rh-back(); }
                 open-minute(id) => { root.rh-open-minute(id); }
                 open-process(id) => { root.rh-open-process(id); }
+                inspect-live(id) => { root.rh-inspect-live(id); }
             }
 
             if !root.resource-mode: VerticalLayout {

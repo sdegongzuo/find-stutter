@@ -56,10 +56,10 @@ component HistLine inherits Rectangle {
         padding-left: 8px;
         padding-right: 8px;
         spacing: 8px;
-        Text { width: 118px; text: root.data.time; color: #475467; font-size: 12px; vertical-alignment: center; overflow: elide; }
+        Text { width: 156px; text: root.data.time; color: #475467; font-size: 12px; vertical-alignment: center; overflow: elide; }
         Text { horizontal-stretch: 1; text: root.data.name; color: #18202c; font-size: 12.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
-        Text { width: 92px; text: root.data.kind; color: #475467; font-size: 12px; vertical-alignment: center; overflow: elide; }
-        Text { width: 132px; text: root.data.delta; color: #18202c; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+        Text { width: 124px; text: root.data.kind; color: #475467; font-size: 12px; vertical-alignment: center; overflow: elide; }
+        Text { width: 156px; text: root.data.delta; color: #18202c; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
         Text { width: 72px; text: root.data.status; color: #475467; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
     }
 }
@@ -76,6 +76,10 @@ export component ResourceHistoryPanel inherits Rectangle {
     in property <string> banner: "";
     in property <string> detail-title: "";
     in property <string> detail-note: "";
+    in property <string> diag-trend: "";
+    in property <string> diag-context: "";
+    in property <string> diag-deep: "";
+    in property <bool> can-inspect: false;
     in property <image> chart;
     in property <bool> has-chart: false;
     in property <[HistEvent]> rows: [];
@@ -91,6 +95,7 @@ export component ResourceHistoryPanel inherits Rectangle {
     callback back();
     callback open-minute(int);
     callback open-process(int);
+    callback inspect-live(int);
 
     background: transparent;
 
@@ -134,7 +139,7 @@ export component ResourceHistoryPanel inherits Rectangle {
                 q-in := LineEdit {
                     width: 100%;
                     height: 100%;
-                    placeholder-text: root.view == 2 ? "进程名或 PID" : root.lens-index == 1 ? "时间" : "进程名";
+                    placeholder-text: root.view == 2 ? "名称 / PID / 角色" : root.lens-index == 1 ? "时间" : "名称 / 类型 / 角色";
                     text <=> root.query;
                     edited(text) => { root.search-changed(text); }
                 }
@@ -178,10 +183,10 @@ export component ResourceHistoryPanel inherits Rectangle {
                     padding-left: 8px;
                     padding-right: 8px;
                     spacing: 8px;
-                    Text { width: 118px; text: "时间"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
+                    Text { width: 156px; text: "时间"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
                     Text { horizontal-stretch: 1; text: "进程"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
-                    Text { width: 92px; text: "类型"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
-                    Text { width: 132px; text: "变化"; color: #98a2b3; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; }
+                    Text { width: 124px; text: "类型"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
+                    Text { width: 156px; text: "变化"; color: #98a2b3; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; }
                     Text { width: 72px; text: "结果"; color: #98a2b3; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; }
                 }
                 ListView {
@@ -204,24 +209,56 @@ export component ResourceHistoryPanel inherits Rectangle {
                     spacing: 8px;
                     HorizontalLayout {
                         spacing: 8px;
+                        alignment: start;
                         HistChip { label: "返回"; clicked => { root.back(); } }
                         if root.view == 1: HistChip { label: "这一分钟"; clicked => { root.open-minute(root.selected-id); } }
                         if root.view == 1: HistChip { label: "这个进程"; clicked => { root.open-process(root.selected-id); } }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.detail-title;
-                            color: #18202c;
-                            font-size: 14px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
+                        if root.view == 1 && root.can-inspect: HistChip { label: "现场深查"; clicked => { root.inspect-live(root.selected-id); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.detail-title != "": Text {
+                        text: root.detail-title;
+                        color: #18202c;
+                        font-size: 14px;
+                        font-weight: 700;
+                        wrap: word-wrap;
                     }
                     if root.detail-note != "": Text {
                         text: root.detail-note;
                         color: #526071;
                         font-size: 12px;
                         wrap: word-wrap;
+                    }
+                    if root.diag-trend != "" || root.diag-context != "" || root.diag-deep != "": Rectangle {
+                        background: #f8fafc;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #e5e9f0;
+                        VerticalLayout {
+                            padding: 8px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            if root.diag-trend != "": Text {
+                                text: root.diag-trend;
+                                color: #18202c;
+                                font-size: 12px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            if root.diag-context != "": Text {
+                                text: root.diag-context;
+                                color: #344054;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.diag-deep != "": Text {
+                                text: root.diag-deep;
+                                color: #344054;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                     ListView {
                         vertical-stretch: 1;
