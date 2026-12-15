@@ -282,13 +282,16 @@ fn parent_exit_leaves_the_child_attributable() {
     let mut session = Session::new();
     session.pump(1.0);
     let mut parent = fixture()
-        .args(["children", "--count", "1", "--handles", "220", "--hold-ms", "1800", "--parent-exit-first"])
+        .args(["children", "--count", "1", "--handles", "220", "--hold-ms", "4500", "--parent-exit-first"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let parent_pid = parent.id();
     let mut stdout = parent.stdout.take().unwrap();
-    session.pump(0.6);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(6) {
+        session.pump(0.4);
+    }
     let _ = parent.wait();
     let mut text = String::new();
     use std::io::Read;

@@ -146,6 +146,8 @@ pub struct ProcMinute {
     pub weight_ms: u64,
     pub gap: bool,
     pub exited: bool,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
     pub cpu: Level,
     pub handles: Level,
     pub threads: Level,
@@ -192,6 +194,7 @@ struct Live {
     parent_pid: Option<u32>,
     parent_created_at: Option<u64>,
     parent_known: bool,
+    first_ts: Option<i64>,
     last_ts: Option<i64>,
     exited: bool,
     gap: bool,
@@ -306,6 +309,7 @@ impl MinuteHistory {
             parent_pid: proc.parent_pid,
             parent_created_at: proc.parent_created_at,
             parent_known: proc.parent_known,
+            first_ts: None,
             last_ts: None,
             exited: false,
             gap: false,
@@ -331,6 +335,10 @@ impl MinuteHistory {
             live.name.clone_from(&proc.name);
         }
         live.exited = false;
+        // C2: 同一分钟里要记住第一次采到的时刻。跨分钟后 samples 会清零，不能沿用上一分钟的起点。
+        if live.samples == 0 {
+            live.first_ts = Some(ts);
+        }
         live.samples += 1;
         if gap {
             live.gap = true;
@@ -473,6 +481,7 @@ impl MinuteHistory {
         for live in self.live.values_mut() {
             live.gap = false;
             live.samples = 0;
+            live.first_ts = None;
             live.cpu = Level::new();
             live.handles = Level::new();
             live.threads = Level::new();
@@ -504,6 +513,8 @@ impl MinuteHistory {
                 weight_ms: live.handles.weight_ms,
                 gap: live.gap,
                 exited: live.exited,
+                first_seen_ms: live.first_ts.unwrap_or(start),
+                last_seen_ms: live.last_ts.unwrap_or(start),
                 cpu: live.cpu.clone(),
                 handles: live.handles.clone(),
                 threads: live.threads.clone(),

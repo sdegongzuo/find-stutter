@@ -632,7 +632,8 @@ pub fn write_minute(conn: &Connection, minute: &ClosedMinute) -> anyhow::Result<
     let tx = conn.unchecked_transaction()?;
     let mut ids = std::collections::HashMap::new();
     for proc in &minute.procs {
-        let id = upsert_proc(&tx, proc, minute.start_ms)?;
+        // C2: 身份上的首次、末次必须是这一分钟里真正采到的时刻，不能写成整分钟起点。
+        let id = upsert_proc(&tx, proc, proc.first_seen_ms, proc.last_seen_ms)?;
         if id > u32::MAX as i64 {
             anyhow::bail!("process instance id does not fit");
         }
@@ -654,7 +655,12 @@ pub fn write_minute(conn: &Connection, minute: &ClosedMinute) -> anyhow::Result<
     Ok(())
 }
 
-fn upsert_proc(conn: &Connection, proc: &crate::resource_history::ProcMinute, seen_ms: i64) -> anyhow::Result<i64> {
+fn upsert_proc(
+    conn: &Connection,
+    proc: &crate::resource_history::ProcMinute,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+) -> anyhow::Result<i64> {
     let known = proc.key.created_at != 0;
     conn.execute(
         "INSERT INTO process_instances (
@@ -677,8 +683,8 @@ fn upsert_proc(conn: &Connection, proc: &crate::resource_history::ProcMinute, se
             proc.parent_pid,
             proc.parent_created_at.map(|v| v as i64),
             i64::from(proc.parent_known),
-            seen_ms,
-            seen_ms,
+            first_seen_ms,
+            last_seen_ms,
         ],
     )?;
     Ok(conn.query_row(
@@ -831,6 +837,18 @@ pub fn history_coverage_json(conn: &Connection) -> anyhow::Result<Value> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    // C2: 最新一块若还没标完成，查询已经能读到当前这一分钟，不能再报告未包含。
+    let includes_open_minute = match newest {
+        Some(ms) => {
+            let flags: i64 = conn.query_row(
+                "SELECT flags FROM resource_minute_blocks WHERE minute_ms=?1",
+                [ms],
+                |r| r.get(0),
+            )?;
+            flags & 1 == 0
+        }
+        None => false,
+    };
     Ok(json!({
         "precision": "minute",
         "source": "resource_minute_blocks",
@@ -838,8 +856,8 @@ pub fn history_coverage_json(conn: &Connection) -> anyhow::Result<Value> {
         "newest_ms": newest,
         "minutes": count,
         "blob_bytes": bytes,
-        "includes_open_minute": false,
-        "note": "当前这一分钟要等采样窗口结束，或服务每几秒覆盖写入的未完成块。缺失的分钟不会被补成 0。",
+        "includes_open_minute": includes_open_minute,
+        "note": "includes_open_minute 为 true 时，最新一块是尚未结束的当前分钟，服务会继续覆盖写入。缺失的分钟不会被补成 0。",
     }))
 }
 
@@ -2279,6 +2297,71 @@ mod tests {
         assert_eq!(inside["minutes"], 1, "a range that starts after the minute boundary still includes that minute");
         drop(conn);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    // C2: 进程首次、末次采样时间必须是真正采到的时刻，不能被整分钟起点提前。
+    fn process_seen_times_follow_samples_not_the_minute_boundary() {
+        let conn = mem_conn();
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let proc = crate::resource_history::ProcSample {
+            key: crate::resource_history::InstKey { pid: 4, created_at: 40, generation: 0 },
+            name: "late.exe".into(),
+            parent_pid: None,
+            parent_created_at: None,
+            parent_known: false,
+            cpu_x100: Some(1),
+            handles: Some(10),
+            threads: Some(1),
+            commit: Some(100),
+            working_set: Some(80),
+            private_ws: Some(70),
+            read_delta: Some(0),
+            write_delta: Some(0),
+        };
+        let push = |hist: &mut crate::resource_history::MinuteHistory, ts: i64, handles: u32| {
+            let mut proc = proc.clone();
+            proc.handles = Some(handles);
+            hist.push(&crate::resource_history::HistoryTick {
+                ts_ms: ts,
+                gap: false,
+                procs: vec![proc],
+                sys_handles: Some(100),
+                sys_avail: None,
+                sys_commit: None,
+            })
+        };
+        push(&mut hist, 58_283, 10);
+        push(&mut hist, 59_100, 12);
+        let closed = push(&mut hist, 61_500, 14).unwrap();
+        write_minute(&conn, &closed).unwrap();
+        let open = hist.preview().unwrap();
+        let (first, last): (i64, i64) = conn
+            .query_row(
+                "SELECT first_seen_ms, last_seen_ms FROM process_instances WHERE pid=4",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(first, 58_283, "first sample was replaced by the minute boundary");
+        assert_eq!(last, 59_100, "last sample of the closed minute stayed at the minute boundary");
+        let coverage = history_coverage_json(&conn).unwrap();
+        assert_eq!(coverage["includes_open_minute"], false);
+        assert_eq!(coverage["newest_ms"], 0);
+        assert!(!open.complete);
+        write_minute(&conn, &open).unwrap();
+        let (first, last): (i64, i64) = conn
+            .query_row(
+                "SELECT first_seen_ms, last_seen_ms FROM process_instances WHERE pid=4",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(first, 58_283, "a later minute pulled the first sample back to its own boundary");
+        assert_eq!(last, 61_500, "the open minute did not advance the last sample");
+        let coverage = history_coverage_json(&conn).unwrap();
+        assert_eq!(coverage["includes_open_minute"], true);
+        assert_eq!(coverage["newest_ms"], 60_000);
     }
 
     #[test]

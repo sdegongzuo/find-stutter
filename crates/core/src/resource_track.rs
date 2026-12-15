@@ -486,10 +486,10 @@ impl ResourceTracker {
         self.ingest_rows(&input, gap);
         self.push_sys(&input, gap);
         self.evict(input.ts_ms);
-        if !gap {
-            let triggers = self.collect_triggers(input.ts_ms);
-            self.absorb(triggers, input.ts_ms);
-        } else {
+        // C2: 采样中断时仍要评估新出生的进程。已经在跟踪的进程由各自的间隔判断挡住，不会把中断当成增长。
+        let triggers = self.collect_triggers(input.ts_ms);
+        self.absorb(triggers, input.ts_ms);
+        if gap {
             self.mark_open_gap();
         }
         self.follow_open(gap);
@@ -619,7 +619,8 @@ impl ResourceTracker {
             if let Some(idx) = self.live.get(&key).copied() {
                 self.push_point(idx, input.ts_ms, row, cpu, gap);
             } else if let Some(idx) = self.alloc(key, row, input.ts_ms) {
-                let appeared = self.primed && !gap;
+                // C2: 创建时间晚于上一拍的进程是这中间才出现的。采样中断不能把它已经拿着的资源当成没有增长。
+                let appeared = self.primed && (!gap || born_since(row.created_at, self.last_ts));
                 self.slots[idx].appeared = appeared;
                 self.push_point(idx, input.ts_ms, row, cpu, gap);
             }
@@ -1964,6 +1965,25 @@ impl ResourceTracker {
         if slot.exited && slot.last_seen_ms <= target {
             return Some((0, now.saturating_sub(target).max(0)));
         }
+        // C2: 窗口内出生没有更早的基线。发现它的那一拍即使赶上采样中断，出生时的占用仍然是增长。
+        if slot.appeared {
+            let first = slot.points.front()?;
+            let cur_pt = slot.points.back()?;
+            let cur = if slot.exited { 0 } else { pick(cur_pt) };
+            let level = if slot.exited {
+                cur - pick(first)
+            } else {
+                slot.points.iter().map(|p| pick(p)).max().unwrap_or(cur)
+            };
+            if slot.points.len() == 1 {
+                return Some((level, 1000));
+            }
+            let span = now - first.ts_ms;
+            if span < 1000 {
+                return None;
+            }
+            return Some((level, span));
+        }
         if slot.points.iter().any(|p| p.ts_ms > target && p.gap_before) {
             return None;
         }
@@ -1975,18 +1995,6 @@ impl ResourceTracker {
                 return None;
             }
             return Some((cur - pick(past), span));
-        }
-        if slot.appeared {
-            let first = slot.points.front()?;
-            let span = now - first.ts_ms;
-            if slot.points.len() == 1 {
-                let delta = if slot.exited { cur - pick(first) } else { cur };
-                return Some((delta, 1000));
-            }
-            if span < 1000 {
-                return None;
-            }
-            return Some((cur - pick(first), span));
         }
         let first = slot.points.front()?;
         let span = now - first.ts_ms;
@@ -2128,6 +2136,18 @@ fn push_actor(ev: &mut OpenEvent, actor: EvActor) -> bool {
     }
     ev.actors.push(actor);
     true
+}
+
+fn filetime_unix_ms(filetime: u64) -> Option<i64> {
+    const UNIX_EPOCH_100NS: u64 = 11_644_473_600_000_0000;
+    let ticks = filetime.checked_sub(UNIX_EPOCH_100NS)?;
+    i64::try_from(ticks / 10_000).ok()
+}
+
+fn born_since(created_at: u64, previous_ms: Option<i64>) -> bool {
+    let Some(prev) = previous_ms else { return false };
+    let Some(created_ms) = filetime_unix_ms(created_at) else { return false };
+    created_ms.saturating_add(2_000) >= prev
 }
 
 fn point_from(p: &Pt) -> SeriesPoint {
@@ -3031,6 +3051,36 @@ mod tests {
         assert!(burst.exited);
         assert_eq!(burst.handles_released_on_exit, Some(200));
         assert_eq!(snap.unattributed_handles, Some(0));
+    }
+
+    #[test]
+    // C2: 父进程已经退出，子进程又正好在采样中断后第一次出现时，仍要记下句柄增长和启动者。
+    fn child_born_on_a_gap_after_the_parent_exits_is_still_recorded() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 1_700_000_000_000i64;
+        let parent_created = unix_ms_to_filetime(t0 - 5_000);
+        let child_created = unix_ms_to_filetime(t0 + 1_200);
+        let parent = row(1, parent_created, 0, "parent.exe", 10, 10, 1);
+        let child = row(2, child_created, 1, "child.exe", 220, 10, 1);
+        feed(&mut tr, t0, &[parent.clone()], Some(100), Some(100));
+        feed(&mut tr, t0 + 1_000, &[parent], Some(100), Some(100));
+        feed(&mut tr, t0 + 7_000, &[child], Some(320), Some(100));
+        let snaps = tr.take_snapshots();
+        let child_actor = snaps
+            .iter()
+            .flat_map(|snap| &snap.actors)
+            .find(|actor| actor.name == "child.exe")
+            .expect("child born during a gap was not recorded");
+        assert!(child_actor.handles_growth.unwrap_or(0) >= 150, "{child_actor:?}");
+        assert_eq!(child_actor.parent_pid, Some(1));
+        assert!(
+            snaps.iter().all(|snap| snap.actors.iter().all(|actor| actor.name != "parent.exe" || actor.handles_growth.unwrap_or(0) < 150)),
+            "the gap was turned into the parent's growth"
+        );
+    }
+
+    fn unix_ms_to_filetime(ms: i64) -> u64 {
+        (ms as u64).saturating_mul(10_000).saturating_add(11_644_473_600_000_0000)
     }
 
     #[test]
