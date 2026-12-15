@@ -77,6 +77,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     #[test]
+    // C2: 命令行查询必须和库里的记录一致，没有这张表时也要明确说查不到。
     fn commands_match_the_database_and_report_a_missing_schema() {
         let dir = std::path::PathBuf::from(r"D:\Temp\find-stutter-resource-tests");
         std::fs::create_dir_all(&dir).unwrap();

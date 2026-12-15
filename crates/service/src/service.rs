@@ -180,19 +180,20 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let tick = Duration::from_millis(config.sampling.interval_ms);
     let mut count: u64 = 0;
     let track_enabled = config.resource_track.enabled;
-    let (resource_tx, resource_thread) = if track_enabled {
+    let (resource_tx, resource_written, resource_thread) = if track_enabled {
         if let Err(e) = logger.prepare_resource_track() {
             warn!("prepare resource track failed: {}", e);
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(config.resource_track.max_queue.max(1) as usize);
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
         let db = config.storage.db_path.clone();
         let handle = std::thread::Builder::new()
             .name("resource-writer".into())
-            .spawn(move || find_stutter_core::resource_store::run_resource_writer(db, rx))
+            .spawn(move || find_stutter_core::resource_store::run_resource_writer(db, rx, Some(written_tx)))
             .ok();
-        (Some(tx), handle)
+        (Some(tx), Some(written_rx), handle)
     } else {
-        (None, None)
+        (None, None, None)
     };
     let mut resource_tracker = ResourceTracker::new(config.resource_track.clone());
 
@@ -236,19 +237,23 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 process_count: collector.sampled_process_count(),
             });
             if let Some(tx) = &resource_tx {
+                // C2: 只有写库线程确认落库的快照才算已发送，避免队列淘汰掉还没写进去的事件。
+                if let Some(rx) = &resource_written {
+                    let written: Vec<String> = rx.try_iter().flatten().collect();
+                    if !written.is_empty() {
+                        resource_tracker.ack_sent(&written);
+                    }
+                }
                 let batch = resource_tracker.take_snapshots();
-                let mut ok = Vec::new();
                 let mut failed = Vec::new();
                 for snap in batch {
-                    let key = snap.track_key.clone();
                     match tx.try_send(snap) {
-                        Ok(()) => ok.push(key),
+                        Ok(()) => {}
                         Err(std::sync::mpsc::TrySendError::Full(snap) | std::sync::mpsc::TrySendError::Disconnected(snap)) => {
                             failed.push(snap);
                         }
                     }
                 }
-                resource_tracker.ack_sent(&ok);
                 resource_tracker.return_unsent(failed);
             }
         }

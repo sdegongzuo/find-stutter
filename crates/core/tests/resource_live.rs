@@ -15,6 +15,10 @@ use serde_json::Value;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn cfg() -> ResourceTrackConfig {
     ResourceTrackConfig {
         post_secs: 2,
@@ -132,8 +136,9 @@ fn growth_of(actor: &Value, metric: &str) -> i64 {
 }
 
 #[test]
+// C2: 低资源进程退出后仍能按句柄暴涨找回，并保留释放与恢复记录。
 fn exited_low_resource_process_is_found_after_it_quits() {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock();
     let path = db_path("handles");
     let _ = std::fs::remove_file(&path);
     let mut session = Session::new();
@@ -190,8 +195,9 @@ fn exited_low_resource_process_is_found_after_it_quits() {
 }
 
 #[test]
+// C2: 分阶段增长、内存、子进程和同名进程都要能分别归因。
 fn staged_growth_memory_children_and_same_name() {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock();
     let path = db_path("more");
     let _ = std::fs::remove_file(&path);
     let mut session = Session::new();
@@ -268,8 +274,9 @@ fn staged_growth_memory_children_and_same_name() {
 }
 
 #[test]
+// C2: 父进程退出后子进程仍可归因到正确的父进程。
 fn parent_exit_leaves_the_child_attributable() {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock();
     let path = db_path("parent-exit");
     let _ = std::fs::remove_file(&path);
     let mut session = Session::new();
@@ -299,4 +306,46 @@ fn parent_exit_leaves_the_child_attributable() {
     let child = actor_by_pid(&conn, child_pid);
     assert!(growth_of(&child, "handles") >= 150, "{child}");
     assert_eq!(child["parent"]["pid"].as_i64(), Some(parent_pid as i64));
+}
+
+// C2: 拥有大量同级进程的应用短暂资源暴涨后退出，仍能准确找回该应用进程。
+#[test]
+fn crowded_app_spike_is_found_after_it_exits() {
+    let _guard = lock();
+    let path = db_path("crowded");
+    let _ = std::fs::remove_file(&path);
+    let mut session = Session::new();
+    session.pump(1.0);
+    let mut app = fixture()
+        .args([
+            "siblings",
+            "--count",
+            "110",
+            "--handles",
+            "500",
+            "--spike-ms",
+            "900",
+            "--hold-ms",
+            "2600",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = app.id();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        session.pump(0.2);
+    }
+    let status = app.wait().unwrap();
+    assert!(status.success());
+    session.pump(2.8);
+    let (conn, _) = session.save(&path);
+    let actor = actor_by_pid(&conn, pid);
+    assert_eq!(actor["exited"], true);
+    assert!(growth_of(&actor, "handles") >= 400, "crowded app lost its spike: {actor}");
+    let released = actor["handles"]["released_on_exit"].as_i64().unwrap_or(0);
+    assert!(released >= 400, "exit release not visible: {actor}");
+    let id = actor["event_id"].as_i64().unwrap();
+    let detail = resource_store::event_detail_json(&conn, id).unwrap();
+    assert_eq!(detail["event"]["trigger"]["missing_subjects"], 0, "{detail}");
 }

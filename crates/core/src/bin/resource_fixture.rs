@@ -19,9 +19,10 @@ fn main() {
         "staged" => staged(&args),
         "children" => children(&args),
         "same-name" => same_name(&args),
+        "siblings" => siblings(&args),
         "hold" => thread::sleep(Duration::from_millis(flag(&args, "--ms", 1000))),
         _ => {
-            eprintln!("usage: resource-fixture handles|memory|staged|children|same-name|hold");
+            eprintln!("usage: resource-fixture handles|memory|staged|children|same-name|siblings|hold");
             std::process::exit(2);
         }
     }
@@ -151,4 +152,29 @@ fn same_name(args: &[String]) {
     for child in &mut kids {
         let _ = child.wait();
     }
+}
+
+// C2: 模拟一个拥有大量同级进程的应用自己短暂暴涨后退出。
+fn siblings(args: &[String]) {
+    let count = flag(args, "--count", 100) as usize;
+    let hold = flag(args, "--hold-ms", 2500);
+    let handles = flag(args, "--handles", 400) as usize;
+    let spike_ms = flag(args, "--spike-ms", 900);
+    let exe = env::current_exe().expect("current exe");
+    let mut kids = Vec::new();
+    for _ in 0..count {
+        let child = Command::new(&exe)
+            .args(["hold", "--ms", &hold.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sibling");
+        kids.push(child);
+    }
+    println!("parent={} children={}", std::process::id(), count);
+    let _ = io::stdout().flush();
+    let owned = alloc_handles(handles);
+    thread::sleep(Duration::from_millis(spike_ms));
+    free_handles(owned);
 }

@@ -6,6 +6,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+// C2: 写库持续失败时最多留这么多待写事件重试，避免内存无限增长。
+const MAX_PENDING_WRITES: usize = 128;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS process_instances (
     id INTEGER PRIMARY KEY,
@@ -29,8 +32,13 @@ CREATE TABLE IF NOT EXISTS resource_anomaly_events (
     prev_track_key TEXT,
     started_ms INTEGER NOT NULL,
     triggered_ms INTEGER NOT NULL,
+    last_triggered_ms INTEGER,
     peak_ms INTEGER,
+    peak_metric TEXT,
     ended_ms INTEGER,
+    recovered_ms INTEGER,
+    coverage_start_ms INTEGER,
+    coverage_end_ms INTEGER,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     patterns TEXT NOT NULL,
@@ -112,6 +120,20 @@ CREATE TABLE IF NOT EXISTS resource_anomaly_series (
 
 pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // C2: 旧库升级时补上新语义列，历史事件保留为空而不是丢库。
+    ensure_column(conn, "last_triggered_ms", "INTEGER")?;
+    ensure_column(conn, "peak_metric", "TEXT")?;
+    ensure_column(conn, "recovered_ms", "INTEGER")?;
+    ensure_column(conn, "coverage_start_ms", "INTEGER")?;
+    ensure_column(conn, "coverage_end_ms", "INTEGER")?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, column: &str, decl: &str) -> anyhow::Result<()> {
+    if conn.prepare(&format!("SELECT {column} FROM resource_anomaly_events LIMIT 1")).is_ok() {
+        return Ok(());
+    }
+    conn.execute_batch(&format!("ALTER TABLE resource_anomaly_events ADD COLUMN {column} {decl}"))?;
     Ok(())
 }
 
@@ -137,19 +159,25 @@ pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Resu
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO resource_anomaly_events (
-            track_key, prev_track_key, started_ms, triggered_ms, peak_ms, ended_ms,
+            track_key, prev_track_key, started_ms, triggered_ms, last_triggered_ms,
+            peak_ms, peak_metric, ended_ms, recovered_ms, coverage_start_ms, coverage_end_ms,
             kind, status, patterns, metrics, trigger_json, complete, truncated, segment_index,
             sys_handles_start, sys_handles_peak, sys_handles_end,
             sys_avail_start, sys_avail_low, sys_avail_end,
             sys_commit_start, sys_commit_peak, sys_commit_end,
             unattributed_handles, updated_ms
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)
         ON CONFLICT(track_key) DO UPDATE SET
             prev_track_key=excluded.prev_track_key,
             started_ms=excluded.started_ms,
             triggered_ms=excluded.triggered_ms,
+            last_triggered_ms=excluded.last_triggered_ms,
             peak_ms=excluded.peak_ms,
+            peak_metric=excluded.peak_metric,
             ended_ms=excluded.ended_ms,
+            recovered_ms=excluded.recovered_ms,
+            coverage_start_ms=excluded.coverage_start_ms,
+            coverage_end_ms=excluded.coverage_end_ms,
             kind=excluded.kind,
             status=excluded.status,
             patterns=excluded.patterns,
@@ -174,8 +202,13 @@ pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Resu
             snap.prev_track_key,
             snap.started_ms,
             snap.triggered_ms,
+            snap.last_triggered_ms,
             snap.peak_ms,
+            snap.peak_metric,
             snap.ended_ms,
+            snap.recovered_ms,
+            snap.coverage_start_ms,
+            snap.coverage_end_ms,
             snap.kind,
             snap.status,
             snap.patterns_json,
@@ -346,7 +379,11 @@ fn parent_instance_id(conn: &Connection, actor: &PersistActor, ids: &[(u32, u64,
     Ok(id)
 }
 
-pub fn run_resource_writer(db: String, rx: std::sync::mpsc::Receiver<PersistSnapshot>) {
+pub fn run_resource_writer(
+    db: String,
+    rx: std::sync::mpsc::Receiver<PersistSnapshot>,
+    ack: Option<std::sync::mpsc::Sender<Vec<String>>>,
+) {
     let Ok(conn) = Connection::open(&db) else {
         log::warn!("resource writer could not open {db}");
         return;
@@ -359,7 +396,28 @@ pub fn run_resource_writer(db: String, rx: std::sync::mpsc::Receiver<PersistSnap
         log::warn!("resource schema init failed: {err}");
         return;
     }
-    while let Ok(first) = rx.recv() {
+    let mut pending: Vec<PersistSnapshot> = Vec::new();
+    let mut reported = false;
+    loop {
+        let first = if pending.is_empty() {
+            match rx.recv() {
+                Ok(snap) => snap,
+                Err(_) => break,
+            }
+        } else {
+            // C2: 写库失败的事件留在内存里重试，恢复后仍能查到；不能只打一条 warn 就丢掉。
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(snap) => snap,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    write_pending(&conn, &mut pending, &ack, &mut reported);
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    write_pending(&conn, &mut pending, &ack, &mut reported);
+                    break;
+                }
+            }
+        };
         let mut batch = vec![first];
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
@@ -374,12 +432,77 @@ pub fn run_resource_writer(db: String, rx: std::sync::mpsc::Receiver<PersistSnap
         }
         for key in order {
             if let Some(snap) = map.remove(&key) {
-                if let Err(err) = apply_snapshot(&conn, &snap) {
-                    log::warn!("resource snapshot write failed: {err}");
+                pending.push(snap);
+            }
+        }
+        write_pending(&conn, &mut pending, &ack, &mut reported);
+    }
+}
+
+fn write_pending(
+    conn: &Connection,
+    pending: &mut Vec<PersistSnapshot>,
+    ack: &Option<std::sync::mpsc::Sender<Vec<String>>>,
+    reported: &mut bool,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut failed = Vec::new();
+    let mut written = Vec::new();
+    for snap in std::mem::take(pending) {
+        match apply_snapshot(conn, &snap) {
+            Ok(_) => written.push(snap.track_key),
+            Err(err) => {
+                if !*reported {
+                    log::warn!("resource snapshot write failed, will retry: {err}");
+                    *reported = true;
+                } else {
+                    log::debug!("resource snapshot write retry failed: {err}");
                 }
+                failed.push(snap);
             }
         }
     }
+    if failed.is_empty() {
+        *reported = false;
+    }
+    let before = failed.len();
+    failed = keep_failed_snapshots(failed);
+    if failed.len() < before {
+        log::warn!(
+            "resource writer backlog over {MAX_PENDING_WRITES}, dropped {} in-progress snapshots",
+            before - failed.len()
+        );
+    }
+    *pending = failed;
+    if !written.is_empty() {
+        if let Some(tx) = ack {
+            let _ = tx.send(written);
+        }
+    }
+}
+
+fn keep_failed_snapshots(failed: Vec<PersistSnapshot>) -> Vec<PersistSnapshot> {
+    // C2: 同一事件只留最新一份。还在进行中的中间快照可以丢掉，已经结束的异常不能丢。
+    let mut newest = std::collections::HashMap::new();
+    for (i, snap) in failed.iter().enumerate() {
+        newest.insert(snap.track_key.clone(), i);
+    }
+    let mut kept = Vec::new();
+    for (i, snap) in failed.into_iter().enumerate() {
+        if newest.get(&snap.track_key) == Some(&i) {
+            kept.push(snap);
+        }
+    }
+    while kept.len() > MAX_PENDING_WRITES {
+        if let Some(pos) = kept.iter().position(|snap| snap.ended_ms.is_none()) {
+            kept.remove(pos);
+        } else {
+            break;
+        }
+    }
+    kept
 }
 
 pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<()> {
@@ -479,7 +602,8 @@ pub fn events_json(conn: &Connection, filter: &EventFilter) -> anyhow::Result<Va
     let mut stmt = conn.prepare(
         "SELECT DISTINCT e.id, e.started_ms, e.triggered_ms, e.peak_ms, e.ended_ms, e.kind, e.status,
                 e.patterns, e.metrics, e.complete, e.truncated, e.segment_index, e.prev_track_key,
-                e.sys_handles_start, e.sys_handles_peak, e.sys_handles_end, e.unattributed_handles
+                e.sys_handles_start, e.sys_handles_peak, e.sys_handles_end, e.unattributed_handles,
+                e.last_triggered_ms, e.recovered_ms, e.coverage_start_ms, e.coverage_end_ms, e.peak_metric
          FROM resource_anomaly_events e
          LEFT JOIN resource_anomaly_actors a ON a.event_id = e.id
          LEFT JOIN process_instances i ON i.id = a.instance_id
@@ -522,6 +646,13 @@ pub fn events_json(conn: &Connection, filter: &EventFilter) -> anyhow::Result<Va
                     "end": r.get::<_, Option<i64>>(15)?,
                 },
                 "unattributed_handles": r.get::<_, Option<i64>>(16)?,
+                "last_triggered_ms": r.get::<_, Option<i64>>(17)?,
+                "recovered_ms": r.get::<_, Option<i64>>(18)?,
+                "coverage": {
+                    "start_ms": r.get::<_, Option<i64>>(19)?,
+                    "end_ms": r.get::<_, Option<i64>>(20)?,
+                },
+                "peak_metric": r.get::<_, Option<String>>(21)?,
             }))
         },
     )?;
@@ -781,7 +912,8 @@ fn load_event(conn: &Connection, id: i64) -> anyhow::Result<Option<Value>> {
                 patterns, metrics, trigger_json, complete, truncated, segment_index,
                 sys_handles_start, sys_handles_peak, sys_handles_end,
                 sys_avail_start, sys_avail_low, sys_avail_end,
-                sys_commit_start, sys_commit_peak, sys_commit_end, unattributed_handles
+                sys_commit_start, sys_commit_peak, sys_commit_end, unattributed_handles,
+                last_triggered_ms, recovered_ms, coverage_start_ms, coverage_end_ms, peak_metric
          FROM resource_anomaly_events WHERE id=?1",
         [id],
         |r| {
@@ -817,6 +949,13 @@ fn load_event(conn: &Connection, id: i64) -> anyhow::Result<Option<Value>> {
                 },
                 "system_commit_bytes": metric_triplet(r.get(21)?, r.get(22)?, r.get(23)?),
                 "unattributed_handles": r.get::<_, Option<i64>>(24)?,
+                "last_triggered_ms": r.get::<_, Option<i64>>(25)?,
+                "recovered_ms": r.get::<_, Option<i64>>(26)?,
+                "coverage": {
+                    "start_ms": r.get::<_, Option<i64>>(27)?,
+                    "end_ms": r.get::<_, Option<i64>>(28)?,
+                },
+                "peak_metric": r.get::<_, Option<String>>(29)?,
             }))
         },
     ).optional()?;
@@ -1104,6 +1243,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 旧库升级必须保留历史，重开也不能把仍在进行的事件误判为中断。
     fn old_database_keeps_history_and_later_open_does_not_interrupt() {
         let dir = std::path::PathBuf::from(r"D:\Temp\find-stutter-resource-tests");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1164,6 +1304,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 保留策略先删明细曲线再删汇总事件，并限制曲线总字节。
     fn retention_drops_series_before_summaries_and_caps_bytes() {
         let conn = mem_conn();
         let snap = closed_snapshot();
@@ -1196,6 +1337,7 @@ mod tests {
     }
 
     #[test]
+    // C2: CLI 查询 JSON 必须与库里的行一致，Agent 才能直接分析。
     fn query_json_matches_the_stored_row() {
         let conn = mem_conn();
         let snap = closed_snapshot();
@@ -1214,6 +1356,9 @@ mod tests {
         assert_eq!(detail["ok"], true);
         assert_eq!(detail["units"]["handles"], "count");
         assert_eq!(detail["units"]["memory"], "bytes");
+        assert_eq!(detail["event"]["peak_metric"], "handles");
+        assert!(detail["event"]["last_triggered_ms"].as_i64().is_some());
+        assert!(detail["event"]["coverage"]["start_ms"].as_i64().is_some());
         let actor = detail["actors"].as_array().unwrap().iter().find(|a| a["identity"]["name"] == "quiet.exe").unwrap();
         assert_eq!(actor["handles"]["growth"], growth);
         assert_eq!(actor["handles"]["peak"], peak);
@@ -1245,5 +1390,38 @@ mod tests {
         let missing = events_json(&empty, &EventFilter { from_ms: 0, to_ms: 1, name: None, kind: None, limit: 1 }).unwrap();
         assert_eq!(missing["ok"], false);
         assert_eq!(missing["error"], "resource tables are not initialized");
+    }
+
+    // C2: 写库线程必须在事件真正落库后才回报已写，队列里的快照不能先被当成写成功。
+    #[test]
+    fn writer_acknowledges_only_after_the_event_is_stored() {
+        let dir = std::path::PathBuf::from(r"D:\Temp\find-stutter-resource-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("writer-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let db = path.display().to_string();
+        let handle = std::thread::spawn(move || run_resource_writer(db, rx, Some(ack_tx)));
+        let snap = closed_snapshot();
+        let key = snap.track_key.clone();
+        tx.send(snap).unwrap();
+        let acked = ack_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer ack");
+        assert!(acked.contains(&key));
+        drop(tx);
+        handle.join().unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let stored: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_anomaly_events WHERE track_key=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
     }
 }

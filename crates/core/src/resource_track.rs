@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SLOTS: usize = 4096;
 const MAX_POINTS: usize = 250_000;
-const MAX_ACTORS: usize = 48;
-const MAX_OPEN: usize = 8;
+// C2: 一次异常保留的进程上限。触发主体永远优先，其余角色按贡献排位，满了淘汰辅助进程。
+const MAX_ACTORS: usize = 96;
+const MAX_OPEN: usize = 32;
 const NAME_CAP: usize = 16_384;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -246,8 +247,13 @@ pub struct PersistSnapshot {
     pub prev_track_key: Option<String>,
     pub started_ms: i64,
     pub triggered_ms: i64,
+    pub last_triggered_ms: i64,
     pub peak_ms: Option<i64>,
+    pub peak_metric: String,
     pub ended_ms: Option<i64>,
+    pub recovered_ms: Option<i64>,
+    pub coverage_start_ms: i64,
+    pub coverage_end_ms: Option<i64>,
     pub kind: String,
     pub status: String,
     pub patterns_json: String,
@@ -323,6 +329,7 @@ struct Slot {
     high_anchor_ms: i64,
     max_handles: u32,
     max_commit: u64,
+    first_handles: u32,
     data_gap: bool,
 }
 
@@ -336,6 +343,7 @@ struct EvActor {
     last_seen_ms: i64,
     exited: bool,
     appeared: bool,
+    subject: bool,
     series: Vec<SeriesPoint>,
     data_gap: bool,
 }
@@ -345,11 +353,15 @@ struct OpenEvent {
     track_key: String,
     prev_track_key: Option<String>,
     started_ms: i64,
-    triggered_ms: i64,
+    first_triggered_ms: i64,
+    last_triggered_ms: i64,
     ended_ms: Option<i64>,
+    recovered_ms: Option<i64>,
     patterns: BTreeSet<Pattern>,
     metrics: BTreeSet<String>,
     roots: Vec<InstKey>,
+    subjects: Vec<InstKey>,
+    system: bool,
     actors: Vec<EvActor>,
     sys: Vec<SysSeriesPoint>,
     complete: bool,
@@ -363,12 +375,16 @@ struct OpenEvent {
     saw_gap: bool,
     window_ms: u64,
     trigger_delta: i64,
+    missing_subjects: u32,
+    settle_until_ms: Option<i64>,
 }
 
 struct Trigger {
     pattern: Pattern,
     metric: &'static str,
     root: Option<InstKey>,
+    subject: Option<InstKey>,
+    system: bool,
     actors: Vec<InstKey>,
     window_ms: u64,
     delta: i64,
@@ -407,7 +423,12 @@ pub struct ResourceTracker {
 impl ResourceTracker {
     pub fn new(cfg: ResourceTrackConfig) -> Self {
         let n = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-        let session = n << 32 | (std::process::id() as u64 & 0xffff_ffff);
+        // C2: 服务重启后 PID 可能被复用。事件键带上本次启动的纳秒时间和进程号，避免新事件覆盖旧事件。
+        let boot = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let session = boot ^ ((std::process::id() as u64) << 32) ^ n.rotate_left(17);
         Self {
             cfg,
             session,
@@ -447,7 +468,7 @@ impl ResourceTracker {
         if !input.processes_ok {
             self.broke = true;
             self.push_sys(&input, true);
-            self.mark_open_gap(input.ts_ms);
+            self.mark_open_gap();
             self.last_ts = Some(input.ts_ms);
             self.flush_due(input.ts_ms);
             return;
@@ -456,12 +477,12 @@ impl ResourceTracker {
         self.push_sys(&input, gap);
         self.evict(input.ts_ms);
         if !gap {
-            let triggers = self.collect_triggers(input.ts_ms, input.process_count);
+            let triggers = self.collect_triggers(input.ts_ms);
             self.absorb(triggers, input.ts_ms);
         } else {
-            self.mark_open_gap(input.ts_ms);
+            self.mark_open_gap();
         }
-        self.follow_open(input.ts_ms, gap);
+        self.follow_open(gap);
         self.finish_events(input.ts_ms);
         self.flush_due(input.ts_ms);
         self.broke = false;
@@ -536,7 +557,7 @@ impl ResourceTracker {
             };
             if let Some(idx) = self.live.get(&key).copied() {
                 self.push_point(idx, input.ts_ms, row, cpu, gap);
-            } else if let Some(idx) = self.alloc(key, row, input.ts_ms, gap) {
+            } else if let Some(idx) = self.alloc(key, row, input.ts_ms) {
                 let appeared = self.primed && !gap;
                 self.slots[idx].appeared = appeared;
                 self.push_point(idx, input.ts_ms, row, cpu, gap);
@@ -564,7 +585,9 @@ impl ResourceTracker {
                 continue;
             }
             let Some(pid) = self.slots[idx].parent_pid else { continue };
-            let (parent_pid, parent_created_at, known) = self.resolve_parent(pid, ts);
+            let created = self.slots[idx].key.created_at;
+            let first_seen = self.slots[idx].first_seen_ms;
+            let (parent_pid, parent_created_at, known) = self.resolve_parent(pid, created, first_seen, ts);
             if !known {
                 continue;
             }
@@ -591,12 +614,12 @@ impl ResourceTracker {
         InstKey { pid, created_at: 0, generation }
     }
 
-    fn alloc(&mut self, key: InstKey, row: &TableProcess, ts: i64, _gap: bool) -> Option<usize> {
+    fn alloc(&mut self, key: InstKey, row: &TableProcess, ts: i64) -> Option<usize> {
         if self.live.len() >= MAX_SLOTS {
             self.ring_capped = true;
             return None;
         }
-        let (parent_pid, parent_created_at, parent_known) = self.resolve_parent(row.parent_pid, ts);
+        let (parent_pid, parent_created_at, parent_known) = self.resolve_parent(row.parent_pid, row.created_at, ts, ts);
         let name_id = self.intern(&row.name);
         let slot = Slot {
             key,
@@ -623,6 +646,7 @@ impl ResourceTracker {
             high_anchor_ms: ts,
             max_handles: row.handle_count,
             max_commit: row.commit_bytes,
+            first_handles: row.handle_count,
             data_gap: false,
         };
         let idx = if let Some(i) = self.free_list.pop() {
@@ -636,13 +660,23 @@ impl ResourceTracker {
         Some(idx)
     }
 
-    fn resolve_parent(&self, parent_pid: u32, now: i64) -> (Option<u32>, Option<u64>, bool) {
+    fn resolve_parent(&self, parent_pid: u32, child_created_at: u64, child_first_seen_ms: i64, now: i64) -> (Option<u32>, Option<u64>, bool) {
         if parent_pid == 0 {
             return (None, None, false);
         }
         let mut best: Option<&Slot> = None;
         for slot in &self.slots {
             if slot.free || slot.key.pid != parent_pid {
+                continue;
+            }
+            // C2: PID 会被复用。父进程必须早于子进程出现且当时还活着，否则宁可不归因。
+            if slot.first_seen_ms > child_first_seen_ms {
+                continue;
+            }
+            if child_created_at != 0 && slot.key.created_at != 0 && slot.key.created_at > child_created_at {
+                continue;
+            }
+            if slot.exited && slot.last_seen_ms < child_first_seen_ms {
                 continue;
             }
             if best.is_none_or(|b| slot.last_seen_ms >= b.last_seen_ms) {
@@ -663,9 +697,6 @@ impl ResourceTracker {
 
     fn push_point(&mut self, idx: usize, ts: i64, row: &TableProcess, cpu: Option<u32>, gap: bool) {
         let slot = &mut self.slots[idx];
-        if slot.name_id == 0 && !row.name.is_empty() {
-            // name filled on the next intern from the caller when the slot is new
-        }
         let read_delta = match slot.last_read {
             Some(prev) if row.read_bytes >= prev => Some(row.read_bytes - prev),
             Some(_) => None,
@@ -786,7 +817,7 @@ impl ResourceTracker {
         self.free_list.push(idx);
     }
 
-    fn collect_triggers(&mut self, now: i64, _process_count: u32) -> Vec<Trigger> {
+    fn collect_triggers(&mut self, now: i64) -> Vec<Trigger> {
         let mut triggers = Vec::new();
         let cfg = self.cfg.clone();
         if let Some((delta, span)) = self.sys_delta(|s| s.handles.map(|v| v as i64), now, cfg.system_handle_window_ms) {
@@ -796,6 +827,8 @@ impl ResourceTracker {
                     pattern: Pattern::Spike,
                     metric: "system_handles",
                     root: None,
+                    subject: None,
+                    system: true,
                     actors,
                     window_ms: cfg.system_handle_window_ms,
                     delta,
@@ -808,6 +841,8 @@ impl ResourceTracker {
                     pattern: Pattern::Release,
                     metric: "system_handles",
                     root: None,
+                    subject: None,
+                    system: true,
                     actors,
                     window_ms: cfg.system_handle_drop_window_ms,
                     delta,
@@ -822,6 +857,8 @@ impl ResourceTracker {
                     pattern: Pattern::Spike,
                     metric: "system_available_memory",
                     root: None,
+                    subject: None,
+                    system: true,
                     actors,
                     window_ms: cfg.system_avail_window_ms,
                     delta: -delta,
@@ -831,6 +868,7 @@ impl ResourceTracker {
         }
         let keys: Vec<InstKey> = self.live.keys().copied().collect();
         let mut process_hit: HashSet<InstKey> = HashSet::new();
+        let mut commit_hit: HashSet<InstKey> = HashSet::new();
         for key in keys {
             let Some(idx) = self.live.get(&key).copied() else { continue };
             if self.slots[idx].exited || self.slots[idx].points.back().map(|p| p.ts_ms) != Some(now) {
@@ -849,6 +887,7 @@ impl ResourceTracker {
             }
             if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_commit_window_ms, |p| p.commit as i64) {
                 if span >= 1000 && delta >= cfg.process_commit_growth_bytes as i64 {
+                    commit_hit.insert(key);
                     triggers.push(self.process_trigger(key, Pattern::Spike, "process_commit", cfg.process_commit_window_ms, delta));
                 }
             }
@@ -880,28 +919,52 @@ impl ResourceTracker {
         }
         let roots = self.group_roots();
         for (root, members) in roots {
-            if members.iter().any(|k| process_hit.contains(k)) {
-                continue;
+            if !members.iter().any(|k| process_hit.contains(k)) {
+                if let Some(delta) = self.tree_handle_delta(&members, now, cfg.process_handle_window_ms) {
+                    if delta >= cfg.app_handle_growth as i64 {
+                        let actors = self.group_actors(root, &members);
+                        triggers.push(Trigger {
+                            pattern: Pattern::Spike,
+                            metric: "app_handles",
+                            root: Some(root),
+                            subject: Some(root),
+                            system: false,
+                            actors,
+                            window_ms: cfg.process_handle_window_ms,
+                            delta,
+                            unattributed: None,
+                        });
+                    }
+                }
             }
-            if let Some(delta) = self.tree_handle_delta(&members, now, cfg.process_handle_window_ms) {
-                if delta >= cfg.app_handle_growth as i64 {
-                    let mut actors = members;
-                    actors.extend(self.ancestor_keys(root));
-                    actors.sort_by_key(|k| (k.pid, k.created_at, k.generation));
-                    actors.dedup();
-                    triggers.push(Trigger {
-                        pattern: Pattern::Spike,
-                        metric: "app_handles",
-                        root: Some(root),
-                        actors,
-                        window_ms: cfg.process_handle_window_ms,
-                        delta,
-                        unattributed: None,
-                    });
+            if !members.iter().any(|k| commit_hit.contains(k)) {
+                if let Some(delta) = self.tree_commit_delta(&members, now, cfg.process_commit_window_ms) {
+                    if delta >= cfg.app_commit_growth_bytes as i64 {
+                        let actors = self.group_actors(root, &members);
+                        triggers.push(Trigger {
+                            pattern: Pattern::Spike,
+                            metric: "app_commit",
+                            root: Some(root),
+                            subject: Some(root),
+                            system: false,
+                            actors,
+                            window_ms: cfg.process_commit_window_ms,
+                            delta,
+                            unattributed: None,
+                        });
+                    }
                 }
             }
         }
         triggers
+    }
+
+    fn group_actors(&self, root: InstKey, members: &[InstKey]) -> Vec<InstKey> {
+        let mut actors = members.to_vec();
+        actors.extend(self.ancestor_keys(root));
+        actors.sort_by_key(|k| (k.pid, k.created_at, k.generation));
+        actors.dedup();
+        actors
     }
 
     fn roll_sustained(&mut self, idx: usize, now: i64) {
@@ -920,19 +983,21 @@ impl ResourceTracker {
         let dh = handles as i64 - self.slots[idx].anchor_handles as i64;
         let dc = commit as i64 - self.slots[idx].anchor_commit as i64;
         let dt = threads as i64 - self.slots[idx].anchor_threads as i64;
+        // C2: 计数器只表示「连续每个窗口都在涨」。一旦增长停下（哪怕高位稳定）就清零，
+        // 否则初始化/缓存预热后长期稳定的软件会被反复标成持续增长或疑似泄漏。
         if dh >= step_h as i64 {
             self.slots[idx].up_handles = self.slots[idx].up_handles.saturating_add(1);
-        } else if dh < 0 && -dh >= (step_h / 2) as i64 {
+        } else {
             self.slots[idx].up_handles = 0;
         }
         if dc >= step_c as i64 {
             self.slots[idx].up_commit = self.slots[idx].up_commit.saturating_add(1);
-        } else if dc < 0 && -dc >= (step_c / 2) as i64 {
+        } else {
             self.slots[idx].up_commit = 0;
         }
         if dt >= step_t as i64 {
             self.slots[idx].up_threads = self.slots[idx].up_threads.saturating_add(1);
-        } else if dt < 0 && -dt >= (step_t / 2) as i64 {
+        } else {
             self.slots[idx].up_threads = 0;
         }
         self.slots[idx].anchor_handles = handles;
@@ -941,14 +1006,15 @@ impl ResourceTracker {
         self.slots[idx].anchor_ms = now;
         let name = self.name_of(self.slots[idx].name_id);
         let system = is_system_kernel_process(self.slots[idx].key.pid, &name);
-        let count = self.sys.back().map(|s| s.process_count).unwrap_or(0) as usize;
+        let count = self.sys.back().map(|s| s.process_count).unwrap_or(0);
+        // C2/C6: 高位判定和进程自己刚出现时的基线比，增长后长期稳定才能被单独识别；
+        // System 的日常高句柄继续走进程数换算的天花板，不会误报。
         let high = if system {
-            let ceiling = system_handle_ceiling(count.max(1), self.cfg.process_handle_high);
+            let ceiling = system_handle_ceiling(count.max(1) as usize, self.cfg.process_handle_high);
             handles >= ceiling
-        } else if let Some(base) = baseline_handles(&self.slots[idx], now, self.cfg.process_handle_window_ms as i64) {
-            handles >= self.cfg.process_handle_high && handles >= base.saturating_add(step_h)
         } else {
-            false
+            handles >= self.cfg.process_handle_high
+                && handles >= self.slots[idx].first_handles.saturating_add(step_h)
         };
         if now - self.slots[idx].high_anchor_ms >= window {
             if high {
@@ -970,6 +1036,8 @@ impl ResourceTracker {
             pattern,
             metric,
             root: Some(root),
+            subject: Some(key),
+            system: false,
             actors,
             window_ms,
             delta,
@@ -1045,50 +1113,110 @@ impl ResourceTracker {
         Some(now_sum - then_sum)
     }
 
+    fn tree_commit_delta(&self, members: &[InstKey], now: i64, window_ms: u64) -> Option<i64> {
+        let mut delta_sum = 0i64;
+        for key in members {
+            let slot = self.slot_ref(*key)?;
+            let (delta, span) = self.slot_delta_ref(slot, now, window_ms, |p| p.commit as i64)?;
+            if span < 1000 {
+                return None;
+            }
+            delta_sum += delta;
+        }
+        Some(delta_sum)
+    }
+
     fn absorb(&mut self, triggers: Vec<Trigger>, now: i64) {
         for trig in triggers {
-            if trig.actors.is_empty() && trig.root.is_none() && !trig.metric.starts_with("system_") {
+            if trig.actors.is_empty() && trig.root.is_none() && trig.subject.is_none() && !trig.system {
                 continue;
             }
             if let Some(idx) = self.find_merge(&trig, now) {
                 self.merge_trigger(idx, &trig, now);
-            } else if self.events.len() >= MAX_OPEN {
-                let idx = self.events.len() - 1;
-                self.events[idx].truncated = true;
-                self.events[idx].complete = false;
-                self.merge_trigger(idx, &trig, now);
-                self.overflow += 1;
             } else {
+                if self.open_event_count() >= MAX_OPEN {
+                    // C2: 开事件数满了也不能把无关异常折进别人的事件，否则触发主体会彻底丢失。
+                    self.close_oldest(now);
+                }
                 self.open_event(&trig, now);
             }
         }
     }
 
+    fn open_event_count(&self) -> usize {
+        self.events.iter().filter(|ev| ev.ended_ms.is_none()).count()
+    }
+
+
+    fn close_oldest(&mut self, now: i64) {
+        let oldest = self
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, ev)| ev.ended_ms.is_none())
+            .min_by_key(|(_, ev)| ev.first_triggered_ms)
+            .map(|(i, _)| i);
+        if let Some(idx) = oldest {
+            // C2: 触发主体还没记录退出时不能就此丢掉事件，否则进程稍后退出释放的资源永远看不到了。
+            // 保留事件继续跟踪退出状态，但不再占用开事件名额，并在一段有限时间内收尾。
+            let tracking = self.events[idx]
+                .actors
+                .iter()
+                .any(|a| a.subject && !a.exited);
+            let ev = &mut self.events[idx];
+            ev.ended_ms = Some(now);
+            ev.recovered_ms = None;
+            ev.truncated = true;
+            ev.complete = false;
+            ev.dirty = true;
+            if tracking {
+                ev.settle_until_ms =
+                    Some(now + self.cfg.post_secs.max(1) as i64 * 1000);
+            }
+        }
+        self.flush_due(now);
+    }
+
     fn find_merge(&self, trig: &Trigger, now: i64) -> Option<usize> {
         let gap = self.cfg.merge_gap_ms as i64;
         self.events.iter().position(|ev| {
-            let related = trig.actors.iter().any(|k| ev.actors.iter().any(|a| a.key == *k))
-                || trig.root.is_some_and(|r| ev.roots.contains(&r))
-                || (trig.root.is_none() && ev.metrics.iter().any(|m| m.starts_with("system_")));
-            related && (ev.ended_ms.is_none() || now - ev.triggered_ms <= gap)
+            let fresh = ev.ended_ms.is_none() || now - ev.last_triggered_ms <= gap;
+            if !fresh {
+                return false;
+            }
+            // C2: 只有同一个触发主体的后续变化才并进原事件。
+            // 共同启动者、系统快照里顺带出现的进程，都不能把两次异常折成一次。
+            match trig.subject {
+                Some(subject) => ev.subjects.contains(&subject),
+                None => {
+                    trig.system
+                        && ev.system
+                        && ev.subjects.is_empty()
+                        && ev.metrics.iter().any(|metric| metric_kind(metric) == metric_kind(trig.metric))
+                }
+            }
         })
     }
 
     fn open_event(&mut self, trig: &Trigger, now: i64) {
         let local_id = self.next_local;
         self.next_local += 1;
-        let track_key = format!("{:016x}:{:016x}", self.session, local_id);
+        let track_key = format!("{:016x}-{:016x}", self.session, local_id);
         let started = self.window_start(now);
         let mut ev = OpenEvent {
             _local_id: local_id,
             track_key,
             prev_track_key: None,
             started_ms: started,
-            triggered_ms: now,
+            first_triggered_ms: now,
+            last_triggered_ms: now,
             ended_ms: None,
+            recovered_ms: None,
             patterns: BTreeSet::new(),
             metrics: BTreeSet::new(),
             roots: Vec::new(),
+            subjects: trig.subject.into_iter().collect(),
+            system: trig.system,
             actors: Vec::new(),
             sys: Vec::new(),
             complete: !self.ring_capped && self.overflow == 0,
@@ -1102,26 +1230,54 @@ impl ResourceTracker {
             saw_gap: false,
             window_ms: trig.window_ms,
             trigger_delta: trig.delta,
+            missing_subjects: 0,
+            settle_until_ms: None,
         };
         ev.patterns.insert(trig.pattern);
         ev.metrics.insert(trig.metric.to_string());
         if let Some(root) = trig.root {
             ev.roots.push(root);
         }
-        self.copy_sys_into(&mut ev, started, now);
-        let keys = self.limit_actors(&trig.actors);
-        for key in keys {
-            self.attach_actor(&mut ev, key, started);
+        self.copy_sys_into(&mut ev, started);
+        let keys = self.trigger_actor_order(trig);
+        for (key, subject) in keys {
+            if let Some(actor) = self.build_actor(key, started, subject) {
+                push_actor(&mut ev, actor);
+            }
         }
         self.events.push(ev);
     }
 
+    fn trigger_actor_order(&self, trig: &Trigger) -> Vec<(InstKey, bool)> {
+        let mut out: Vec<(InstKey, bool)> = Vec::new();
+        let mut push = |key: InstKey, subject: bool| {
+            if !out.iter().any(|(k, _)| *k == key) {
+                out.push((key, subject));
+            }
+        };
+        if let Some(subject) = trig.subject {
+            push(subject, true);
+        }
+        if let Some(root) = trig.root {
+            push(root, false);
+        }
+        for key in &trig.actors {
+            push(*key, Some(*key) == trig.subject);
+            for anc in self.ancestor_keys(*key) {
+                push(anc, Some(anc) == trig.subject);
+            }
+        }
+        out
+    }
+
     fn merge_trigger(&mut self, idx: usize, trig: &Trigger, now: i64) {
-        let started = self.events[idx].started_ms;
+        let old_started = self.events[idx].started_ms;
+        let new_started = self.window_start(now).min(old_started);
         self.events[idx].patterns.insert(trig.pattern);
         self.events[idx].metrics.insert(trig.metric.to_string());
         self.events[idx].dirty = true;
-        self.events[idx].triggered_ms = now;
+        self.events[idx].last_triggered_ms = now;
+        self.events[idx].last_flush_ms = 0;
         if self.events[idx].window_ms < trig.window_ms {
             self.events[idx].window_ms = trig.window_ms;
         }
@@ -1136,38 +1292,66 @@ impl ResourceTracker {
                 self.events[idx].roots.push(root);
             }
         }
-        let keys = self.limit_actors(&trig.actors);
-        for key in keys {
-            if self.events[idx].actors.iter().any(|a| a.key == key) {
-                continue;
+        if let Some(subject) = trig.subject {
+            if !self.events[idx].subjects.contains(&subject) {
+                self.events[idx].subjects.push(subject);
             }
-            if self.events[idx].actors.len() >= MAX_ACTORS {
-                self.events[idx].truncated = true;
-                self.events[idx].complete = false;
-                break;
-            }
-            self.attach_actor_at(idx, key, started);
         }
-    }
-
-    fn limit_actors(&self, keys: &[InstKey]) -> Vec<InstKey> {
-        let mut out: Vec<InstKey> = keys.to_vec();
-        for key in keys {
-            for anc in self.ancestor_keys(*key) {
-                if !out.contains(&anc) {
-                    out.push(anc);
+        if new_started < old_started {
+            self.events[idx].started_ms = new_started;
+            let sys_points: Vec<SysSeriesPoint> = self
+                .sys
+                .iter()
+                .filter(|s| s.ts_ms >= new_started)
+                .map(|s| SysSeriesPoint {
+                    ts_ms: s.ts_ms,
+                    handles: s.handles,
+                    avail_bytes: s.avail,
+                    commit_bytes: s.commit,
+                    gap_before: s.gap_before,
+                })
+                .collect();
+            let older: Vec<(InstKey, Vec<SeriesPoint>)> = self.events[idx]
+                .actors
+                .iter()
+                .map(|a| {
+                    let points = self
+                        .slot_ref(a.key)
+                        .map(|slot| {
+                            slot.points
+                                .iter()
+                                .filter(|p| p.ts_ms >= new_started && p.ts_ms < old_started)
+                                .map(point_from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (a.key, points)
+                })
+                .collect();
+            self.events[idx].sys = sys_points;
+            for (key, points) in older {
+                if let Some(actor) = self.events[idx].actors.iter_mut().find(|a| a.key == key) {
+                    if !points.is_empty() {
+                        let mut merged = points;
+                        merged.append(&mut actor.series);
+                        actor.series = merged;
+                    }
                 }
             }
         }
-        if out.len() > MAX_ACTORS {
-            out.truncate(MAX_ACTORS);
+        let keys = self.trigger_actor_order(trig);
+        let built: Vec<Option<EvActor>> = keys
+            .iter()
+            .map(|(key, subject)| self.build_actor(*key, self.events[idx].started_ms, *subject))
+            .collect();
+        for actor in built.into_iter().flatten() {
+            push_actor(&mut self.events[idx], actor);
         }
-        out
     }
 
-    fn attach_actor(&mut self, ev: &mut OpenEvent, key: InstKey, started: i64) {
-        let Some(slot) = self.slot_ref(key) else { return };
-        let mut actor = EvActor {
+    fn build_actor(&self, key: InstKey, started: i64, subject: bool) -> Option<EvActor> {
+        let slot = self.slot_ref(key)?;
+        Some(EvActor {
             key,
             name_id: slot.name_id,
             parent_pid: slot.parent_pid,
@@ -1176,31 +1360,9 @@ impl ResourceTracker {
             first_seen_ms: slot.first_seen_ms,
             last_seen_ms: slot.last_seen_ms,
             exited: slot.exited,
-            appeared: slot.appeared,
-            series: Vec::new(),
-            data_gap: slot.data_gap,
-        };
-        for p in &slot.points {
-            if p.ts_ms >= started {
-                actor.series.push(point_from(p));
-            }
-        }
-        ev.actors.push(actor);
-    }
-
-    fn attach_actor_at(&mut self, idx: usize, key: InstKey, started: i64) {
-        let Some(slot_idx) = self.live.get(&key).copied() else { return };
-        let slot = &self.slots[slot_idx];
-        let actor = EvActor {
-            key,
-            name_id: slot.name_id,
-            parent_pid: slot.parent_pid,
-            parent_created_at: slot.parent_created_at,
-            parent_known: slot.parent_known,
-            first_seen_ms: slot.first_seen_ms,
-            last_seen_ms: slot.last_seen_ms,
-            exited: slot.exited,
-            appeared: slot.appeared,
+            // C2: 只有在这个事件的历史窗口内出生的进程才算「从 0 涨上来」。
+            appeared: slot.appeared && slot.first_seen_ms >= started,
+            subject,
             series: slot
                 .points
                 .iter()
@@ -1208,11 +1370,10 @@ impl ResourceTracker {
                 .map(point_from)
                 .collect(),
             data_gap: slot.data_gap,
-        };
-        self.events[idx].actors.push(actor);
+        })
     }
 
-    fn copy_sys_into(&self, ev: &mut OpenEvent, started: i64, _now: i64) {
+    fn copy_sys_into(&self, ev: &mut OpenEvent, started: i64) {
         for s in &self.sys {
             if s.ts_ms >= started {
                 ev.sys.push(SysSeriesPoint {
@@ -1234,39 +1395,45 @@ impl ResourceTracker {
     }
 
     fn pull_children(&mut self) {
+        // C2: 只沿触发主体展开。应用级异常（app_*）才按应用根展开整棵树；
+        // 普通进程异常不能把共同启动者下面互不相关的兄弟进程吸进来。
         let parents: Vec<(usize, InstKey)> = self
             .events
             .iter()
             .enumerate()
-            .flat_map(|(ei, ev)| ev.actors.iter().map(move |actor| (ei, actor.key)))
+            .filter(|(_, ev)| ev.ended_ms.is_none())
+            .flat_map(|(ei, ev)| {
+                let app_level = ev.metrics.iter().any(|m| m.starts_with("app_"));
+                ev.actors
+                    .iter()
+                    .filter(move |actor| actor.subject || (app_level && ev.roots.contains(&actor.key)))
+                    .map(move |actor| (ei, actor.key))
+            })
             .collect();
-        let mut extra = Vec::new();
+        let mut extra: Vec<(usize, InstKey)> = Vec::new();
         for (ei, parent) in parents {
-            if self.events[ei].actors.len() + extra.iter().filter(|(e, _)| *e == ei).count() >= MAX_ACTORS {
-                continue;
-            }
             for slot in &self.slots {
                 if slot.free || slot.exited || !slot.parent_known {
                     continue;
                 }
                 let linked = slot.parent_pid == Some(parent.pid) && slot.parent_created_at == Some(parent.created_at);
-                if linked && !self.events[ei].actors.iter().any(|actor| actor.key == slot.key) && !extra.iter().any(|(e, key)| *e == ei && *key == slot.key) {
+                if linked
+                    && !self.events[ei].actors.iter().any(|actor| actor.key == slot.key)
+                    && !extra.iter().any(|(e, key)| *e == ei && *key == slot.key)
+                {
                     extra.push((ei, slot.key));
                 }
             }
         }
         for (ei, key) in extra {
-            if self.events[ei].actors.len() >= MAX_ACTORS {
-                self.events[ei].truncated = true;
-                self.events[ei].complete = false;
-                continue;
-            }
             let started = self.events[ei].started_ms;
-            self.attach_actor_at(ei, key, started);
+            if let Some(actor) = self.build_actor(key, started, false) {
+                push_actor(&mut self.events[ei], actor);
+            }
         }
     }
 
-    fn follow_open(&mut self, _now: i64, gap: bool) {
+    fn follow_open(&mut self, gap: bool) {
         self.pull_children();
         let sys_point = self.sys.back().map(|s| SysSeriesPoint {
             ts_ms: s.ts_ms,
@@ -1331,6 +1498,9 @@ impl ResourceTracker {
         }
         if let Some(point) = sys_point {
             for ev in &mut self.events {
+                if ev.ended_ms.is_some() {
+                    continue;
+                }
                 if gap || point.gap_before {
                     ev.saw_gap = true;
                     ev.complete = false;
@@ -1344,7 +1514,7 @@ impl ResourceTracker {
         }
     }
 
-    fn mark_open_gap(&mut self, _now: i64) {
+    fn mark_open_gap(&mut self) {
         for ev in &mut self.events {
             ev.saw_gap = true;
             ev.complete = false;
@@ -1355,24 +1525,51 @@ impl ResourceTracker {
     fn finish_events(&mut self, now: i64) {
         let post = self.cfg.post_secs as i64 * 1000;
         let cap = self.cfg.max_event_secs.max(1) as i64 * 1000;
+        let ratio = self.cfg.recovery_ratio;
+        // C2: 事件收尾后触发主体可能还活着，进程稍后退出释放的资源也要能补记。
+        let alive: HashSet<InstKey> = self
+            .live
+            .iter()
+            .filter(|(_, idx)| !self.slots[**idx].exited)
+            .map(|(key, _)| *key)
+            .collect();
         let mut segment_from: Vec<usize> = Vec::new();
         for (i, ev) in self.events.iter_mut().enumerate() {
             if ev.ended_ms.is_some() {
+                if ev.settle_until_ms.is_some() && ev.recovered_ms.is_none() {
+                    let status = judge_status(ev, ratio);
+                    if status != "ongoing" {
+                        ev.recovered_ms = recovery_time(ev, ratio);
+                        ev.dirty = true;
+                    }
+                }
                 continue;
             }
-            let status = judge_status(ev, self.cfg.recovery_ratio);
-            let age = now - ev.started_ms;
-            if age >= cap && matches!(status, "ongoing") {
+            let status = judge_status(ev, ratio);
+            let age = now - ev.first_triggered_ms;
+            if age >= cap && status == "ongoing" {
                 segment_from.push(i);
                 continue;
             }
-            if now >= ev.triggered_ms + post && status != "ongoing" {
-                ev.ended_ms = Some(now);
-                ev.dirty = true;
+            let settling = ev.subjects.iter().any(|key| alive.contains(key));
+            if status != "ongoing" {
+                if ev.recovered_ms.is_none() {
+                    ev.recovered_ms = recovery_time(ev, ratio);
+                }
+                if now >= ev.last_triggered_ms + post {
+                    ev.ended_ms = Some(now);
+                    ev.dirty = true;
+                    if settling {
+                        ev.settle_until_ms = Some(now + post);
+                    }
+                }
             } else if age >= cap {
                 ev.ended_ms = Some(now);
                 ev.truncated = true;
                 ev.dirty = true;
+                if settling {
+                    ev.settle_until_ms = Some(now + post);
+                }
             }
         }
         for idx in segment_from.into_iter().rev() {
@@ -1389,20 +1586,31 @@ impl ResourceTracker {
         let patterns = self.events[idx].patterns.clone();
         let metrics = self.events[idx].metrics.clone();
         let roots = self.events[idx].roots.clone();
-        let keys: Vec<InstKey> = self.events[idx].actors.iter().map(|a| a.key).collect();
+        let subjects = self.events[idx].subjects.clone();
+        let system = self.events[idx].system;
+        let missing_subjects = self.events[idx].missing_subjects;
+        let keys: Vec<(InstKey, bool)> = self.events[idx]
+            .actors
+            .iter()
+            .map(|a| (a.key, a.subject))
+            .collect();
         let local_id = self.next_local;
         self.next_local += 1;
         let started = now - self.cfg.post_secs.min(self.cfg.retain_secs) as i64 * 1000;
         let mut ev = OpenEvent {
             _local_id: local_id,
-            track_key: format!("{:016x}:{:016x}", self.session, local_id),
+            track_key: format!("{:016x}-{:016x}", self.session, local_id),
             prev_track_key: Some(prev),
             started_ms: started,
-            triggered_ms: now,
+            first_triggered_ms: now,
+            last_triggered_ms: now,
             ended_ms: None,
+            recovered_ms: None,
             patterns,
             metrics,
             roots,
+            subjects,
+            system,
             actors: Vec::new(),
             sys: Vec::new(),
             complete: false,
@@ -1416,13 +1624,14 @@ impl ResourceTracker {
             saw_gap: false,
             window_ms: self.events[idx].window_ms,
             trigger_delta: self.events[idx].trigger_delta,
+            missing_subjects,
+            settle_until_ms: None,
         };
-        self.copy_sys_into(&mut ev, started, now);
-        for key in keys {
-            if ev.actors.len() >= MAX_ACTORS {
-                break;
+        self.copy_sys_into(&mut ev, started);
+        for (key, subject) in keys {
+            if let Some(actor) = self.build_actor(key, started, subject) {
+                push_actor(&mut ev, actor);
             }
-            self.attach_actor(&mut ev, key, started);
         }
         self.events.push(ev);
     }
@@ -1447,7 +1656,11 @@ impl ResourceTracker {
             self.events[idx].last_flush_ms = now;
             self.enqueue(snap);
         }
-        self.events.retain(|ev| ev.ended_ms.is_none());
+        // C2: 只在收尾窗口内保留已结束的事件继续等进程退出；主体全部退出或到期就丢弃。
+        self.events.retain(|ev| match ev.settle_until_ms {
+            None => ev.ended_ms.is_none(),
+            Some(until) => now < until && ev.actors.iter().any(|a| a.subject && !a.exited),
+        });
     }
 
     fn enqueue(&mut self, snap: PersistSnapshot) {
@@ -1455,14 +1668,14 @@ impl ResourceTracker {
             self.outbound[pos] = snap;
             return;
         }
+        // C2: 队列满时只淘汰仍在进行中的中间快照。已经结束的异常必须留下来，等写进数据库。
         let cap = (self.cfg.max_queue.max(1) as usize).max(1);
-        if self.outbound.len() >= cap {
-            if let Some(pos) = self.outbound.iter().position(|s| s.ever_sent && s.ended_ms.is_none()) {
+        let ongoing = self.outbound.iter().filter(|s| s.ended_ms.is_none()).count();
+        if snap.ended_ms.is_none() && ongoing >= cap {
+            if let Some(pos) = self.outbound.iter().position(|s| s.ended_ms.is_none()) {
                 self.outbound.remove(pos);
-            } else if !self.outbound.is_empty() {
-                self.outbound.remove(0);
+                self.overflow += 1;
             }
-            self.overflow += 1;
         }
         self.outbound.push(snap);
     }
@@ -1477,7 +1690,15 @@ impl ResourceTracker {
         } else {
             judged
         };
-        let peak_ms = peak_time(ev);
+        let peak_metric = peak_metric(ev);
+        let peak_ms = peak_time(ev, peak_metric);
+        // C2: started_ms 取所有触发指标里最早的移动时刻；coverage 才是采集窗口的起点。
+        let onset = ev
+            .metrics
+            .iter()
+            .filter_map(|m| onset_ms(ev, m))
+            .min()
+            .unwrap_or(ev.first_triggered_ms);
         let actors = self.snapshot_actors(ev, peak_ms);
         let series = ev
             .actors
@@ -1500,24 +1721,36 @@ impl ResourceTracker {
             "delta": ev.trigger_delta,
             "metrics": metrics,
             "patterns": patterns,
+            "peak_metric": peak_metric,
             "unattributed_handles": ev.unattributed_handles,
             "ring_capped": self.ring_capped,
             "queue_overflow": self.overflow,
+            "missing_subjects": ev.missing_subjects,
+            "truncated": ev.truncated,
         });
         PersistSnapshot {
             track_key: ev.track_key.clone(),
             prev_track_key: ev.prev_track_key.clone(),
-            started_ms: ev.started_ms,
-            triggered_ms: ev.triggered_ms,
+            started_ms: onset,
+            triggered_ms: ev.first_triggered_ms,
+            last_triggered_ms: ev.last_triggered_ms,
             peak_ms: Some(peak_ms),
-            ended_ms: ev.ended_ms,
+            peak_metric: peak_metric.to_string(),
+            ended_ms: ev.recovered_ms.or(ev.ended_ms),
+            recovered_ms: ev.recovered_ms,
+            coverage_start_ms: ev.started_ms,
+            coverage_end_ms: ev.ended_ms,
             kind: kind.to_string(),
             status: status.to_string(),
             patterns_json: serde_json::to_string(&patterns).unwrap_or_else(|_| "[]".into()),
             metrics_json: serde_json::to_string(&metrics).unwrap_or_else(|_| "[]".into()),
             trigger_json: trigger.to_string(),
-            complete: ev.complete && !ev.saw_gap && self.overflow == 0 && !self.ring_capped,
-            truncated: ev.truncated,
+            complete: ev.complete
+                && !ev.saw_gap
+                && self.overflow == 0
+                && !self.ring_capped
+                && ev.missing_subjects == 0,
+            truncated: ev.truncated || ev.missing_subjects > 0,
             segment_index: ev.segment_index,
             sys_handles_start: hs,
             sys_handles_peak: hp,
@@ -1547,10 +1780,18 @@ impl ResourceTracker {
                 rows.push(actor_row(actor, &self.name_of(actor.name_id), ratio));
             }
         }
-        let root_keys: Vec<InstKey> = if ev.roots.is_empty() {
-            rows.iter().map(|r| InstKey { pid: r.pid, created_at: r.created_at, generation: r.generation }).collect()
-        } else {
+        let root_keys: Vec<InstKey> = if !ev.roots.is_empty() {
             ev.roots.clone()
+        } else {
+            // C2: 系统级异常没有显式根节点时，按事件里观察到的父子链还原，子进程不能被当成主进程。
+            let mut roots = Vec::new();
+            for actor in &ev.actors {
+                let root = self.walk_root_in_event(ev, actor.key);
+                if ev.actors.iter().any(|a| a.key == root) && !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+            roots
         };
         for root in root_keys {
             let mut member_keys = HashSet::new();
@@ -1696,17 +1937,12 @@ impl ResourceTracker {
 
     fn explain_handles(&self, now: i64, window_ms: u64, positive: bool) -> (Vec<InstKey>, Option<i64>) {
         let mut rows: Vec<(InstKey, i64)> = Vec::new();
-        let mut unknown = false;
         let keys: Vec<InstKey> = self.slots.iter().filter(|s| !s.free).map(|s| s.key).collect();
         for key in keys {
-            let Some(slot) = self.slot_ref(key).or_else(|| self.slots.iter().find(|s| !s.free && s.key == key)) else { continue };
-            match self.slot_delta_ref(slot, now, window_ms, |p| p.handles as i64) {
-                Some((delta, span)) if span >= 1000 => rows.push((key, delta)),
-                Some(_) => unknown = true,
-                None => {
-                    if slot.points.len() > 1 {
-                        unknown = true;
-                    }
+            let Some(slot) = self.slot_ref(key) else { continue };
+            if let Some((delta, span)) = self.slot_delta_ref(slot, now, window_ms, |p| p.handles as i64) {
+                if span >= 1000 {
+                    rows.push((key, delta));
                 }
             }
         }
@@ -1737,11 +1973,7 @@ impl ResourceTracker {
                 break;
             }
         }
-        if unknown {
-            (actors, unattr)
-        } else {
-            (actors, unattr)
-        }
+        (actors, unattr)
     }
 
     fn top_commit_gainers(&self, now: i64, window_ms: u64) -> Vec<InstKey> {
@@ -1760,6 +1992,83 @@ impl ResourceTracker {
     }
 }
 
+fn actor_contribution(actor: &EvActor) -> i64 {
+    let span = |pick: fn(&SeriesPoint) -> Option<i64>| {
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+        for point in &actor.series {
+            if let Some(v) = pick(point) {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+        }
+        if max_v >= min_v { max_v - min_v } else { 0 }
+    };
+    span(|p| p.handles.map(|v| v as i64))
+        + span(|p| p.threads.map(|v| v as i64))
+        + span(|p| p.commit.map(|v| v as i64)) / 4096
+}
+
+fn is_anchor(ev: &OpenEvent, actor: &EvActor) -> bool {
+    if ev.roots.contains(&actor.key) {
+        return true;
+    }
+    ev.actors.iter().any(|other| {
+        other.subject
+            && other.parent_known
+            && other.parent_pid == Some(actor.key.pid)
+            && other.parent_created_at == Some(actor.key.created_at)
+    })
+}
+
+fn push_actor(ev: &mut OpenEvent, actor: EvActor) -> bool {
+    if let Some(existing) = ev.actors.iter_mut().find(|a| a.key == actor.key) {
+        if actor.subject {
+            existing.subject = true;
+            if !ev.subjects.contains(&actor.key) {
+                ev.subjects.push(actor.key);
+            }
+        }
+        return true;
+    }
+    if actor.subject && !ev.subjects.contains(&actor.key) {
+        ev.subjects.push(actor.key);
+    }
+    if ev.actors.len() >= MAX_ACTORS {
+        // C2: 满员时先淘汰贡献最低的普通辅助进程。父进程和触发主体留下来；
+        // 触发主体实在放不下时记一笔缺失，而不是悄悄丢掉。
+        let incoming_subject = actor.subject;
+        let evict = if incoming_subject {
+            ev.actors
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !a.subject && !is_anchor(ev, a))
+                .min_by_key(|(_, a)| actor_contribution(a))
+                .map(|(i, _)| i)
+                .or_else(|| ev.actors.iter().position(|a| !a.subject))
+        } else {
+            None
+        };
+        match evict {
+            Some(pos) => {
+                ev.actors.remove(pos);
+                ev.truncated = true;
+                ev.complete = false;
+            }
+            None => {
+                if incoming_subject {
+                    ev.missing_subjects += 1;
+                }
+                ev.truncated = true;
+                ev.complete = false;
+                return false;
+            }
+        }
+    }
+    ev.actors.push(actor);
+    true
+}
+
 fn point_from(p: &Pt) -> SeriesPoint {
     SeriesPoint {
         ts_ms: p.ts_ms,
@@ -1775,20 +2084,6 @@ fn point_from(p: &Pt) -> SeriesPoint {
     }
 }
 
-fn baseline_handles(slot: &Slot, now: i64, short_window: i64) -> Option<u32> {
-    let mut vals: Vec<u32> = slot
-        .points
-        .iter()
-        .filter(|p| p.ts_ms <= now - short_window)
-        .map(|p| p.handles)
-        .collect();
-    if vals.len() < 3 {
-        return None;
-    }
-    vals.sort_unstable();
-    Some(vals[vals.len() / 2])
-}
-
 struct Span {
     start: Option<i64>,
     peak: Option<i64>,
@@ -1800,7 +2095,9 @@ struct Span {
 }
 
 fn birth_span(mut span: Span, appeared: bool) -> Span {
-    if appeared {
+    // C2: 窗口内出生且采样里没有更低基线时，出生本身就是增长。
+    // 已经采到基线再上涨的，只算上涨的那一段，不能把原有占用算成这次异常。
+    if appeared && span.growth.unwrap_or(0) == 0 {
         span.growth = span.peak;
     }
     span
@@ -1864,7 +2161,19 @@ fn actor_row(actor: &EvActor, name: &str, ratio: f32) -> PersistActor {
     let threads = birth_span(threads, actor.appeared);
     let ws = birth_span(ws, actor.appeared);
     let private_ws = birth_span(private_ws, actor.appeared);
-    let recovered = metric_recovered(&handles, ratio) || metric_recovered(&commit, ratio) || metric_recovered(&threads, ratio);
+    let parts = [&handles, &commit, &threads];
+    let climbed = |span: &Span| match (span.start, span.peak) {
+        (Some(start), Some(peak)) => peak > start,
+        _ => false,
+    };
+    // C2: 恢复只看真正上涨过的指标。出生时就带着的基线不算，句柄回落也不能掩盖仍在高位的内存或线程。
+    let climbed_n = parts.iter().filter(|span| climbed(span)).count();
+    let recovered = if climbed_n > 0 {
+        parts.iter().filter(|span| climbed(span)).all(|span| metric_recovered(span, ratio, actor.exited))
+    } else {
+        let born = parts.iter().filter(|span| span.growth.unwrap_or(0) > 0).count();
+        born > 0 && parts.iter().filter(|span| span.growth.unwrap_or(0) > 0).all(|span| metric_recovered(span, ratio, actor.exited))
+    };
     let attribution = if actor.appeared { "born_in_window" } else { "process_delta" };
     let parent_link = if actor.parent_pid.is_none() {
         "none"
@@ -1928,79 +2237,371 @@ fn actor_row(actor: &EvActor, name: &str, ratio: f32) -> PersistActor {
     }
 }
 
-fn metric_recovered(span: &Span, ratio: f32) -> bool {
-    match (span.growth, span.released) {
-        (Some(g), Some(r)) if g > 0 => r as f32 >= ratio * g as f32,
-        _ => false,
+fn metric_recovered(span: &Span, ratio: f32, exited: bool) -> bool {
+    let (Some(growth), Some(peak), Some(released)) = (span.growth, span.peak, span.released) else {
+        return false;
+    };
+    if growth <= 0 {
+        return true;
     }
+    // C2: 进程退出时 Windows 会释放它剩下的句柄等资源，退出本身也算恢复。
+    let freed = if exited { peak } else { released };
+    freed as f32 >= ratio * growth as f32
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetricKind {
+    Handles,
+    Commit,
+    Threads,
+    AvailableMemory,
+}
+
+fn metric_kind(metric: &str) -> MetricKind {
+    if metric.contains("available_memory") {
+        MetricKind::AvailableMemory
+    } else if metric.contains("thread") {
+        MetricKind::Threads
+    } else if metric.contains("commit") {
+        MetricKind::Commit
+    } else {
+        MetricKind::Handles
+    }
+}
+
+fn actor_values(actor: &EvActor, kind: MetricKind) -> Vec<(i64, i64)> {
+    actor
+        .series
+        .iter()
+        .filter_map(|p| {
+            let v = match kind {
+                MetricKind::Handles => p.handles.map(|v| v as i64),
+                MetricKind::Commit => p.commit.map(|v| v as i64),
+                MetricKind::Threads => p.threads.map(|v| v as i64),
+                MetricKind::AvailableMemory => None,
+            };
+            v.map(|v| (p.ts_ms, v))
+        })
+        .collect()
+}
+
+fn actor_span(actor: &EvActor, kind: MetricKind) -> Span {
+    birth_span(
+        span_values(
+            &actor
+                .series
+                .iter()
+                .map(|p| {
+                    (
+                        p.ts_ms,
+                        match kind {
+                            MetricKind::Handles => p.handles.map(|v| v as i64),
+                            MetricKind::Commit => p.commit.map(|v| v as i64),
+                            MetricKind::Threads => p.threads.map(|v| v as i64),
+                            MetricKind::AvailableMemory => None,
+                        },
+                        p.gap_before,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            actor.exited,
+        ),
+        actor.appeared,
+    )
+}
+
+fn sys_values(ev: &OpenEvent, kind: MetricKind) -> Vec<(i64, i64)> {
+    ev.sys
+        .iter()
+        .filter_map(|s| {
+            let v = match kind {
+                MetricKind::Handles => s.handles.map(|v| v as i64),
+                MetricKind::Commit => s.commit_bytes.map(|v| v as i64),
+                MetricKind::AvailableMemory => s.avail_bytes.map(|v| v as i64),
+                MetricKind::Threads => None,
+            };
+            v.map(|v| (s.ts_ms, v))
+        })
+        .collect()
+}
+
+fn sys_span(ev: &OpenEvent, kind: MetricKind) -> Span {
+    let values = sys_values(ev, kind);
+    let start = values.first().map(|(_, v)| *v);
+    let end = values.last().map(|(_, v)| *v);
+    let (peak, peak_ms) = line_peak(&values);
+    Span {
+        start,
+        peak,
+        end,
+        peak_ms,
+        growth: start.zip(peak).map(|(s, p)| p - s),
+        released: peak.zip(end).map(|(p, e)| (p - e).max(0)),
+        released_on_exit: None,
+    }
+}
+
+fn line_peak(values: &[(i64, i64)]) -> (Option<i64>, Option<i64>) {
+    values.iter().fold((None, None), |(best, best_ts), (ts, v)| {
+        if best.is_none_or(|b| *v > b) {
+            (Some(*v), Some(*ts))
+        } else {
+            (best, best_ts)
+        }
+    })
+}
+
+fn available_recovered(ev: &OpenEvent, ratio: f32) -> Option<bool> {
+    let values = sys_values(ev, MetricKind::AvailableMemory);
+    let start = values.first().map(|(_, v)| *v)?;
+    let low = values.iter().map(|(_, v)| *v).min()?;
+    let end = values.last().map(|(_, v)| *v)?;
+    if start <= low {
+        return None;
+    }
+    Some((end - low) as f32 >= ratio * (start - low) as f32)
+}
+
+fn subject_actors<'a>(ev: &'a OpenEvent) -> Vec<&'a EvActor> {
+    let subject = ev.actors.iter().filter(|a| a.subject).collect::<Vec<_>>();
+    if subject.is_empty() {
+        ev.actors.iter().collect()
+    } else {
+        subject
+    }
+}
+
+fn scope_actors<'a>(ev: &'a OpenEvent, metric: &str) -> Vec<&'a EvActor> {
+    if metric.starts_with("app_") && !ev.roots.is_empty() {
+        ev.actors
+            .iter()
+            .filter(|a| {
+                ev.roots
+                    .iter()
+                    .any(|root| *root == a.key || walk_root_in_actors(ev, a.key) == *root)
+            })
+            .collect()
+    } else {
+        subject_actors(ev)
+    }
+}
+
+fn walk_root_in_actors(ev: &OpenEvent, start: InstKey) -> InstKey {
+    let mut cur = start;
+    for _ in 0..32 {
+        let Some(actor) = ev.actors.iter().find(|a| a.key == cur) else { break };
+        if !actor.parent_known {
+            break;
+        }
+        let (Some(pid), Some(created)) = (actor.parent_pid, actor.parent_created_at) else { break };
+        let next = InstKey { pid, created_at: created, generation: 0 };
+        if !ev.actors.iter().any(|a| a.key == next) || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn metric_recovered_event(ev: &OpenEvent, metric: &str, ratio: f32) -> Option<bool> {
+    let kind = metric_kind(metric);
+    if metric.starts_with("system_") {
+        if kind == MetricKind::AvailableMemory {
+            return available_recovered(ev, ratio);
+        }
+        let span = sys_span(ev, kind);
+        if span.growth.is_none() {
+            return None;
+        }
+        return Some(metric_recovered(&span, ratio, false));
+    }
+    let scope = scope_actors(ev, metric);
+    if scope.is_empty() {
+        return None;
+    }
+    if scope.iter().any(|a| a.data_gap) {
+        return None;
+    }
+    Some(scope.iter().all(|a| metric_recovered(&actor_span(a, kind), ratio, a.exited)))
 }
 
 fn judge_status(ev: &OpenEvent, ratio: f32) -> &'static str {
     if ev.patterns.len() == 1 && ev.patterns.contains(&Pattern::Release) {
         return "recovered";
     }
-    let handles = if ev.metrics.iter().any(|m| m.contains("handle") && m.starts_with("system")) {
-        span_values(
-            &ev.sys.iter().map(|s| (s.ts_ms, s.handles.map(|v| v as i64), s.gap_before)).collect::<Vec<_>>(),
-            false,
-        )
-    } else if let Some(root) = ev.roots.first().or_else(|| ev.actors.first().map(|a| &a.key)) {
-        let actor = ev.actors.iter().find(|a| &a.key == root);
-        match actor {
-            Some(actor) => birth_span(
-                span_values(
-                    &actor.series.iter().map(|p| (p.ts_ms, p.handles.map(|v| v as i64), p.gap_before)).collect::<Vec<_>>(),
-                    actor.exited,
-                ),
-                actor.appeared,
-            ),
-            None => Span { start: None, peak: None, end: None, peak_ms: None, growth: None, released: None, released_on_exit: None },
+    let mut checked = 0usize;
+    let mut all_recovered = true;
+    let mut insufficient = false;
+    for metric in &ev.metrics {
+        match metric_recovered_event(ev, metric, ratio) {
+            Some(true) => checked += 1,
+            Some(false) => {
+                checked += 1;
+                all_recovered = false;
+            }
+            None => insufficient = true,
         }
-    } else {
-        Span { start: None, peak: None, end: None, peak_ms: None, growth: None, released: None, released_on_exit: None }
-    };
-    if metric_recovered(&handles, ratio) {
-        return "recovered";
     }
-    let commit_recovered = ev.actors.iter().any(|a| {
-        let span = birth_span(
-            span_values(
-                &a.series.iter().map(|p| (p.ts_ms, p.commit.map(|v| v as i64), p.gap_before)).collect::<Vec<_>>(),
-                a.exited,
-            ),
-            a.appeared,
-        );
-        metric_recovered(&span, ratio)
-    });
-    if commit_recovered && ev.metrics.iter().any(|m| m.contains("commit") || m.contains("memory")) {
+    if checked > 0 && all_recovered {
         return "recovered";
     }
     if !ev.actors.is_empty() && ev.actors.iter().all(|a| a.exited) {
         return "exited";
     }
-    if ev.saw_gap && handles.growth.is_none() {
+    if insufficient || ev.saw_gap {
         return "insufficient";
     }
     "ongoing"
 }
 
-fn peak_time(ev: &OpenEvent) -> i64 {
-    let release_only = ev.patterns.len() == 1 && ev.patterns.contains(&Pattern::Release);
-    if ev.metrics.iter().any(|m| m.starts_with("system_")) {
-        if release_only {
-            if let Some(s) = ev.sys.iter().filter_map(|s| s.handles.map(|h| (h, s.ts_ms))).min_by_key(|(h, _)| *h) {
-                return s.1;
+fn recovery_baseline(actor: &EvActor, kind: MetricKind, values: &[(i64, i64)]) -> i64 {
+    if actor.appeared {
+        let span = actor_span(actor, kind);
+        // C2: 只有看不到上涨前基线时，恢复才按从 0 涨到峰值来算。
+        if span.growth.is_some() && span.growth == span.peak && span.peak.unwrap_or(0) > 0 {
+            return 0;
+        }
+    }
+    values.first().map(|(_, v)| *v).unwrap_or(0)
+}
+
+fn first_recovered_ts(values: &[(i64, i64)], baseline: i64, ratio: f32) -> Option<i64> {
+    let first = values.first()?.0;
+    let peak = values.iter().map(|(_, v)| *v).max()?;
+    if peak <= baseline {
+        return Some(first);
+    }
+    let need = ratio * (peak - baseline) as f32;
+    values
+        .iter()
+        .find(|(_, v)| (peak - v) as f32 >= need)
+        .map(|(ts, _)| *ts)
+}
+
+fn metric_recovery_ts(ev: &OpenEvent, metric: &str, ratio: f32) -> Option<i64> {
+    let kind = metric_kind(metric);
+    if metric.starts_with("system_") {
+        if kind == MetricKind::AvailableMemory {
+            let values = sys_values(ev, kind);
+            let start = values.first().map(|(_, v)| *v)?;
+            let low = values.iter().map(|(_, v)| *v).min()?;
+            if start <= low {
+                return None;
             }
-        } else if let Some(s) = ev.sys.iter().filter_map(|s| s.handles.map(|h| (h, s.ts_ms))).max_by_key(|(h, _)| *h) {
-            return s.1;
+            let need = ratio * (start - low) as f32;
+            return values
+                .iter()
+                .find(|(_, v)| (*v - low) as f32 >= need)
+                .map(|(ts, _)| *ts);
+        }
+        let values = sys_values(ev, kind);
+        let baseline = values.first().map(|(_, v)| *v)?;
+        return first_recovered_ts(&values, baseline, ratio);
+    }
+    let mut latest: Option<i64> = None;
+    for actor in scope_actors(ev, metric) {
+        let values = actor_values(actor, kind);
+        if values.is_empty() {
+            return None;
+        }
+        let ts = if actor.exited {
+            // C2: 退出时释放，恢复时间就是最后一次看到它的时刻。
+            actor.last_seen_ms
+        } else {
+            let baseline = recovery_baseline(actor, kind, &values);
+            first_recovered_ts(&values, baseline, ratio)?
+        };
+        latest = Some(latest.map_or(ts, |l: i64| l.max(ts)));
+    }
+    latest
+}
+
+fn recovery_time(ev: &OpenEvent, ratio: f32) -> Option<i64> {
+    let mut latest: Option<i64> = None;
+    let mut any = false;
+    for metric in &ev.metrics {
+        let ts = metric_recovery_ts(ev, metric, ratio)?;
+        any = true;
+        latest = Some(latest.map_or(ts, |l: i64| l.max(ts)));
+    }
+    if any {
+        return latest;
+    }
+    ev.actors.iter().filter(|a| a.exited).map(|a| a.last_seen_ms).max()
+}
+
+fn peak_metric(ev: &OpenEvent) -> &'static str {
+    if ev.metrics.iter().any(|m| m.contains("thread")) {
+        "threads"
+    } else if ev.metrics.iter().any(|m| m.contains("available_memory")) {
+        "available_memory"
+    } else if ev.metrics.iter().any(|m| m.contains("commit")) {
+        "commit"
+    } else {
+        "handles"
+    }
+}
+
+fn peak_time(ev: &OpenEvent, metric: &str) -> i64 {
+    let release_only = ev.patterns.len() == 1 && ev.patterns.contains(&Pattern::Release);
+    let kind = metric_kind(metric);
+    if metric.starts_with("system_") {
+        let values = sys_values(ev, kind);
+        if kind == MetricKind::AvailableMemory {
+            if let Some((ts, _)) = values.iter().min_by_key(|(_, v)| *v) {
+                return *ts;
+            }
+        } else if release_only {
+            if let Some((ts, _)) = values.iter().min_by_key(|(_, v)| *v) {
+                return *ts;
+            }
+        } else if let Some((ts, _)) = values.iter().max_by_key(|(_, v)| *v) {
+            return *ts;
         }
     }
     ev.actors
         .iter()
-        .flat_map(|a| a.series.iter().filter_map(|p| p.handles.map(|h| (h, p.ts_ms))))
-        .max_by_key(|(h, _)| *h)
-        .map(|(_, ts)| ts)
-        .unwrap_or(ev.triggered_ms)
+        .filter_map(|a| {
+            let values = actor_values(a, kind);
+            values.into_iter().max_by_key(|(_, v)| *v)
+        })
+        .max_by_key(|(_, v)| *v)
+        .map(|(ts, _)| ts)
+        .unwrap_or(ev.first_triggered_ms)
+}
+
+fn onset_ms(ev: &OpenEvent, metric: &str) -> Option<i64> {
+    let release = ev.patterns.len() == 1 && ev.patterns.contains(&Pattern::Release);
+    let kind = metric_kind(metric);
+    let values = if metric.starts_with("system_") {
+        sys_values(ev, kind)
+    } else {
+        // C2: 口径和峰值一致——取变化幅度最大的那个触发主体，避免拿到别的进程的时间。
+        let mut chosen: Option<Vec<(i64, i64)>> = None;
+        let mut best_range = -1i64;
+        for actor in scope_actors(ev, metric) {
+            let series = actor_values(actor, kind);
+            if series.len() < 2 {
+                continue;
+            }
+            let range = (series[series.len() - 1].1 - series[0].1).abs();
+            if range > best_range {
+                best_range = range;
+                chosen = Some(series);
+            }
+        }
+        chosen.unwrap_or_default()
+    };
+    let baseline = values.first().map(|(_, v)| *v)?;
+    let mut result = None;
+    for (ts, value) in &values {
+        let moved = if release { *value < baseline } else { *value > baseline };
+        if moved {
+            result = Some(*ts);
+            break;
+        }
+    }
+    result
 }
 
 fn opt_triplet(values: impl Iterator<Item = (i64, Option<i64>)>) -> (Option<i64>, Option<i64>, Option<i64>) {
@@ -2065,7 +2666,9 @@ fn aligned_peak(members: &[AlignMember<'_>], max_gap_ms: i64, pick: impl Fn(&Ser
     }
     let born_only = !members.is_empty() && members.iter().all(|m| m.appeared);
     best.map(|(peak, ts)| {
-        let growth = if born_only { Some(peak) } else { start.map(|s| peak - s) };
+        // C2: 全体都在窗口内出生、且第一个对齐点已经是峰值时，出生就是增长。
+        // 对齐序列里能看到基线时，增长只算基线到峰值。
+        let growth = start.map(|s| if born_only && s == peak { peak } else { peak - s });
         (peak, ts, growth)
     })
 }
@@ -2179,6 +2782,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 序列编码必须保留 CPU 未知状态，Agent 才不会把缺数据读成 0。
     fn series_codec_roundtrip_keeps_unknown_cpu() {
         let points = vec![SeriesPoint {
             ts_ms: 10,
@@ -2197,6 +2801,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 低 CPU 的句柄暴涨在进程退出并释放后仍要能找回。
     fn low_cpu_handle_spike_is_kept_after_exit_and_release() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 1_700_000_000_000;
@@ -2225,6 +2830,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 一直高位运行的进程不能被当成新出生的异常。
     fn existing_high_process_is_not_a_birth_spike() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 1_800_000_000_000;
@@ -2234,6 +2840,7 @@ mod tests {
     }
 
     #[test]
+    // C6: System 日常高句柄基线不告警，突然跳变才告警。
     fn system_flat_baseline_does_not_alert_and_jump_does() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 1_900_000_000_000;
@@ -2247,13 +2854,18 @@ mod tests {
     }
 
     #[test]
+    // C2: 持续增长按窗口累计，单次阈值不等于泄漏。
     fn sustained_growth_is_not_a_single_threshold_leak() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_000_000_000_000;
         for (i, h) in [10u32, 25, 45, 70].into_iter().enumerate() {
             feed(&mut tr, t0 + i as i64 * 1000, &[row(3, 9, 0, "grow.exe", h, 10, 1)], Some(1000 + h), Some(1000));
         }
-        let snap = latest(&mut tr).expect("growth");
+        let snap = tr
+            .take_snapshots()
+            .into_iter()
+            .find(|s| s.actors.iter().any(|a| a.name == "grow.exe"))
+            .expect("growth");
         assert!(snap.patterns_json.contains("suspected_leak"), "{}", snap.patterns_json);
         let mut flat = ResourceTracker::new(cfg());
         for i in 0..8 {
@@ -2263,6 +2875,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 应用树峰值按同一时刻对齐求和，不重复计时。
     fn children_sum_without_double_counting_peaks() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_100_000_000_000;
@@ -2287,6 +2900,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 子进程先于父进程出现在列表时仍能建立父子关系。
     fn child_listed_before_parent_still_links() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_150_000_000_000;
@@ -2306,6 +2920,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 服务停止时未结束事件要标记为 interrupted，而不是永远 ongoing。
     fn shutdown_marks_a_still_open_event_interrupted() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_180_000_000_000;
@@ -2321,6 +2936,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 一出生就高资源的进程，出生本身就是增长。
     fn process_born_already_high_counts_the_birth_as_growth() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_170_000_000_000;
@@ -2336,6 +2952,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 进程退出导致的总量下降要归因到退出进程。
     fn exit_drops_are_attributed_instead_of_left_unknown() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_160_000_000_000;
@@ -2353,6 +2970,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 父进程退出后子进程仍保留身份和父子关系。
     fn parent_exit_keeps_identity_and_child_survives() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_200_000_000_000;
@@ -2368,6 +2986,7 @@ mod tests {
     }
 
     #[test]
+    // C2: PID 复用必须区分为不同进程实例。
     fn pid_reuse_is_a_different_instance() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_300_000_000_000;
@@ -2376,15 +2995,23 @@ mod tests {
         feed(&mut tr, t0 + 2000, &[row(8, 200, 0, "same.exe", 10, 10, 1)], Some(100), Some(100));
         feed(&mut tr, t0 + 3000, &[row(8, 200, 0, "same.exe", 70, 10, 1)], Some(170), Some(100));
         let snaps = tr.take_snapshots();
-        let snap = snaps.last().unwrap();
-        let old = snap.actors.iter().find(|a| a.created_at == 100).unwrap();
-        let new = snap.actors.iter().find(|a| a.created_at == 200).unwrap();
+        let old = snaps
+            .iter()
+            .flat_map(|s| &s.actors)
+            .find(|a| a.created_at == 100)
+            .expect("old instance");
+        let new = snaps
+            .iter()
+            .flat_map(|s| &s.actors)
+            .find(|a| a.created_at == 200)
+            .expect("new instance");
         assert!(old.exited);
         assert!(!new.exited);
         assert_ne!(old.created_at, new.created_at);
     }
 
     #[test]
+    // C2: 采样中断后不能把未知当成增长。
     fn gap_does_not_turn_unknown_into_growth() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_400_000_000_000;
@@ -2395,6 +3022,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 一次采样失败不能把进程资源清零。
     fn failed_sample_does_not_zero_the_process() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_500_000_000_000;
@@ -2418,6 +3046,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 对齐后的峰值不能等于各成员峰值直接相加。
     fn aligned_peak_is_not_the_sum_of_individual_peaks() {
         let a = vec![
             SeriesPoint { ts_ms: 0, cpu_x100: None, handles: Some(10), threads: None, commit: None, working_set: None, private_working_set: None, read_delta: None, write_delta: None, gap_before: false },
@@ -2438,6 +3067,7 @@ mod tests {
     }
 
     #[test]
+    // C2: 相邻异常合并成一个事件，待写队列保持有界。
     fn adjacent_spikes_merge_and_queue_stays_bounded() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_600_000_000_000;
@@ -2445,12 +3075,18 @@ mod tests {
         feed(&mut tr, t0 + 1000, &[row(1, 1, 0, "a.exe", 10, 1, 1)], Some(100), Some(100));
         feed(&mut tr, t0 + 2000, &[row(1, 1, 0, "a.exe", 80, 1, 1)], Some(200), Some(100));
         feed(&mut tr, t0 + 3000, &[row(1, 1, 0, "a.exe", 160, 1, 1)], Some(300), Some(100));
-        assert_eq!(tr.open_count(), 1);
+        // C2: 同一进程的连续上涨并成一件事；系统总量变化单独成一件事，不再互相吞并。
         let snaps = tr.take_snapshots();
-        assert!(snaps.len() <= 4);
+        assert!(snaps.len() <= 4, "queue grew: {}", snaps.len());
+        let process_events = snaps
+            .iter()
+            .filter(|s| s.metrics_json.contains("process_handles") && !s.metrics_json.contains("system_handles"))
+            .count();
+        assert_eq!(process_events, 1, "adjacent process spikes were not merged");
     }
 
     #[test]
+    // C2: 内存释放要可见并能判定恢复。
     fn memory_release_is_visible() {
         let mut tr = ResourceTracker::new(cfg());
         let t0 = 2_700_000_000_000;
@@ -2464,5 +3100,382 @@ mod tests {
         feed(&mut tr, t0 + 6000, &[row(1, 1, 0, "mem.exe", 10, 150, 1)], Some(100), Some(19_000));
         let end = latest(&mut tr).expect("released");
         assert!(actor(&end, "mem.exe").recovered);
+    }
+
+    // C2: 一次异常里进程数超过上限时，触发主体必须优先保留，辅助子进程可被淘汰。
+    // C2: 同级进程超过上限时，触发主体必须优先保留。
+    #[test]
+    fn triggering_process_survives_many_siblings() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 2_800_000_000_000;
+        let boss = row(500, 1, 0, "boss.exe", 10, 10, 1);
+        let mut rows = vec![boss.clone()];
+        for i in 0..150u32 {
+            rows.push(row(1000 + i, 2, 500, &format!("kid{i}.exe"), 10, 10, 1));
+        }
+        feed(&mut tr, t0, &rows, Some(2000), Some(1000));
+        feed(&mut tr, t0 + 1000, &rows, Some(2000), Some(1000));
+        let mut spike = rows;
+        spike[0] = row(500, 1, 0, "boss.exe", 400, 10, 1);
+        feed(&mut tr, t0 + 2000, &spike, Some(2400), Some(1000));
+        let snap = tr
+            .take_snapshots()
+            .into_iter()
+            .find(|s| s.actors.iter().any(|a| a.name == "boss.exe"))
+            .expect("boss event");
+        assert!(snap.actors.len() <= MAX_ACTORS, "actors={}", snap.actors.len());
+        let boss_actor = actor(&snap, "boss.exe");
+        assert!(boss_actor.handles_growth.unwrap() >= 300, "{boss_actor:?}");
+    }
+
+    // C2: 共同启动者下面的兄弟进程各自触发时，不能被按共同祖先并成一个异常。
+    // C2: 共同启动者下面的兄弟进程不能并成一个异常。
+    #[test]
+    fn siblings_with_a_shared_launcher_stay_separate_events() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 2_850_000_000_000;
+        let base = [
+            row(600, 1, 0, "launcher.exe", 10, 10, 1),
+            row(601, 2, 600, "a.exe", 10, 10, 1),
+            row(602, 3, 600, "b.exe", 10, 10, 1),
+        ];
+        feed(&mut tr, t0, &base, Some(1000), Some(1000));
+        feed(&mut tr, t0 + 1000, &base, Some(1000), Some(1000));
+        feed(
+            &mut tr,
+            t0 + 2000,
+            &[
+                row(600, 1, 0, "launcher.exe", 10, 10, 1),
+                row(601, 2, 600, "a.exe", 310, 10, 1),
+                row(602, 3, 600, "b.exe", 10, 10, 1),
+            ],
+            Some(1000),
+            Some(1000),
+        );
+        feed(
+            &mut tr,
+            t0 + 3000,
+            &[
+                row(600, 1, 0, "launcher.exe", 10, 10, 1),
+                row(601, 2, 600, "a.exe", 310, 10, 1),
+                row(602, 3, 600, "b.exe", 310, 10, 1),
+            ],
+            Some(1000),
+            Some(1000),
+        );
+        let snaps = tr.take_snapshots();
+        let a_only = snaps.iter().any(|s| {
+            s.actors.iter().any(|a| a.name == "a.exe") && !s.actors.iter().any(|a| a.name == "b.exe")
+        });
+        let b_only = snaps.iter().any(|s| {
+            s.actors.iter().any(|a| a.name == "b.exe") && !s.actors.iter().any(|a| a.name == "a.exe")
+        });
+        assert!(a_only && b_only, "siblings were merged");
+    }
+
+    // C2: PID 复用后，创建时间晚于子进程的「父进程」不能被当成真实父进程。
+    // C2: PID 复用后不能建立错误的父子关系。
+    #[test]
+    fn reused_parent_pid_is_not_linked() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 2_900_000_000_000;
+        let rows = |child_handles: u32| {
+            [
+                row(700, 5_000, 0, "late.exe", 10, 10, 1),
+                row(701, 3_000, 700, "child.exe", child_handles, 10, 1),
+            ]
+        };
+        feed(&mut tr, t0, &rows(10), Some(1000), Some(1000));
+        feed(&mut tr, t0 + 1000, &rows(400), Some(1000), Some(1000));
+        let snap = tr
+            .take_snapshots()
+            .into_iter()
+            .find(|s| s.actors.iter().any(|a| a.name == "child.exe"))
+            .expect("child event");
+        let child = actor(&snap, "child.exe");
+        assert!(!child.parent_known, "{child:?}");
+        assert_eq!(child.parent_link, "unknown");
+    }
+
+    // C2: 峰值的时刻必须按实际触发的指标记录，而不是永远用句柄峰值的时间。
+    // C2: 峰值时刻要按实际触发的指标记录。
+    #[test]
+    fn peak_time_follows_the_triggering_metric() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 2_950_000_000_000;
+        feed(&mut tr, t0, &[row(1, 1, 0, "mix.exe", 10, 100, 1)], Some(100), Some(100));
+        feed(&mut tr, t0 + 1000, &[row(1, 1, 0, "mix.exe", 300, 100, 1)], Some(100), Some(100));
+        feed(&mut tr, t0 + 2000, &[row(1, 1, 0, "mix.exe", 300, 2_000_000, 1)], Some(100), Some(100));
+        let snap = latest(&mut tr).expect("mixed event");
+        assert_eq!(snap.peak_metric, "commit");
+        assert_eq!(snap.peak_ms, Some(t0 + 2000));
+        assert_eq!(actor(&snap, "mix.exe").handles_peak_ms, Some(t0 + 1000));
+        assert_eq!(snap.started_ms, t0 + 1000);
+    }
+
+    // C2: 服务重启后相同进程和序号也不能生成相同事件键，否则会覆盖历史事件。
+    // C2: 服务重启后事件键不能重复，避免覆盖历史事件。
+    #[test]
+    fn sessions_do_not_share_track_keys() {
+        let mut first = ResourceTracker::new(cfg());
+        let mut second = ResourceTracker::new(cfg());
+        let t0 = 3_000_000_000_000;
+        for tr in [&mut first, &mut second] {
+            feed(tr, t0, &[row(1, 1, 0, "same.exe", 10, 10, 1)], Some(100), Some(100));
+            feed(tr, t0 + 1000, &[row(1, 1, 0, "same.exe", 90, 10, 1)], Some(100), Some(100));
+        }
+        let a = latest(&mut first).expect("first");
+        let b = latest(&mut second).expect("second");
+        assert_ne!(a.track_key, b.track_key);
+    }
+
+    // C2: 只有触发指标的回落才算恢复，其他进程的内存回落不能把事件判成已恢复。
+    // C2: 恢复只按触发指标判断，无关进程的回落不算恢复。
+    #[test]
+    fn recovery_is_judged_on_the_triggering_metric() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_050_000_000_000;
+        feed(
+            &mut tr,
+            t0,
+            &[
+                row(800, 1, 0, "holder.exe", 10, 1_000, 1),
+                row(801, 2, 800, "helper.exe", 10, 5_000_000, 1),
+            ],
+            Some(1000),
+            Some(1000),
+        );
+        feed(
+            &mut tr,
+            t0 + 1000,
+            &[
+                row(800, 1, 0, "holder.exe", 10, 5_000_000, 1),
+                row(801, 2, 800, "helper.exe", 10, 1_000, 1),
+            ],
+            Some(1000),
+            Some(1000),
+        );
+        let snap = tr
+            .take_snapshots()
+            .into_iter()
+            .find(|s| s.actors.iter().any(|a| a.name == "holder.exe"))
+            .expect("holder event");
+        assert_eq!(snap.status, "ongoing", "helper memory drop must not count as recovery");
+    }
+
+    // C2: 增长停下后高位稳定应识别为高位稳定，而不是一路持续报疑似泄漏。
+    // C2: 增长后转为高位稳定要单独识别，不再持续报疑似泄漏。
+    #[test]
+    fn growth_then_flat_is_sustained_high_not_a_leak() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_100_000_000_000;
+        let mut last = None;
+        for (i, h) in [10u32, 300, 600, 600, 600, 600, 600, 600, 600].into_iter().enumerate() {
+            feed(&mut tr, t0 + i as i64 * 1000, &[row(3, 9, 0, "plateau.exe", h, 10, 1)], Some(1000), Some(1000));
+            last = tr
+                .take_snapshots()
+                .into_iter()
+                .find(|s| s.actors.iter().any(|a| a.name == "plateau.exe"))
+                .or(last);
+        }
+        let snap = last.expect("plateau event");
+        assert!(snap.patterns_json.contains("sustained_high"), "{}", snap.patterns_json);
+        assert!(!snap.patterns_json.contains("suspected_leak"), "{}", snap.patterns_json);
+    }
+
+    // C2: 单个进程内存增长不到阈值时，应用整体内存增长仍要能被发现。
+    // C2: 单进程内存增长不到阈值时，应用整体内存增长仍要能被发现。
+    #[test]
+    fn app_level_commit_growth_is_detected() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_150_000_000_000;
+        let rows = |a: u64, b: u64| {
+            [
+                row(900, 1, 0, "suite.exe", 10, 100, 1),
+                row(901, 2, 900, "one.exe", 10, a, 1),
+                row(902, 3, 900, "two.exe", 10, b, 1),
+            ]
+        };
+        feed(&mut tr, t0, &rows(100, 100), Some(1000), Some(1000));
+        feed(&mut tr, t0 + 1000, &rows(100, 100), Some(1000), Some(1000));
+        feed(&mut tr, t0 + 2000, &rows(700, 700), Some(1000), Some(1000));
+        let snap = tr
+            .take_snapshots()
+            .into_iter()
+            .find(|s| s.metrics_json.contains("app_commit"))
+            .expect("app commit event");
+        let root = actor(&snap, "suite.exe");
+        assert_eq!(root.role, "root");
+        assert!(root.tree_commit_growth.unwrap_or(0) >= 1_000, "{root:?}");
+    }
+
+    // C2: 开事件名额用尽被迫收尾时，触发主体退出后仍要补上退出和释放信息。
+    #[test]
+    fn force_closed_event_still_records_the_subject_exit() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_200_000_000_000;
+        let mut rows: Vec<TableProcess> = (1..=(MAX_OPEN as u32 + 2))
+            .map(|pid| row(pid, 10, 0, &format!("p{pid}.exe"), 10, 10, 1))
+            .collect();
+        feed(&mut tr, t0, &rows, Some(10_000), Some(1_000));
+        for r in rows.iter_mut() {
+            r.handle_count = 110;
+        }
+        feed(&mut tr, t0 + 1000, &rows, Some(10_000), Some(1_000));
+        assert_eq!(tr.open_event_count(), MAX_OPEN);
+        rows.remove(0);
+        feed(&mut tr, t0 + 2000, &rows, Some(10_000), Some(1_000));
+        let ev = tr
+            .take_snapshots()
+            .into_iter()
+            .filter(|s| s.actors.iter().any(|a| a.pid == 1))
+            .next_back()
+            .expect("p1 event");
+        let p1 = ev.actors.iter().find(|a| a.pid == 1).expect("p1 actor");
+        assert!(p1.exited, "exit lost after force close: {p1:?}");
+        assert!(p1.handles_released_on_exit.unwrap_or(0) >= 100, "{p1:?}");
+        assert_ne!(ev.status, "ongoing", "{:?}", ev.status);
+    }
+
+    #[test]
+    // C2: 先在高位稳住再上涨、随后回到原位，增长和恢复都按这段上涨计算。
+    fn stable_baseline_growth_is_not_measured_from_zero() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_500_000_000_000;
+        feed(&mut tr, t0, &[], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 1_000, &[row(1, 1, 0, "resident.exe", 10_000, 10, 1)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 2_000, &[row(1, 1, 0, "resident.exe", 10_000, 10, 1)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 3_000, &[row(1, 1, 0, "resident.exe", 15_000, 10, 1)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 4_000, &[row(1, 1, 0, "resident.exe", 10_000, 10, 1)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 7_000, &[row(1, 1, 0, "resident.exe", 10_000, 10, 1)], Some(1_000), Some(1_000));
+        let end = tr
+            .take_snapshots()
+            .into_iter()
+            .filter(|s| s.actors.iter().any(|a| a.name == "resident.exe"))
+            .next_back()
+            .expect("resident");
+        let resident = actor(&end, "resident.exe");
+        assert_eq!(resident.handles_growth, Some(5_000), "{resident:?}");
+        assert_eq!(resident.handles_released, Some(5_000), "{resident:?}");
+        assert!(resident.recovered, "{resident:?}");
+        assert_eq!(end.status, "recovered", "{}", end.status);
+    }
+
+    #[test]
+    // C2: 线程数回到原位才算恢复，句柄回落不能把线程异常说成已经结束。
+    fn thread_spike_stays_open_until_threads_come_back() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_400_000_000_000;
+        feed(&mut tr, t0, &[row(1, 1, 0, "pool.exe", 100, 10, 4)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 1_000, &[row(1, 1, 0, "pool.exe", 100, 10, 4)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 2_000, &[row(1, 1, 0, "pool.exe", 20, 10, 40)], Some(1_000), Some(1_000));
+        let snap = latest(&mut tr).expect("threads");
+        assert!(snap.metrics_json.contains("process_threads"), "{}", snap.metrics_json);
+        assert_eq!(snap.status, "ongoing", "{}", snap.status);
+        feed(&mut tr, t0 + 3_000, &[row(1, 1, 0, "pool.exe", 20, 10, 4)], Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 6_000, &[row(1, 1, 0, "pool.exe", 20, 10, 4)], Some(1_000), Some(1_000));
+        let end = tr
+            .take_snapshots()
+            .into_iter()
+            .filter(|s| s.actors.iter().any(|a| a.name == "pool.exe"))
+            .next_back()
+            .expect("threads recovered");
+        assert_eq!(end.status, "recovered", "{}", end.status);
+        assert!(actor(&end, "pool.exe").recovered, "{:?}", actor(&end, "pool.exe"));
+    }
+
+    #[test]
+    // C2: 系统级异常没有单独点名根进程时，子进程不能被标成主进程。
+    fn system_event_does_not_mark_a_child_as_root() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_600_000_000_000;
+        feed(
+            &mut tr,
+            t0,
+            &[row(1, 10, 0, "app.exe", 10, 10, 1), row(2, 11, 1, "worker.exe", 10, 10, 1)],
+            Some(1_000),
+            Some(1_000),
+        );
+        feed(
+            &mut tr,
+            t0 + 1_000,
+            &[row(1, 10, 0, "app.exe", 40, 10, 1), row(2, 11, 1, "worker.exe", 40, 10, 1)],
+            Some(1_100),
+            Some(1_000),
+        );
+        let snaps = tr.take_snapshots();
+        let sys = snaps
+            .iter()
+            .find(|s| s.metrics_json.contains("system_handles"))
+            .expect("system event");
+        assert_eq!(actor(sys, "app.exe").role, "root");
+        assert_eq!(actor(sys, "worker.exe").role, "child");
+    }
+
+    #[test]
+    // C2: 系统句柄跳变不能把另一个进程的异常吞掉。
+    fn system_spike_does_not_swallow_the_triggering_process() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_300_000_000_000;
+        let base = [
+            row(1, 1, 0, "launcher.exe", 10, 10, 1),
+            row(2, 2, 1, "quiet.exe", 10, 10, 1),
+            row(3, 3, 1, "loud.exe", 10, 10, 1),
+        ];
+        feed(&mut tr, t0, &base, Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 1_000, &base, Some(1_000), Some(1_000));
+        feed(
+            &mut tr,
+            t0 + 2_000,
+            &[
+                row(1, 1, 0, "launcher.exe", 10, 10, 1),
+                row(2, 2, 1, "quiet.exe", 10, 10, 1),
+                row(3, 3, 1, "loud.exe", 400, 10, 1),
+            ],
+            Some(2_000),
+            Some(1_000),
+        );
+        let snaps = tr.take_snapshots();
+        let loud = snaps
+            .iter()
+            .find(|s| {
+                s.metrics_json.contains("process_handles")
+                    && s.actors.iter().any(|a| a.name == "loud.exe" && a.handles_growth.unwrap_or(0) >= 300)
+            })
+            .expect("loud process event");
+        assert!(!loud.metrics_json.contains("system_handles"), "{}", loud.metrics_json);
+        assert!(loud.actors.iter().all(|a| a.name != "quiet.exe"), "unrelated sibling was absorbed");
+    }
+
+    #[test]
+    // C2: 进行中的快照可以被挤掉，已经结束的异常必须还能取出来。
+    fn finished_events_survive_a_full_queue() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 3_700_000_000_000;
+        let mut rows: Vec<_> = (1..=6u32)
+            .map(|pid| row(pid, 10, 0, &format!("q{pid}.exe"), 10, 10, 1))
+            .collect();
+        feed(&mut tr, t0, &rows, Some(1_000), Some(1_000));
+        for row in rows.iter_mut() {
+            row.handle_count = 80;
+        }
+        feed(&mut tr, t0 + 1_000, &rows, Some(1_000), Some(1_000));
+        for row in rows.iter_mut() {
+            row.handle_count = 10;
+        }
+        feed(&mut tr, t0 + 2_000, &rows, Some(1_000), Some(1_000));
+        feed(&mut tr, t0 + 5_000, &rows, Some(1_000), Some(1_000));
+        let snaps = tr.take_snapshots();
+        let mut ended = BTreeSet::new();
+        for snap in &snaps {
+            if snap.status == "recovered" {
+                for actor in &snap.actors {
+                    if actor.name.starts_with('q') && actor.handles_growth.unwrap_or(0) >= 70 {
+                        ended.insert(actor.pid);
+                    }
+                }
+            }
+        }
+        assert_eq!(ended.len(), 6, "lost finished events: {ended:?}");
     }
 }
