@@ -160,6 +160,13 @@ fn culprits_json(culprits: &[find_stutter_core::ProcessBrief]) -> Value {
                     "name": c.name,
                     "cpu_usage": c.cpu_usage_percent,
                     "mem_used_mb": c.mem_used_mb,
+                    // C2: stutter_events.culprits 里已有的指纹原样读出，缺的值是 null。
+                    "exe_path": c.exe_path,
+                    "handle_count": c.handle_count,
+                    "gdi_objects": c.gdi_objects,
+                    "user_objects": c.user_objects,
+                    "io_read_bps": c.io_read_bps,
+                    "io_write_bps": c.io_write_bps,
                 })
             })
             .collect(),

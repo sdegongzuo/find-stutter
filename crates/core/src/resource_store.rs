@@ -1,6 +1,8 @@
 use crate::resource_history::{
-    decode_minute, encode_minute, ClosedMinute, DecodedMinute, DecodedProc, Level,
+    decode_minute, encode_minute, zlib_compress_lv3, zlib_decompress, ClosedMinute, DecodedMinute,
+    DecodedProc, InstKey, Level,
 };
+use crate::resource_trend::{diagnose_trend, TrendMetric, TrendPoint};
 use crate::resource_track::{
     decode_process_series, decode_system_series, PersistActor, PersistSnapshot,
 };
@@ -8,9 +10,15 @@ use crate::types::ResourceTrackConfig;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 // C2: 写库持续失败时最多留这么多待写事件重试，避免内存无限增长。
 const MAX_PENDING_WRITES: usize = 128;
+// C2: 同一个进程实例五分钟内不重复写 process_instances，退出或第一次见到时仍要写。
+const INSTANCE_FLUSH_GAP_MS: i64 = 300_000;
+const CODEC_ZLIB_P1: i64 = 11;
+const CODEC_ZLIB_S1: i64 = 12;
+const CODEC_ZLIB_H1: i64 = 11;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS process_instances (
@@ -128,6 +136,33 @@ CREATE TABLE IF NOT EXISTS resource_minute_blocks (
     process_count INTEGER NOT NULL,
     blob BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS usage_context_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    fg_pid INTEGER,
+    fg_exe TEXT,
+    fg_title TEXT,
+    fg_minimized INTEGER NOT NULL DEFAULT 0,
+    user_idle_ms INTEGER NOT NULL DEFAULT 0,
+    interaction_state TEXT NOT NULL,
+    visible_pids_json TEXT NOT NULL DEFAULT '[]',
+    closed_pids_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_uce_ts ON usage_context_events(ts_ms);
+CREATE TABLE IF NOT EXISTS resource_deep_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER REFERENCES resource_anomaly_events(id) ON DELETE CASCADE,
+    instance_id INTEGER,
+    pid INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    mem_breakdown_json TEXT,
+    handle_types_json TEXT,
+    gui_objects_json TEXT,
+    hot_threads_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rds_event ON resource_deep_snapshots(event_id);
+CREATE INDEX IF NOT EXISTS idx_rds_pid_ts ON resource_deep_snapshots(pid, ts_ms);
 ";
 
 pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
@@ -139,6 +174,11 @@ pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     ensure_column(conn, "resource_anomaly_events", "coverage_start_ms", "INTEGER")?;
     ensure_column(conn, "resource_anomaly_events", "coverage_end_ms", "INTEGER")?;
     ensure_column(conn, "resource_anomaly_actors", "subject", "INTEGER NOT NULL DEFAULT 0")?;
+    // C2: 旧库补上进程路径、版本和结构化角色。缺的列保持空，不重写已有行。
+    ensure_column(conn, "process_instances", "exe_path", "TEXT")?;
+    ensure_column(conn, "process_instances", "file_version", "TEXT")?;
+    ensure_column(conn, "process_instances", "role", "TEXT")?;
+    ensure_column(conn, "process_instances", "framework", "TEXT")?;
     Ok(())
 }
 
@@ -178,6 +218,15 @@ pub fn finalize_interrupted(conn: &Connection) -> anyhow::Result<usize> {
 }
 
 pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Result<i64> {
+    let mut cache = InstanceWriteCache::default();
+    apply_snapshot_cached(conn, snap, &mut cache)
+}
+
+pub fn apply_snapshot_cached(
+    conn: &Connection,
+    snap: &PersistSnapshot,
+    cache: &mut InstanceWriteCache,
+) -> anyhow::Result<i64> {
     ensure_schema(conn)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -259,9 +308,11 @@ pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Resu
         |r| r.get(0),
     )?;
     let mut ids: Vec<(u32, u64, u32, i64)> = Vec::new();
+    let mut touches: Vec<InstanceTouch> = Vec::new();
     for actor in &snap.actors {
-        let id = upsert_instance(&tx, actor)?;
-        ids.push((actor.pid, actor.created_at, actor.generation, id));
+        let touch = resolve_actor(&tx, cache, actor)?;
+        ids.push((actor.pid, actor.created_at, actor.generation, touch.id));
+        touches.push(touch);
     }
     tx.execute("DELETE FROM resource_anomaly_actors WHERE event_id = ?1", [event_id])?;
     tx.execute("DELETE FROM resource_anomaly_series WHERE event_id = ?1", [event_id])?;
@@ -334,34 +385,179 @@ pub fn apply_snapshot(conn: &Connection, snap: &PersistSnapshot) -> anyhow::Resu
     }
     for series in &snap.series {
         if let Some(instance_id) = ids.iter().find(|row| row.0 == series.pid && row.1 == series.created_at && row.2 == series.generation).map(|row| row.3) {
+            let blob = zlib_compress_lv3(&series.blob)?;
             tx.execute(
-                "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,?2,1,?3)",
-                params![event_id, instance_id, series.blob],
+                "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,?2,?3,?4)",
+                params![event_id, instance_id, CODEC_ZLIB_P1, blob],
             )?;
         }
     }
     if !snap.system_series.is_empty() {
+        let blob = zlib_compress_lv3(&snap.system_series)?;
         tx.execute(
-            "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,0,2,?2)",
-            params![event_id, snap.system_series],
+            "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,0,?2,?3)",
+            params![event_id, CODEC_ZLIB_S1, blob],
         )?;
     }
     tx.commit()?;
+    cache.accept(&touches);
     Ok(event_id)
 }
 
+#[derive(Clone, Copy)]
+struct InstanceTouch {
+    key: InstKey,
+    id: i64,
+    last_seen_ms: i64,
+    wrote: bool,
+    meta_present: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CachedInstance {
+    id: i64,
+    last_seen_ms: i64,
+    meta_written: bool,
+}
+
+/// C2: 缓存实例号和上次刷进 process_instances 的时刻。身份写过一次后不再每分钟重写。
+#[derive(Default)]
+pub struct InstanceWriteCache {
+    known: std::collections::HashMap<InstKey, CachedInstance>,
+    dirty: std::collections::HashMap<InstKey, i64>,
+}
+
+impl InstanceWriteCache {
+    fn accept(&mut self, touches: &[InstanceTouch]) {
+        for touch in touches {
+            if touch.wrote {
+                let prev = self.known.get(&touch.key).is_some_and(|row| row.meta_written);
+                self.known.insert(touch.key, CachedInstance {
+                    id: touch.id,
+                    last_seen_ms: touch.last_seen_ms,
+                    meta_written: prev || touch.meta_present,
+                });
+                self.dirty.remove(&touch.key);
+            } else if touch.last_seen_ms > self.known.get(&touch.key).map(|row| row.last_seen_ms).unwrap_or(0) {
+                self.dirty.insert(touch.key, touch.last_seen_ms);
+            }
+        }
+    }
+
+    pub fn flush_dirty(&mut self, conn: &Connection) -> anyhow::Result<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        let pending: Vec<(InstKey, i64)> = self.dirty.iter().map(|(key, seen)| (*key, *seen)).collect();
+        let mut applied = Vec::new();
+        for (key, last_seen) in pending {
+            let Some(cached) = self.known.get(&key).copied() else { continue };
+            if last_seen <= cached.last_seen_ms {
+                continue;
+            }
+            tx.execute(
+                "UPDATE process_instances SET last_seen_ms = MAX(last_seen_ms, ?1) WHERE id = ?2",
+                params![last_seen, cached.id],
+            )?;
+            applied.push((key, last_seen));
+        }
+        tx.commit()?;
+        for (key, last_seen) in applied {
+            if let Some(row) = self.known.get_mut(&key) {
+                if last_seen > row.last_seen_ms {
+                    row.last_seen_ms = last_seen;
+                }
+            }
+            if self.dirty.get(&key).is_some_and(|seen| *seen <= last_seen) {
+                self.dirty.remove(&key);
+            }
+        }
+        self.dirty.retain(|key, seen| self.known.get(key).is_some_and(|row| *seen > row.last_seen_ms));
+        Ok(())
+    }
+}
+
+fn actor_key(actor: &PersistActor) -> InstKey {
+    InstKey { pid: actor.pid, created_at: actor.created_at, generation: actor.generation }
+}
+
+fn resolve_actor(conn: &Connection, cache: &InstanceWriteCache, actor: &PersistActor) -> anyhow::Result<InstanceTouch> {
+    let key = actor_key(actor);
+    let meta_present = actor_meta_present(actor);
+    if let Some(cached) = cache.known.get(&key).copied() {
+        let due = actor.exited || actor.last_seen_ms.saturating_sub(cached.last_seen_ms) >= INSTANCE_FLUSH_GAP_MS;
+        let need_meta = !cached.meta_written && meta_present;
+        if !due && !need_meta {
+            return Ok(InstanceTouch { key, id: cached.id, last_seen_ms: actor.last_seen_ms, wrote: false, meta_present });
+        }
+    }
+    let id = upsert_instance(conn, actor)?;
+    Ok(InstanceTouch { key, id, last_seen_ms: actor.last_seen_ms, wrote: true, meta_present })
+}
+
+fn resolve_proc(
+    conn: &Connection,
+    cache: &InstanceWriteCache,
+    proc: &crate::resource_history::ProcMinute,
+) -> anyhow::Result<InstanceTouch> {
+    let key = proc.key;
+    let meta_present = proc_meta_present(proc);
+    if let Some(cached) = cache.known.get(&key).copied() {
+        let due = proc.exited || proc.last_seen_ms.saturating_sub(cached.last_seen_ms) >= INSTANCE_FLUSH_GAP_MS;
+        let need_meta = !cached.meta_written && meta_present;
+        if !due && !need_meta {
+            return Ok(InstanceTouch { key, id: cached.id, last_seen_ms: proc.last_seen_ms, wrote: false, meta_present });
+        }
+    }
+    let id = upsert_proc(conn, proc, proc.first_seen_ms, proc.last_seen_ms)?;
+    Ok(InstanceTouch { key, id, last_seen_ms: proc.last_seen_ms, wrote: true, meta_present })
+}
+
+fn nonempty(value: &Option<String>) -> bool {
+    value.as_ref().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn actor_meta_present(actor: &PersistActor) -> bool {
+    nonempty(&actor.exe_path) || nonempty(&actor.file_version) || !actor.process_role.trim().is_empty() || nonempty(&actor.framework)
+}
+
+fn proc_meta_present(proc: &crate::resource_history::ProcMinute) -> bool {
+    nonempty(&proc.exe_path) || nonempty(&proc.file_version) || !proc.role.trim().is_empty() || nonempty(&proc.framework)
+}
+
+fn clean_meta(value: &Option<String>) -> Option<String> {
+    value.as_ref().map(|text| text.trim().to_string()).filter(|text| !text.is_empty())
+}
+
+fn clean_role(role: &str) -> Option<String> {
+    let text = role.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+const META_KEEP: &str = "
+            exe_path=CASE WHEN process_instances.exe_path IS NOT NULL AND process_instances.exe_path <> '' THEN process_instances.exe_path ELSE COALESCE(NULLIF(excluded.exe_path, ''), process_instances.exe_path) END,
+            file_version=CASE WHEN process_instances.file_version IS NOT NULL AND process_instances.file_version <> '' THEN process_instances.file_version ELSE COALESCE(NULLIF(excluded.file_version, ''), process_instances.file_version) END,
+            role=CASE WHEN process_instances.role IS NOT NULL AND process_instances.role <> '' THEN process_instances.role ELSE COALESCE(NULLIF(excluded.role, ''), process_instances.role) END,
+            framework=CASE WHEN process_instances.framework IS NOT NULL AND process_instances.framework <> '' THEN process_instances.framework ELSE COALESCE(NULLIF(excluded.framework, ''), process_instances.framework) END";
+
 fn upsert_instance(conn: &Connection, actor: &PersistActor) -> anyhow::Result<i64> {
-    conn.execute(
+    let sql = format!(
         "INSERT INTO process_instances (
-            pid, created_at, generation, creation_known, name, parent_pid, parent_created_at, parent_known, first_seen_ms, last_seen_ms
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            pid, created_at, generation, creation_known, name, parent_pid, parent_created_at, parent_known, first_seen_ms, last_seen_ms,
+            exe_path, file_version, role, framework
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
         ON CONFLICT(pid, created_at, generation) DO UPDATE SET
             name=excluded.name,
             parent_pid=COALESCE(process_instances.parent_pid, excluded.parent_pid),
             parent_created_at=COALESCE(process_instances.parent_created_at, excluded.parent_created_at),
             parent_known=MAX(process_instances.parent_known, excluded.parent_known),
             first_seen_ms=MIN(process_instances.first_seen_ms, excluded.first_seen_ms),
-            last_seen_ms=MAX(process_instances.last_seen_ms, excluded.last_seen_ms)",
+            last_seen_ms=MAX(process_instances.last_seen_ms, excluded.last_seen_ms),
+            {META_KEEP}"
+    );
+    conn.execute(
+        &sql,
         params![
             actor.pid,
             actor.created_at as i64,
@@ -373,6 +569,10 @@ fn upsert_instance(conn: &Connection, actor: &PersistActor) -> anyhow::Result<i6
             actor.parent_known as i64,
             actor.first_seen_ms,
             actor.last_seen_ms,
+            clean_meta(&actor.exe_path),
+            clean_meta(&actor.file_version),
+            clean_role(&actor.process_role),
+            clean_meta(&actor.framework),
         ],
     )?;
     let id = conn.query_row(
@@ -406,6 +606,16 @@ fn parent_instance_id(conn: &Connection, actor: &PersistActor, ids: &[(u32, u64,
 pub enum ResourceMsg {
     Anomaly(PersistSnapshot),
     Minute(ClosedMinute),
+    DeepSnapshot(DeepSnapshotWrite),
+}
+
+fn configure_writer(conn: &Connection) -> anyhow::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(3))?;
+    // C2: 资源写连接同样拉大检查点间隔，避免分钟块把 WAL 每几页就刷一遍。
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=4000;",
+    )?;
+    Ok(())
 }
 
 pub fn run_resource_writer(
@@ -417,18 +627,20 @@ pub fn run_resource_writer(
         log::warn!("resource writer could not open {db}");
         return;
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
-    let _ = conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
-    );
+    if let Err(err) = configure_writer(&conn) {
+        log::warn!("resource writer pragma failed: {err}");
+        return;
+    }
     if let Err(err) = ensure_schema(&conn) {
         log::warn!("resource schema init failed: {err}");
         return;
     }
     let mut pending: Vec<PersistSnapshot> = Vec::new();
+    let mut pending_deep: Vec<DeepSnapshotWrite> = Vec::new();
     let mut reported = false;
+    let mut cache = InstanceWriteCache::default();
     loop {
-        let first = if pending.is_empty() {
+        let first = if pending.is_empty() && pending_deep.is_empty() {
             match rx.recv() {
                 Ok(msg) => msg,
                 Err(_) => break,
@@ -438,11 +650,13 @@ pub fn run_resource_writer(
             match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(msg) => msg,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    write_pending(&conn, &mut pending, &ack, &mut reported);
+                    write_pending(&conn, &mut pending, &ack, &mut reported, &mut cache);
+                    write_pending_deep(&conn, &mut pending_deep);
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    write_pending(&conn, &mut pending, &ack, &mut reported);
+                    write_pending(&conn, &mut pending, &ack, &mut reported, &mut cache);
+                    write_pending_deep(&conn, &mut pending_deep);
                     break;
                 }
             }
@@ -452,14 +666,16 @@ pub fn run_resource_writer(
             batch.push(more);
         }
         let mut snaps = Vec::new();
+        let mut deeps = Vec::new();
         for msg in batch {
             match msg {
                 ResourceMsg::Anomaly(snap) => snaps.push(snap),
                 ResourceMsg::Minute(minute) => {
-                    if let Err(err) = write_minute(&conn, &minute) {
+                    if let Err(err) = write_minute_cached(&conn, &minute, &mut cache) {
                         log::warn!("minute history write failed: {err}");
                     }
                 }
+                ResourceMsg::DeepSnapshot(row) => deeps.push(row),
             }
         }
         let mut order = Vec::new();
@@ -475,7 +691,13 @@ pub fn run_resource_writer(
                 pending.push(snap);
             }
         }
-        write_pending(&conn, &mut pending, &ack, &mut reported);
+        write_pending(&conn, &mut pending, &ack, &mut reported, &mut cache);
+        pending_deep.extend(deeps);
+        write_pending_deep(&conn, &mut pending_deep);
+    }
+    write_pending_deep(&conn, &mut pending_deep);
+    if let Err(err) = cache.flush_dirty(&conn) {
+        log::warn!("resource instance flush failed: {err}");
     }
 }
 
@@ -484,6 +706,7 @@ fn write_pending(
     pending: &mut Vec<PersistSnapshot>,
     ack: &Option<std::sync::mpsc::Sender<Vec<String>>>,
     reported: &mut bool,
+    cache: &mut InstanceWriteCache,
 ) {
     if pending.is_empty() {
         return;
@@ -491,7 +714,7 @@ fn write_pending(
     let mut failed = Vec::new();
     let mut written = Vec::new();
     for snap in std::mem::take(pending) {
-        match apply_snapshot(conn, &snap) {
+        match apply_snapshot_cached(conn, &snap, cache) {
             Ok(_) => written.push(snap.track_key),
             Err(err) => {
                 if !*reported {
@@ -545,6 +768,27 @@ fn keep_failed_snapshots(failed: Vec<PersistSnapshot>) -> Vec<PersistSnapshot> {
     kept
 }
 
+fn write_pending_deep(conn: &Connection, pending: &mut Vec<DeepSnapshotWrite>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut waiting = Vec::new();
+    for row in std::mem::take(pending) {
+        match apply_deep_snapshot(conn, &row) {
+            Ok(DeepApply::Stored(_)) => {}
+            Ok(DeepApply::WaitingForEvent) => waiting.push(row),
+            Err(err) => log::warn!("deep snapshot write failed: {err}"),
+        }
+    }
+    // C2: 异常行还没落库时先留着，但不能让深层快照在内存里无限堆积。
+    if waiting.len() > 32 {
+        let drop_n = waiting.len() - 32;
+        waiting.drain(0..drop_n);
+        log::warn!("deep snapshot backlog over 32, dropped {drop_n}");
+    }
+    *pending = waiting;
+}
+
 pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<()> {
     if !tables_ready(conn) {
         return Ok(());
@@ -559,9 +803,17 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
         [detail],
     )?;
     conn.execute(
+        "DELETE FROM resource_deep_snapshots WHERE event_id IN (
+            SELECT id FROM resource_anomaly_events WHERE triggered_ms < ?1
+        )",
+        [summary],
+    )?;
+    conn.execute(
         "DELETE FROM resource_anomaly_events WHERE triggered_ms < ?1",
         [summary],
     )?;
+    // C2: 使用场景只留摘要那么久，过期后不再拿旧前台窗口去解释更早的资源曲线。
+    conn.execute("DELETE FROM usage_context_events WHERE ts_ms < ?1", [summary])?;
     conn.execute(
         "DELETE FROM process_instances WHERE last_seen_ms < ?1 AND id NOT IN (
             SELECT instance_id FROM resource_anomaly_actors
@@ -628,30 +880,51 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
 }
 
 pub fn write_minute(conn: &Connection, minute: &ClosedMinute) -> anyhow::Result<()> {
+    let mut cache = InstanceWriteCache::default();
+    write_minute_cached(conn, minute, &mut cache)
+}
+
+fn write_minute_cached(
+    conn: &Connection,
+    minute: &ClosedMinute,
+    cache: &mut InstanceWriteCache,
+) -> anyhow::Result<()> {
     ensure_schema(conn)?;
     let tx = conn.unchecked_transaction()?;
     let mut ids = std::collections::HashMap::new();
+    let mut touches = Vec::new();
     for proc in &minute.procs {
         // C2: 身份上的首次、末次必须是这一分钟里真正采到的时刻，不能写成整分钟起点。
-        let id = upsert_proc(&tx, proc, proc.first_seen_ms, proc.last_seen_ms)?;
-        if id > u32::MAX as i64 {
+        let touch = resolve_proc(&tx, cache, proc)?;
+        if touch.id > u32::MAX as i64 {
             anyhow::bail!("process instance id does not fit");
         }
-        ids.insert(proc.key, id as u32);
+        ids.insert(proc.key, touch.id as u32);
+        touches.push(touch);
     }
-    let blob = encode_minute(minute, &ids);
+    let raw = encode_minute(minute, &ids);
+    let blob = zlib_compress_lv3(&raw)?;
     let flags = i64::from(minute.complete) | (i64::from(minute.gap) << 1);
     tx.execute(
         "INSERT INTO resource_minute_blocks (minute_ms, flags, ticks, codec, process_count, blob)
-         VALUES (?1,?2,?3,1,?4,?5)
+         VALUES (?1,?2,?3,?4,?5,?6)
          ON CONFLICT(minute_ms) DO UPDATE SET
             flags=excluded.flags,
             ticks=excluded.ticks,
+            codec=excluded.codec,
             process_count=excluded.process_count,
             blob=excluded.blob",
-        params![minute.start_ms, flags, i64::from(minute.ticks), minute.procs.len() as i64, blob],
+        params![
+            minute.start_ms,
+            flags,
+            i64::from(minute.ticks),
+            CODEC_ZLIB_H1,
+            minute.procs.len() as i64,
+            blob
+        ],
     )?;
     tx.commit()?;
+    cache.accept(&touches);
     Ok(())
 }
 
@@ -662,18 +935,23 @@ fn upsert_proc(
     last_seen_ms: i64,
 ) -> anyhow::Result<i64> {
     let known = proc.key.created_at != 0;
-    conn.execute(
+    let sql = format!(
         "INSERT INTO process_instances (
             pid, created_at, generation, creation_known, name,
-            parent_pid, parent_created_at, parent_known, first_seen_ms, last_seen_ms
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            parent_pid, parent_created_at, parent_known, first_seen_ms, last_seen_ms,
+            exe_path, file_version, role, framework
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
         ON CONFLICT(pid, created_at, generation) DO UPDATE SET
             name=excluded.name,
             parent_pid=COALESCE(process_instances.parent_pid, excluded.parent_pid),
             parent_created_at=COALESCE(process_instances.parent_created_at, excluded.parent_created_at),
             parent_known=MAX(process_instances.parent_known, excluded.parent_known),
             first_seen_ms=MIN(process_instances.first_seen_ms, excluded.first_seen_ms),
-            last_seen_ms=MAX(process_instances.last_seen_ms, excluded.last_seen_ms)",
+            last_seen_ms=MAX(process_instances.last_seen_ms, excluded.last_seen_ms),
+            {META_KEEP}"
+    );
+    conn.execute(
+        &sql,
         params![
             proc.key.pid,
             proc.key.created_at as i64,
@@ -685,6 +963,10 @@ fn upsert_proc(
             i64::from(proc.parent_known),
             first_seen_ms,
             last_seen_ms,
+            clean_meta(&proc.exe_path),
+            clean_meta(&proc.file_version),
+            clean_role(&proc.role),
+            clean_meta(&proc.framework),
         ],
     )?;
     Ok(conn.query_row(
@@ -707,12 +989,13 @@ fn minute_overlaps(start_ms: i64, from_ms: i64, to_ms: i64) -> bool {
 fn each_minute(conn: &Connection, from_ms: i64, to_ms: i64, mut visit: impl FnMut(DecodedMinute)) -> anyhow::Result<usize> {
     let (low, high) = minute_query_bounds(from_ms, to_ms);
     let mut stmt = conn.prepare(
-        "SELECT blob FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms",
+        "SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms",
     )?;
-    let rows = stmt.query_map(params![low, high], |r| r.get::<_, Vec<u8>>(0))?;
+    let rows = stmt.query_map(params![low, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
     let mut n = 0usize;
-    for blob in rows {
-        let Some(minute) = decode_minute(&blob?) else { continue };
+    for row in rows {
+        let (codec, blob) = row?;
+        let Some(minute) = decode_stored_minute(codec, &blob) else { continue };
         if minute_overlaps(minute.start_ms, from_ms, to_ms) {
             n += 1;
             visit(minute);
@@ -721,6 +1004,7 @@ fn each_minute(conn: &Connection, from_ms: i64, to_ms: i64, mut visit: impl FnMu
     Ok(n)
 }
 
+#[derive(Clone)]
 struct InstanceMeta {
     name: String,
     pid: u32,
@@ -729,12 +1013,46 @@ struct InstanceMeta {
     parent_pid: Option<i64>,
     parent_created: Option<i64>,
     parent_known: bool,
+    exe_path: Option<String>,
+    file_version: Option<String>,
+    role: Option<String>,
+    framework: Option<String>,
+    first_seen_ms: i64,
+}
+
+fn meta_select(conn: &Connection, qualifier: &str) -> String {
+    if has_column(conn, "process_instances", "exe_path") {
+        let cols = ["exe_path", "file_version", "role", "framework"];
+        if qualifier.is_empty() {
+            cols.join(", ")
+        } else {
+            cols.iter().map(|col| format!("{qualifier}.{col}")).collect::<Vec<_>>().join(", ")
+        }
+    } else {
+        "NULL, NULL, NULL, NULL".to_string()
+    }
+}
+
+fn text_val(value: Option<String>) -> Value {
+    match value {
+        Some(text) if !text.is_empty() => Value::String(text),
+        _ => Value::Null,
+    }
+}
+
+fn insert_meta(obj: &mut serde_json::Map<String, Value>, exe: Option<String>, version: Option<String>, role: Option<String>, framework: Option<String>) {
+    obj.insert("exe_path".into(), text_val(exe));
+    obj.insert("file_version".into(), text_val(version));
+    obj.insert("role".into(), text_val(role));
+    obj.insert("framework".into(), text_val(framework));
 }
 
 fn instance_meta(conn: &Connection) -> anyhow::Result<std::collections::HashMap<i64, InstanceMeta>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, pid, created_at, generation, parent_pid, parent_created_at, parent_known FROM process_instances",
-    )?;
+    let sql = format!(
+        "SELECT id, name, pid, created_at, generation, parent_pid, parent_created_at, parent_known, first_seen_ms, {} FROM process_instances",
+        meta_select(conn, "")
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -746,6 +1064,11 @@ fn instance_meta(conn: &Connection) -> anyhow::Result<std::collections::HashMap<
                 parent_pid: r.get(5)?,
                 parent_created: r.get(6)?,
                 parent_known: r.get::<_, i64>(7)? != 0,
+                first_seen_ms: r.get(8)?,
+                exe_path: r.get(9)?,
+                file_version: r.get(10)?,
+                role: r.get(11)?,
+                framework: r.get(12)?,
             },
         ))
     })?;
@@ -930,19 +1253,24 @@ pub fn history_rank_json(
         if acc.level.samples == 0 {
             continue;
         }
-        rows.push(json!({
+        let row = json!({
             "instance_id": id,
             "pid": info.pid,
             "created_at": info.created,
             "generation": info.generation,
             "name": info.name,
             "parent": parent_json(info),
+            "exe_path": text_val(info.exe_path.clone()),
+            "file_version": text_val(info.file_version.clone()),
+            "role": text_val(info.role.clone()),
+            "framework": text_val(info.framework.clone()),
             "samples": acc.samples,
             "exited": acc.exited,
             "metric": level_json(&acc.level),
             "tree_handles": tree_metric_json(acc.tree_handles, acc.tree_handles_ms, acc.tree_skipped),
             "tree_commit": tree_metric_json(acc.tree_commit, acc.tree_commit_ms, acc.tree_skipped),
-        }));
+        });
+        rows.push(row);
     }
     rows.sort_by(|a, b| {
         let ga = a["metric"]["max_growth"].as_i64().unwrap_or(i64::MIN);
@@ -985,14 +1313,14 @@ pub fn history_at_json(
         return Ok(no_minutes("history_at"));
     }
     let minute_ms = ts_ms.div_euclid(60_000) * 60_000;
-    let blob: Option<Vec<u8>> = conn
+    let stored: Option<(i64, Vec<u8>)> = conn
         .query_row(
-            "SELECT blob FROM resource_minute_blocks WHERE minute_ms = ?1",
+            "SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms = ?1",
             [minute_ms],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(blob) = blob else {
+    let Some((codec, blob)) = stored else {
         return Ok(json!({
             "precision": "minute",
             "minute_ms": minute_ms,
@@ -1001,7 +1329,7 @@ pub fn history_at_json(
             "process_count": 0,
         }));
     };
-    let Some(minute) = decode_minute(&blob) else {
+    let Some(minute) = decode_stored_minute(codec, &blob) else {
         anyhow::bail!("minute blob cannot be read");
     };
     let meta = instance_meta(conn)?;
@@ -1024,6 +1352,10 @@ pub fn history_at_json(
             "created_at": info.created,
             "generation": info.generation,
             "name": info.name,
+            "exe_path": text_val(info.exe_path.clone()),
+            "file_version": text_val(info.file_version.clone()),
+            "role": text_val(info.role.clone()),
+            "framework": text_val(info.framework.clone()),
             "parent": parent_json(info),
             "children_in_minute": children.get(&(info.pid, info.created)).copied().unwrap_or(0),
             "samples": proc.samples,
@@ -1134,12 +1466,18 @@ pub fn history_series_json(
             }));
         }
     })?;
+    let meta = instance_meta(conn)?;
+    let info = meta.get(&instance_id);
     Ok(json!({
         "precision": "minute",
         "pid": pid,
         "created_at": created_at,
         "generation": generation,
         "instance_id": instance_id,
+        "exe_path": text_val(info.and_then(|m| m.exe_path.clone())),
+        "file_version": text_val(info.and_then(|m| m.file_version.clone())),
+        "role": text_val(info.and_then(|m| m.role.clone())),
+        "framework": text_val(info.and_then(|m| m.framework.clone())),
         "metric": metric,
         "unit": metric_unit(metric),
         "from_ms": from_ms,
@@ -1160,10 +1498,12 @@ pub fn history_compare_json(
     let a_minute = a_ms.div_euclid(60_000) * 60_000;
     let b_minute = b_ms.div_euclid(60_000) * 60_000;
     let load = |ms: i64| -> anyhow::Result<Option<DecodedMinute>> {
-        let blob: Option<Vec<u8>> = conn
-            .query_row("SELECT blob FROM resource_minute_blocks WHERE minute_ms=?1", [ms], |r| r.get(0))
+        let stored: Option<(i64, Vec<u8>)> = conn
+            .query_row("SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms=?1", [ms], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        Ok(blob.as_deref().and_then(decode_minute))
+        Ok(stored.and_then(|(codec, blob)| decode_stored_minute(codec, &blob)))
     };
     let a = load(a_minute)?;
     let b = load(b_minute)?;
@@ -1335,23 +1675,30 @@ pub fn events_json(conn: &Connection, filter: &EventFilter) -> anyhow::Result<Va
     for event in &mut events {
         let id = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
         // C2: 列表上的名字必须是触发主体。没有记下主体时留空，不能改用实例号最小或句柄最高的进程。
-        let subject: Option<(String, i64)> = if subject_known {
-            conn.query_row(
-                "SELECT i.name, i.pid FROM resource_anomaly_actors a
+        let subject: Option<(String, i64, Option<String>, Option<String>, Option<String>, Option<String>)> = if subject_known {
+            let sql = format!(
+                "SELECT i.name, i.pid, {} FROM resource_anomaly_actors a
                  JOIN process_instances i ON i.id = a.instance_id
                  WHERE a.event_id=?1 AND a.subject=1
                  ORDER BY a.instance_id
                  LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+                meta_select(conn, "i")
+            );
+            conn.query_row(&sql, [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
             .optional()?
         } else {
             None
         };
         if let Some(obj) = event.as_object_mut() {
-            obj.insert("subject".into(), json!(subject.as_ref().map(|(name, _)| name.clone())));
-            obj.insert("subject_pid".into(), json!(subject.as_ref().map(|(_, pid)| *pid)));
+            obj.insert("subject".into(), json!(subject.as_ref().map(|(name, _, _, _, _, _)| name.clone())));
+            obj.insert("subject_pid".into(), json!(subject.as_ref().map(|(_, pid, _, _, _, _)| *pid)));
+            let (exe, version, role, framework) = subject
+                .as_ref()
+                .map(|(_, _, exe, version, role, framework)| (exe.clone(), version.clone(), role.clone(), framework.clone()))
+                .unwrap_or((None, None, None, None));
+            insert_meta(obj, exe, version, role, framework);
         }
     }
     Ok(json!({
@@ -1443,6 +1790,17 @@ pub fn tree_json(conn: &Connection, id: i64) -> anyhow::Result<Value> {
 }
 
 pub fn series_json(conn: &Connection, id: i64, instance: Option<i64>, pid: Option<u32>, created_at: Option<i64>) -> anyhow::Result<Value> {
+    series_json_inner(conn, id, instance, pid, created_at, false)
+}
+
+pub fn series_json_inner(
+    conn: &Connection,
+    id: i64,
+    instance: Option<i64>,
+    pid: Option<u32>,
+    created_at: Option<i64>,
+    chain: bool,
+) -> anyhow::Result<Value> {
     if !tables_ready(conn) {
         return Ok(missing("resource_series"));
     }
@@ -1519,23 +1877,21 @@ pub fn series_json(conn: &Connection, id: i64, instance: Option<i64>, pid: Optio
     let Some((iid, name, ipid, created, generation)) = matches.first() else {
         return Ok(json!({"ok": true, "query": "resource_series", "found": false, "id": id, "units": units(), "complete": true}));
     };
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=?2",
-            params![id, iid],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let points = blob.as_deref().and_then(decode_process_series).unwrap_or_default();
-    let sys_blob: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=0",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let system = sys_blob.as_deref().and_then(decode_system_series);
-    Ok(json!({
+    let segments = if chain { chain_segment_ids(conn, id)? } else { vec![id] };
+    let mut proc_parts = Vec::new();
+    let mut sys_parts = Vec::new();
+    for (ord, seg) in segments.iter().copied().enumerate() {
+        if let Some(points) = read_process_points(conn, seg, *iid)? {
+            proc_parts.push((ord as u32, points));
+        }
+        if let Some(points) = read_system_points(conn, seg)? {
+            sys_parts.push((ord as u32, points));
+        }
+    }
+    let points = dedup_series(proc_parts);
+    let system = dedup_sys(sys_parts);
+    let meta = instance_meta(conn)?.get(iid).cloned();
+    let mut body = json!({
         "ok": true,
         "query": "resource_series",
         "found": true,
@@ -1550,10 +1906,23 @@ pub fn series_json(conn: &Connection, id: i64, instance: Option<i64>, pid: Optio
             "created_at_100ns": created,
             "created_at": filetime_text(*created, *created > 0),
             "generation": generation,
+            "exe_path": text_val(meta.as_ref().and_then(|m| m.exe_path.clone())),
+            "file_version": text_val(meta.as_ref().and_then(|m| m.file_version.clone())),
+            "role": text_val(meta.as_ref().and_then(|m| m.role.clone())),
+            "framework": text_val(meta.as_ref().and_then(|m| m.framework.clone())),
         },
         "points": points.iter().map(series_point_json).collect::<Vec<_>>(),
-        "system_points": system.map(|rows| rows.iter().map(sys_point_json).collect::<Vec<_>>()),
-    }))
+        "system_points": system.as_ref().map(|rows| rows.iter().map(sys_point_json).collect::<Vec<_>>()),
+    });
+    if chain {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("chain".into(), json!(true));
+            obj.insert("chain_root_id".into(), json!(segments.first().copied().unwrap_or(id)));
+            obj.insert("segment_ids".into(), json!(segments));
+            obj.insert("segment_count".into(), json!(segments.len()));
+        }
+    }
+    Ok(body)
 }
 
 pub fn event_id_for_instance(
@@ -1589,20 +1958,35 @@ pub fn instance_identity(conn: &Connection, instance_id: i64) -> anyhow::Result<
     if !minutes_ready(conn) && !tables_ready(conn) {
         return Ok(None);
     }
+    let sql = format!(
+        "SELECT name, pid, created_at, generation, {} FROM process_instances WHERE id=?1",
+        meta_select(conn, "")
+    );
     let row = conn
-        .query_row(
-            "SELECT name, pid, created_at, generation FROM process_instances WHERE id=?1",
-            [instance_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
-        )
+        .query_row(&sql, [instance_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })
         .optional()?;
-    Ok(row.map(|(name, pid, created, generation)| {
+    Ok(row.map(|(name, pid, created, generation, exe, version, role, framework)| {
         json!({
             "instance_id": instance_id,
             "name": name,
             "pid": pid,
             "created_at": created,
             "generation": generation,
+            "exe_path": text_val(exe),
+            "file_version": text_val(version),
+            "role": text_val(role),
+            "framework": text_val(framework),
         })
     }))
 }
@@ -1642,6 +2026,349 @@ pub fn recovery_json(conn: &Connection, id: i64) -> anyhow::Result<Value> {
             "attribution": a.get("attribution"),
             "parent_link": a.get("parent_link"),
         })).collect::<Vec<_>>(),
+    }))
+}
+
+fn inflate_codec(codec: i64, blob: &[u8]) -> Option<Vec<u8>> {
+    match codec {
+        CODEC_ZLIB_P1 | CODEC_ZLIB_S1 => zlib_decompress(blob),
+        _ => Some(blob.to_vec()),
+    }
+}
+
+fn decode_stored_minute(codec: i64, blob: &[u8]) -> Option<DecodedMinute> {
+    let raw = inflate_codec(codec, blob)?;
+    decode_minute(&raw)
+}
+
+fn read_process_points(conn: &Connection, event_id: i64, instance_id: i64) -> anyhow::Result<Option<Vec<crate::resource_track::SeriesPoint>>> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT codec, blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=?2",
+            params![event_id, instance_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(codec, blob)| {
+        let raw = inflate_codec(codec, &blob)?;
+        decode_process_series(&raw)
+    }))
+}
+
+fn read_system_points(conn: &Connection, event_id: i64) -> anyhow::Result<Option<Vec<crate::resource_track::SysSeriesPoint>>> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT codec, blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=0",
+            [event_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(codec, blob)| {
+        let raw = inflate_codec(codec, &blob)?;
+        decode_system_series(&raw)
+    }))
+}
+
+fn dedup_series(parts: Vec<(u32, Vec<crate::resource_track::SeriesPoint>)>) -> Vec<crate::resource_track::SeriesPoint> {
+    let mut map = std::collections::BTreeMap::new();
+    for (ord, points) in parts {
+        for point in points {
+            match map.get(&point.ts_ms) {
+                Some((prev, _)) if *prev > ord => {}
+                _ => {
+                    map.insert(point.ts_ms, (ord, point));
+                }
+            }
+        }
+    }
+    map.into_values().map(|(_, point)| point).collect()
+}
+
+fn dedup_sys(parts: Vec<(u32, Vec<crate::resource_track::SysSeriesPoint>)>) -> Option<Vec<crate::resource_track::SysSeriesPoint>> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for (ord, points) in parts {
+        for point in points {
+            match map.get(&point.ts_ms) {
+                Some((prev, _)) if *prev > ord => {}
+                _ => {
+                    map.insert(point.ts_ms, (ord, point));
+                }
+            }
+        }
+    }
+    Some(map.into_values().map(|(_, point)| point).collect())
+}
+
+struct ChainSeg {
+    id: i64,
+    track_key: String,
+    prev: Option<String>,
+    segment_index: i64,
+    started_ms: i64,
+}
+
+fn load_chain_node(conn: &Connection, id: i64) -> anyhow::Result<Option<ChainSeg>> {
+    conn.query_row(
+        "SELECT id, track_key, prev_track_key, segment_index, started_ms FROM resource_anomaly_events WHERE id=?1",
+        [id],
+        |r| {
+            Ok(ChainSeg {
+                id: r.get(0)?,
+                track_key: r.get(1)?,
+                prev: r.get(2)?,
+                segment_index: r.get(3)?,
+                started_ms: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn chain_nodes(conn: &Connection, start_id: i64) -> anyhow::Result<Vec<ChainSeg>> {
+    let Some(start) = load_chain_node(conn, start_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = Some(start);
+    while let Some(node) = cursor {
+        if !seen.insert(node.id) {
+            break;
+        }
+        let prev = node.prev.clone();
+        nodes.push(node);
+        cursor = match prev {
+            Some(key) => conn
+                .query_row(
+                    "SELECT id FROM resource_anomaly_events WHERE track_key=?1",
+                    [key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(|id| load_chain_node(conn, id))
+                .transpose()?
+                .flatten(),
+            None => None,
+        };
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        let key = nodes[index].track_key.clone();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM resource_anomaly_events WHERE prev_track_key=?1 ORDER BY segment_index, id",
+        )?;
+        let children: Vec<i64> = stmt.query_map([key], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for child in children {
+            if seen.insert(child) {
+                if let Some(node) = load_chain_node(conn, child)? {
+                    nodes.push(node);
+                }
+            }
+        }
+        index += 1;
+    }
+    nodes.sort_by(|a, b| {
+        a.segment_index
+            .cmp(&b.segment_index)
+            .then(a.started_ms.cmp(&b.started_ms))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(nodes)
+}
+
+fn chain_segment_ids(conn: &Connection, id: i64) -> anyhow::Result<Vec<i64>> {
+    Ok(chain_nodes(conn, id)?.into_iter().map(|node| node.id).collect())
+}
+
+fn json_i64(value: &Value, path: &str) -> Option<i64> {
+    value.pointer(path).and_then(|item| item.as_i64())
+}
+
+fn merge_metric(rows: &[(i64, Value)], prefix: &str, with_exit: bool) -> Value {
+    let start = rows.iter().find_map(|(_, actor)| json_i64(actor, &format!("{prefix}/start")));
+    let end = rows.iter().rev().find_map(|(_, actor)| json_i64(actor, &format!("{prefix}/end")));
+    let mut peak = None;
+    let mut peak_ms = None;
+    for (_, actor) in rows {
+        if let Some(value) = json_i64(actor, &format!("{prefix}/peak")) {
+            if peak.is_none_or(|current| value > current) {
+                peak = Some(value);
+                peak_ms = json_i64(actor, &format!("{prefix}/peak_ms"));
+            }
+        }
+    }
+    let stored_growth = rows.iter().filter_map(|(_, actor)| json_i64(actor, &format!("{prefix}/growth"))).max();
+    let growth = stored_growth.or(start.zip(peak).map(|(from, top)| top - from));
+    let released = peak.zip(end).map(|(top, last)| (top - last).max(0));
+    let released_on_exit = if with_exit {
+        rows.iter().rev().find_map(|(_, actor)| json_i64(actor, &format!("{prefix}/released_on_exit")))
+    } else {
+        None
+    };
+    if with_exit {
+        metric_full(start, peak, end, peak_ms, growth, released, released_on_exit)
+    } else {
+        json!({
+            "start": start,
+            "peak": peak,
+            "end": end,
+            "peak_ms": peak_ms,
+            "peak_at": ms_text(peak_ms),
+            "growth": growth,
+            "released": released,
+        })
+    }
+}
+
+fn merge_tree(rows: &[(i64, Value)], path: &str) -> Value {
+    let mut peak = None;
+    let mut peak_ms = None;
+    let mut growth = None;
+    for (_, actor) in rows {
+        if let Some(value) = json_i64(actor, &format!("{path}/peak")) {
+            if peak.is_none_or(|current| value > current) {
+                peak = Some(value);
+                peak_ms = json_i64(actor, &format!("{path}/peak_ms"));
+                growth = json_i64(actor, &format!("{path}/growth"));
+            }
+        }
+    }
+    json!({
+        "peak": peak,
+        "peak_ms": peak_ms,
+        "peak_at": ms_text(peak_ms),
+        "growth": growth,
+        "basis": if peak.is_some() { Value::String("aligned_sum".into()) } else { Value::Null },
+    })
+}
+
+fn merge_one_actor(rows: &[(i64, Value)]) -> Value {
+    let Some((_, latest)) = rows.last() else {
+        return Value::Null;
+    };
+    let mut actor = latest.clone();
+    let subject = rows.iter().any(|(_, item)| item.get("subject").and_then(|v| v.as_bool()).unwrap_or(false));
+    let born = rows.iter().any(|(_, item)| item.get("born_in_window").and_then(|v| v.as_bool()).unwrap_or(false));
+    let complete = rows.iter().all(|(_, item)| item.get("data_complete").and_then(|v| v.as_bool()).unwrap_or(false));
+    let role = if rows.iter().any(|(_, item)| item.get("role").and_then(|v| v.as_str()) == Some("root")) {
+        "root"
+    } else {
+        latest.get("role").and_then(|v| v.as_str()).unwrap_or("child")
+    };
+    if let Some(obj) = actor.as_object_mut() {
+        obj.insert("handles".into(), merge_metric(rows, "/handles", true));
+        obj.insert("commit_bytes".into(), merge_metric(rows, "/commit_bytes", true));
+        obj.insert("threads".into(), merge_metric(rows, "/threads", false));
+        obj.insert("subject".into(), json!(subject));
+        obj.insert("born_in_window".into(), json!(born));
+        obj.insert("data_complete".into(), json!(complete));
+        obj.insert("role".into(), json!(role));
+        if born {
+            obj.insert("attribution".into(), json!("born_in_window"));
+        }
+        obj.insert("tree_handles".into(), merge_tree(rows, "/tree_handles"));
+        obj.insert("tree_commit_bytes".into(), merge_tree(rows, "/tree_commit_bytes"));
+    }
+    actor
+}
+
+fn merge_chain_actors(groups: &[(i64, Vec<Value>)]) -> Vec<Value> {
+    let mut order = Vec::new();
+    let mut bucket: std::collections::HashMap<i64, Vec<(i64, Value)>> = std::collections::HashMap::new();
+    for (started, actors) in groups {
+        for actor in actors {
+            let Some(id) = actor.pointer("/identity/instance_id").and_then(|v| v.as_i64()) else { continue };
+            if !bucket.contains_key(&id) {
+                order.push(id);
+            }
+            bucket.entry(id).or_default().push((*started, actor.clone()));
+        }
+    }
+    order
+        .into_iter()
+        .map(|id| merge_one_actor(&bucket.remove(&id).unwrap_or_default()))
+        .collect()
+}
+
+fn chain_peak_ms(actors: &[Value], segments: &[Value]) -> Option<i64> {
+    for path in ["/handles", "/commit_bytes", "/threads"] {
+        let mut best: Option<(i64, i64)> = None;
+        for actor in actors {
+            let Some(peak) = json_i64(actor, &format!("{path}/peak")) else { continue };
+            let Some(ts) = json_i64(actor, &format!("{path}/peak_ms")) else { continue };
+            if best.is_none_or(|(current, _)| peak > current) {
+                best = Some((peak, ts));
+            }
+        }
+        if let Some((_, ts)) = best {
+            return Some(ts);
+        }
+    }
+    segments.iter().filter_map(|seg| seg.get("peak_ms").and_then(|v| v.as_i64())).max()
+}
+
+/// C2: 沿 prev_track_key 把一次异常被切开的各段拼成一条，重叠的时间点只留一份。
+pub fn event_chain_json(conn: &Connection, event_id: i64) -> anyhow::Result<Value> {
+    if !tables_ready(conn) {
+        return Ok(missing("resource_chain"));
+    }
+    let nodes = chain_nodes(conn, event_id)?;
+    if nodes.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_chain",
+            "found": false,
+            "id": event_id,
+            "units": units(),
+        }));
+    }
+    let mut segments = Vec::new();
+    let mut actor_groups = Vec::new();
+    for node in &nodes {
+        if let Some(event) = load_event(conn, node.id)? {
+            segments.push(event);
+        }
+        actor_groups.push((node.started_ms, load_actors(conn, node.id)?));
+    }
+    let actors = merge_chain_actors(&actor_groups);
+    let started = nodes.iter().map(|node| node.started_ms).min().unwrap_or(0);
+    let ended = segments.last().and_then(|seg| seg.get("ended_ms")).and_then(|v| v.as_i64());
+    let final_status = segments
+        .last()
+        .and_then(|seg| seg.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let peak_ms = chain_peak_ms(&actors, &segments);
+    let duration_ms = match ended {
+        Some(end) if end >= started => json!(end - started),
+        Some(_) => json!(0),
+        None => Value::Null,
+    };
+    Ok(json!({
+        "ok": true,
+        "query": "resource_chain",
+        "found": true,
+        "units": units(),
+        "id": event_id,
+        "chain_root_id": nodes[0].id,
+        "segment_ids": nodes.iter().map(|node| node.id).collect::<Vec<_>>(),
+        "segment_count": nodes.len(),
+        "started_ms": started,
+        "started_at": ms_text(Some(started)),
+        "peak_ms": peak_ms,
+        "peak_at": ms_text(peak_ms),
+        "ended_ms": ended,
+        "ended_at": ms_text(ended),
+        "duration_ms": duration_ms,
+        "final_status": final_status,
+        "actors": actors,
+        "segments": segments,
     }))
 }
 
@@ -1753,6 +2480,7 @@ fn load_actors(conn: &Connection, event_id: i64) -> anyhow::Result<Vec<Value>> {
     } else {
         "0"
     };
+    let meta_expr = meta_select(conn, "i");
     let sql = format!(
         "SELECT i.id, i.pid, i.created_at, i.generation, i.creation_known, i.name, \
                 i.parent_pid, i.parent_created_at, i.parent_known, i.first_seen_ms, i.last_seen_ms, \
@@ -1764,7 +2492,7 @@ fn load_actors(conn: &Connection, event_id: i64) -> anyhow::Result<Vec<Value>> {
                 a.ws_start, a.ws_peak, a.ws_end, a.private_ws_start, a.private_ws_peak, a.private_ws_end, \
                 a.cpu_peak_x100, a.tree_handles_peak, a.tree_handles_peak_ms, a.tree_handles_growth, \
                 a.tree_commit_peak, a.tree_commit_peak_ms, a.tree_commit_growth, a.rank_handles, \
-                {subject_expr} \
+                {subject_expr}, {meta_expr} \
          FROM resource_anomaly_actors a \
          JOIN process_instances i ON i.id = a.instance_id \
          WHERE a.event_id = ?1 \
@@ -1785,6 +2513,10 @@ fn load_actors(conn: &Connection, event_id: i64) -> anyhow::Result<Vec<Value>> {
                 "creation_known": known,
                 "generation": r.get::<_, i64>(3)?,
                 "name": r.get::<_, String>(5)?,
+                "exe_path": text_val(r.get(54)?),
+                "file_version": text_val(r.get(55)?),
+                "role": text_val(r.get(56)?),
+                "framework": text_val(r.get(57)?),
             },
             "parent": {
                 "pid": r.get::<_, Option<i64>>(6)?,
@@ -1932,6 +2664,812 @@ fn sys_point_json(p: &crate::resource_track::SysSeriesPoint) -> Value {
         "commit_bytes": p.commit_bytes,
         "gap_before": p.gap_before,
     })
+}
+
+pub struct TrendRequest<'a> {
+    pub event_id: Option<i64>,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub name: Option<&'a str>,
+    pub pid: Option<u32>,
+    pub instance_id: Option<i64>,
+    pub metric: &'a str,
+}
+
+pub fn resource_trend_json(conn: &Connection, req: &TrendRequest<'_>) -> anyhow::Result<Value> {
+    let Some(metric) = TrendMetric::parse(req.metric) else {
+        return Ok(json!({
+            "ok": false,
+            "query": "resource_trend",
+            "error": format!("不认识的指标 {}", req.metric),
+        }));
+    };
+    if let Some(event_id) = req.event_id {
+        return trend_for_event(conn, event_id, req, metric);
+    }
+    if let (Some(from_ms), Some(to_ms)) = (req.from_ms, req.to_ms) {
+        return trend_for_range(conn, from_ms, to_ms, req, metric);
+    }
+    Ok(json!({
+        "ok": false,
+        "query": "resource_trend",
+        "error": "需要 --event，或同时给出 --from 和 --to",
+    }))
+}
+
+fn series_metric(point: &crate::resource_track::SeriesPoint, metric: TrendMetric) -> Option<f64> {
+    match metric {
+        TrendMetric::Cpu => point.cpu_x100.map(|v| v as f64 / 100.0),
+        TrendMetric::Commit => point.commit.map(|v| v as f64),
+        TrendMetric::Ws => point.working_set.map(|v| v as f64),
+        TrendMetric::PrivateWs => point.private_working_set.map(|v| v as f64),
+        TrendMetric::Handles => point.handles.map(|v| v as f64),
+        TrendMetric::Threads => point.threads.map(|v| v as f64),
+    }
+}
+
+fn minute_metric(level: &Level, metric: TrendMetric) -> Option<f64> {
+    let raw = level.last? as f64;
+    if metric == TrendMetric::Cpu { Some(raw / 100.0) } else { Some(raw) }
+}
+
+fn actor_growth(actor: &Value, metric: TrendMetric) -> i64 {
+    let path = match metric {
+        TrendMetric::Commit => "/commit_bytes/growth",
+        TrendMetric::Threads => "/threads/growth",
+        TrendMetric::Ws => "/working_set_bytes/peak",
+        TrendMetric::PrivateWs => "/private_working_set_bytes/peak",
+        TrendMetric::Cpu => "/cpu_peak_x100",
+        TrendMetric::Handles => "/handles/growth",
+    };
+    actor.pointer(path).and_then(|v| v.as_i64()).unwrap_or(i64::MIN / 4)
+}
+
+fn name_hit(name: &str, pid: i64, filter: &str) -> bool {
+    let needle = filter.to_ascii_lowercase();
+    name.to_ascii_lowercase().contains(&needle) || pid.to_string() == needle
+}
+
+fn trend_json(
+    mode: &str,
+    metric: TrendMetric,
+    precision: &str,
+    report: crate::resource_trend::TrendReport,
+    identity: Value,
+    exited: bool,
+    born_in_window: bool,
+    found: bool,
+    coverage_note: &str,
+) -> Value {
+    let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("query".into(), json!("resource_trend"));
+        obj.insert("mode".into(), json!(mode));
+        obj.insert("found".into(), json!(found));
+        obj.insert("metric".into(), json!(metric.as_str()));
+        obj.insert("precision".into(), json!(precision));
+        obj.insert("unit".into(), json!(match metric {
+            TrendMetric::Cpu => "percent",
+            TrendMetric::Commit | TrendMetric::Ws | TrendMetric::PrivateWs => "bytes",
+            TrendMetric::Handles | TrendMetric::Threads => "count",
+        }));
+        obj.insert("exited".into(), json!(exited));
+        obj.insert("born_in_window".into(), json!(born_in_window));
+        obj.insert("identity".into(), identity);
+        obj.insert("coverage_note".into(), json!(coverage_note));
+    }
+    body
+}
+
+fn trend_for_event(conn: &Connection, event_id: i64, req: &TrendRequest<'_>, metric: TrendMetric) -> anyhow::Result<Value> {
+    if !tables_ready(conn) {
+        return Ok(missing("resource_trend"));
+    }
+    let nodes = chain_nodes(conn, event_id)?;
+    if nodes.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_trend",
+            "mode": "event",
+            "found": false,
+            "id": event_id,
+            "precision": "second",
+            "pattern": "insufficient",
+            "evidence_level": "insufficient_evidence",
+            "summary": "没有这次异常的记录。",
+        }));
+    }
+    let mut groups = Vec::new();
+    for node in &nodes {
+        groups.push((node.started_ms, load_actors(conn, node.id)?));
+    }
+    let actors = merge_chain_actors(&groups);
+    let explicit = req.instance_id.is_some() || req.pid.is_some() || req.name.filter(|s| !s.is_empty()).is_some();
+    let mut hits: Vec<&Value> = actors.iter().filter(|actor| {
+        let id = actor.pointer("/identity/instance_id").and_then(|v| v.as_i64());
+        let pid = actor.pointer("/identity/pid").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let name = actor.pointer("/identity/name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(want) = req.instance_id {
+            return id == Some(want);
+        }
+        if let Some(want) = req.pid {
+            if pid != want as i64 {
+                return false;
+            }
+        }
+        if let Some(filter) = req.name.filter(|s| !s.is_empty()) {
+            if !name_hit(name, pid, filter) {
+                return false;
+            }
+        }
+        true
+    }).collect();
+    if !explicit {
+        if let Some(subject) = actors.iter().find(|actor| actor.get("subject").and_then(|v| v.as_bool()) == Some(true)) {
+            hits = vec![subject];
+        } else {
+            hits.sort_by(|a, b| actor_growth(b, metric).cmp(&actor_growth(a, metric)));
+            hits.truncate(1);
+        }
+    }
+    if hits.len() > 1 {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_trend",
+            "mode": "event",
+            "found": true,
+            "ambiguous": true,
+            "id": event_id,
+            "precision": "second",
+            "candidates": hits.iter().map(|actor| actor.get("identity").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
+            "summary": "有多个进程对得上，请用 --instance 指定一个。",
+        }));
+    }
+    let Some(actor) = hits.first().copied() else {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_trend",
+            "mode": "event",
+            "found": false,
+            "id": event_id,
+            "precision": "second",
+            "pattern": "insufficient",
+            "evidence_level": "insufficient_evidence",
+            "summary": "这次异常里没有对得上的进程。",
+        }));
+    };
+    let Some(instance_id) = actor.pointer("/identity/instance_id").and_then(|v| v.as_i64()) else {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_trend",
+            "found": false,
+            "pattern": "insufficient",
+            "evidence_level": "insufficient_evidence",
+            "summary": "这个进程没有实例号。",
+        }));
+    };
+    let mut parts = Vec::new();
+    let mut gaps = 0i64;
+    for (ord, node) in nodes.iter().enumerate() {
+        if let Some(points) = read_process_points(conn, node.id, instance_id)? {
+            gaps += points.iter().filter(|p| p.gap_before).count() as i64;
+            parts.push((ord as u32, points));
+        }
+    }
+    let series = dedup_series(parts);
+    let trend_points: Vec<TrendPoint> = series.iter().filter_map(|p| {
+        series_metric(p, metric).map(|value| TrendPoint { ts_ms: p.ts_ms, value })
+    }).collect();
+    let exited = actor.get("exited").and_then(|v| v.as_bool()).unwrap_or(false);
+    let born = actor.get("born_in_window").and_then(|v| v.as_bool()).unwrap_or(false);
+    let report = diagnose_trend(metric, &trend_points, exited, born, "second");
+    let note = if trend_points.is_empty() {
+        "分段链上没有这个进程的秒级采样。".to_string()
+    } else {
+        format!(
+            "秒级曲线来自 {} 段拼接，共 {} 个点，其中 {} 个点标记了采样间隔。",
+            nodes.len(),
+            trend_points.len(),
+            gaps
+        )
+    };
+    let mut body = trend_json("event", metric, "second", report, actor.get("identity").cloned().unwrap_or(Value::Null), exited, born, true, &note);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("id".into(), json!(event_id));
+        obj.insert("segment_ids".into(), json!(nodes.iter().map(|n| n.id).collect::<Vec<_>>()));
+        obj.insert("segment_count".into(), json!(nodes.len()));
+    }
+    Ok(body)
+}
+
+fn trend_for_range(conn: &Connection, from_ms: i64, to_ms: i64, req: &TrendRequest<'_>, metric: TrendMetric) -> anyhow::Result<Value> {
+    if !minutes_ready(conn) {
+        let report = diagnose_trend(metric, &[], false, false, "minute");
+        let note = "还没有分钟记录。没有采到的时间不会被补成 0。";
+        let mut body = trend_json("range", metric, "minute", report, Value::Null, false, false, false, note);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("summary".into(), json!(note));
+        }
+        return Ok(body);
+    }
+    let meta = instance_meta(conn)?;
+    struct Acc {
+        points: Vec<TrendPoint>,
+        exited: bool,
+    }
+    let mut acc: std::collections::HashMap<i64, Acc> = std::collections::HashMap::new();
+    let blocks = each_minute(conn, from_ms, to_ms, |minute| {
+        for proc in &minute.procs {
+            let id = proc.instance_id as i64;
+            let entry = acc.entry(id).or_insert_with(|| Acc { points: Vec::new(), exited: false });
+            if proc.exited {
+                entry.exited = true;
+            }
+            if let Some(value) = minute_metric(metric_level(proc, metric.as_str()), metric) {
+                entry.points.push(TrendPoint { ts_ms: minute.start_ms, value });
+            }
+        }
+    })?;
+    let explicit = req.instance_id.is_some() || req.pid.is_some() || req.name.filter(|s| !s.is_empty()).is_some();
+    let mut hits: Vec<i64> = acc.keys().copied().filter(|id| {
+        let Some(info) = meta.get(id) else { return false };
+        if let Some(want) = req.instance_id {
+            return *id == want;
+        }
+        if let Some(want) = req.pid {
+            if info.pid != want {
+                return false;
+            }
+        }
+        if let Some(filter) = req.name.filter(|s| !s.is_empty()) {
+            if !name_hit(&info.name, info.pid as i64, filter) {
+                return false;
+            }
+        }
+        true
+    }).collect();
+    if !explicit {
+        hits.sort_by(|a, b| {
+            let ga = acc.get(a).map(|row| row.points.last().map(|p| p.value).unwrap_or(0.0) - row.points.first().map(|p| p.value).unwrap_or(0.0)).unwrap_or(f64::MIN);
+            let gb = acc.get(b).map(|row| row.points.last().map(|p| p.value).unwrap_or(0.0) - row.points.first().map(|p| p.value).unwrap_or(0.0)).unwrap_or(f64::MIN);
+            gb.partial_cmp(&ga).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b))
+        });
+        hits.truncate(1);
+    }
+    if hits.len() > 1 {
+        return Ok(json!({
+            "ok": true,
+            "query": "resource_trend",
+            "mode": "range",
+            "found": true,
+            "ambiguous": true,
+            "precision": "minute",
+            "candidates": hits.iter().filter_map(|id| meta.get(id).map(|info| json!({
+                "instance_id": id,
+                "name": info.name,
+                "pid": info.pid,
+                "created_at": info.created,
+                "generation": info.generation,
+                "exe_path": text_val(info.exe_path.clone()),
+                "file_version": text_val(info.file_version.clone()),
+                "role": text_val(info.role.clone()),
+                "framework": text_val(info.framework.clone()),
+            }))).collect::<Vec<_>>(),
+            "summary": "这段时间有多个进程对得上，请用 --instance 指定一个。",
+        }));
+    }
+    let note_empty = if blocks == 0 {
+        "这个时间段没有分钟采样，看不出涨落。"
+    } else {
+        "这段分钟记录里没有对得上的进程。"
+    };
+    let Some(id) = hits.first().copied() else {
+        let report = diagnose_trend(metric, &[], false, false, "minute");
+        let mut body = trend_json("range", metric, "minute", report, Value::Null, false, false, false, note_empty);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("summary".into(), json!(note_empty));
+            obj.insert("from_ms".into(), json!(from_ms));
+            obj.insert("to_ms".into(), json!(to_ms));
+            obj.insert("minutes".into(), json!(blocks));
+        }
+        return Ok(body);
+    };
+    let row = acc.remove(&id).unwrap_or(Acc { points: Vec::new(), exited: false });
+    let info = meta.get(&id);
+    let born = info.is_some_and(|m| m.first_seen_ms >= from_ms && m.first_seen_ms < to_ms);
+    let report = diagnose_trend(metric, &row.points, row.exited, born, "minute");
+    let note = if row.points.is_empty() {
+        format!("区间内有 {blocks} 个分钟块，但这个进程没有可读的 {metric_name} 采样。", metric_name = metric.as_str())
+    } else if blocks > row.points.len() {
+        format!("这个进程出现在 {} 个分钟里，区间内共有 {blocks} 个分钟块。缺的分钟没有补成 0。", row.points.len())
+    } else {
+        format!("分钟采样覆盖了区间内 {} 个分钟块。", row.points.len())
+    };
+    let identity = info.map(|m| json!({
+        "instance_id": id,
+        "name": m.name,
+        "pid": m.pid,
+        "created_at": m.created,
+        "generation": m.generation,
+        "exe_path": text_val(m.exe_path.clone()),
+        "file_version": text_val(m.file_version.clone()),
+        "role": text_val(m.role.clone()),
+        "framework": text_val(m.framework.clone()),
+    })).unwrap_or(Value::Null);
+    let mut body = trend_json("range", metric, "minute", report, identity, row.exited, born, true, &note);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("from_ms".into(), json!(from_ms));
+        obj.insert("to_ms".into(), json!(to_ms));
+        obj.insert("minutes".into(), json!(blocks));
+    }
+    Ok(body)
+}
+
+const DEEP_SNAPSHOT_GAP_MS: i64 = 60_000;
+
+#[derive(Clone, Debug)]
+pub struct DeepSnapshotTarget {
+    pub pid: u32,
+    pub created_at: u64,
+    pub generation: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepSnapshotRequest {
+    pub track_key: String,
+    pub phase: &'static str,
+    pub include_handles: bool,
+    pub targets: Vec<DeepSnapshotTarget>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepSnapshotWrite {
+    pub track_key: Option<String>,
+    pub event_id: Option<i64>,
+    pub instance_id: Option<i64>,
+    pub pid: u32,
+    pub created_at: Option<u64>,
+    pub generation: Option<u32>,
+    pub ts_ms: i64,
+    pub phase: String,
+    pub mem_breakdown_json: String,
+    pub handle_types_json: Option<String>,
+    pub gui_objects_json: String,
+    pub hot_threads_json: String,
+}
+
+pub enum DeepApply {
+    Stored(i64),
+    WaitingForEvent,
+}
+
+#[derive(Default)]
+pub struct DeepSnapshotGate {
+    rows: HashMap<String, DeepGateRow>,
+}
+
+struct DeepGateRow {
+    captured: bool,
+    last_deep_ms: i64,
+    last_peak_ms: Option<i64>,
+    last_triggered_ms: i64,
+}
+
+impl DeepSnapshotGate {
+    // C2: 只在新触发或新峰值、且距上次同事件深层快照超过 60 秒时才采，平时不扫。
+    pub fn decide(&self, snap: &PersistSnapshot, now_ms: i64) -> Option<DeepSnapshotRequest> {
+        let targets = deep_targets(snap);
+        if targets.is_empty() {
+            return None;
+        }
+        let phase = match self.rows.get(&snap.track_key) {
+            Some(row) if row.captured => {
+                let retrigger = snap.last_triggered_ms != row.last_triggered_ms;
+                let new_peak = snap.peak_ms != row.last_peak_ms;
+                if !(retrigger || new_peak) || now_ms.saturating_sub(row.last_deep_ms) < DEEP_SNAPSHOT_GAP_MS {
+                    return None;
+                }
+                if retrigger { "trigger" } else { "peak" }
+            }
+            _ => "trigger",
+        };
+        Some(DeepSnapshotRequest {
+            track_key: snap.track_key.clone(),
+            phase,
+            include_handles: snapshot_wants_handles(snap),
+            targets,
+        })
+    }
+
+    pub fn mark(&mut self, snap: &PersistSnapshot, now_ms: i64) {
+        self.rows.insert(
+            snap.track_key.clone(),
+            DeepGateRow {
+                captured: true,
+                last_deep_ms: now_ms,
+                last_peak_ms: snap.peak_ms,
+                last_triggered_ms: snap.last_triggered_ms,
+            },
+        );
+    }
+}
+
+fn deep_targets(snap: &PersistSnapshot) -> Vec<DeepSnapshotTarget> {
+    let mut out = Vec::new();
+    for actor in &snap.actors {
+        if !actor.subject || actor.exited {
+            continue;
+        }
+        out.push(DeepSnapshotTarget {
+            pid: actor.pid,
+            created_at: actor.created_at,
+            generation: actor.generation,
+        });
+        if out.len() == 2 {
+            break;
+        }
+    }
+    out
+}
+
+fn snapshot_wants_handles(snap: &PersistSnapshot) -> bool {
+    snap.peak_metric == "handles" || snap.metrics_json.contains("handle")
+}
+
+pub fn deep_write_from_collect(
+    track_key: &str,
+    target: &DeepSnapshotTarget,
+    phase: &str,
+    ts_ms: i64,
+    snap: &crate::win32::DeepSnapshot,
+) -> DeepSnapshotWrite {
+    DeepSnapshotWrite {
+        track_key: Some(track_key.to_string()),
+        event_id: None,
+        instance_id: None,
+        pid: target.pid,
+        created_at: Some(target.created_at),
+        generation: Some(target.generation),
+        ts_ms,
+        phase: phase.to_string(),
+        mem_breakdown_json: snap.memory.to_json_string(),
+        handle_types_json: snap.handles.as_ref().map(|row| row.to_json_string()),
+        gui_objects_json: snap.gui.to_json_string(),
+        hot_threads_json: crate::win32::hot_threads_json_string(&snap.hot_threads),
+    }
+}
+
+pub fn apply_deep_snapshot(conn: &Connection, row: &DeepSnapshotWrite) -> anyhow::Result<DeepApply> {
+    ensure_schema(conn)?;
+    let event_id = if row.event_id.is_some() {
+        row.event_id
+    } else if let Some(key) = row.track_key.as_deref() {
+        match conn
+            .query_row(
+                "SELECT id FROM resource_anomaly_events WHERE track_key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            Some(id) => Some(id),
+            None => return Ok(DeepApply::WaitingForEvent),
+        }
+    } else {
+        None
+    };
+    let instance_id = row.instance_id.or_else(|| {
+        let (created, generation) = (row.created_at?, row.generation?);
+        conn.query_row(
+            "SELECT id FROM process_instances WHERE pid=?1 AND created_at=?2 AND generation=?3",
+            params![row.pid, created as i64, generation],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    });
+    conn.execute(
+        "INSERT INTO resource_deep_snapshots (
+            event_id, instance_id, pid, ts_ms, phase,
+            mem_breakdown_json, handle_types_json, gui_objects_json, hot_threads_json
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            event_id,
+            instance_id,
+            row.pid,
+            row.ts_ms,
+            row.phase,
+            row.mem_breakdown_json,
+            row.handle_types_json,
+            row.gui_objects_json,
+            row.hot_threads_json,
+        ],
+    )?;
+    Ok(DeepApply::Stored(conn.last_insert_rowid()))
+}
+
+pub fn deep_snapshots_json(conn: &Connection, event_id: Option<i64>, pid: Option<u32>) -> anyhow::Result<Value> {
+    if !table_exists(conn, "resource_deep_snapshots") {
+        return Ok(json!({
+            "ok": false,
+            "error": "resource tables are not initialized",
+            "snapshots": [],
+        }));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, event_id, instance_id, pid, ts_ms, phase,
+                mem_breakdown_json, handle_types_json, gui_objects_json, hot_threads_json
+         FROM resource_deep_snapshots
+         WHERE (?1 IS NULL OR event_id = ?1) AND (?2 IS NULL OR pid = ?2)
+         ORDER BY ts_ms ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![event_id, pid.map(|v| v as i64)], |r| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "event_id": r.get::<_, Option<i64>>(1)?,
+            "instance_id": r.get::<_, Option<i64>>(2)?,
+            "pid": r.get::<_, i64>(3)?,
+            "ts_ms": r.get::<_, i64>(4)?,
+            "phase": r.get::<_, String>(5)?,
+            "memory": parse_stored_json(r.get::<_, Option<String>>(6)?),
+            "handles": parse_stored_json(r.get::<_, Option<String>>(7)?),
+            "gui": parse_stored_json(r.get::<_, Option<String>>(8)?),
+            "hot_threads": parse_stored_json(r.get::<_, Option<String>>(9)?),
+        }))
+    })?;
+    let mut snapshots = Vec::new();
+    for row in rows {
+        snapshots.push(row?);
+    }
+    Ok(json!({ "ok": true, "snapshots": snapshots }))
+}
+
+pub fn insert_usage_context(conn: &Connection, snap: &crate::win32::UsageContextSnapshot) -> anyhow::Result<i64> {
+    ensure_schema(conn)?;
+    let visible = serde_json::to_string(
+        &snap
+            .visible
+            .iter()
+            .map(|row| json!({ "pid": row.pid, "minimized": row.minimized, "title": row.title }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".into());
+    let closed = serde_json::to_string(&snap.closed_pids).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO usage_context_events (
+            ts_ms, fg_pid, fg_exe, fg_title, fg_minimized, user_idle_ms,
+            interaction_state, visible_pids_json, closed_pids_json
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            snap.ts_ms,
+            snap.fg_pid.map(|pid| pid as i64),
+            snap.fg_exe,
+            snap.fg_title,
+            i64::from(snap.fg_minimized),
+            snap.user_idle_ms as i64,
+            snap.interaction_state,
+            visible,
+            closed,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn usage_context_at(conn: &Connection, ts_ms: i64, target_pid: u32, root_pid: u32) -> anyhow::Result<Value> {
+    if !table_exists(conn, "usage_context_events") {
+        return Ok(no_ui_context(target_pid, root_pid));
+    }
+    let row = conn
+        .query_row(
+            "SELECT ts_ms, fg_pid, fg_exe, fg_title, fg_minimized, user_idle_ms,
+                    interaction_state, visible_pids_json, closed_pids_json
+             FROM usage_context_events
+             WHERE ts_ms <= ?1
+             ORDER BY ts_ms DESC, id DESC
+             LIMIT 1",
+            [ts_ms],
+            read_usage_row,
+        )
+        .optional()?;
+    Ok(match row {
+        Some(row) => usage_view(&row, target_pid, root_pid, true),
+        None => no_ui_context(target_pid, root_pid),
+    })
+}
+
+pub fn usage_context_summary_for_range(
+    conn: &Connection,
+    start_ms: i64,
+    end_ms: i64,
+    target_pid: u32,
+    root_pid: u32,
+) -> anyhow::Result<Value> {
+    if !table_exists(conn, "usage_context_events") {
+        return Ok(no_ui_context(target_pid, root_pid));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT ts_ms, fg_pid, fg_exe, fg_title, fg_minimized, user_idle_ms,
+                interaction_state, visible_pids_json, closed_pids_json
+         FROM usage_context_events
+         WHERE ts_ms >= ?1 AND ts_ms <= ?2
+         ORDER BY ts_ms ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![start_ms, end_ms], read_usage_row)?;
+    let mut samples = Vec::new();
+    for row in rows {
+        samples.push(row?);
+    }
+    if samples.is_empty() {
+        return Ok(no_ui_context(target_pid, root_pid));
+    }
+    let mut counts = HashMap::from([
+        ("foreground", 0i64),
+        ("background", 0),
+        ("idle_short", 0),
+        ("idle_away", 0),
+    ]);
+    for row in &samples {
+        let presence = app_presence(&row.interaction_state, row.fg_pid, target_pid, root_pid);
+        *counts.entry(presence).or_insert(0) += 1;
+    }
+    let latest = samples.last().expect("samples is not empty");
+    let mut view = usage_view(latest, target_pid, root_pid, true);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("start_ms".into(), json!(start_ms));
+        obj.insert("end_ms".into(), json!(end_ms));
+        obj.insert("samples".into(), json!(samples.len()));
+        obj.insert(
+            "counts".into(),
+            json!({
+                "foreground": counts["foreground"],
+                "background": counts["background"],
+                "idle_short": counts["idle_short"],
+                "idle_away": counts["idle_away"],
+            }),
+        );
+    }
+    Ok(view)
+}
+
+struct UsageStored {
+    ts_ms: i64,
+    fg_pid: Option<u32>,
+    fg_exe: Option<String>,
+    fg_title: Option<String>,
+    fg_minimized: bool,
+    user_idle_ms: i64,
+    interaction_state: String,
+    visible_json: String,
+    closed_json: String,
+}
+
+fn read_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageStored> {
+    let fg_pid: Option<i64> = row.get(1)?;
+    let minimized: i64 = row.get(4)?;
+    Ok(UsageStored {
+        ts_ms: row.get(0)?,
+        fg_pid: fg_pid.map(|pid| pid as u32),
+        fg_exe: row.get(2)?,
+        fg_title: row.get(3)?,
+        fg_minimized: minimized != 0,
+        user_idle_ms: row.get(5)?,
+        interaction_state: row.get(6)?,
+        visible_json: row.get(7)?,
+        closed_json: row.get(8)?,
+    })
+}
+
+fn usage_view(row: &UsageStored, target_pid: u32, root_pid: u32, available: bool) -> Value {
+    let visible = parse_visible(&row.visible_json);
+    let closed = parse_closed(&row.closed_json);
+    let presence = app_presence(&row.interaction_state, row.fg_pid, target_pid, root_pid);
+    let window_state = window_state_of(root_pid, row.fg_pid, row.fg_minimized, &visible, &closed);
+    json!({
+        "available": available,
+        "reason": null,
+        "ts_ms": row.ts_ms,
+        "target_pid": target_pid,
+        "root_pid": root_pid,
+        "app_presence": presence,
+        "interaction_state": row.interaction_state,
+        "user_idle_ms": row.user_idle_ms,
+        "window_state": window_state,
+        "page_association": if target_pid == root_pid { Value::Null } else { json!("unknown") },
+        "fg_pid": row.fg_pid,
+        "fg_exe": row.fg_exe,
+        "fg_title": row.fg_title,
+        "fg_minimized": row.fg_minimized,
+    })
+}
+
+fn no_ui_context(target_pid: u32, root_pid: u32) -> Value {
+    json!({
+        "available": false,
+        "reason": "no_ui_context_recorded",
+        "target_pid": target_pid,
+        "root_pid": root_pid,
+        "app_presence": null,
+        "interaction_state": null,
+        "window_state": null,
+        "page_association": null,
+    })
+}
+
+fn app_presence(interaction: &str, fg_pid: Option<u32>, target_pid: u32, root_pid: u32) -> &'static str {
+    match interaction {
+        "idle_short" => "idle_short",
+        "idle_away" => "idle_away",
+        _ => {
+            if fg_pid == Some(target_pid) || fg_pid == Some(root_pid) {
+                "foreground"
+            } else {
+                "background"
+            }
+        }
+    }
+}
+
+fn window_state_of(
+    root_pid: u32,
+    fg_pid: Option<u32>,
+    fg_minimized: bool,
+    visible: &[crate::win32::VisiblePid],
+    closed: &[u32],
+) -> &'static str {
+    if closed.contains(&root_pid) {
+        return "window_just_closed";
+    }
+    if fg_pid == Some(root_pid) {
+        return if fg_minimized { "minimized" } else { "foreground" };
+    }
+    let rows: Vec<_> = visible.iter().filter(|row| row.pid == root_pid).collect();
+    if rows.is_empty() {
+        "no_visible_window"
+    } else if rows.iter().all(|row| row.minimized) {
+        "minimized"
+    } else {
+        "visible_background"
+    }
+}
+
+fn parse_visible(text: &str) -> Vec<crate::win32::VisiblePid> {
+    let Ok(rows) = serde_json::from_str::<Vec<Value>>(text) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            Some(crate::win32::VisiblePid {
+                pid: row.get("pid")?.as_u64()? as u32,
+                minimized: row.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false),
+                title: row.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+fn parse_closed(text: &str) -> Vec<u32> {
+    serde_json::from_str::<Vec<u32>>(text).unwrap_or_default()
+}
+
+fn parse_stored_json(text: Option<String>) -> Value {
+    match text {
+        None => Value::Null,
+        Some(raw) => serde_json::from_str(&raw).unwrap_or(Value::String(raw)),
+    }
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        [name],
+        |_| Ok(1i64),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 #[cfg(test)]
@@ -2234,6 +3772,10 @@ mod tests {
             private_ws: Some(700),
             read_delta: Some(0),
             write_delta: Some(0),
+            exe_path: None,
+            file_version: None,
+            role: String::new(),
+            framework: None,
         };
         let mut gone = stayed.clone();
         gone.key.pid = 9;
@@ -2318,6 +3860,10 @@ mod tests {
             private_ws: Some(70),
             read_delta: Some(0),
             write_delta: Some(0),
+            exe_path: None,
+            file_version: None,
+            role: String::new(),
+            framework: None,
         };
         let push = |hist: &mut crate::resource_history::MinuteHistory, ts: i64, handles: u32| {
             let mut proc = proc.clone();
@@ -2462,6 +4008,10 @@ mod tests {
             private_ws: Some(70),
             read_delta: Some(0),
             write_delta: Some(0),
+            exe_path: None,
+            file_version: None,
+            role: String::new(),
+            framework: None,
         };
         let mut parent = grand.clone();
         parent.key.pid = 2;
@@ -2514,5 +4064,653 @@ mod tests {
         assert_eq!(top["rows"].as_array().unwrap().len(), 1);
         assert_eq!(top["truncated"], true);
         assert_eq!(top["rows"][0]["pid"], 1);
+    }
+
+    fn one_proc(pid: u32, created: u64, name: &str, handles: u32) -> crate::resource_history::ProcSample {
+        crate::resource_history::ProcSample {
+            key: crate::resource_history::InstKey { pid, created_at: created, generation: 0 },
+            name: name.into(),
+            parent_pid: None,
+            parent_created_at: None,
+            parent_known: false,
+            cpu_x100: Some(1),
+            handles: Some(handles),
+            threads: Some(1),
+            commit: Some(100),
+            working_set: Some(80),
+            private_ws: Some(70),
+            read_delta: Some(0),
+            write_delta: Some(0),
+            exe_path: None,
+            file_version: None,
+            role: String::new(),
+            framework: None,
+        }
+    }
+
+    fn push_proc(
+        hist: &mut crate::resource_history::MinuteHistory,
+        ts: i64,
+        proc: crate::resource_history::ProcSample,
+    ) -> Option<crate::resource_history::ClosedMinute> {
+        hist.push(&crate::resource_history::HistoryTick {
+            ts_ms: ts,
+            gap: false,
+            procs: vec![proc],
+            sys_handles: Some(100),
+            sys_avail: None,
+            sys_commit: None,
+        })
+    }
+
+    #[test]
+    // C2: 新分钟块用 zlib 写入，升级前的原始 H1 仍要能查到。
+    fn minute_blocks_write_zlib_and_still_read_raw_h1() {
+        let conn = mem_conn();
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let proc = one_proc(4, 40, "zip.exe", 10);
+        push_proc(&mut hist, 1_000, proc.clone());
+        push_proc(&mut hist, 2_000, proc.clone());
+        let closed = push_proc(&mut hist, 61_000, proc).unwrap();
+        write_minute(&conn, &closed).unwrap();
+        let (codec, blob): (i64, Vec<u8>) = conn
+            .query_row("SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms=?1", [closed.start_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(codec, 11);
+        assert_ne!(&blob[..2], b"H1");
+        let raw = crate::resource_history::zlib_decompress(&blob).unwrap();
+        assert_eq!(&raw[..2], b"H1");
+        assert!(crate::resource_history::decode_minute(&blob).is_some());
+        let at = history_at_json(&conn, 1_500, 10, "handles", None).unwrap();
+        assert_eq!(at["rows"][0]["name"], "zip.exe");
+        conn.execute(
+            "UPDATE resource_minute_blocks SET codec=1, blob=?1 WHERE minute_ms=?2",
+            params![raw, closed.start_ms],
+        )
+        .unwrap();
+        let at = history_at_json(&conn, 1_500, 10, "handles", None).unwrap();
+        assert_eq!(at["rows"][0]["name"], "zip.exe");
+    }
+
+    #[test]
+    // C2: 新异常曲线用 zlib 写入，升级前的原始 P1 和 S1 仍要能读。
+    fn series_writes_zlib_and_still_reads_raw_codecs() {
+        let conn = mem_conn();
+        let snap = closed_snapshot();
+        let id = apply_snapshot(&conn, &snap).unwrap();
+        let mut rows = conn
+            .prepare("SELECT instance_id, codec, blob FROM resource_anomaly_series WHERE event_id=?1")
+            .unwrap();
+        let stored: Vec<(i64, i64, Vec<u8>)> = rows
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        drop(rows);
+        let process = stored.iter().find(|row| row.0 != 0).expect("process series");
+        let system = stored.iter().find(|row| row.0 == 0).expect("system series");
+        assert_eq!(process.1, 11);
+        assert_eq!(system.1, 12);
+        assert_ne!(&process.2[..2], b"P1");
+        assert_ne!(&system.2[..2], b"S1");
+        let raw_p1 = crate::resource_history::zlib_decompress(&process.2).unwrap();
+        let raw_s1 = crate::resource_history::zlib_decompress(&system.2).unwrap();
+        assert_eq!(&raw_p1[..2], b"P1");
+        assert_eq!(&raw_s1[..2], b"S1");
+        let live = series_json(&conn, id, None, None, None).unwrap();
+        assert!(live["points"].as_array().unwrap().len() >= 3);
+        assert!(live["system_points"].as_array().unwrap().len() >= 1);
+        conn.execute(
+            "UPDATE resource_anomaly_series SET codec=1, blob=?1 WHERE event_id=?2 AND instance_id=?3",
+            params![raw_p1, id, process.0],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE resource_anomaly_series SET codec=2, blob=?1 WHERE event_id=?2 AND instance_id=0",
+            params![raw_s1, id],
+        )
+        .unwrap();
+        let old = series_json(&conn, id, None, None, None).unwrap();
+        assert!(old["points"].as_array().unwrap().len() >= 3);
+        assert!(old["system_points"].as_array().unwrap().len() >= 1);
+        assert!(old.get("chain").is_none());
+    }
+
+    #[test]
+    // C2: 五分钟内的同一进程不重复写 process_instances，退出、隔够久、以及收尾刷盘仍要记下最后看到的时刻。
+    fn instance_cache_skips_repeat_writes_until_flush_exit_or_five_minutes() {
+        let conn = mem_conn();
+        let mut cache = InstanceWriteCache::default();
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let proc = one_proc(4, 40, "cache.exe", 10);
+        push_proc(&mut hist, 1_000, proc.clone());
+        push_proc(&mut hist, 2_000, proc.clone());
+        let closed = push_proc(&mut hist, 61_000, proc.clone()).unwrap();
+        let open = hist.preview().unwrap();
+        super::write_minute_cached(&conn, &closed, &mut cache).unwrap();
+        let (id, last): (i64, i64) = conn
+            .query_row("SELECT id, last_seen_ms FROM process_instances WHERE pid=4", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(last, 2_000);
+        super::write_minute_cached(&conn, &open, &mut cache).unwrap();
+        let (id2, last2): (i64, i64) = conn
+            .query_row("SELECT id, last_seen_ms FROM process_instances WHERE pid=4", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(id2, id);
+        assert_eq!(last2, 2_000, "a later minute inside five minutes rewrote process_instances");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        cache.flush_dirty(&conn).unwrap();
+        let last3: i64 = conn.query_row("SELECT last_seen_ms FROM process_instances WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(last3, open.procs[0].last_seen_ms);
+
+        let mut far = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let later = open.procs[0].last_seen_ms + 300_000;
+        push_proc(&mut far, later, proc.clone());
+        let far_minute = far.preview().unwrap();
+        super::write_minute_cached(&conn, &far_minute, &mut cache).unwrap();
+        let last4: i64 = conn.query_row("SELECT last_seen_ms FROM process_instances WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(last4, later);
+
+        let mut gone = crate::resource_history::MinuteHistory::new(1000, 5000);
+        push_proc(&mut gone, later + 5_000, proc.clone());
+        gone.mark_exited(proc.key);
+        push_proc(&mut gone, later + 6_000, one_proc(99, 99, "other.exe", 1));
+        let exited = gone.preview().unwrap();
+        assert!(exited.procs.iter().any(|p| p.key.pid == 4 && p.exited));
+        super::write_minute_cached(&conn, &exited, &mut cache).unwrap();
+        let last5: i64 = conn.query_row("SELECT last_seen_ms FROM process_instances WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(last5, later + 5_000);
+    }
+
+    #[test]
+    // C2: 被时长切开的各段要能拼回一条，重叠的秒只留后一段。
+    fn event_chain_merges_segments_and_dedups_series() {
+        let conn = mem_conn();
+        let mut cfg = cfg();
+        cfg.max_event_secs = 5;
+        let mut tr = ResourceTracker::new(cfg);
+        let t0 = 1_760_000_000_000i64;
+        let mut latest: Vec<PersistSnapshot> = Vec::new();
+        for i in 0..14 {
+            let handles = 10 + i * 100;
+            feed(&mut tr, t0 + i as i64 * 1_000, &[row(21, 210, "chain.exe", handles)]);
+            for snap in tr.take_snapshots() {
+                if !snap.actors.iter().any(|a| a.name == "chain.exe") {
+                    continue;
+                }
+                if let Some(pos) = latest.iter().position(|item| item.track_key == snap.track_key) {
+                    latest[pos] = snap;
+                } else {
+                    latest.push(snap);
+                }
+            }
+        }
+        latest.sort_by_key(|snap| (snap.segment_index, snap.started_ms));
+        assert!(latest.len() >= 2, "expected a split, got {}", latest.len());
+        assert!(latest.iter().any(|snap| snap.segment_index >= 1 && snap.prev_track_key.is_some()));
+        let mut ids = Vec::new();
+        for snap in &latest {
+            ids.push(apply_snapshot(&conn, snap).unwrap());
+        }
+        let head = event_chain_json(&conn, ids[0]).unwrap();
+        let tail = event_chain_json(&conn, *ids.last().unwrap()).unwrap();
+        assert_eq!(head["found"], true);
+        assert_eq!(head["query"], "resource_chain");
+        assert!(head["segment_count"].as_i64().unwrap() >= 2);
+        assert_eq!(head["chain_root_id"], head["segment_ids"][0]);
+        assert_eq!(head["segment_ids"], tail["segment_ids"]);
+        assert_eq!(head["final_status"], latest.last().unwrap().status);
+        if head["ended_ms"].is_null() {
+            assert!(head["duration_ms"].is_null());
+        } else {
+            assert!(head["duration_ms"].as_i64().unwrap() >= 0);
+        }
+        assert!(head["actors"].as_array().unwrap().iter().any(|a| a["identity"]["name"] == "chain.exe"));
+        let missing = event_chain_json(&conn, 99_999).unwrap();
+        assert_eq!(missing["found"], false);
+        assert_eq!(missing["query"], "resource_chain");
+
+        let chained = series_json_inner(&conn, ids[0], None, None, None, true).unwrap();
+        let points = chained["points"].as_array().unwrap();
+        let mut stamps: Vec<i64> = points.iter().filter_map(|p| p["ts_ms"].as_i64()).collect();
+        let len = stamps.len();
+        stamps.sort_unstable();
+        stamps.dedup();
+        assert_eq!(stamps.len(), len, "overlapping chain points were not deduped");
+        assert_eq!(chained["chain"], true);
+        assert_eq!(chained["segment_count"].as_i64().unwrap(), head["segment_count"].as_i64().unwrap());
+        let mut sum = 0usize;
+        for id in ids {
+            let one = series_json(&conn, id, None, None, None).unwrap();
+            sum += one["points"].as_array().unwrap().len();
+            assert!(one.get("chain").is_none());
+        }
+        assert!(len <= sum);
+        assert!(len < sum, "segments overlap, the chain should drop duplicate timestamps");
+    }
+
+    #[test]
+    // C2: 分钟历史默认留三天，容量上限跟着放到 192 MiB。
+    fn minute_retention_defaults_to_three_days() {
+        let cfg = ResourceTrackConfig::default();
+        assert_eq!(cfg.minute_retention_hours, 72);
+        assert_eq!(cfg.max_minute_bytes, 192 * 1024 * 1024);
+    }
+
+    #[test]
+    // C2: 资源写连接的检查点间隔要放大，避免分钟块把同一页反复写进磁盘。
+    fn writer_wal_autocheckpoint_is_four_thousand() {
+        let dir = std::path::PathBuf::from(r"D:\Temp\find-stutter-resource-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("wal-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).unwrap();
+        super::configure_writer(&conn).unwrap();
+        let pages: i64 = conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
+        assert_eq!(pages, 4000);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn ident_proc(pid: u32, created: u64, name: &str, commit: u64, role: &str, exe: &str) -> crate::resource_history::ProcSample {
+        let mut proc = one_proc(pid, created, name, 12);
+        proc.commit = Some(commit);
+        proc.exe_path = Some(exe.into());
+        proc.file_version = Some("1.2.3.4".into());
+        proc.role = role.into();
+        proc.framework = Some("chromium".into());
+        proc
+    }
+
+    // C2: 旧库补上身份列后，原有行还在；结构化角色写入后能从各查询读到，后写的空值或另一角色不能盖掉。
+    #[test]
+    fn c2_process_identity_migrates_and_stays_in_queries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        conn.execute_batch(super::SCHEMA).unwrap();
+        assert!(!super::has_column(&conn, "process_instances", "exe_path"));
+        conn.execute(
+            "INSERT INTO process_instances (pid, created_at, generation, creation_known, name, parent_known, first_seen_ms, last_seen_ms)
+             VALUES (1, 2, 0, 1, 'old.exe', 0, 10, 20)",
+            [],
+        )
+        .unwrap();
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        for column in ["exe_path", "file_version", "role", "framework"] {
+            assert!(super::has_column(&conn, "process_instances", column), "{column}");
+        }
+        let old_role: Option<String> = conn
+            .query_row("SELECT role FROM process_instances WHERE name='old.exe'", [], |r| r.get(0))
+            .unwrap();
+        assert!(old_role.is_none());
+
+        let origin = 1_700_000_040_000i64;
+        let path = r"C:\App\chrome.exe";
+        let mut cache = InstanceWriteCache::default();
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let sample = ident_proc(51, 510, "meta.exe", 50_000_000, "renderer", path);
+        push_proc(&mut hist, origin + 1_000, sample.clone());
+        push_proc(&mut hist, origin + 2_000, sample.clone());
+        let closed = push_proc(&mut hist, origin + 61_000, sample.clone()).unwrap();
+        super::write_minute_cached(&conn, &closed, &mut cache).unwrap();
+
+        let mut replaced = sample.clone();
+        replaced.role = "unknown".into();
+        replaced.exe_path = Some(r"D:\Users\secret\token.exe".into());
+        replaced.framework = None;
+        let mut soon = crate::resource_history::MinuteHistory::new(1000, 5000);
+        push_proc(&mut soon, origin + 70_000, replaced);
+        let soon_minute = soon.preview().unwrap();
+        super::write_minute_cached(&conn, &soon_minute, &mut cache).unwrap();
+        let (role, exe, last): (String, String, i64) = conn
+            .query_row(
+                "SELECT role, exe_path, last_seen_ms FROM process_instances WHERE name='meta.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(role, "renderer");
+        assert_eq!(exe, path);
+        assert_eq!(last, 2_000 + origin);
+
+        let mut far_hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let mut other = sample.clone();
+        other.role = "gpu-process".into();
+        other.exe_path = Some(r"C:\App\other.exe".into());
+        other.file_version = Some("9.9.9.9".into());
+        let far_ts = origin + 2_000 + 300_000;
+        push_proc(&mut far_hist, far_ts, other);
+        let far = far_hist.preview().unwrap();
+        super::write_minute_cached(&conn, &far, &mut cache).unwrap();
+        let (role, exe, version, framework): (String, String, String, String) = conn
+            .query_row(
+                "SELECT role, exe_path, file_version, framework FROM process_instances WHERE name='meta.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(role, "renderer");
+        assert_eq!(exe, path);
+        assert_eq!(version, "1.2.3.4");
+        assert_eq!(framework, "chromium");
+
+        let at = history_at_json(&conn, origin + 1_500, 10, "handles", Some("meta")).unwrap();
+        let minute_row = &at["rows"][0];
+        assert_eq!(minute_row["exe_path"], path);
+        assert_eq!(minute_row["file_version"], "1.2.3.4");
+        assert_eq!(minute_row["role"], "renderer");
+        assert_eq!(minute_row["framework"], "chromium");
+        let rank = history_rank_json(&conn, origin, origin + 120_000, "handles", Some("meta"), 10).unwrap();
+        assert_eq!(rank["rows"][0]["role"], "renderer");
+        assert_eq!(rank["rows"][0]["exe_path"], path);
+        let series = history_series_json(&conn, 51, 510, 0, origin, origin + 120_000, "commit").unwrap();
+        assert_eq!(series["role"], "renderer");
+        assert_eq!(series["framework"], "chromium");
+        assert_eq!(series["file_version"], "1.2.3.4");
+        assert_eq!(series["exe_path"], path);
+
+        let mut tracker = ResourceTracker::new(cfg());
+        tracker.inject_identity(crate::win32::ProcessIdentity {
+            exe_path: Some(path.into()),
+            file_version: Some("120.0.0.1".into()),
+            role: "renderer:extension".into(),
+            framework: Some("chromium".into()),
+        });
+        let t0 = 1_760_000_000_000i64;
+        for (i, handles) in [10u32, 10, 10, 80, 20].into_iter().enumerate() {
+            feed(&mut tracker, t0 + i as i64 * 1000, &[row(8, 80, "id-target.exe", handles)]);
+        }
+        tracker.shutdown(t0 + 6_000);
+        let mut id = 0i64;
+        for snap in tracker.take_snapshots() {
+            if snap.actors.iter().any(|actor| actor.name == "id-target.exe") {
+                id = apply_snapshot(&conn, &snap).unwrap();
+            }
+        }
+        assert!(id > 0, "identity event was not stored");
+        let listed = events_json(
+            &conn,
+            &EventFilter { from_ms: 0, to_ms: i64::MAX / 4, name: Some("id-target".into()), kind: None, limit: 10 },
+        )
+        .unwrap();
+        let event = listed["events"].as_array().unwrap().iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(event["exe_path"], path);
+        assert_eq!(event["file_version"], "120.0.0.1");
+        assert_eq!(event["role"], "renderer:extension");
+        assert_eq!(event["framework"], "chromium");
+        let detail = event_detail_json(&conn, id).unwrap();
+        let actor = &detail["actors"][0];
+        assert_eq!(actor["identity"]["role"], "renderer:extension");
+        assert_eq!(actor["identity"]["exe_path"], path);
+        assert_ne!(actor["role"], "renderer:extension");
+        let rank = rank_json(&conn, id, "handles").unwrap();
+        assert_eq!(rank["actors"][0]["identity"]["framework"], "chromium");
+        let tree = tree_json(&conn, id).unwrap();
+        assert_eq!(tree["trees"][0]["identity"]["role"], "renderer:extension");
+        assert_eq!(tree["trees"][0]["identity"]["file_version"], "120.0.0.1");
+        let series = series_json(&conn, id, None, None, None).unwrap();
+        assert_eq!(series["identity"]["role"], "renderer:extension");
+        assert_eq!(series["identity"]["framework"], "chromium");
+        let chain = event_chain_json(&conn, id).unwrap();
+        assert_eq!(chain["actors"][0]["identity"]["exe_path"], path);
+        assert_eq!(chain["actors"][0]["identity"]["role"], "renderer:extension");
+        let dumped = serde_json::to_string(&detail).unwrap();
+        assert!(!dumped.contains("super-secret-token"));
+    }
+
+    fn usage_row(
+        ts: i64,
+        fg: Option<u32>,
+        idle_ms: u64,
+        state: &str,
+        minimized: bool,
+        visible: Vec<(u32, bool, &str)>,
+        closed: Vec<u32>,
+    ) -> crate::win32::UsageContextSnapshot {
+        crate::win32::UsageContextSnapshot {
+            ts_ms: ts,
+            fg_pid: fg,
+            fg_exe: fg.map(|_| "app.exe".into()),
+            fg_title: Some("Title".into()),
+            fg_minimized: minimized,
+            user_idle_ms: idle_ms,
+            interaction_state: state.into(),
+            visible: visible
+                .into_iter()
+                .map(|(pid, minimized, title)| crate::win32::VisiblePid {
+                    pid,
+                    minimized,
+                    title: title.into(),
+                })
+                .collect(),
+            closed_pids: closed,
+        }
+    }
+
+    #[test]
+    // C2: 使用场景表能从旧库补上，并分清前台、后台、系统空闲，以及根本没有界面记录。
+    fn usage_context_distinguishes_foreground_background_idle_and_missing() {
+        let dir = std::path::PathBuf::from(r"D:\Temp\find-stutter-resource-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("usage-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE samples (id INTEGER PRIMARY KEY, cpu_usage REAL);
+                 INSERT INTO samples (cpu_usage) VALUES (1.25);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            ensure_schema(&conn).unwrap();
+            let cpu: f64 = conn.query_row("SELECT cpu_usage FROM samples", [], |r| r.get(0)).unwrap();
+            assert_eq!(cpu, 1.25);
+            let cols: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pragma_table_info('usage_context_events')", [], |r| r.get(0))
+                .unwrap();
+            assert!(cols >= 9, "usage columns={cols}");
+        }
+        let _ = std::fs::remove_file(&path);
+
+        let conn = mem_conn();
+        let missing = usage_context_summary_for_range(&conn, 0, 10, 10, 10).unwrap();
+        assert_eq!(missing["available"], false);
+        assert_eq!(missing["reason"], "no_ui_context_recorded");
+        assert!(missing["app_presence"].is_null());
+        assert!(missing["page_association"].is_null());
+
+        insert_usage_context(
+            &conn,
+            &usage_row(1_000, Some(10), 100, "active", false, vec![(10, false, "App")], vec![]),
+        )
+        .unwrap();
+        let fg = usage_context_summary_for_range(&conn, 1_000, 1_000, 10, 10).unwrap();
+        assert_eq!(fg["available"], true);
+        assert_eq!(fg["app_presence"], "foreground");
+        assert_eq!(fg["window_state"], "foreground");
+        assert!(fg["page_association"].is_null());
+
+        insert_usage_context(
+            &conn,
+            &usage_row(2_000, Some(99), 100, "active", false, vec![(10, false, "App")], vec![]),
+        )
+        .unwrap();
+        let bg = usage_context_at(&conn, 2_000, 10, 10).unwrap();
+        assert_eq!(bg["app_presence"], "background");
+        assert_eq!(bg["window_state"], "visible_background");
+
+        insert_usage_context(
+            &conn,
+            &usage_row(3_000, Some(10), 400_000, "idle_away", false, vec![(10, false, "App")], vec![]),
+        )
+        .unwrap();
+        let idle = usage_context_summary_for_range(&conn, 3_000, 3_000, 10, 10).unwrap();
+        assert_eq!(idle["available"], true);
+        assert_eq!(idle["app_presence"], "idle_away");
+        assert_eq!(idle["interaction_state"], "idle_away");
+
+        let child = usage_context_at(&conn, 1_000, 20, 10).unwrap();
+        assert_eq!(child["app_presence"], "foreground");
+        assert_eq!(child["page_association"], "unknown");
+        assert_eq!(child["window_state"], "foreground");
+
+        insert_usage_context(
+            &conn,
+            &usage_row(4_000, Some(99), 100, "active", false, vec![], vec![10]),
+        )
+        .unwrap();
+        let closed = usage_context_at(&conn, 4_000, 10, 10).unwrap();
+        assert_eq!(closed["window_state"], "window_just_closed");
+        assert_eq!(closed["app_presence"], "background");
+
+        let gap = usage_context_summary_for_range(&conn, 10, 20, 10, 10).unwrap();
+        assert_eq!(gap["available"], false);
+        assert_eq!(gap["reason"], "no_ui_context_recorded");
+
+        let now = Utc::now().timestamp_millis();
+        insert_usage_context(
+            &conn,
+            &usage_row(now - 40 * 86_400_000, Some(10), 0, "active", false, vec![], vec![]),
+        )
+        .unwrap();
+        insert_usage_context(
+            &conn,
+            &usage_row(now, Some(10), 0, "active", false, vec![(10, false, "Now")], vec![]),
+        )
+        .unwrap();
+        cleanup(&conn, &cfg()).unwrap();
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_context_events WHERE ts_ms < ?1",
+                [now - 31 * 86_400_000],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_context_events WHERE ts_ms = ?1",
+                [now],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
+    // C2: 深层快照要能挂到异常事件上查回，手动抓取没有事件号也能落盘。
+    fn deep_snapshots_round_trip_and_manual_phase() {
+        let conn = mem_conn();
+        let snap = ongoing_snapshot();
+        let key = snap.track_key.clone();
+        let actor = snap.actors.iter().find(|actor| actor.subject).expect("subject");
+        let event_id = apply_snapshot(&conn, &snap).unwrap();
+        let stored = apply_deep_snapshot(
+            &conn,
+            &DeepSnapshotWrite {
+                track_key: Some(key),
+                event_id: None,
+                instance_id: None,
+                pid: actor.pid,
+                created_at: Some(actor.created_at),
+                generation: Some(actor.generation),
+                ts_ms: 5_000,
+                phase: "trigger".into(),
+                mem_breakdown_json: r#"{"private_commit":10,"error":null}"#.into(),
+                handle_types_json: Some(r#"{"types":[{"type_name":"Event","count":3}],"error":null}"#.into()),
+                gui_objects_json: r#"{"gdi":1,"user":2,"error":null}"#.into(),
+                hot_threads_json: r#"[{"tid":7,"cpu_ms":4}]"#.into(),
+            },
+        )
+        .unwrap();
+        let DeepApply::Stored(row_id) = stored else {
+            panic!("event should already be stored");
+        };
+        assert!(row_id > 0);
+        let queried = deep_snapshots_json(&conn, Some(event_id), None).unwrap();
+        assert_eq!(queried["ok"], true);
+        assert_eq!(queried["snapshots"][0]["phase"], "trigger");
+        assert_eq!(queried["snapshots"][0]["event_id"], event_id);
+        assert_eq!(queried["snapshots"][0]["memory"]["private_commit"], 10);
+        assert_eq!(queried["snapshots"][0]["handles"]["types"][0]["type_name"], "Event");
+        assert_eq!(queried["snapshots"][0]["gui"]["user"], 2);
+        assert!(queried["snapshots"][0]["instance_id"].as_i64().is_some());
+
+        let manual = apply_deep_snapshot(
+            &conn,
+            &DeepSnapshotWrite {
+                track_key: None,
+                event_id: None,
+                instance_id: None,
+                pid: actor.pid,
+                created_at: None,
+                generation: None,
+                ts_ms: 6_000,
+                phase: "manual".into(),
+                mem_breakdown_json: r#"{"private_commit":11,"error":null}"#.into(),
+                handle_types_json: None,
+                gui_objects_json: r#"{"gdi":0,"user":0,"error":null}"#.into(),
+                hot_threads_json: "[]".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(manual, DeepApply::Stored(_)));
+        let by_pid = deep_snapshots_json(&conn, None, Some(actor.pid)).unwrap();
+        assert_eq!(by_pid["snapshots"].as_array().unwrap().len(), 2);
+        assert!(by_pid["snapshots"].as_array().unwrap().iter().any(|row| row["phase"] == "manual"));
+        assert!(by_pid["snapshots"].as_array().unwrap().iter().any(|row| row["handles"].is_null()));
+
+        let waiting = apply_deep_snapshot(
+            &conn,
+            &DeepSnapshotWrite {
+                track_key: Some("missing-event".into()),
+                event_id: None,
+                instance_id: None,
+                pid: 1,
+                created_at: None,
+                generation: None,
+                ts_ms: 7,
+                phase: "trigger".into(),
+                mem_breakdown_json: "{}".into(),
+                handle_types_json: None,
+                gui_objects_json: "{}".into(),
+                hot_threads_json: "[]".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(waiting, DeepApply::WaitingForEvent));
+    }
+
+    #[test]
+    // C2: 同一异常的深层快照只在首次触发，以及 60 秒后的新峰值再采；内存异常不扫句柄。
+    fn deep_snapshot_gate_waits_for_a_new_peak() {
+        let snap = ongoing_snapshot();
+        assert!(snap.actors.iter().any(|actor| actor.subject && !actor.exited));
+        let mut gate = DeepSnapshotGate::default();
+        let now = 1_000_000;
+        let first = gate.decide(&snap, now).expect("first trigger");
+        assert_eq!(first.phase, "trigger");
+        assert!(first.include_handles);
+        assert!(!first.targets.is_empty());
+        assert!(first.targets.len() <= 2);
+        gate.mark(&snap, now);
+        assert!(gate.decide(&snap, now + 1_000).is_none());
+        let mut peaked = snap.clone();
+        peaked.peak_ms = Some(peaked.peak_ms.unwrap_or(0) + 5_000);
+        assert!(gate.decide(&peaked, now + 30_000).is_none());
+        let again = gate.decide(&peaked, now + 61_000).expect("new peak");
+        assert_eq!(again.phase, "peak");
+
+        let mut mem = snap.clone();
+        mem.track_key = format!("{}-mem", snap.track_key);
+        mem.peak_metric = "commit".into();
+        mem.metrics_json = "[\"app_commit\"]".into();
+        let req = gate.decide(&mem, now).expect("memory trigger");
+        assert!(!req.include_handles);
+        assert_eq!(req.phase, "trigger");
     }
 }

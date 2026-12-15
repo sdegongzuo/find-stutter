@@ -1438,6 +1438,17 @@ fn query_object_type_names() -> HashMap<u16, String> {
     out
 }
 
+// C2: 深层快照的句柄类型名与诊断共用这一张表，避免两套编号对不上。
+#[cfg(windows)]
+pub fn object_type_names() -> HashMap<u16, String> {
+    query_object_type_names()
+}
+
+#[cfg(not(windows))]
+pub fn object_type_names() -> HashMap<u16, String> {
+    HashMap::new()
+}
+
 #[cfg(windows)]
 fn query_system_handle_types() -> Vec<(String, u32)> {
     let type_names = query_object_type_names();

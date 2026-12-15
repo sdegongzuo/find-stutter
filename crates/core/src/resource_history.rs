@@ -24,6 +24,10 @@ pub struct ProcSample {
     pub private_ws: Option<u64>,
     pub read_delta: Option<u64>,
     pub write_delta: Option<u64>,
+    pub exe_path: Option<String>,
+    pub file_version: Option<String>,
+    pub role: String,
+    pub framework: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +163,10 @@ pub struct ProcMinute {
     pub read_peak_bps: Option<u64>,
     pub write_peak_bps: Option<u64>,
     pub io_reset: bool,
+    pub exe_path: Option<String>,
+    pub file_version: Option<String>,
+    pub role: String,
+    pub framework: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +218,10 @@ struct Live {
     read_peak_bps: Option<u64>,
     write_peak_bps: Option<u64>,
     io_reset: bool,
+    exe_path: Option<String>,
+    file_version: Option<String>,
+    role: String,
+    framework: Option<String>,
 }
 
 struct TreeAcc {
@@ -325,7 +337,12 @@ impl MinuteHistory {
             read_peak_bps: None,
             write_peak_bps: None,
             io_reset: false,
+            exe_path: proc.exe_path.clone(),
+            file_version: proc.file_version.clone(),
+            role: proc.role.clone(),
+            framework: proc.framework.clone(),
         });
+        fill_identity(live, proc);
         if proc.parent_known {
             live.parent_pid = proc.parent_pid;
             live.parent_created_at = proc.parent_created_at;
@@ -526,6 +543,10 @@ impl MinuteHistory {
                 read_peak_bps: live.read_peak_bps,
                 write_peak_bps: live.write_peak_bps,
                 io_reset: live.io_reset,
+                exe_path: live.exe_path.clone(),
+                file_version: live.file_version.clone(),
+                role: live.role.clone(),
+                framework: live.framework.clone(),
             })
             .collect();
         procs.sort_by_key(|p| (p.key.pid, p.key.created_at, p.key.generation));
@@ -768,6 +789,28 @@ fn get_level(r: &mut Rd2, start_ms: i64, shared: Option<(u64, u32, i64)>) -> Opt
     Some(level)
 }
 
+// C2: 新分钟块先压成 zlib，读的时候仍要能解开服务升级前写下的原始 H1。
+pub fn zlib_compress_lv3(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(3));
+    enc.write_all(raw)?;
+    enc.finish()
+}
+
+pub fn zlib_decompress(blob: &[u8]) -> Option<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    let mut dec = ZlibDecoder::new(blob);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).ok()?;
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
 pub fn encode_minute(minute: &ClosedMinute, ids: &HashMap<InstKey, u32>) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64 + minute.procs.len() * 48);
     buf.extend_from_slice(b"H1");
@@ -836,6 +879,14 @@ pub fn encode_minute(minute: &ClosedMinute, ids: &HashMap<InstKey, u32>) -> Vec<
 }
 
 pub fn decode_minute(blob: &[u8]) -> Option<DecodedMinute> {
+    if blob.len() >= 2 && &blob[..2] == b"H1" {
+        return decode_minute_h1(blob);
+    }
+    let inflated = zlib_decompress(blob)?;
+    decode_minute_h1(&inflated)
+}
+
+fn decode_minute_h1(blob: &[u8]) -> Option<DecodedMinute> {
     if blob.len() < 3 || &blob[0..2] != b"H1" {
         return None;
     }
@@ -921,6 +972,21 @@ pub fn decode_minute(blob: &[u8]) -> Option<DecodedMinute> {
     })
 }
 
+fn fill_identity(live: &mut Live, proc: &ProcSample) {
+    if live.exe_path.is_none() {
+        live.exe_path.clone_from(&proc.exe_path);
+    }
+    if live.file_version.is_none() {
+        live.file_version.clone_from(&proc.file_version);
+    }
+    if live.role.is_empty() {
+        live.role.clone_from(&proc.role);
+    }
+    if live.framework.is_none() {
+        live.framework.clone_from(&proc.framework);
+    }
+}
+
 fn peak_rate(prev: Option<u64>, bytes: u64, weight_ms: u32) -> u64 {
     let rate = if weight_ms == 0 {
         0
@@ -953,6 +1019,10 @@ mod tests {
             private_ws: Some(commit / 2),
             read_delta: Some(0),
             write_delta: Some(0),
+            exe_path: None,
+            file_version: None,
+            role: String::new(),
+            framework: None,
         }
     }
 

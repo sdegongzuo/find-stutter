@@ -1,7 +1,7 @@
 use crate::types::{ProcessModule, WindowsEventRecord};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+use windows::Win32::System::WindowsProgramming::{SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -1083,6 +1083,856 @@ pub fn snapshot_module_addrs(pid: u32) -> Vec<(String, u64, u64)> {
     out
 }
 
+/// C2: 进程身份只留可查询的路径、版本和结构化角色。原始命令行不进入这个结构。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub exe_path: Option<String>,
+    pub file_version: Option<String>,
+    pub role: String,
+    pub framework: Option<String>,
+}
+
+impl ProcessIdentity {
+    pub fn unknown() -> Self {
+        Self {
+            exe_path: None,
+            file_version: None,
+            role: "unknown".into(),
+            framework: None,
+        }
+    }
+}
+
+/// C2: 同一可执行文件按路径、大小和修改时间只读一次版本，避免每个进程都再读盘。
+#[derive(Default)]
+pub struct FileVersionCache {
+    entries: HashMap<(String, u64, u64), Option<String>>,
+}
+
+impl FileVersionCache {
+    pub fn version_of(&mut self, path: &str) -> Option<String> {
+        let (size, mtime) = file_stamp(path).unwrap_or((0, 0));
+        let key = (path.to_string(), size, mtime);
+        if let Some(hit) = self.entries.get(&key) {
+            return hit.clone();
+        }
+        let version = read_file_version(path);
+        self.entries.insert(key, version.clone());
+        version
+    }
+}
+
+/// C2: 只从命令行里抽出角色标记。返回值里不能带上原始参数、网址或令牌。
+pub fn parse_process_role(exe_path: Option<&str>, cmdline: Option<&str>) -> (String, Option<String>) {
+    let args = cmdline.map(split_cmdline).unwrap_or_default();
+    let file = exe_path.map(exe_file_name).unwrap_or("");
+    if let Some(kind_raw) = flag_value(&args, "type") {
+        let framework = Some("chromium".to_string());
+        let kind = safe_token(kind_raw).unwrap_or("");
+        if kind == "utility" {
+            let role = match flag_value(&args, "utility-sub-type").and_then(safe_token) {
+                Some(sub) => format!("utility:{sub}"),
+                None => "utility".to_string(),
+            };
+            return (role, framework);
+        }
+        if kind == "renderer" {
+            if args.iter().any(|arg| arg == "--extension-process") {
+                return ("renderer:extension".into(), framework);
+            }
+            if args.iter().any(|arg| arg == "--instant-process") {
+                return ("renderer:instant".into(), framework);
+            }
+        }
+        if kind.is_empty() {
+            return ("main".into(), framework);
+        }
+        return (kind.to_string(), framework);
+    }
+    if args.iter().any(|arg| arg == "--crashpad-handler") || file.to_ascii_lowercase().contains("crashpad") {
+        return ("crashpad-handler".into(), Some("chromium".into()));
+    }
+    if file.eq_ignore_ascii_case("svchost.exe") {
+        if let Some(group) = service_group(&args) {
+            let role = match safe_token(group) {
+                Some(name) => format!("service-host:{name}"),
+                None => "service-host".to_string(),
+            };
+            return (role, Some("windows-service".into()));
+        }
+    }
+    if exe_path.is_none() && cmdline.is_none() {
+        return ("unknown".into(), None);
+    }
+    ("main".into(), None)
+}
+
+pub fn query_process_identity(pid: u32, version_cache: &mut FileVersionCache) -> ProcessIdentity {
+    let Some(handle) = open_query_handle(pid) else {
+        return ProcessIdentity::unknown();
+    };
+    let exe_path = query_image_path(handle.0);
+    // C2: 命令行只在这次调用的栈上解析，函数返回前就丢掉，不能写进身份或日志。
+    let cmdline = query_command_line(handle.0);
+    let (role, framework) = parse_process_role(exe_path.as_deref(), cmdline.as_deref());
+    drop(cmdline);
+    let file_version = exe_path.as_deref().and_then(|path| version_cache.version_of(path));
+    ProcessIdentity { exe_path, file_version, role, framework }
+}
+
+struct QueryHandle(HANDLE);
+
+impl Drop for QueryHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn open_query_handle(pid: u32) -> Option<QueryHandle> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    Some(QueryHandle(handle))
+}
+
+fn query_image_path(handle: HANDLE) -> Option<String> {
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    use windows::core::PWSTR;
+    unsafe {
+        let mut buf = [0u16; 32 * 1024];
+        let mut len = buf.len() as u32;
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: *mut core::ffi::c_void,
+        process_information_class: u32,
+        process_information: *mut core::ffi::c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+fn query_command_line(handle: HANDLE) -> Option<String> {
+    const CLASS: u32 = 60;
+    unsafe {
+        let mut scratch = [0u8; 32];
+        let mut ret = 0u32;
+        let raw = handle.0 as *mut core::ffi::c_void;
+        let first = NtQueryInformationProcess(raw, CLASS, scratch.as_mut_ptr() as *mut _, scratch.len() as u32, &mut ret);
+        if first >= 0 {
+            return cmdline_from_buf(&scratch[..ret as usize]);
+        }
+        if ret < 8 || ret > 32 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; ret as usize];
+        let status = NtQueryInformationProcess(raw, CLASS, buf.as_mut_ptr() as *mut _, ret, &mut ret);
+        if status < 0 {
+            return None;
+        }
+        let n = (ret as usize).min(buf.len());
+        cmdline_from_buf(&buf[..n])
+    }
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+fn cmdline_from_buf(buf: &[u8]) -> Option<String> {
+    if buf.len() < std::mem::size_of::<UnicodeString>() {
+        return None;
+    }
+    let uni = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+    let chars = (uni.length as usize) / 2;
+    if chars == 0 || chars > 16_384 {
+        return None;
+    }
+    let start = buf.as_ptr() as usize;
+    let end = start + buf.len();
+    let addr = uni.buffer as usize;
+    if addr >= start && addr.saturating_add(chars.saturating_mul(2)) <= end && (addr - start) % 2 == 0 {
+        let slice = unsafe { std::slice::from_raw_parts(uni.buffer, chars) };
+        return Some(String::from_utf16_lossy(slice));
+    }
+    if addr > 0 && addr < buf.len() {
+        if let Some(text) = utf16_bytes(buf, addr, chars) {
+            return Some(text);
+        }
+    }
+    utf16_bytes(buf, std::mem::size_of::<UnicodeString>(), chars)
+}
+
+fn utf16_bytes(buf: &[u8], offset: usize, chars: usize) -> Option<String> {
+    let bytes = buf.get(offset..offset.checked_add(chars.saturating_mul(2))?)?;
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    if units.len() != chars {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn file_stamp(path: &str) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((meta.len(), mtime))
+}
+
+fn read_file_version(path: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    unsafe {
+        GetFileVersionInfoW(PCWSTR(wide.as_ptr()), Some(0), size, buf.as_mut_ptr() as *mut _).ok()?;
+    }
+    let root = ['\\' as u16, 0];
+    let mut ptr = std::ptr::null_mut();
+    let mut len = 0u32;
+    let ok = unsafe {
+        VerQueryValueW(buf.as_ptr() as *const _, PCWSTR(root.as_ptr()), &mut ptr, &mut len)
+    };
+    if !ok.as_bool() || ptr.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let info = unsafe { &*(ptr as *const VS_FIXEDFILEINFO) };
+    if info.dwSignature != 0xFEEF04BD {
+        return None;
+    }
+    let major = info.dwFileVersionMS >> 16;
+    let minor = info.dwFileVersionMS & 0xffff;
+    let build = info.dwFileVersionLS >> 16;
+    let revision = info.dwFileVersionLS & 0xffff;
+    Some(format!("{major}.{minor}.{build}.{revision}"))
+}
+
+fn split_cmdline(cmdline: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote = None;
+    for ch in cmdline.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let prefixed = format!("--{name}=");
+    for (i, arg) in args.iter().enumerate() {
+        if let Some(rest) = arg.strip_prefix(&prefixed) {
+            return Some(rest.trim_matches(|c| c == '"' || c == '\''));
+        }
+        if arg == &format!("--{name}") {
+            return args.get(i + 1).map(|s| s.as_str());
+        }
+    }
+    None
+}
+
+fn service_group(args: &[String]) -> Option<&str> {
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "-k" {
+            return args.get(i + 1).map(|s| s.as_str());
+        }
+    }
+    None
+}
+
+fn exe_file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+fn safe_token(raw: &str) -> Option<&str> {
+    let token = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if token.is_empty() || token.len() > 80 {
+        return None;
+    }
+    if token.contains("://") || token.contains('@') || token.contains('?') || token.contains('&')
+        || token.contains(' ') || token.contains('\\') || token.contains('/') || token.contains('=')
+    {
+        return None;
+    }
+    if token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisiblePid {
+    pub pid: u32,
+    pub minimized: bool,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageContextSnapshot {
+    pub ts_ms: i64,
+    pub fg_pid: Option<u32>,
+    pub fg_exe: Option<String>,
+    pub fg_title: Option<String>,
+    pub fg_minimized: bool,
+    pub user_idle_ms: u64,
+    pub interaction_state: String,
+    pub visible: Vec<VisiblePid>,
+    pub closed_pids: Vec<u32>,
+}
+
+// C2: 只分空闲档，不读取键盘或鼠标输入内容。
+pub fn classify_interaction(idle_ms: u64) -> &'static str {
+    if idle_ms < 60_000 {
+        "active"
+    } else if idle_ms < 300_000 {
+        "idle_short"
+    } else {
+        "idle_away"
+    }
+}
+
+pub fn usage_context_should_record(
+    prev: Option<&UsageContextSnapshot>,
+    next: &UsageContextSnapshot,
+    since_last_write_ms: u64,
+) -> bool {
+    if since_last_write_ms >= 60_000 {
+        return true;
+    }
+    let Some(prev) = prev else {
+        return true;
+    };
+    prev.fg_pid != next.fg_pid
+        || prev.fg_title != next.fg_title
+        || prev.fg_minimized != next.fg_minimized
+        || prev.interaction_state != next.interaction_state
+        || !next.closed_pids.is_empty()
+}
+
+pub fn sample_usage_context(prev_visible: &HashSet<u32>) -> UsageContextSnapshot {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+
+    struct EnumGather {
+        rows: Vec<(u32, bool, String)>,
+    }
+
+    unsafe extern "system" fn gather_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut EnumGather);
+            if IsWindowVisible(hwnd).as_bool() {
+                let title = window_title(hwnd);
+                if !title.is_empty() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 {
+                        ctx.rows.push((pid, IsIconic(hwnd).as_bool(), title));
+                    }
+                }
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut ctx = EnumGather { rows: Vec::new() };
+    let _ = unsafe { EnumWindows(Some(gather_windows), LPARAM(&mut ctx as *mut EnumGather as isize)) };
+    let mut by_pid: HashMap<u32, (bool, String)> = HashMap::new();
+    for (pid, minimized, title) in ctx.rows {
+        match by_pid.get_mut(&pid) {
+            None => {
+                by_pid.insert(pid, (minimized, title));
+            }
+            Some((was_minimized, kept)) => {
+                if !minimized {
+                    if *was_minimized {
+                        *kept = title;
+                    }
+                    *was_minimized = false;
+                }
+            }
+        }
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let (fg_pid, fg_title, fg_minimized) = if fg.0.is_null() {
+        (None, None, false)
+    } else {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        let title = blank_to_none(window_title(fg));
+        let minimized = unsafe { IsIconic(fg) }.as_bool();
+        let pid = (pid != 0).then_some(pid);
+        if let Some(pid) = pid {
+            if let Some(title) = title.clone() {
+                if let Some((minimized_all, kept)) = by_pid.get_mut(&pid) {
+                    if !minimized {
+                        *kept = title;
+                        *minimized_all = false;
+                    }
+                }
+            }
+        }
+        (pid, title, minimized)
+    };
+    let fg_exe = fg_pid.and_then(foreground_exe_name);
+    let mut visible: Vec<VisiblePid> = by_pid
+        .into_iter()
+        .map(|(pid, (minimized, title))| VisiblePid { pid, minimized, title })
+        .collect();
+    visible.sort_by_key(|row| row.pid);
+    let current: HashSet<u32> = visible.iter().map(|row| row.pid).collect();
+    let mut closed_pids: Vec<u32> = prev_visible.difference(&current).copied().collect();
+    closed_pids.sort_unstable();
+    let user_idle_ms = user_idle_ms();
+    UsageContextSnapshot {
+        ts_ms: unix_ms(),
+        fg_pid,
+        fg_exe,
+        fg_title,
+        fg_minimized,
+        user_idle_ms,
+        interaction_state: classify_interaction(user_idle_ms).to_string(),
+        visible,
+        closed_pids,
+    }
+}
+
+fn window_title(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut buf = [0u16; 257];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    let n = (n as usize).min(256);
+    String::from_utf16_lossy(&buf[..n]).chars().take(256).collect()
+}
+
+fn blank_to_none(text: String) -> Option<String> {
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn foreground_exe_name(pid: u32) -> Option<String> {
+    let handle = open_query_handle(pid)?;
+    let path = query_image_path(handle.0)?;
+    Some(exe_file_name(&path).to_string())
+}
+
+fn user_idle_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return 0;
+    }
+    let now = unsafe { GetTickCount64() } as u32;
+    u64::from(now.wrapping_sub(info.dwTime))
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MemoryBreakdown {
+    pub private_commit_bytes: u64,
+    pub private_reserve_bytes: u64,
+    pub mapped_commit_bytes: u64,
+    pub image_commit_bytes: u64,
+    pub private_exec_bytes: u64,
+    pub region_count: u32,
+    pub error: Option<String>,
+}
+
+impl MemoryBreakdown {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "private_commit": self.private_commit_bytes,
+            "private_reserve": self.private_reserve_bytes,
+            "mapped_commit": self.mapped_commit_bytes,
+            "image_commit": self.image_commit_bytes,
+            "private_exec": self.private_exec_bytes,
+            "region_count": self.region_count,
+            "error": self.error,
+        })
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "null".into())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GuiObjects {
+    pub gdi: u32,
+    pub user: u32,
+    pub error: Option<String>,
+}
+
+impl GuiObjects {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "gdi": self.gdi, "user": self.user, "error": self.error })
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "null".into())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HandleTypeCount {
+    pub type_name: String,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HandleTypeBreakdown {
+    pub types: Vec<HandleTypeCount>,
+    pub error: Option<String>,
+}
+
+impl HandleTypeBreakdown {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "types": self.types.iter().map(|row| serde_json::json!({
+                "type_name": row.type_name,
+                "count": row.count,
+            })).collect::<Vec<_>>(),
+            "error": self.error,
+        })
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "null".into())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HotThread {
+    pub tid: u32,
+    pub cpu_ms: u64,
+    pub delta_cpu_ms: u64,
+    pub state: &'static str,
+    pub wait_reason: &'static str,
+    pub start_addr: u64,
+}
+
+pub fn hot_threads_json(threads: &[HotThread]) -> serde_json::Value {
+    serde_json::Value::Array(threads.iter().map(|thread| {
+        serde_json::json!({
+            "tid": thread.tid,
+            "cpu_ms": thread.cpu_ms,
+            "delta_cpu_ms": thread.delta_cpu_ms,
+            "state": thread.state,
+            "wait_reason": thread.wait_reason,
+            "start_addr": format!("0x{:x}", thread.start_addr),
+        })
+    }).collect())
+}
+
+pub fn hot_threads_json_string(threads: &[HotThread]) -> String {
+    serde_json::to_string(&hot_threads_json(threads)).unwrap_or_else(|_| "[]".into())
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepSnapshot {
+    pub memory: MemoryBreakdown,
+    pub handles: Option<HandleTypeBreakdown>,
+    pub gui: GuiObjects,
+    pub hot_threads: Vec<HotThread>,
+    pub identity: ProcessIdentity,
+}
+
+pub fn query_memory_breakdown(pid: u32) -> MemoryBreakdown {
+    use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
+    use windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
+
+    let mut out = MemoryBreakdown::default();
+    let handle = match open_with(pid, PROCESS_QUERY_INFORMATION) {
+        Ok(handle) => handle,
+        Err(err) => {
+            out.error = Some(err.to_string());
+            return out;
+        }
+    };
+    const COMMIT: u32 = 0x1000;
+    const RESERVE: u32 = 0x2000;
+    const FREE: u32 = 0x10000;
+    const PRIVATE: u32 = 0x20000;
+    const MAPPED: u32 = 0x40000;
+    const IMAGE: u32 = 0x1000000;
+    const EXEC: u32 = 0xF0;
+    const GUARD: u32 = 0x100;
+    let mut addr = 0usize;
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let info_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    for _ in 0..200_000 {
+        let wrote = unsafe {
+            VirtualQueryEx(handle.0, Some(addr as *const _), &mut info, info_size)
+        };
+        if wrote == 0 {
+            break;
+        }
+        let size = info.RegionSize;
+        if size == 0 {
+            break;
+        }
+        let state = info.State.0;
+        let kind = info.Type.0;
+        let protect = info.Protect.0;
+        if state != FREE {
+            out.region_count = out.region_count.saturating_add(1);
+        }
+        if state == COMMIT && kind == PRIVATE {
+            out.private_commit_bytes = out.private_commit_bytes.saturating_add(size as u64);
+            if protect & EXEC != 0 && protect & GUARD == 0 {
+                out.private_exec_bytes = out.private_exec_bytes.saturating_add(size as u64);
+            }
+        } else if state == RESERVE && kind == PRIVATE {
+            out.private_reserve_bytes = out.private_reserve_bytes.saturating_add(size as u64);
+        } else if state == COMMIT && kind == MAPPED {
+            out.mapped_commit_bytes = out.mapped_commit_bytes.saturating_add(size as u64);
+        } else if state == COMMIT && kind == IMAGE {
+            out.image_commit_bytes = out.image_commit_bytes.saturating_add(size as u64);
+        }
+        let next = (info.BaseAddress as usize).saturating_add(size);
+        if next <= addr {
+            break;
+        }
+        addr = next;
+    }
+    out
+}
+
+pub fn query_gui_objects(pid: u32) -> GuiObjects {
+    use windows::Win32::System::Threading::{
+        GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut out = GuiObjects::default();
+    let handle = match open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+        Ok(handle) => handle,
+        Err(err) => {
+            out.error = Some(err.to_string());
+            return out;
+        }
+    };
+    out.gdi = unsafe { GetGuiResources(handle.0, GR_GDIOBJECTS) };
+    out.user = unsafe { GetGuiResources(handle.0, GR_USEROBJECTS) };
+    out
+}
+
+pub fn query_process_handle_types(pid: u32) -> HandleTypeBreakdown {
+    let mut out = HandleTypeBreakdown::default();
+    let names = crate::resource_diag::object_type_names();
+    let mut counts: HashMap<u16, u32> = HashMap::new();
+    if visit_system_handles(|owner, _, type_index| {
+        if owner == pid {
+            *counts.entry(type_index).or_insert(0) += 1;
+        }
+    })
+    .is_none()
+    {
+        out.error = Some("query_failed".into());
+        return out;
+    }
+    let mut types: Vec<HandleTypeCount> = counts
+        .into_iter()
+        .map(|(idx, count)| HandleTypeCount {
+            type_name: names.get(&idx).cloned().unwrap_or_else(|| format!("Type#{idx}")),
+            count,
+        })
+        .collect();
+    types.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.type_name.cmp(&b.type_name)));
+    out.types = types;
+    out
+}
+
+pub fn query_hot_threads(pid: u32, prev: Option<&HashMap<u32, u64>>) -> Vec<HotThread> {
+    let mut buf = Vec::new();
+    let Some(buffer) = query_process_table(&mut buf) else {
+        return Vec::new();
+    };
+    hot_threads_from_buffer(buffer, pid, prev)
+}
+
+pub fn collect_deep_snapshot(pid: u32, include_handles: bool) -> DeepSnapshot {
+    let memory = query_memory_breakdown(pid);
+    let gui = query_gui_objects(pid);
+    let handles = if include_handles {
+        Some(query_process_handle_types(pid))
+    } else {
+        None
+    };
+    let hot_threads = query_hot_threads(pid, None);
+    let mut cache = FileVersionCache::default();
+    let identity = query_process_identity(pid, &mut cache);
+    DeepSnapshot { memory, handles, gui, hot_threads, identity }
+}
+
+fn open_with(pid: u32, access: windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS) -> Result<QueryHandle, &'static str> {
+    use windows::Win32::System::Threading::OpenProcess;
+    match unsafe { OpenProcess(access, false, pid) } {
+        Ok(handle) => Ok(QueryHandle(handle)),
+        Err(_) => Err("access_denied"),
+    }
+}
+
+fn hot_threads_from_buffer(buffer: &[u8], pid: u32, prev: Option<&HashMap<u32, u64>>) -> Vec<HotThread> {
+    let header = std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
+    let thread_size = std::mem::size_of::<SYSTEM_THREAD_INFORMATION>();
+    if header == 0 || thread_size == 0 {
+        return Vec::new();
+    }
+    let mut offset = 0usize;
+    let mut found = Vec::new();
+    loop {
+        let Some(data) = buffer.get(offset..offset.saturating_add(header)) else {
+            break;
+        };
+        let entry = unsafe { data.as_ptr().cast::<SYSTEM_PROCESS_INFORMATION>().read_unaligned() };
+        let next = entry.NextEntryOffset as usize;
+        let end = if next == 0 {
+            buffer.len()
+        } else {
+            offset.saturating_add(next).min(buffer.len())
+        };
+        let entry_pid = entry.UniqueProcessId.0 as usize as u32;
+        if entry_pid == pid {
+            let mut cursor = offset.saturating_add(header);
+            let max = (entry.NumberOfThreads as usize).min(end.saturating_sub(cursor) / thread_size);
+            for _ in 0..max {
+                let Some(bytes) = buffer.get(cursor..cursor + thread_size) else {
+                    break;
+                };
+                let thread = unsafe { bytes.as_ptr().cast::<SYSTEM_THREAD_INFORMATION>().read_unaligned() };
+                cursor += thread_size;
+                let tid = thread.ClientId.UniqueThread.0 as usize as u32;
+                if tid == 0 {
+                    continue;
+                }
+                let kernel = thread.Reserved1[0].max(0) as u64;
+                let user = thread.Reserved1[1].max(0) as u64;
+                let cpu_ms = kernel.saturating_add(user) / 10_000;
+                let delta_cpu_ms = match prev {
+                    None => 0,
+                    Some(map) => match map.get(&tid) {
+                        Some(old) => cpu_ms.saturating_sub(*old),
+                        None => cpu_ms,
+                    },
+                };
+                found.push(HotThread {
+                    tid,
+                    cpu_ms,
+                    delta_cpu_ms,
+                    state: thread_state_name(thread.ThreadState),
+                    wait_reason: wait_reason_name(thread.WaitReason),
+                    start_addr: thread.StartAddress as usize as u64,
+                });
+            }
+            break;
+        }
+        if next < header {
+            break;
+        }
+        offset = offset.saturating_add(next);
+        if offset >= buffer.len() {
+            break;
+        }
+    }
+    found.sort_by(|a, b| {
+        b.delta_cpu_ms.cmp(&a.delta_cpu_ms).then(b.cpu_ms.cmp(&a.cpu_ms)).then(a.tid.cmp(&b.tid))
+    });
+    found.truncate(8);
+    found
+}
+
+fn thread_state_name(state: u32) -> &'static str {
+    match state {
+        0 => "Initialized",
+        1 => "Ready",
+        2 => "Running",
+        3 => "Standby",
+        4 => "Terminated",
+        5 => "Waiting",
+        6 => "Transition",
+        7 => "DeferredReady",
+        _ => "Unknown",
+    }
+}
+
+fn wait_reason_name(reason: u32) -> &'static str {
+    match reason {
+        0 => "Executive",
+        1 => "FreePage",
+        2 => "PageIn",
+        3 => "PoolAllocation",
+        4 => "DelayExecution",
+        5 => "Suspended",
+        6 => "UserRequest",
+        7 => "Executive",
+        13 => "UserRequest",
+        14 => "EventPair",
+        15 => "Queue",
+        16 => "LpcReceive",
+        17 => "LpcReply",
+        18 => "VirtualMemory",
+        19 => "PageOut",
+        22 => "Terminated",
+        30 => "QuantumEnd",
+        31 => "DispatchInt",
+        33 => "YieldExecution",
+        _ => "Other",
+    }
+}
 
 #[cfg(test)]
 mod uptime_tests {
@@ -1093,5 +1943,202 @@ mod uptime_tests {
     fn c2_uptime_secs_is_positive() {
         let secs = uptime_secs().expect("应能读到开机后秒数");
         assert!(secs > 0, "uptime_secs={secs}");
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    fn role(exe: Option<&str>, cmdline: Option<&str>) -> (String, Option<String>) {
+        parse_process_role(exe, cmdline)
+    }
+
+    // C2: 角色只保留结构化标记。命令行里的令牌和网址不能出现在结果里。
+    #[test]
+    fn c2_parse_process_role_keeps_structure_and_drops_secrets() {
+        assert_eq!(
+            role(Some(r"C:\App\chrome.exe"), Some("chrome.exe --type=renderer")),
+            ("renderer".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\App\chrome.exe"), Some("chrome.exe --type=renderer --extension-process")),
+            ("renderer:extension".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\App\chrome.exe"), Some("chrome.exe --type=renderer --instant-process")),
+            ("renderer:instant".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\App\chrome.exe"), Some("chrome.exe --type=gpu-process")),
+            ("gpu-process".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(
+                Some(r"C:\App\chrome.exe"),
+                Some("chrome.exe --type=utility --utility-sub-type=audio.mojom.AudioService")
+            ),
+            ("utility:audio.mojom.AudioService".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\App\chrome.exe"), Some("chrome.exe --crashpad-handler")),
+            ("crashpad-handler".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\App\chrome_crashpad_handler.exe"), None),
+            ("crashpad-handler".into(), Some("chromium".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\Windows\System32\svchost.exe"), Some("svchost.exe -k netsvcs")),
+            ("service-host:netsvcs".into(), Some("windows-service".into()))
+        );
+        assert_eq!(
+            role(Some(r"C:\Windows\System32\SVCHOST.EXE"), Some(r#"svchost.exe -k "LocalService""#)),
+            ("service-host:LocalService".into(), Some("windows-service".into()))
+        );
+        assert_eq!(role(Some(r"C:\App\notepad.exe"), Some("notepad.exe")), ("main".into(), None));
+        assert_eq!(role(None, None), ("unknown".into(), None));
+
+        let secret = "super-secret-token";
+        let url = "https://user:pass@evil.example/path?x=1";
+        let (parsed, framework) = role(
+            Some(r"C:\App\chrome.exe"),
+            Some(&format!("chrome.exe --type=renderer --token={secret} {url}")),
+        );
+        assert_eq!(parsed, "renderer");
+        assert_eq!(framework.as_deref(), Some("chromium"));
+        let dumped = format!("{parsed} {framework:?}");
+        assert!(!dumped.contains(secret), "{dumped}");
+        assert!(!dumped.contains("user:pass"), "{dumped}");
+        assert!(!dumped.contains("evil.example"), "{dumped}");
+        assert!(!dumped.contains(url), "{dumped}");
+
+        let (utility, _) = role(
+            Some(r"C:\App\chrome.exe"),
+            Some("chrome.exe --type=utility --utility-sub-type=https://evil.example/token=abc"),
+        );
+        assert_eq!(utility, "utility");
+        assert!(!utility.contains("evil.example"));
+        assert!(!utility.contains("token"));
+    }
+
+    // C2: 打不开的进程是 unknown；当前进程能读到路径和角色，且结果里没有命令行字段。
+    #[test]
+    fn c2_query_identity_of_self_is_main_and_missing_pid_is_unknown() {
+        let mut cache = FileVersionCache::default();
+        let missing = query_process_identity(0, &mut cache);
+        assert_eq!(missing.role, "unknown");
+        assert!(missing.exe_path.is_none());
+        let self_id = query_process_identity(std::process::id(), &mut cache);
+        assert_eq!(self_id.role, "main");
+        assert!(self_id.framework.is_none());
+        let path = self_id.exe_path.as_deref().unwrap_or("");
+        assert!(path.to_ascii_lowercase().ends_with(".exe"), "{path}");
+        let again = query_process_identity(std::process::id(), &mut cache);
+        assert_eq!(again.file_version, self_id.file_version);
+        assert_eq!(again.exe_path, self_id.exe_path);
+    }
+}
+
+#[cfg(test)]
+mod context_and_deep_tests {
+    use super::*;
+
+    fn blank_context() -> UsageContextSnapshot {
+        UsageContextSnapshot {
+            ts_ms: 1,
+            fg_pid: Some(10),
+            fg_exe: Some("app.exe".into()),
+            fg_title: Some("Title".into()),
+            fg_minimized: false,
+            user_idle_ms: 0,
+            interaction_state: "active".into(),
+            visible: Vec::new(),
+            closed_pids: Vec::new(),
+        }
+    }
+
+    #[test]
+    // C2: 空闲只分三档；落盘只在前台、标题、最小化、空闲档或窗口关闭变化时发生，否则最多一分钟一次。
+    fn c2_interaction_bands_and_write_gate() {
+        assert_eq!(classify_interaction(0), "active");
+        assert_eq!(classify_interaction(59_999), "active");
+        assert_eq!(classify_interaction(60_000), "idle_short");
+        assert_eq!(classify_interaction(299_999), "idle_short");
+        assert_eq!(classify_interaction(300_000), "idle_away");
+
+        let current = blank_context();
+        assert!(usage_context_should_record(None, &current, 0));
+        assert!(!usage_context_should_record(Some(&current), &current, 59_999));
+        assert!(usage_context_should_record(Some(&current), &current, 60_000));
+
+        let mut changed = current.clone();
+        changed.fg_pid = Some(11);
+        assert!(usage_context_should_record(Some(&current), &changed, 0));
+        changed.fg_pid = current.fg_pid;
+        changed.fg_title = Some("Other".into());
+        assert!(usage_context_should_record(Some(&current), &changed, 0));
+        changed.fg_title = current.fg_title.clone();
+        changed.fg_minimized = true;
+        assert!(usage_context_should_record(Some(&current), &changed, 0));
+        changed.fg_minimized = false;
+        changed.interaction_state = "idle_away".into();
+        assert!(usage_context_should_record(Some(&current), &changed, 0));
+        changed.interaction_state = "active".into();
+        changed.closed_pids = vec![4];
+        assert!(usage_context_should_record(Some(&current), &changed, 0));
+    }
+
+    #[test]
+    // C2: 当前进程的内存分解、GDI/USER 和热点线程必须能读到；System（PID 4）拒绝访问时返回 access_denied，不能崩。
+    fn c2_deep_primitives_read_self_and_deny_system() {
+        let pid = std::process::id();
+        let mem = query_memory_breakdown(pid);
+        assert!(mem.error.is_none(), "{:?}", mem.error);
+        assert!(mem.region_count > 0, "region_count={}", mem.region_count);
+        assert!(mem.private_commit_bytes > 0, "private_commit={}", mem.private_commit_bytes);
+
+        let gui = query_gui_objects(pid);
+        assert!(gui.error.is_none(), "{:?}", gui.error);
+
+        let threads = query_hot_threads(pid, None);
+        assert!(!threads.is_empty(), "current process has no parsed threads");
+        assert!(threads.iter().all(|thread| thread.tid > 0));
+        assert!(threads.len() <= 8);
+        let prev: HashMap<u32, u64> = threads.iter().map(|thread| (thread.tid, thread.cpu_ms)).collect();
+        let again = query_hot_threads(pid, Some(&prev));
+        assert!(!again.is_empty());
+        assert!(again.iter().all(|thread| thread.delta_cpu_ms <= thread.cpu_ms.saturating_add(thread.delta_cpu_ms)));
+
+        let denied = query_memory_breakdown(4);
+        assert_eq!(denied.error.as_deref(), Some("access_denied"));
+        assert_eq!(denied.region_count, 0);
+        let denied_gui = query_gui_objects(4);
+        assert_eq!(denied_gui.error.as_deref(), Some("access_denied"));
+        let _system_threads = query_hot_threads(4, None);
+
+        let snap = collect_deep_snapshot(pid, false);
+        assert!(snap.handles.is_none());
+        assert!(snap.memory.error.is_none());
+        assert_eq!(snap.identity.role, "main");
+    }
+
+    #[test]
+    // C2: 使用场景采样不崩溃，并且能标出上一拍还在、这一拍已经没有顶层窗口的 PID。
+    fn c2_sample_usage_context_reports_closed_pid() {
+        let mut prev = HashSet::new();
+        prev.insert(u32::MAX);
+        let snap = sample_usage_context(&prev);
+        assert!(matches!(snap.interaction_state.as_str(), "active" | "idle_short" | "idle_away"));
+        assert!(snap.closed_pids.contains(&u32::MAX));
+        let mut pids: Vec<u32> = snap.visible.iter().map(|row| row.pid).collect();
+        let n = pids.len();
+        pids.sort_unstable();
+        pids.dedup();
+        assert_eq!(pids.len(), n);
+        assert!(snap.visible.iter().all(|row| row.title.chars().count() <= 256));
+        if let Some(title) = &snap.fg_title {
+            assert!(title.chars().count() <= 256);
+        }
     }
 }

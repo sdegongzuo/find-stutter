@@ -139,6 +139,18 @@ pub enum Commands {
     /// 无头系统资源诊断：读取当前内核池/System 句柄，给出归因与可执行处置建议（JSON）
     Diagnose,
 
+    /// C2: 对一个正在运行的进程抓一次深层资源快照。--handles 才扫描全机句柄类型；--save 以 phase=manual 落盘
+    ResourceInspect {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        handles: bool,
+        #[arg(long)]
+        save: bool,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
     /// C2: 最近的资源异常。不带 --from/--to 时为最近 24 小时；不带时区按本机本地时间（Asia/Shanghai）解析
     ResourceEvents {
         #[arg(long)]
@@ -187,6 +199,16 @@ pub enum Commands {
         pid: Option<u32>,
         #[arg(long)]
         created: Option<u64>,
+        /// C2: 把同一次异常的各段按时间拼成一条去重后的秒级序列
+        #[arg(long)]
+        chain: bool,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 一次资源异常被切开的各段，沿前后段拼成一条
+    ResourceChain {
+        id: i64,
         #[arg(long)]
         db: Option<String>,
     },
@@ -260,6 +282,48 @@ pub enum Commands {
         #[arg(long)]
         b: String,
         #[arg(long, default_value = "handles")]
+        metric: String,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 判断一段已采样曲线是尖峰回落、周期回收、持续上涨还是疑似泄漏。--event 看秒级；--from 与 --to 看分钟，没有告警也能查
+    ResourceTrend {
+        #[arg(long)]
+        event: Option<i64>,
+        /// C2: 起始时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
+        #[arg(long)]
+        from: Option<String>,
+        /// C2: 结束时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        instance: Option<i64>,
+        #[arg(long, default_value = "commit")]
+        metric: String,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 综合深度诊断入口：聚合进程身份、跨周期基线、完整异常生命周期、趋势、使用场景、系统影响/卡顿对齐与深层归因
+    Investigate {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        instance: Option<i64>,
+        #[arg(long)]
+        event: Option<i64>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value = "commit")]
         metric: String,
         #[arg(long)]
         db: Option<String>,
@@ -412,6 +476,11 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
             Ok(DispatchOutcome::Done)
         }
 
+        Some(Commands::ResourceInspect { pid, handles, save, db }) => {
+            println_json(&resource_cmd::inspect(*pid, *handles, *save, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+
         Some(Commands::ResourceEvents { from, to, name, kind, limit, db }) => {
             let v = resource_cmd::events(resource_cmd::EventsArgs {
                 from: from.as_deref(),
@@ -436,8 +505,12 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
             println_json(&resource_cmd::tree(*id, db.as_deref())?);
             Ok(DispatchOutcome::Done)
         }
-        Some(Commands::ResourceSeries { id, instance, pid, created, db }) => {
-            println_json(&resource_cmd::series(*id, *instance, *pid, *created, db.as_deref())?);
+        Some(Commands::ResourceSeries { id, instance, pid, created, chain, db }) => {
+            println_json(&resource_cmd::series(*id, *instance, *pid, *created, *chain, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceChain { id, db }) => {
+            println_json(&resource_cmd::chain(*id, db.as_deref())?);
             Ok(DispatchOutcome::Done)
         }
         Some(Commands::ResourceRecovery { id, db }) => {
@@ -477,6 +550,32 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
         }
         Some(Commands::HistoryCompare { a, b, metric, db }) => {
             println_json(&resource_cmd::history_compare(a, b, metric, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::ResourceTrend { event, from, to, name, pid, instance, metric, db }) => {
+            println_json(&resource_cmd::trend(resource_cmd::TrendArgs {
+                event: *event,
+                from: from.as_deref(),
+                to: to.as_deref(),
+                name: name.as_deref(),
+                pid: *pid,
+                instance: *instance,
+                metric,
+                db: db.as_deref(),
+            })?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::Investigate { name, pid, instance, event, from, to, metric, db }) => {
+            println_json(&resource_cmd::investigate(resource_cmd::InvestigateArgs {
+                name: name.as_deref(),
+                pid: *pid,
+                instance: *instance,
+                event: *event,
+                from: from.as_deref(),
+                to: to.as_deref(),
+                metric,
+                db: db.as_deref(),
+            })?);
             Ok(DispatchOutcome::Done)
         }
 
@@ -547,7 +646,7 @@ mod cli_help_tests {
     // C2: 带 --from/--to 的子命令帮助里必须展示时间按本机本地时间（Asia/Shanghai）解析及 RFC3339 自身偏移的说明，Agent 才能直接照用
     #[test]
     fn c2_time_args_doc_is_shown_in_help() {
-        for sub in ["events", "samples", "analysis", "export"] {
+        for sub in ["events", "samples", "analysis", "export", "resource-trend"] {
             let err = try_parse_args_from(["find-stutter", sub, "--help"])
                 .expect_err("--help 应返回展示帮助的 clap 错误");
             let help = err.to_string();
@@ -556,6 +655,94 @@ mod cli_help_tests {
             assert!(help.contains("--to"), "{sub} 缺少 --to: {help}");
             assert!(help.contains("Asia/Shanghai"), "{sub} 缺少本地时区说明: {help}");
             assert!(help.contains("RFC3339"), "{sub} 缺少 RFC3339 说明: {help}");
+        }
+    }
+
+    #[test]
+    // C2: 分段链和整段秒级曲线要能从命令行直接查。
+    fn resource_chain_commands_parse() {
+        let chain = Cli::try_parse_from(["find-stutter", "resource-chain", "3", "--db", "x.db"]).unwrap();
+        match chain.command {
+            Some(Commands::ResourceChain { id, db }) => {
+                assert_eq!(id, 3);
+                assert_eq!(db.as_deref(), Some("x.db"));
+            }
+            other => panic!("resource-chain parsed as {other:?}"),
+        }
+        let series = Cli::try_parse_from(["find-stutter", "resource-series", "3", "--chain"]).unwrap();
+        match series.command {
+            Some(Commands::ResourceSeries { id, chain, .. }) => {
+                assert_eq!(id, 3);
+                assert!(chain);
+            }
+            other => panic!("resource-series parsed as {other:?}"),
+        }
+        let trend = Cli::try_parse_from([
+            "find-stutter",
+            "resource-trend",
+            "--event",
+            "7",
+            "--name",
+            "chrome",
+            "--pid",
+            "9",
+            "--instance",
+            "4",
+            "--metric",
+            "handles",
+            "--db",
+            "x.db",
+        ])
+        .unwrap();
+        match trend.command {
+            Some(Commands::ResourceTrend { event, name, pid, instance, metric, db, from, to }) => {
+                assert_eq!(event, Some(7));
+                assert_eq!(name.as_deref(), Some("chrome"));
+                assert_eq!(pid, Some(9));
+                assert_eq!(instance, Some(4));
+                assert_eq!(metric, "handles");
+                assert_eq!(db.as_deref(), Some("x.db"));
+                assert!(from.is_none() && to.is_none());
+            }
+            other => panic!("resource-trend parsed as {other:?}"),
+        }
+        // C2: 手动深层快照要从命令行按 PID 抓取，并可选择句柄类型和落盘。
+        let inspect = Cli::try_parse_from([
+            "find-stutter",
+            "resource-inspect",
+            "--pid",
+            "4321",
+            "--handles",
+            "--save",
+            "--db",
+            "x.db",
+        ])
+        .unwrap();
+        match inspect.command {
+            Some(Commands::ResourceInspect { pid, handles, save, db }) => {
+                assert_eq!(pid, 4321);
+                assert!(handles && save);
+                assert_eq!(db.as_deref(), Some("x.db"));
+            }
+            other => panic!("resource-inspect parsed as {other:?}"),
+        }
+        let range = Cli::try_parse_from([
+            "find-stutter",
+            "resource-trend",
+            "--from",
+            "2026-12-15 10:00",
+            "--to",
+            "2026-12-15 11:00",
+        ])
+        .unwrap();
+        match range.command {
+            Some(Commands::ResourceTrend { event, from, to, metric, .. }) => {
+                assert!(event.is_none());
+                assert_eq!(from.as_deref(), Some("2026-12-15 10:00"));
+                assert_eq!(to.as_deref(), Some("2026-12-15 11:00"));
+                assert_eq!(metric, "commit");
+            }
+            other => panic!("resource-trend range parsed as {other:?}"),
         }
     }
 }

@@ -1288,6 +1288,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "csv",
+ "flate2",
  "log",
  "rusqlite",
  "serde",

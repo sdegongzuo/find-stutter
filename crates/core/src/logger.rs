@@ -299,9 +299,10 @@ impl Logger {
         let conn = Connection::open(&config.db_path)?;
         tune_sqlite_memory(&conn);
 
+        // C2: 检查点太密会把同一页反复写进磁盘。放大自动检查点后，已提交的数据仍能被读到。
         let _ = conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; \
-             PRAGMA wal_autocheckpoint=128; PRAGMA journal_size_limit=524288;",
+             PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=524288;",
         );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS samples (
@@ -832,7 +833,8 @@ impl Logger {
         let conn = rusqlite::Connection::open(db_path)?;
 
         conn.busy_timeout(Duration::from_millis(3000))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON")?;
+        // C2: 这条连接也会写库，检查点间隔和主连接一致，避免另开一条密检查点把写放大带回来。
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=4000;")?;
         {
             let mut stmt = conn.prepare("INSERT INTO stack_samples (event_id, pid, process_name, module, rva, sample_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
             for s in samples {
@@ -2271,6 +2273,9 @@ mod since_boot_persistence_tests {
             )
             .unwrap();
         assert_eq!(stored, Some(58));
+        // C2: 写连接的检查点间隔放大后，已提交的数据仍能读到。
+        let pages: i64 = logger.conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
+        assert_eq!(pages, 4000);
 
         let no_boot = StutterEvent::default();
         let id = logger.write_event(&no_boot).unwrap();

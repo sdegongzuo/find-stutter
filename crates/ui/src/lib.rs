@@ -21,6 +21,7 @@ pub mod traffic;
 pub mod tray;
 #[cfg(windows)]
 mod tooltip;
+mod usage_context;
 pub mod window;
 
 
@@ -138,6 +139,7 @@ pub fn run() -> anyhow::Result<()> {
 
 
     let reader = Arc::new(DbReader::new(config.storage.db_path.clone()));
+    usage_context::start(config.storage.db_path.clone());
 
 
     let ui = Overlay::new()?;

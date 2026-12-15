@@ -95,6 +95,15 @@ pub fn encode_process_series(points: &[SeriesPoint]) -> Vec<u8> {
 }
 
 pub fn decode_process_series(blob: &[u8]) -> Option<Vec<SeriesPoint>> {
+    if blob.len() >= 2 && &blob[..2] == b"P1" {
+        return decode_process_series_raw(blob);
+    }
+    // C2: 库里的新曲线是 zlib 包住的 P1，升级前的原始 P1 也要能读。
+    let inflated = crate::resource_history::zlib_decompress(blob)?;
+    decode_process_series_raw(&inflated)
+}
+
+fn decode_process_series_raw(blob: &[u8]) -> Option<Vec<SeriesPoint>> {
     if blob.len() < 4 || &blob[0..2] != b"P1" {
         return None;
     }
@@ -140,6 +149,14 @@ pub fn encode_system_series(points: &[SysSeriesPoint]) -> Vec<u8> {
 }
 
 pub fn decode_system_series(blob: &[u8]) -> Option<Vec<SysSeriesPoint>> {
+    if blob.len() >= 2 && &blob[..2] == b"S1" {
+        return decode_system_series_raw(blob);
+    }
+    let inflated = crate::resource_history::zlib_decompress(blob)?;
+    decode_system_series_raw(&inflated)
+}
+
+fn decode_system_series_raw(blob: &[u8]) -> Option<Vec<SysSeriesPoint>> {
     if blob.len() < 4 || &blob[0..2] != b"S1" {
         return None;
     }
@@ -242,6 +259,10 @@ pub struct PersistActor {
     pub rank_handles: Option<i64>,
     /// 这次异常真正触发的进程。树根和子进程角色不能拿来代替它。
     pub subject: bool,
+    pub exe_path: Option<String>,
+    pub file_version: Option<String>,
+    pub process_role: String,
+    pub framework: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +355,10 @@ struct Slot {
     max_commit: u64,
     first_handles: u32,
     data_gap: bool,
+    exe_path: Option<String>,
+    file_version: Option<String>,
+    process_role: String,
+    framework: Option<String>,
 }
 
 struct EvActor {
@@ -349,6 +374,10 @@ struct EvActor {
     subject: bool,
     series: Vec<SeriesPoint>,
     data_gap: bool,
+    exe_path: Option<String>,
+    file_version: Option<String>,
+    process_role: String,
+    framework: Option<String>,
 }
 
 struct OpenEvent {
@@ -380,6 +409,7 @@ struct OpenEvent {
     trigger_delta: i64,
     missing_subjects: u32,
     settle_until_ms: Option<i64>,
+    stabilized: bool,
 }
 
 struct Trigger {
@@ -426,6 +456,8 @@ pub struct ResourceTracker {
     ring_capped: bool,
     generation_hint: HashMap<u32, u32>,
     last_gap: bool,
+    version_cache: crate::win32::FileVersionCache,
+    identity_override: Option<crate::win32::ProcessIdentity>,
 }
 
 impl ResourceTracker {
@@ -456,7 +488,14 @@ impl ResourceTracker {
             ring_capped: false,
             generation_hint: HashMap::new(),
             last_gap: false,
+            version_cache: crate::win32::FileVersionCache::default(),
+            identity_override: None,
         }
+    }
+
+    /// C2: 测试注入已经解析好的角色，不再打开真实进程，也不读取命令行。
+    pub fn inject_identity(&mut self, identity: crate::win32::ProcessIdentity) {
+        self.identity_override = Some(identity);
     }
 
     pub fn slot_count(&self) -> usize {
@@ -538,6 +577,10 @@ impl ResourceTracker {
                 private_ws: Some(pt.private_ws),
                 read_delta: pt.read_delta,
                 write_delta: pt.write_delta,
+                exe_path: slot.exe_path.clone(),
+                file_version: slot.file_version.clone(),
+                role: slot.process_role.clone(),
+                framework: slot.framework.clone(),
             });
         }
         let sys = self.sys.back().filter(|s| s.ts_ms == ts);
@@ -683,6 +726,11 @@ impl ResourceTracker {
         }
         let (parent_pid, parent_created_at, parent_known) = self.resolve_parent(row.parent_pid, row.created_at, ts, ts);
         let name_id = self.intern(&row.name);
+        let ident = if let Some(fixed) = &self.identity_override {
+            fixed.clone()
+        } else {
+            crate::win32::query_process_identity(key.pid, &mut self.version_cache)
+        };
         let slot = Slot {
             key,
             name_id,
@@ -710,6 +758,10 @@ impl ResourceTracker {
             max_commit: row.commit_bytes,
             first_handles: row.handle_count,
             data_gap: false,
+            exe_path: ident.exe_path,
+            file_version: ident.file_version,
+            process_role: ident.role,
+            framework: ident.framework,
         };
         let idx = if let Some(i) = self.free_list.pop() {
             self.slots[i] = slot;
@@ -1294,6 +1346,7 @@ impl ResourceTracker {
             trigger_delta: trig.delta,
             missing_subjects: 0,
             settle_until_ms: None,
+            stabilized: false,
         };
         ev.patterns.insert(trig.pattern);
         ev.metrics.insert(trig.metric.to_string());
@@ -1338,8 +1391,13 @@ impl ResourceTracker {
         self.events[idx].patterns.insert(trig.pattern);
         self.events[idx].metrics.insert(trig.metric.to_string());
         self.events[idx].dirty = true;
-        self.events[idx].last_triggered_ms = now;
         self.events[idx].last_flush_ms = 0;
+        // C2: 最近两分钟已经走平时，高位或出生时的重复触发不再把上次触发时刻往后推，否则自动结案永远等不到。
+        let quiet = plateau_metrics_stable(&self.events[idx], now)
+            && matches!(trig.pattern, Pattern::SustainedHigh | Pattern::Spike);
+        if !quiet {
+            self.events[idx].last_triggered_ms = now;
+        }
         if self.events[idx].window_ms < trig.window_ms {
             self.events[idx].window_ms = trig.window_ms;
         }
@@ -1432,6 +1490,10 @@ impl ResourceTracker {
                 .map(point_from)
                 .collect(),
             data_gap: slot.data_gap,
+            exe_path: slot.exe_path.clone(),
+            file_version: slot.file_version.clone(),
+            process_role: slot.process_role.clone(),
+            framework: slot.framework.clone(),
         })
     }
 
@@ -1608,6 +1670,16 @@ impl ResourceTracker {
                 continue;
             }
             let status = judge_status(ev, ratio);
+            // C2: 指标已经在高位走平就结案，不再每到时长上限就切出下一段。
+            if status == "ongoing"
+                && now.saturating_sub(ev.last_triggered_ms) >= plateau_idle_ms(ev)
+                && plateau_metrics_stable(ev, now)
+            {
+                ev.ended_ms = Some(now);
+                ev.stabilized = true;
+                ev.dirty = true;
+                continue;
+            }
             let age = now - ev.first_triggered_ms;
             if age >= cap && status == "ongoing" {
                 segment_from.push(i);
@@ -1688,6 +1760,7 @@ impl ResourceTracker {
             trigger_delta: self.events[idx].trigger_delta,
             missing_subjects,
             settle_until_ms: None,
+            stabilized: false,
         };
         self.copy_sys_into(&mut ev, started);
         for (key, subject) in keys {
@@ -1745,7 +1818,9 @@ impl ResourceTracker {
     fn build_snapshot(&self, idx: usize, now: i64) -> PersistSnapshot {
         let ev = &self.events[idx];
         let judged = judge_status(ev, self.cfg.recovery_ratio);
-        let status = if ev.interrupted && judged == "ongoing" {
+        let status = if ev.stabilized {
+            "stabilized"
+        } else if ev.interrupted && judged == "ongoing" {
             "interrupted"
         } else if ev.saw_gap && judged == "ongoing" {
             "insufficient"
@@ -1761,6 +1836,8 @@ impl ResourceTracker {
             .filter_map(|m| onset_ms(ev, m))
             .min()
             .unwrap_or(ev.first_triggered_ms);
+        // C2: 恢复时刻必须落在开始之后，否则时长会是负数。
+        let recovered = ev.recovered_ms.filter(|ts| *ts >= onset);
         let actors = self.snapshot_actors(ev, peak_ms);
         let series = ev
             .actors
@@ -1798,8 +1875,8 @@ impl ResourceTracker {
             last_triggered_ms: ev.last_triggered_ms,
             peak_ms: Some(peak_ms),
             peak_metric: peak_metric.to_string(),
-            ended_ms: ev.recovered_ms.or(ev.ended_ms),
-            recovered_ms: ev.recovered_ms,
+            ended_ms: recovered.or(ev.ended_ms),
+            recovered_ms: recovered,
             coverage_start_ms: ev.started_ms,
             coverage_end_ms: ev.ended_ms,
             kind: kind.to_string(),
@@ -2316,6 +2393,10 @@ fn actor_row(actor: &EvActor, name: &str, ratio: f32) -> PersistActor {
         tree_commit_growth: None,
         rank_handles: None,
         subject: actor.subject,
+        exe_path: actor.exe_path.clone(),
+        file_version: actor.file_version.clone(),
+        process_role: actor.process_role.clone(),
+        framework: actor.framework.clone(),
     }
 }
 
@@ -2507,6 +2588,67 @@ fn metric_recovered_event(ev: &OpenEvent, metric: &str, ratio: f32) -> Option<bo
     Some(scope.iter().all(|a| metric_recovered(&actor_span(a, kind), ratio, a.exited)))
 }
 
+const PLATEAU_WINDOW_MS: i64 = 120_000;
+const PLATEAU_IDLE_MS: i64 = 300_000;
+const PLATEAU_BORN_IDLE_MS: i64 = 120_000;
+
+fn plateau_idle_ms(ev: &OpenEvent) -> i64 {
+    let subjects: Vec<&EvActor> = ev.actors.iter().filter(|actor| actor.subject).collect();
+    if !subjects.is_empty() && subjects.iter().all(|actor| actor.appeared) {
+        PLATEAU_BORN_IDLE_MS
+    } else {
+        PLATEAU_IDLE_MS
+    }
+}
+
+fn plateau_metrics_stable(ev: &OpenEvent, now: i64) -> bool {
+    let subjects: Vec<&EvActor> = ev.actors.iter().filter(|actor| actor.subject).collect();
+    if subjects.is_empty() {
+        return system_plateau_stable(ev, now);
+    }
+    subjects.iter().all(|actor| actor_plateau_stable(actor, now))
+}
+
+fn actor_plateau_stable(actor: &EvActor, now: i64) -> bool {
+    series_plateau_stable(&actor_values(actor, MetricKind::Commit), now, 32 * 1024 * 1024, 8)
+        && series_plateau_stable(&actor_values(actor, MetricKind::Handles), now, 200, 5)
+        && series_plateau_stable(&actor_values(actor, MetricKind::Threads), now, 8, 10)
+}
+
+fn system_plateau_stable(ev: &OpenEvent, now: i64) -> bool {
+    let commit = sys_values(ev, MetricKind::Commit);
+    let handles = sys_values(ev, MetricKind::Handles);
+    let threads = sys_values(ev, MetricKind::Threads);
+    let any = !commit.is_empty() || !handles.is_empty() || !threads.is_empty();
+    any
+        && series_plateau_stable(&commit, now, 32 * 1024 * 1024, 8)
+        && series_plateau_stable(&handles, now, 200, 5)
+        && series_plateau_stable(&threads, now, 8, 10)
+}
+
+fn series_plateau_stable(values: &[(i64, i64)], now: i64, abs_floor: i64, pct: i64) -> bool {
+    if values.is_empty() {
+        return true;
+    }
+    let peak = values.iter().map(|(_, value)| *value).max().unwrap_or(0).max(0);
+    let start = now.saturating_sub(PLATEAU_WINDOW_MS);
+    let mut min_v = i64::MAX;
+    let mut max_v = i64::MIN;
+    let mut n = 0i32;
+    for (ts, value) in values {
+        if *ts >= start && *ts <= now {
+            min_v = min_v.min(*value);
+            max_v = max_v.max(*value);
+            n += 1;
+        }
+    }
+    if n < 2 {
+        return false;
+    }
+    let limit = abs_floor.max(peak.saturating_mul(pct) / 100);
+    max_v - min_v < limit
+}
+
 fn judge_status(ev: &OpenEvent, ratio: f32) -> &'static str {
     if ev.patterns.len() == 1 && ev.patterns.contains(&Pattern::Release) {
         return "recovered";
@@ -2548,15 +2690,16 @@ fn recovery_baseline(actor: &EvActor, kind: MetricKind, values: &[(i64, i64)]) -
 }
 
 fn first_recovered_ts(values: &[(i64, i64)], baseline: i64, ratio: f32) -> Option<i64> {
-    let first = values.first()?.0;
+    // C2: 峰值之前的低点不是恢复。只在峰值之后找，恢复时刻才不会早于开始时刻。
     let peak = values.iter().map(|(_, v)| *v).max()?;
+    let peak_idx = values.iter().position(|(_, v)| *v == peak)?;
     if peak <= baseline {
-        return Some(first);
+        return None;
     }
     let need = ratio * (peak - baseline) as f32;
-    values
+    values[peak_idx + 1..]
         .iter()
-        .find(|(_, v)| (peak - v) as f32 >= need)
+        .find(|(_, v)| (peak - *v) as f32 >= need)
         .map(|(ts, _)| *ts)
 }
 
@@ -2567,11 +2710,13 @@ fn metric_recovery_ts(ev: &OpenEvent, metric: &str, ratio: f32) -> Option<i64> {
             let values = sys_values(ev, kind);
             let start = values.first().map(|(_, v)| *v)?;
             let low = values.iter().map(|(_, v)| *v).min()?;
+            let low_idx = values.iter().position(|(_, v)| *v == low)?;
             if start <= low {
                 return None;
             }
             let need = ratio * (start - low) as f32;
-            return values
+            // C2: 低点之前的回升不是恢复，否则恢复时刻会落在开始之前。
+            return values[low_idx + 1..]
                 .iter()
                 .find(|(_, v)| (*v - low) as f32 >= need)
                 .map(|(ts, _)| *ts);
@@ -3591,5 +3736,174 @@ mod tests {
             }
         }
         assert_eq!(ended.len(), 6, "lost finished events: {ended:?}");
+    }
+
+    #[test]
+    // C2: 恢复时刻必须在峰值之后，不能把峰值前的低点当成已经恢复。
+    fn recovery_time_is_after_the_peak_so_duration_is_not_negative() {
+        let values = [(0, 50), (1_000, 10), (2_000, 400), (3_000, 40)];
+        assert_eq!(first_recovered_ts(&values, 50, 0.7), Some(3_000));
+
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 4_100_000_000_000;
+        let handles = [50u32, 10, 400, 40, 40, 40, 40];
+        let mut end = None;
+        for (i, h) in handles.into_iter().enumerate() {
+            feed(&mut tr, t0 + i as i64 * 1_000, &[row(11, 11, 0, "dip.exe", h, 10, 1)], Some(1_000), Some(8_000));
+            end = tr
+                .take_snapshots()
+                .into_iter()
+                .filter(|s| s.actors.iter().any(|a| a.name == "dip.exe"))
+                .next_back()
+                .or(end);
+        }
+        let snap = end.expect("dip event");
+        let recovered = snap.recovered_ms.expect("recovered");
+        let peak = snap.peak_ms.expect("peak");
+        assert!(recovered >= snap.started_ms, "recovered {recovered} before start {}", snap.started_ms);
+        assert!(recovered >= peak, "recovered {recovered} before peak {peak}");
+        assert_eq!(recovered, t0 + 3_000);
+    }
+
+    #[test]
+    // C2: 可用内存的回升只从最低点之后算，低点之前的高值不是恢复。
+    fn available_memory_recovers_only_after_the_low() {
+        let mut tr = ResourceTracker::new(cfg());
+        let t0 = 4_200_000_000_000;
+        let avail = [20_000u64, 15_000, 1_000, 18_000, 18_000, 18_000, 18_000];
+        let mut end = None;
+        for (i, bytes) in avail.into_iter().enumerate() {
+            feed(&mut tr, t0 + i as i64 * 1_000, &[row(12, 12, 0, "mem.exe", 10, 10, 1)], Some(1_000), Some(bytes));
+            end = tr
+                .take_snapshots()
+                .into_iter()
+                .filter(|s| s.metrics_json.contains("system_available_memory"))
+                .next_back()
+                .or(end);
+        }
+        let snap = end.expect("avail event");
+        let recovered = snap.recovered_ms.expect("recovered");
+        let sys = decode_system_series(&snap.system_series).expect("system series");
+        let low_ts = sys
+            .iter()
+            .min_by_key(|point| point.avail_bytes.unwrap_or(u64::MAX))
+            .map(|point| point.ts_ms)
+            .expect("low");
+        assert!(recovered >= snap.started_ms, "recovered {recovered} before start {}", snap.started_ms);
+        assert!(recovered > low_ts, "recovered {recovered} is not after the low {low_ts}");
+        assert_eq!(recovered, t0 + 3_000);
+        assert_eq!(low_ts, t0 + 2_000);
+    }
+
+    fn long_cfg(max_event_secs: u64) -> ResourceTrackConfig {
+        let mut cfg = cfg();
+        cfg.max_event_secs = max_event_secs;
+        cfg
+    }
+
+    #[test]
+    // C2: 高位走平后自动结案，不再每到时长上限就切出下一段。
+    fn flat_high_stabilizes_without_splitting() {
+        let mut tr = ResourceTracker::new(long_cfg(10_000));
+        let t0 = 4_300_000_000_000;
+        let step = 4_000i64;
+        let jump = t0 + 12_000;
+        let mut saw_later_segment = false;
+        let mut at_200 = None;
+        let mut at_280 = None;
+        let mut stabilized_at = None;
+        let mut now = t0;
+        while now <= jump + 440_000 {
+            let handles = if now < jump { 10 } else { 4_000 };
+            feed(&mut tr, now, &[row(13, 13, 0, "flat.exe", handles, 10, 1)], Some(1_000), Some(8_000));
+            for snap in tr.take_snapshots() {
+                if !snap.actors.iter().any(|a| a.name == "flat.exe") {
+                    continue;
+                }
+                if stabilized_at.is_none() && snap.segment_index > 0 {
+                    saw_later_segment = true;
+                }
+                if now == jump + 200_000 {
+                    at_200 = Some(snap.status.clone());
+                }
+                if now == jump + 280_000 {
+                    at_280 = Some(snap.status.clone());
+                }
+                if stabilized_at.is_none() && snap.status == "stabilized" {
+                    stabilized_at = Some((now, snap.segment_index));
+                }
+            }
+            now += step;
+        }
+        assert!(!saw_later_segment, "a flat high was split into another segment");
+        assert_ne!(at_200.as_deref(), Some("stabilized"));
+        assert_ne!(at_280.as_deref(), Some("stabilized"));
+        let (when, segment) = stabilized_at.expect("flat high never stabilized");
+        assert!(when > jump + 280_000, "closed at {when}, before the five-minute idle");
+        assert_eq!(segment, 0);
+    }
+
+    #[test]
+    // C2: 窗口内才出现、并且已经稳住的进程，两分钟就结案，不用再等五分钟。
+    fn born_flat_stabilizes_sooner_than_an_existing_process() {
+        let mut tr = ResourceTracker::new(long_cfg(10_000));
+        let t0 = 4_400_000_000_000;
+        feed(&mut tr, t0, &[], Some(1_000), Some(8_000));
+        let birth = t0 + 4_000;
+        let mut at_80 = None;
+        let mut stabilized_at = None;
+        let mut split = false;
+        let mut now = birth;
+        while now <= birth + 160_000 {
+            feed(&mut tr, now, &[row(14, 14, 0, "born.exe", 4_000, 10, 1)], Some(1_000), Some(8_000));
+            for snap in tr.take_snapshots() {
+                if !snap.actors.iter().any(|a| a.name == "born.exe") {
+                    continue;
+                }
+                if now == birth + 80_000 {
+                    at_80 = Some(snap.status.clone());
+                }
+                if stabilized_at.is_none() && snap.segment_index > 0 {
+                    split = true;
+                }
+                if stabilized_at.is_none() && snap.status == "stabilized" {
+                    let born = actor(&snap, "born.exe").born_in_window;
+                    stabilized_at = Some((now, snap.segment_index, born));
+                }
+            }
+            now += 4_000;
+        }
+        assert_ne!(at_80.as_deref(), Some("stabilized"));
+        assert!(!split, "a born flat process was split");
+        let (when, segment, born) = stabilized_at.expect("born process never stabilized");
+        assert!(born);
+        assert!(when < birth + 300_000, "closed at {when}, used the five-minute idle");
+        assert_eq!(segment, 0);
+    }
+
+    #[test]
+    // C2: 指标还在涨时仍按原时长切开，不能被走平结案挡住。
+    fn still_climbing_keeps_splitting_instead_of_stabilizing() {
+        let mut tr = ResourceTracker::new(long_cfg(5));
+        let t0 = 4_500_000_000_000;
+        let mut later = false;
+        let mut stabilized = false;
+        for i in 0..14 {
+            let handles = 10 + i * 100;
+            feed(&mut tr, t0 + i as i64 * 1_000, &[row(15, 15, 0, "climb.exe", handles, 10, 1)], Some(1_000), Some(8_000));
+            for snap in tr.take_snapshots() {
+                if !snap.actors.iter().any(|a| a.name == "climb.exe") {
+                    continue;
+                }
+                if snap.segment_index >= 1 && snap.prev_track_key.is_some() {
+                    later = true;
+                }
+                if snap.status == "stabilized" {
+                    stabilized = true;
+                }
+            }
+        }
+        assert!(later, "a still-climbing event was not split");
+        assert!(!stabilized, "a still-climbing event was closed as stabilized");
     }
 }

@@ -4,7 +4,7 @@ use find_stutter_core::software_root_cause::{
 use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
 use find_stutter_core::types::{ProcessModule, WindowsEventRecord};
 use find_stutter_core::resource_history::{ClosedMinute, MinuteHistory};
-use find_stutter_core::resource_store::ResourceMsg;
+use find_stutter_core::resource_store::{DeepSnapshotGate, ResourceMsg};
 use find_stutter_core::resource_track::{IngestInput, ResourceTracker};
 use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
@@ -87,6 +87,38 @@ pub fn diag_log(msg: &str) {
     }
 }
 
+
+fn start_deep_worker(
+    tx: Option<std::sync::mpsc::SyncSender<ResourceMsg>>,
+) -> Option<(
+    std::sync::mpsc::SyncSender<find_stutter_core::resource_store::DeepSnapshotRequest>,
+    std::thread::JoinHandle<()>,
+)> {
+    let tx = tx?;
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<
+        find_stutter_core::resource_store::DeepSnapshotRequest,
+    >(8);
+    let handle = std::thread::Builder::new()
+        .name("deep-snapshot".into())
+        .spawn(move || {
+            while let Ok(req) = job_rx.recv() {
+                for target in req.targets {
+                    let collected = find_stutter_core::win32::collect_deep_snapshot(target.pid, req.include_handles);
+                    let ts_ms = chrono::Utc::now().timestamp_millis();
+                    let row = find_stutter_core::resource_store::deep_write_from_collect(
+                        &req.track_key,
+                        &target,
+                        req.phase,
+                        ts_ms,
+                        &collected,
+                    );
+                    let _ = tx.try_send(ResourceMsg::DeepSnapshot(row));
+                }
+            }
+        })
+        .ok()?;
+    Some((job_tx, handle))
+}
 
 pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     info!(
@@ -198,6 +230,8 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         (None, None, None)
     };
     let mut resource_tracker = ResourceTracker::new(config.resource_track.clone());
+    let mut deep_gate = DeepSnapshotGate::default();
+    let deep_job = start_deep_worker(resource_tx.clone());
     let mut minute_history = MinuteHistory::new(
         config.sampling.interval_ms.max(1).min(u64::from(u32::MAX)) as u32,
         config.resource_track.max_sample_gap_ms.min(u64::from(u32::MAX)) as u32,
@@ -252,6 +286,16 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                     }
                 }
                 let batch = resource_tracker.take_snapshots();
+                let now_ms = sample.timestamp.timestamp_millis();
+                if let Some((job_tx, _)) = &deep_job {
+                    for snap in &batch {
+                        if let Some(req) = deep_gate.decide(snap, now_ms) {
+                            if job_tx.try_send(req).is_ok() {
+                                deep_gate.mark(snap, now_ms);
+                            }
+                        }
+                    }
+                }
                 let mut failed = Vec::new();
                 for snap in batch {
                     match tx.try_send(ResourceMsg::Anomaly(snap)) {
@@ -265,6 +309,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 }
                 resource_tracker.return_unsent(failed);
             }
+            // C2: 只在整分钟封口时写库。进行中的这一分钟留在内存里，退出时再补写。
             if let Some(closed) = resource_tracker.feed_history(&mut minute_history) {
                 if let Some(prev) = &held_minute {
                     if prev.complete && prev.start_ms != closed.start_ms {
@@ -272,12 +317,6 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                     }
                 }
                 held_minute = Some(closed);
-            } else if held_minute.is_none() && count % 5 == 0 {
-                if let Some(preview) = minute_history.preview() {
-                    if preview.ticks > 0 {
-                        held_minute = Some(preview);
-                    }
-                }
             }
             if let (Some(tx), Some(minute)) = (&resource_tx, held_minute.take()) {
                 match tx.try_send(ResourceMsg::Minute(minute)) {
@@ -498,12 +537,35 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
     if track_enabled {
         resource_tracker.shutdown(chrono::Utc::now().timestamp_millis());
+        let final_snaps = resource_tracker.take_snapshots();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some((job_tx, _)) = &deep_job {
+            for snap in &final_snaps {
+                if let Some(req) = deep_gate.decide(snap, now_ms) {
+                    if job_tx.try_send(req).is_ok() {
+                        deep_gate.mark(snap, now_ms);
+                    }
+                }
+            }
+        }
+        if let Some((job_tx, handle)) = deep_job {
+            drop(job_tx);
+            let _ = handle.join();
+        }
         if let Some(tx) = resource_tx {
-            for snap in resource_tracker.take_snapshots() {
+            for snap in final_snaps {
                 let _ = tx.send(ResourceMsg::Anomaly(snap));
             }
-            if let Some(minute) = held_minute.take().or_else(|| minute_history.preview()) {
+            // C2: 退出时先送出还没写进去的整分钟，再补写当前未封口的半分钟。
+            let held = held_minute.take();
+            let held_start = held.as_ref().map(|minute| minute.start_ms);
+            if let Some(minute) = held {
                 let _ = tx.send(ResourceMsg::Minute(minute));
+            }
+            if let Some(minute) = minute_history.preview() {
+                if minute.ticks > 0 && Some(minute.start_ms) != held_start {
+                    let _ = tx.send(ResourceMsg::Minute(minute));
+                }
             }
         }
         if let Some(handle) = resource_thread {

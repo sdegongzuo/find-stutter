@@ -1010,8 +1010,8 @@ fn default_summary_retention_days() -> u32 { 30 }
 fn default_max_series_bytes() -> u64 { 64 * 1024 * 1024 }
 fn default_max_queue() -> u32 { 8 }
 fn default_flush_interval_ms() -> u64 { 5_000 }
-fn default_minute_retention_hours() -> u32 { 24 }
-fn default_max_minute_bytes() -> u64 { 128 * 1024 * 1024 }
+fn default_minute_retention_hours() -> u32 { 72 }
+fn default_max_minute_bytes() -> u64 { 192 * 1024 * 1024 }
 
 impl Default for ResourceTrackConfig {
     fn default() -> Self {
