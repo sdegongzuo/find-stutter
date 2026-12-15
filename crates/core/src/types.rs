@@ -982,6 +982,11 @@ pub struct ResourceTrackConfig {
     pub max_queue: u32,
     #[serde(default = "default_flush_interval_ms")]
     pub flush_interval_ms: u64,
+    // C2: 没触发异常时也能回看。分钟块先按时间删，容量不够时再从最旧的分钟删，异常摘要留到最后。
+    #[serde(default = "default_minute_retention_hours")]
+    pub minute_retention_hours: u32,
+    #[serde(default = "default_max_minute_bytes")]
+    pub max_minute_bytes: u64,
 }
 
 fn default_resource_retain_secs() -> u64 { 120 }
@@ -1005,6 +1010,8 @@ fn default_summary_retention_days() -> u32 { 30 }
 fn default_max_series_bytes() -> u64 { 64 * 1024 * 1024 }
 fn default_max_queue() -> u32 { 8 }
 fn default_flush_interval_ms() -> u64 { 5_000 }
+fn default_minute_retention_hours() -> u32 { 24 }
+fn default_max_minute_bytes() -> u64 { 128 * 1024 * 1024 }
 
 impl Default for ResourceTrackConfig {
     fn default() -> Self {
@@ -1038,6 +1045,8 @@ impl Default for ResourceTrackConfig {
             max_series_bytes: default_max_series_bytes(),
             max_queue: default_max_queue(),
             flush_interval_ms: default_flush_interval_ms(),
+            minute_retention_hours: default_minute_retention_hours(),
+            max_minute_bytes: default_max_minute_bytes(),
         }
     }
 }

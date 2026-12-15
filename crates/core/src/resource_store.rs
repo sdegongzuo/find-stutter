@@ -1,3 +1,6 @@
+use crate::resource_history::{
+    decode_minute, encode_minute, ClosedMinute, DecodedMinute, DecodedProc, Level,
+};
 use crate::resource_track::{
     decode_process_series, decode_system_series, PersistActor, PersistSnapshot,
 };
@@ -115,6 +118,14 @@ CREATE TABLE IF NOT EXISTS resource_anomaly_series (
     codec INTEGER NOT NULL,
     blob BLOB NOT NULL,
     PRIMARY KEY (event_id, instance_id)
+);
+CREATE TABLE IF NOT EXISTS resource_minute_blocks (
+    minute_ms INTEGER PRIMARY KEY,
+    flags INTEGER NOT NULL,
+    ticks INTEGER NOT NULL,
+    codec INTEGER NOT NULL,
+    process_count INTEGER NOT NULL,
+    blob BLOB NOT NULL
 );
 ";
 
@@ -379,9 +390,14 @@ fn parent_instance_id(conn: &Connection, actor: &PersistActor, ids: &[(u32, u64,
     Ok(id)
 }
 
+pub enum ResourceMsg {
+    Anomaly(PersistSnapshot),
+    Minute(ClosedMinute),
+}
+
 pub fn run_resource_writer(
     db: String,
-    rx: std::sync::mpsc::Receiver<PersistSnapshot>,
+    rx: std::sync::mpsc::Receiver<ResourceMsg>,
     ack: Option<std::sync::mpsc::Sender<Vec<String>>>,
 ) {
     let Ok(conn) = Connection::open(&db) else {
@@ -401,13 +417,13 @@ pub fn run_resource_writer(
     loop {
         let first = if pending.is_empty() {
             match rx.recv() {
-                Ok(snap) => snap,
+                Ok(msg) => msg,
                 Err(_) => break,
             }
         } else {
             // C2: 写库失败的事件留在内存里重试，恢复后仍能查到；不能只打一条 warn 就丢掉。
             match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                Ok(snap) => snap,
+                Ok(msg) => msg,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     write_pending(&conn, &mut pending, &ack, &mut reported);
                     continue;
@@ -422,9 +438,20 @@ pub fn run_resource_writer(
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
+        let mut snaps = Vec::new();
+        for msg in batch {
+            match msg {
+                ResourceMsg::Anomaly(snap) => snaps.push(snap),
+                ResourceMsg::Minute(minute) => {
+                    if let Err(err) = write_minute(&conn, &minute) {
+                        log::warn!("minute history write failed: {err}");
+                    }
+                }
+            }
+        }
         let mut order = Vec::new();
         let mut map = std::collections::HashMap::new();
-        for snap in batch {
+        for snap in snaps {
             if !map.contains_key(&snap.track_key) {
                 order.push(snap.track_key.clone());
             }
@@ -552,7 +579,462 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
             [event_id],
         )?;
     }
+    // C2: 分钟历史是体积大头。先按保留时间分批删，容量仍超限时从最旧的分钟继续删，不动异常摘要。
+    let minute_cut = now - cfg.minute_retention_hours as i64 * 3_600_000;
+    for _ in 0..8 {
+        let n = conn.execute(
+            "DELETE FROM resource_minute_blocks WHERE minute_ms IN (
+                SELECT minute_ms FROM resource_minute_blocks WHERE minute_ms < ?1 ORDER BY minute_ms LIMIT 60
+            )",
+            [minute_cut],
+        )?;
+        if n == 0 {
+            break;
+        }
+    }
+    for _ in 0..40 {
+        let bytes: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM resource_minute_blocks",
+            [],
+            |r| r.get(0),
+        )?;
+        if bytes <= cfg.max_minute_bytes as i64 {
+            break;
+        }
+        let n = conn.execute(
+            "DELETE FROM resource_minute_blocks WHERE minute_ms IN (
+                SELECT minute_ms FROM resource_minute_blocks ORDER BY minute_ms LIMIT 30
+            )",
+            [],
+        )?;
+        if n == 0 {
+            break;
+        }
+    }
     Ok(())
+}
+
+pub fn write_minute(conn: &Connection, minute: &ClosedMinute) -> anyhow::Result<()> {
+    ensure_schema(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    let mut ids = std::collections::HashMap::new();
+    for proc in &minute.procs {
+        let id = upsert_proc(&tx, proc, minute.start_ms)?;
+        if id > u32::MAX as i64 {
+            anyhow::bail!("process instance id does not fit");
+        }
+        ids.insert(proc.key, id as u32);
+    }
+    let blob = encode_minute(minute, &ids);
+    let flags = i64::from(minute.complete) | (i64::from(minute.gap) << 1);
+    tx.execute(
+        "INSERT INTO resource_minute_blocks (minute_ms, flags, ticks, codec, process_count, blob)
+         VALUES (?1,?2,?3,1,?4,?5)
+         ON CONFLICT(minute_ms) DO UPDATE SET
+            flags=excluded.flags,
+            ticks=excluded.ticks,
+            process_count=excluded.process_count,
+            blob=excluded.blob",
+        params![minute.start_ms, flags, i64::from(minute.ticks), minute.procs.len() as i64, blob],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn upsert_proc(conn: &Connection, proc: &crate::resource_history::ProcMinute, seen_ms: i64) -> anyhow::Result<i64> {
+    let known = proc.key.created_at != 0;
+    conn.execute(
+        "INSERT INTO process_instances (
+            pid, created_at, generation, creation_known, name,
+            parent_pid, parent_created_at, parent_known, first_seen_ms, last_seen_ms
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        ON CONFLICT(pid, created_at, generation) DO UPDATE SET
+            name=excluded.name,
+            parent_pid=COALESCE(process_instances.parent_pid, excluded.parent_pid),
+            parent_created_at=COALESCE(process_instances.parent_created_at, excluded.parent_created_at),
+            parent_known=MAX(process_instances.parent_known, excluded.parent_known),
+            first_seen_ms=MIN(process_instances.first_seen_ms, excluded.first_seen_ms),
+            last_seen_ms=MAX(process_instances.last_seen_ms, excluded.last_seen_ms)",
+        params![
+            proc.key.pid,
+            proc.key.created_at as i64,
+            proc.key.generation,
+            i64::from(known),
+            proc.name,
+            proc.parent_pid,
+            proc.parent_created_at.map(|v| v as i64),
+            i64::from(proc.parent_known),
+            seen_ms,
+            seen_ms,
+        ],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM process_instances WHERE pid=?1 AND created_at=?2 AND generation=?3",
+        params![proc.key.pid, proc.key.created_at as i64, proc.key.generation],
+        |r| r.get(0),
+    )?)
+}
+
+fn load_minutes(conn: &Connection, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<DecodedMinute>> {
+    let mut stmt = conn.prepare(
+        "SELECT blob FROM resource_minute_blocks WHERE minute_ms >= ?1 AND minute_ms < ?2 ORDER BY minute_ms",
+    )?;
+    let rows = stmt.query_map(params![from_ms, to_ms], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for blob in rows {
+        if let Some(minute) = decode_minute(&blob?) {
+            out.push(minute);
+        }
+    }
+    Ok(out)
+}
+
+fn instance_meta(conn: &Connection) -> anyhow::Result<std::collections::HashMap<i64, (String, u32, i64, u32)>> {
+    let mut stmt = conn.prepare("SELECT id, name, pid, created_at, generation FROM process_instances")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u32, r.get::<_, i64>(3)?, r.get::<_, i64>(4)? as u32))
+    })?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows {
+        let (id, name, pid, created, generation) = row?;
+        map.insert(id, (name, pid, created, generation));
+    }
+    Ok(map)
+}
+
+fn metric_level<'a>(proc: &'a DecodedProc, metric: &str) -> &'a Level {
+    match metric {
+        "cpu" => &proc.cpu,
+        "threads" => &proc.threads,
+        "commit" => &proc.commit,
+        "working_set" | "ws" => &proc.working_set,
+        "private_ws" | "private" => &proc.private_ws,
+        _ => &proc.handles,
+    }
+}
+
+fn level_json(level: &Level) -> Value {
+    json!({
+        "first": level.first,
+        "last": level.last,
+        "min": level.min,
+        "max": level.max,
+        "peak_ms": level.peak_ms,
+        "mean": level.mean(),
+        "weight_ms": level.weight_ms,
+        "samples": level.samples,
+        "max_growth": if level.samples == 0 { Value::Null } else { json!(level.max_growth) },
+        "max_drop": if level.samples == 0 { Value::Null } else { json!(level.max_drop) },
+    })
+}
+
+fn minutes_ready(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='resource_minute_blocks'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn no_minutes(query: &str) -> Value {
+    json!({
+        "precision": "minute",
+        "source": "resource_minute_blocks",
+        "query": query,
+        "available": false,
+        "minutes": 0,
+        "rows": [],
+        "points": [],
+        "note": "还没有分钟记录。没有采到的时间不会被补成 0。",
+    })
+}
+
+pub fn history_coverage_json(conn: &Connection) -> anyhow::Result<Value> {
+    if !minutes_ready(conn) {
+        return Ok(no_minutes("history_coverage"));
+    }
+    let (oldest, newest, count, bytes): (Option<i64>, Option<i64>, i64, i64) = conn.query_row(
+        "SELECT MIN(minute_ms), MAX(minute_ms), COUNT(*), COALESCE(SUM(LENGTH(blob)), 0) FROM resource_minute_blocks",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    Ok(json!({
+        "precision": "minute",
+        "source": "resource_minute_blocks",
+        "oldest_ms": oldest,
+        "newest_ms": newest,
+        "minutes": count,
+        "blob_bytes": bytes,
+        "includes_open_minute": false,
+        "note": "当前这一分钟要等采样窗口结束，或服务每几秒覆盖写入的未完成块。缺失的分钟不会被补成 0。",
+    }))
+}
+
+pub fn history_rank_json(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    metric: &str,
+    name: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    if !minutes_ready(conn) {
+        return Ok(no_minutes("history_rank"));
+    }
+    let minutes = load_minutes(conn, from_ms, to_ms)?;
+    let meta = instance_meta(conn)?;
+    let mut merged: std::collections::HashMap<u32, (Level, u32, bool)> = std::collections::HashMap::new();
+    for minute in &minutes {
+        for proc in &minute.procs {
+            let level = metric_level(proc, metric).clone();
+            let entry = merged.entry(proc.instance_id).or_insert_with(|| (Level::absent(), 0, false));
+            let combined = crate::resource_history::merge_levels(&[entry.0.clone(), level]);
+            entry.0 = combined;
+            entry.1 += proc.samples;
+            entry.2 |= proc.exited;
+        }
+    }
+    let mut rows: Vec<Value> = Vec::new();
+    for (id, (level, samples, exited)) in &merged {
+        let Some((name_s, pid, created, generation)) = meta.get(&(*id as i64)) else { continue };
+        if let Some(filter) = name {
+            if !name_s.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) && pid.to_string() != filter {
+                continue;
+            }
+        }
+        if level.samples == 0 {
+            continue;
+        }
+        rows.push(json!({
+            "instance_id": id,
+            "pid": pid,
+            "created_at": created,
+            "generation": generation,
+            "name": name_s,
+            "samples": samples,
+            "exited": exited,
+            "metric": level_json(level),
+        }));
+    }
+    rows.sort_by(|a, b| {
+        let ga = a["metric"]["max_growth"].as_i64().unwrap_or(i64::MIN);
+        let gb = b["metric"]["max_growth"].as_i64().unwrap_or(i64::MIN);
+        gb.cmp(&ga)
+    });
+    rows.truncate(limit.max(1));
+    Ok(json!({
+        "precision": "minute",
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "metric": metric,
+        "unit": metric_unit(metric),
+        "aggregation": "weight_ms",
+        "sort": "max_growth",
+        "includes_exited": true,
+        "minutes": minutes.len(),
+        "rows": rows,
+    }))
+}
+
+fn metric_unit(metric: &str) -> &'static str {
+    match metric {
+        "cpu" => "percent_x100",
+        "commit" | "working_set" | "ws" | "private_ws" | "private" => "bytes",
+        _ => "count",
+    }
+}
+
+pub fn history_at_json(conn: &Connection, ts_ms: i64, limit: usize) -> anyhow::Result<Value> {
+    if !minutes_ready(conn) {
+        return Ok(no_minutes("history_at"));
+    }
+    let minute_ms = ts_ms.div_euclid(60_000) * 60_000;
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT blob FROM resource_minute_blocks WHERE minute_ms = ?1",
+            [minute_ms],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(blob) = blob else {
+        return Ok(json!({
+            "precision": "minute",
+            "minute_ms": minute_ms,
+            "available": false,
+            "rows": [],
+        }));
+    };
+    let Some(minute) = decode_minute(&blob) else {
+        anyhow::bail!("minute blob cannot be read");
+    };
+    let meta = instance_meta(conn)?;
+    let mut rows = Vec::new();
+    for proc in &minute.procs {
+        let Some((name, pid, created, generation)) = meta.get(&(proc.instance_id as i64)) else { continue };
+        rows.push(json!({
+            "instance_id": proc.instance_id,
+            "pid": pid,
+            "created_at": created,
+            "generation": generation,
+            "name": name,
+            "samples": proc.samples,
+            "exited": proc.exited,
+            "gap": proc.gap,
+            "handles": level_json(&proc.handles),
+            "cpu": level_json(&proc.cpu),
+            "threads": level_json(&proc.threads),
+            "commit": level_json(&proc.commit),
+            "working_set": level_json(&proc.working_set),
+            "private_ws": level_json(&proc.private_ws),
+            "read_bytes": if proc.io_reset && proc.read_bytes == 0 { Value::Null } else { json!(proc.read_bytes) },
+            "write_bytes": if proc.io_reset && proc.write_bytes == 0 { Value::Null } else { json!(proc.write_bytes) },
+        }));
+    }
+    rows.truncate(limit.max(1));
+    Ok(json!({
+        "precision": "minute",
+        "minute_ms": minute.start_ms,
+        "complete": minute.complete,
+        "gap": minute.gap,
+        "available": true,
+        "note": "这是这一分钟的统计，不是某一秒的进程快照。",
+        "rows": rows,
+    }))
+}
+
+pub fn history_series_json(
+    conn: &Connection,
+    pid: u32,
+    created_at: i64,
+    generation: u32,
+    from_ms: i64,
+    to_ms: i64,
+    metric: &str,
+) -> anyhow::Result<Value> {
+    if !minutes_ready(conn) {
+        return Ok(no_minutes("history_series"));
+    }
+    let instance_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM process_instances WHERE pid=?1 AND created_at=?2 AND generation=?3",
+            params![pid, created_at, generation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(instance_id) = instance_id else {
+        return Ok(json!({
+            "precision": "minute",
+            "available": false,
+            "points": [],
+        }));
+    };
+    let minutes = load_minutes(conn, from_ms, to_ms)?;
+    let mut points = Vec::new();
+    for minute in &minutes {
+        if let Some(proc) = minute.procs.iter().find(|p| p.instance_id == instance_id as u32) {
+            let level = metric_level(proc, metric);
+            points.push(json!({
+                "minute_ms": minute.start_ms,
+                "complete": minute.complete,
+                "gap": proc.gap || minute.gap,
+                "exited": proc.exited,
+                "metric": level_json(level),
+            }));
+        }
+    }
+    Ok(json!({
+        "precision": "minute",
+        "pid": pid,
+        "created_at": created_at,
+        "generation": generation,
+        "instance_id": instance_id,
+        "metric": metric,
+        "unit": metric_unit(metric),
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "points": points,
+    }))
+}
+
+pub fn history_compare_json(
+    conn: &Connection,
+    a_ms: i64,
+    b_ms: i64,
+    metric: &str,
+) -> anyhow::Result<Value> {
+    if !minutes_ready(conn) {
+        return Ok(no_minutes("history_compare"));
+    }
+    let a_minute = a_ms.div_euclid(60_000) * 60_000;
+    let b_minute = b_ms.div_euclid(60_000) * 60_000;
+    let load = |ms: i64| -> anyhow::Result<Option<DecodedMinute>> {
+        let blob: Option<Vec<u8>> = conn
+            .query_row("SELECT blob FROM resource_minute_blocks WHERE minute_ms=?1", [ms], |r| r.get(0))
+            .optional()?;
+        Ok(blob.as_deref().and_then(decode_minute))
+    };
+    let a = load(a_minute)?;
+    let b = load(b_minute)?;
+    let meta = instance_meta(conn)?;
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(m) = &a {
+        ids.extend(m.procs.iter().map(|p| p.instance_id));
+    }
+    if let Some(m) = &b {
+        ids.extend(m.procs.iter().map(|p| p.instance_id));
+    }
+    let mut rows = Vec::new();
+    for id in ids {
+        let left = a.as_ref().and_then(|minute| minute.procs.iter().find(|p| p.instance_id == id));
+        let right = b.as_ref().and_then(|minute| minute.procs.iter().find(|p| p.instance_id == id));
+        let Some((name, pid, created, generation)) = meta.get(&(id as i64)) else { continue };
+        let status = match (left, right) {
+            (Some(p), None) if p.exited => "exited",
+            (Some(_), None) => "missing",
+            (None, Some(_)) => "new",
+            (Some(_), Some(_)) => "continued",
+            (None, None) => continue,
+        };
+        let left_last = left.and_then(|p| metric_level(p, metric).last);
+        let right_last = right.and_then(|p| metric_level(p, metric).last);
+        let delta = match (left_last, right_last) {
+            (Some(x), Some(y)) => Some(y - x),
+            _ => None,
+        };
+        rows.push(json!({
+            "instance_id": id,
+            "pid": pid,
+            "created_at": created,
+            "generation": generation,
+            "name": name,
+            "status": status,
+            "a_last": left_last,
+            "b_last": right_last,
+            "delta": delta,
+            "a_exited": left.map(|p| p.exited).unwrap_or(false),
+            "b_exited": right.map(|p| p.exited).unwrap_or(false),
+        }));
+    }
+    rows.sort_by(|x, y| {
+        let dx = x["delta"].as_i64().unwrap_or(i64::MIN);
+        let dy = y["delta"].as_i64().unwrap_or(i64::MIN);
+        dy.cmp(&dx)
+    });
+    Ok(json!({
+        "precision": "minute",
+        "metric": metric,
+        "unit": metric_unit(metric),
+        "a_minute_ms": a_minute,
+        "b_minute_ms": b_minute,
+        "a_available": a.is_some(),
+        "b_available": b.is_some(),
+        "note": "没有采样的一侧是 null，不会当成 0。exited 是这一分钟里已经退出；missing 是后一分钟没有这条记录，不能据此判断它降到了 0。",
+        "rows": rows,
+    }))
 }
 
 pub struct EventFilter {
@@ -659,6 +1141,23 @@ pub fn events_json(conn: &Connection, filter: &EventFilter) -> anyhow::Result<Va
     let mut events = Vec::new();
     for row in rows {
         events.push(row?);
+    }
+    for event in &mut events {
+        let id = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let subject: Option<String> = conn
+            .query_row(
+                "SELECT i.name FROM resource_anomaly_actors a
+                 JOIN process_instances i ON i.id = a.instance_id
+                 WHERE a.event_id=?1
+                 ORDER BY CASE a.role WHEN 'subject' THEN 0 ELSE 1 END, a.instance_id
+                 LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(obj) = event.as_object_mut() {
+            obj.insert("subject".into(), json!(subject));
+        }
     }
     Ok(json!({
         "ok": true,
@@ -1405,7 +1904,7 @@ mod tests {
         let handle = std::thread::spawn(move || run_resource_writer(db, rx, Some(ack_tx)));
         let snap = closed_snapshot();
         let key = snap.track_key.clone();
-        tx.send(snap).unwrap();
+        tx.send(ResourceMsg::Anomaly(snap)).unwrap();
         let acked = ack_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("writer ack");
@@ -1421,6 +1920,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    // C2: 分钟记录要能按同一进程对上增长，退出和没采到都不能写成 0。
+    fn minute_rows_keep_growth_and_leave_missing_empty() {
+        let dir = std::path::PathBuf::from(r"D:\Temp\find-stutter-resource-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("minute-roundtrip-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).unwrap();
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let mut stayed = crate::resource_history::ProcSample {
+            key: crate::resource_history::InstKey { pid: 4, created_at: 40, generation: 0 },
+            name: "stay.exe".into(),
+            parent_pid: None,
+            parent_created_at: None,
+            parent_known: false,
+            cpu_x100: Some(100),
+            handles: Some(10),
+            threads: Some(2),
+            commit: Some(1000),
+            working_set: Some(800),
+            private_ws: Some(700),
+            read_delta: Some(0),
+            write_delta: Some(0),
+        };
+        let mut gone = stayed.clone();
+        gone.key.pid = 9;
+        gone.key.created_at = 90;
+        gone.name = "gone.exe".into();
+        gone.handles = Some(30);
+        hist.push(&crate::resource_history::HistoryTick {
+            ts_ms: 1_000,
+            gap: false,
+            procs: vec![stayed.clone(), gone.clone()],
+            sys_handles: Some(100),
+            sys_avail: None,
+            sys_commit: None,
+        });
+        stayed.handles = Some(40);
+        hist.push(&crate::resource_history::HistoryTick {
+            ts_ms: 2_000,
+            gap: false,
+            procs: vec![stayed.clone(), gone.clone()],
+            sys_handles: Some(110),
+            sys_avail: None,
+            sys_commit: None,
+        });
+        hist.mark_exited(gone.key);
+        stayed.handles = Some(100);
+        let closed = hist
+            .push(&crate::resource_history::HistoryTick {
+                ts_ms: 61_000,
+                gap: false,
+                procs: vec![stayed.clone()],
+                sys_handles: Some(120),
+                sys_avail: None,
+                sys_commit: None,
+            })
+            .unwrap();
+        write_minute(&conn, &closed).unwrap();
+        let open = hist.preview().unwrap();
+        write_minute(&conn, &open).unwrap();
+        let rank = history_rank_json(&conn, 0, 120_000, "handles", None, 10).unwrap();
+        let stay = rank["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "stay.exe")
+            .unwrap();
+        assert_eq!(stay["metric"]["max_growth"], 90);
+        let cmp = history_compare_json(&conn, 1_000, 61_000, "handles").unwrap();
+        let rows = cmp["rows"].as_array().unwrap();
+        let stay_cmp = rows.iter().find(|row| row["name"] == "stay.exe").unwrap();
+        assert_eq!(stay_cmp["status"], "continued");
+        assert_eq!(stay_cmp["delta"], 60);
+        let gone_cmp = rows.iter().find(|row| row["name"] == "gone.exe").unwrap();
+        assert_eq!(gone_cmp["status"], "exited");
+        assert!(gone_cmp["b_last"].is_null());
+        let series = history_series_json(&conn, 4, 40, 0, 0, 120_000, "handles").unwrap();
+        assert_eq!(series["points"].as_array().unwrap().len(), 2);
+        let missing = history_series_json(&conn, 4, 41, 0, 0, 120_000, "handles").unwrap();
+        assert_eq!(missing["available"], false);
+        assert!(missing["points"].as_array().unwrap().is_empty());
         drop(conn);
         let _ = std::fs::remove_file(&path);
     }

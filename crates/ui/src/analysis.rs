@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,7 @@ pub struct AnalysisWindow {
     auto_refresh_timer: Arc<Mutex<Timer>>,
     auto_interval: Arc<Mutex<Option<u64>>>,
     on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+    resource: Rc<RefCell<crate::resource_page::ResourcePage>>,
 }
 
 impl AnalysisWindow {
@@ -996,6 +998,7 @@ impl AnalysisWindow {
 
         ui.set_kpi_today(SharedString::from("加载中"));
         refresh.all(&ui, TimeRange::Today, false, TrendBucket::Hour);
+        let resource = crate::resource_page::ResourcePage::attach(&ui, db_path.clone());
 
         Ok(Self {
             ui,
@@ -1006,6 +1009,7 @@ impl AnalysisWindow {
             auto_refresh_timer,
             auto_interval,
             on_closed,
+            resource,
         })
     }
 
@@ -1013,6 +1017,26 @@ impl AnalysisWindow {
         *self.on_closed.borrow_mut() = Some(Box::new(f));
     }
 
+
+    pub fn show_resource_overview(&self) {
+        self.resource.borrow_mut().show_overview(&self.ui);
+        if !self.ui.window().is_visible() {
+            let _ = self.ui.show();
+            crate::window::ensure_app_window_for(self.ui.window());
+            crate::window::install_native_resize(self.ui.window());
+        }
+        crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());
+    }
+
+    pub fn show_resource(&self, name: &str, pid: u32, created: i64, prefer_event: bool) {
+        self.resource.borrow_mut().open_target(&self.ui, name, pid, created, prefer_event);
+        if !self.ui.window().is_visible() {
+            let _ = self.ui.show();
+            crate::window::ensure_app_window_for(self.ui.window());
+            crate::window::install_native_resize(self.ui.window());
+        }
+        crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());
+    }
 
     pub fn refresh(&self) {
         self.refresh_with_anchor(None);

@@ -1,6 +1,7 @@
 pub mod collector;
 pub mod detector;
 pub mod logger;
+pub mod resource_history;
 pub mod resource_store;
 pub mod resource_track;
 pub mod software_root_cause;

@@ -60,6 +60,53 @@ pub fn recovery(id: i64, db: Option<&str>) -> anyhow::Result<serde_json::Value> 
     resource_store::recovery_json(&conn, id)
 }
 
+pub struct HistoryRangeArgs<'a> {
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub metric: &'a str,
+    pub name: Option<&'a str>,
+    pub limit: usize,
+    pub db: Option<&'a str>,
+}
+
+pub fn history_coverage(db: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    let conn = open(db)?;
+    resource_store::history_coverage_json(&conn)
+}
+
+pub fn history_rank(args: HistoryRangeArgs<'_>) -> anyhow::Result<serde_json::Value> {
+    let (from_ms, to_ms) = range_ms(args.from, args.to)?;
+    let conn = open(args.db)?;
+    resource_store::history_rank_json(&conn, from_ms, to_ms, args.metric, args.name, args.limit)
+}
+
+pub fn history_at(at: &str, limit: usize, db: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    let ts = parse_time_arg(at).ok_or_else(|| anyhow::anyhow!("无法解析 --at \"{at}\""))?;
+    let conn = open(db)?;
+    resource_store::history_at_json(&conn, ts.timestamp_millis(), limit)
+}
+
+pub fn history_series(
+    pid: u32,
+    created: i64,
+    generation: u32,
+    from: Option<&str>,
+    to: Option<&str>,
+    metric: &str,
+    db: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let (from_ms, to_ms) = range_ms(from, to)?;
+    let conn = open(db)?;
+    resource_store::history_series_json(&conn, pid, created, generation, from_ms, to_ms, metric)
+}
+
+pub fn history_compare(a: &str, b: &str, metric: &str, db: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    let a_ts = parse_time_arg(a).ok_or_else(|| anyhow::anyhow!("无法解析 --a \"{a}\""))?;
+    let b_ts = parse_time_arg(b).ok_or_else(|| anyhow::anyhow!("无法解析 --b \"{b}\""))?;
+    let conn = open(db)?;
+    resource_store::history_compare_json(&conn, a_ts.timestamp_millis(), b_ts.timestamp_millis(), metric)
+}
+
 fn open(db: Option<&str>) -> anyhow::Result<Connection> {
     let path = db
         .map(|s| s.to_string())

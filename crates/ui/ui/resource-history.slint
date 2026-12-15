@@ -1,0 +1,234 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct HistEvent {
+    id: int,
+    time: string,
+    name: string,
+    kind: string,
+    delta: string,
+    status: string,
+    note: string,
+}
+
+component HistChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    width: txt.preferred-width + 20px;
+    border-radius: 6px;
+    background: root.active ? #1668dc : (ta.has-hover ? #e8edf4 : #ffffff);
+    border-width: 1px;
+    border-color: root.active ? #1668dc : #d5dbe3;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        color: root.active ? #ffffff : #344054;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component HistLine inherits Rectangle {
+    in property <HistEvent> data;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    background: root.active ? #e6f2ff : (ta.has-hover ? #f8fafc : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        Text { width: 118px; text: root.data.time; color: #475467; font-size: 12px; vertical-alignment: center; overflow: elide; }
+        Text { horizontal-stretch: 1; text: root.data.name; color: #18202c; font-size: 12.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        Text { width: 92px; text: root.data.kind; color: #475467; font-size: 12px; vertical-alignment: center; overflow: elide; }
+        Text { width: 132px; text: root.data.delta; color: #18202c; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+        Text { width: 72px; text: root.data.status; color: #475467; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+    }
+}
+
+export component ResourceHistoryPanel inherits Rectangle {
+    in property <int> view: 0;
+    in property <int> range-index: 3;
+    in property <int> filter-index: 0;
+    in property <int> selected-id: -1;
+    in-out property <string> query: "";
+    in property <string> coverage: "";
+    in property <string> banner: "";
+    in property <string> detail-title: "";
+    in property <string> detail-note: "";
+    in property <image> chart;
+    in property <bool> has-chart: false;
+    in property <[HistEvent]> rows: [];
+    in property <[HistEvent]> subrows: [];
+
+    callback range-picked(int);
+    callback filter-picked(int);
+    callback search-changed(string);
+    callback row-picked(int);
+    callback back();
+    callback open-minute(int);
+    callback open-process(int);
+
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            HistChip { label: "15分"; active: root.range-index == 0; clicked => { root.range-picked(0); } }
+            HistChip { label: "1小时"; active: root.range-index == 1; clicked => { root.range-picked(1); } }
+            HistChip { label: "6小时"; active: root.range-index == 2; clicked => { root.range-picked(2); } }
+            HistChip { label: "24小时"; active: root.range-index == 3; clicked => { root.range-picked(3); } }
+            HistChip { label: "今天"; active: root.range-index == 4; clicked => { root.range-picked(4); } }
+            HistChip { label: "昨天"; active: root.range-index == 5; clicked => { root.range-picked(5); } }
+            HistChip { label: "7天"; active: root.range-index == 6; clicked => { root.range-picked(6); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        if root.view == 0: HorizontalLayout {
+            spacing: 6px;
+            HistChip { label: "全部"; active: root.filter-index == 0; clicked => { root.filter-picked(0); } }
+            HistChip { label: "已恢复"; active: root.filter-index == 1; clicked => { root.filter-picked(1); } }
+            HistChip { label: "尚未恢复"; active: root.filter-index == 2; clicked => { root.filter-picked(2); } }
+            HistChip { label: "已退出"; active: root.filter-index == 3; clicked => { root.filter-picked(3); } }
+            HistChip { label: "数据不足"; active: root.filter-index == 4; clicked => { root.filter-picked(4); } }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 180px;
+                height: 26px;
+                border-radius: 6px;
+                background: #ffffff;
+                border-width: 1px;
+                border-color: q-in.has-focus ? #1668dc : #d5dbe3;
+                q-in := LineEdit {
+                    width: 100%;
+                    height: 100%;
+                    placeholder-text: "进程名";
+                    text <=> root.query;
+                    edited(text) => { root.search-changed(text); }
+                }
+            }
+        }
+
+        if root.banner != "": Text {
+            text: root.banner;
+            color: #8a5a00;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        if root.has-chart: Rectangle {
+            height: 148px;
+            background: #ffffff;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #e5e9f0;
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.chart;
+                image-fit: contain;
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: #ffffff;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #e5e9f0;
+            clip: true;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                HorizontalLayout {
+                    height: 28px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text { width: 118px; text: "时间"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: "进程"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
+                    Text { width: 92px; text: "类型"; color: #98a2b3; font-size: 11px; vertical-alignment: center; }
+                    Text { width: 132px; text: "变化"; color: #98a2b3; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; }
+                    Text { width: 72px; text: "结果"; color: #98a2b3; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for row in root.rows: HistLine {
+                        data: row;
+                        active: root.selected-id == row.id;
+                        clicked => { root.row-picked(row.id); }
+                    }
+                }
+            }
+
+            if root.view != 0: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #ffffff;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        HistChip { label: "返回"; clicked => { root.back(); } }
+                        if root.view == 1: HistChip { label: "这一分钟"; clicked => { root.open-minute(root.selected-id); } }
+                        if root.view == 1: HistChip { label: "这个进程"; clicked => { root.open-process(root.selected-id); } }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.detail-title;
+                            color: #18202c;
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    if root.detail-note != "": Text {
+                        text: root.detail-note;
+                        color: #526071;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for row in root.subrows: HistLine {
+                            data: row;
+                            active: false;
+                            clicked => { }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: root.coverage;
+            color: #667085;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+}

@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod resource_page;
 pub mod analytics;
 pub mod app_split;
 pub mod auto_start;
@@ -318,6 +319,19 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
     };
+
+    crate::process_list::set_open_resource_hook({
+        let open_analysis = open_analysis.clone();
+        let slot_holder = analysis_win.clone();
+        Rc::new(move |launch| {
+            if slot_holder.lock().unwrap().is_none() {
+                open_analysis();
+            }
+            if let Some(window) = slot_holder.lock().unwrap().as_ref() {
+                window.show_resource(&launch.name, launch.pid, launch.created_at, launch.prefer_event);
+            }
+        })
+    });
 
 
     let settings_win: std::sync::Arc<
@@ -654,6 +668,18 @@ pub fn run() -> anyhow::Result<()> {
         let open_process_for_test = open_process.clone();
         slint::Timer::single_shot(Duration::from_millis(1000), move || {
             open_process_for_test(None, None)
+        });
+    }
+    if std::env::var("FIND_STUTTER_TEST_OPEN_RESOURCE").as_deref() == Ok("1") {
+        let open_analysis_for_resource = open_analysis.clone();
+        let resource_slot = analysis_win.clone();
+        slint::Timer::single_shot(Duration::from_millis(1200), move || {
+            if resource_slot.lock().unwrap().is_none() {
+                open_analysis_for_resource();
+            }
+            if let Some(window) = resource_slot.lock().unwrap().as_ref() {
+                window.show_resource_overview();
+            }
         });
     }
     if std::env::var("FIND_STUTTER_TEST_OPEN_ANALYSIS").as_deref() == Ok("1") {

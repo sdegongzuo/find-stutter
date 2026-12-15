@@ -1,4 +1,5 @@
 use crate::resource_diag::{is_system_kernel_process, system_handle_ceiling};
+use crate::resource_history::{HistoryTick, InstKey as HistKey, MinuteHistory, ProcSample};
 use crate::types::ResourceTrackConfig;
 use crate::win32::TableProcess;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -400,6 +401,10 @@ struct SysKeep {
     gap_before: bool,
 }
 
+fn hist_key(key: InstKey) -> HistKey {
+    HistKey { pid: key.pid, created_at: key.created_at, generation: key.generation }
+}
+
 pub struct ResourceTracker {
     cfg: ResourceTrackConfig,
     session: u64,
@@ -418,6 +423,7 @@ pub struct ResourceTracker {
     overflow: u64,
     ring_capped: bool,
     generation_hint: HashMap<u32, u32>,
+    last_gap: bool,
 }
 
 impl ResourceTracker {
@@ -447,6 +453,7 @@ impl ResourceTracker {
             overflow: 0,
             ring_capped: false,
             generation_hint: HashMap::new(),
+            last_gap: false,
         }
     }
 
@@ -467,6 +474,7 @@ impl ResourceTracker {
             });
         if !input.processes_ok {
             self.broke = true;
+            self.last_gap = true;
             self.push_sys(&input, true);
             self.mark_open_gap();
             self.last_ts = Some(input.ts_ms);
@@ -485,9 +493,60 @@ impl ResourceTracker {
         self.follow_open(gap);
         self.finish_events(input.ts_ms);
         self.flush_due(input.ts_ms);
+        self.last_gap = gap;
         self.broke = false;
         self.primed = true;
         self.last_ts = Some(input.ts_ms);
+    }
+
+    pub fn feed_history(&self, hist: &mut MinuteHistory) -> Option<crate::resource_history::ClosedMinute> {
+        let Some(ts) = self.last_ts else { return None };
+        let mut gone = Vec::new();
+        for slot in &self.slots {
+            if slot.free {
+                continue;
+            }
+            if slot.exited {
+                gone.push(hist_key(slot.key));
+            }
+        }
+        for key in &gone {
+            hist.mark_exited(*key);
+        }
+        let mut procs = Vec::new();
+        for slot in &self.slots {
+            if slot.free || slot.exited || slot.last_seen_ms != ts {
+                continue;
+            }
+            let Some(pt) = slot.points.back() else { continue };
+            if pt.ts_ms != ts {
+                continue;
+            }
+            procs.push(ProcSample {
+                key: hist_key(slot.key),
+                name: self.name_of(slot.name_id),
+                parent_pid: slot.parent_pid,
+                parent_created_at: slot.parent_created_at,
+                parent_known: slot.parent_known,
+                cpu_x100: pt.cpu_x100,
+                handles: Some(pt.handles),
+                threads: Some(pt.threads),
+                commit: Some(pt.commit),
+                working_set: Some(pt.ws),
+                private_ws: Some(pt.private_ws),
+                read_delta: pt.read_delta,
+                write_delta: pt.write_delta,
+            });
+        }
+        let sys = self.sys.back().filter(|s| s.ts_ms == ts);
+        hist.push(&HistoryTick {
+            ts_ms: ts,
+            gap: self.last_gap,
+            procs,
+            sys_handles: sys.and_then(|s| s.handles).map(|v| u64::from(v)),
+            sys_avail: sys.and_then(|s| s.avail),
+            sys_commit: sys.and_then(|s| s.commit),
+        })
     }
 
     pub fn take_snapshots(&mut self) -> Vec<PersistSnapshot> {
@@ -2737,6 +2796,8 @@ mod tests {
             max_series_bytes: 1024 * 1024,
             max_queue: 4,
             flush_interval_ms: 0,
+            minute_retention_hours: 24,
+            max_minute_bytes: 128 * 1024 * 1024,
         }
     }
 

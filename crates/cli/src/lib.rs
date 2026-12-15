@@ -198,6 +198,68 @@ pub enum Commands {
         db: Option<String>,
     },
 
+    /// C2: 分钟历史能查到的时间范围
+    HistoryCoverage {
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 一段时间里谁的某项资源涨得最多。不带时区按本机本地时间解析
+    HistoryRank {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value = "handles")]
+        metric: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(short, long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 某一分钟里各进程的资源统计，不是那一秒的快照
+    HistoryAt {
+        #[arg(long)]
+        at: String,
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 一个进程实例的分钟曲线。pid 要和创建时间一起用，避免进程号复用串历史
+    HistorySeries {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        created: i64,
+        #[arg(long, default_value_t = 0)]
+        generation: u32,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value = "handles")]
+        metric: String,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
+    /// C2: 两个分钟之间谁涨了、谁退出了、谁没有数据
+    HistoryCompare {
+        #[arg(long)]
+        a: String,
+        #[arg(long)]
+        b: String,
+        #[arg(long, default_value = "handles")]
+        metric: String,
+        #[arg(long)]
+        db: Option<String>,
+    },
+
 
     Export {
 
@@ -375,6 +437,41 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
         }
         Some(Commands::ResourceRecovery { id, db }) => {
             println_json(&resource_cmd::recovery(*id, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::HistoryCoverage { db }) => {
+            println_json(&resource_cmd::history_coverage(db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::HistoryRank { from, to, metric, name, limit, db }) => {
+            println_json(&resource_cmd::history_rank(resource_cmd::HistoryRangeArgs {
+                from: from.as_deref(),
+                to: to.as_deref(),
+                metric,
+                name: name.as_deref(),
+                limit: *limit,
+                db: db.as_deref(),
+            })?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::HistoryAt { at, limit, db }) => {
+            println_json(&resource_cmd::history_at(at, *limit, db.as_deref())?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::HistorySeries { pid, created, generation, from, to, metric, db }) => {
+            println_json(&resource_cmd::history_series(
+                *pid,
+                *created,
+                *generation,
+                from.as_deref(),
+                to.as_deref(),
+                metric,
+                db.as_deref(),
+            )?);
+            Ok(DispatchOutcome::Done)
+        }
+        Some(Commands::HistoryCompare { a, b, metric, db }) => {
+            println_json(&resource_cmd::history_compare(a, b, metric, db.as_deref())?);
             Ok(DispatchOutcome::Done)
         }
 

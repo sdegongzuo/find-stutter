@@ -5151,6 +5151,21 @@ impl ProcessListWindow {
             }
         });
 
+        let sel_for_hist = selection.clone();
+        ui.on_history_selected_requested(move || {
+            let sel = sel_for_hist.lock().unwrap().clone();
+            if sel.pid == 0 {
+                return;
+            }
+            let created = process_creation_ticks(sel.pid).unwrap_or(0) as i64;
+            open_resource(ResourceLaunch {
+                name: sel.name,
+                pid: sel.pid,
+                created_at: created,
+                prefer_event: false,
+            });
+        });
+
         let weak_rowmenu = ui.as_weak();
         let cache_rowmenu = cache_tick.clone();
         let selection_rowmenu = selection.clone();
@@ -5477,6 +5492,18 @@ impl ProcessListWindow {
                 &alert_selection,
                 &alert_shared,
             );
+        });
+
+        let shared_for_hist = shared.clone();
+        ui.on_handle_alert_history(move || {
+            let target = shared_for_hist.navigation.lock().unwrap().displayed_alert.clone();
+            let Some(target) = target else { return };
+            open_resource(ResourceLaunch {
+                name: target.name,
+                pid: target.pid,
+                created_at: target.created_at.unwrap_or(0) as i64,
+                prefer_event: true,
+            });
         });
 
         let expanded_for_cb = expanded.clone();
@@ -6669,10 +6696,31 @@ fn compare_float_alive() -> bool {
     COMPARE_FLOAT.with(|slot| slot.borrow().as_ref().is_some_and(|w| w.is_alive()))
 }
 
+#[derive(Clone)]
+pub struct ResourceLaunch {
+    pub name: String,
+    pub pid: u32,
+    pub created_at: i64,
+    pub prefer_event: bool,
+}
+
 // 返回「进程详情」时统一走主入口（可复用窗口，也可在窗口已关闭后重建）
 thread_local! {
     static REVEAL_PROCESS_LIST: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    static OPEN_RESOURCE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(ResourceLaunch)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_open_resource_hook(f: std::rc::Rc<dyn Fn(ResourceLaunch)>) {
+    OPEN_RESOURCE.with(|slot| *slot.borrow_mut() = Some(f));
+}
+
+fn open_resource(launch: ResourceLaunch) {
+    let hook = OPEN_RESOURCE.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook(launch);
+    }
 }
 
 pub fn set_reveal_process_list_hook(f: std::rc::Rc<dyn Fn()>) {

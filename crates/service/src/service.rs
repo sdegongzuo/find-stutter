@@ -3,6 +3,8 @@ use find_stutter_core::software_root_cause::{
 };
 use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
 use find_stutter_core::types::{ProcessModule, WindowsEventRecord};
+use find_stutter_core::resource_history::{ClosedMinute, MinuteHistory};
+use find_stutter_core::resource_store::ResourceMsg;
 use find_stutter_core::resource_track::{IngestInput, ResourceTracker};
 use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
@@ -196,6 +198,11 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         (None, None, None)
     };
     let mut resource_tracker = ResourceTracker::new(config.resource_track.clone());
+    let mut minute_history = MinuteHistory::new(
+        config.sampling.interval_ms.max(1).min(u64::from(u32::MAX)) as u32,
+        config.resource_track.max_sample_gap_ms.min(u64::from(u32::MAX)) as u32,
+    );
+    let mut held_minute: Option<ClosedMinute> = None;
 
 
     let mut handle_history: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
@@ -247,14 +254,44 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 let batch = resource_tracker.take_snapshots();
                 let mut failed = Vec::new();
                 for snap in batch {
-                    match tx.try_send(snap) {
+                    match tx.try_send(ResourceMsg::Anomaly(snap)) {
                         Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(snap) | std::sync::mpsc::TrySendError::Disconnected(snap)) => {
+                        Err(std::sync::mpsc::TrySendError::Full(ResourceMsg::Anomaly(snap))
+                            | std::sync::mpsc::TrySendError::Disconnected(ResourceMsg::Anomaly(snap))) => {
                             failed.push(snap);
                         }
+                        Err(_) => {}
                     }
                 }
                 resource_tracker.return_unsent(failed);
+            }
+            if let Some(closed) = resource_tracker.feed_history(&mut minute_history) {
+                if let Some(prev) = &held_minute {
+                    if prev.complete && prev.start_ms != closed.start_ms {
+                        warn!("minute {} was not written before the next minute closed", prev.start_ms);
+                    }
+                }
+                held_minute = Some(closed);
+            } else if held_minute.is_none() && count % 5 == 0 {
+                if let Some(preview) = minute_history.preview() {
+                    if preview.ticks > 0 {
+                        held_minute = Some(preview);
+                    }
+                }
+            }
+            if let (Some(tx), Some(minute)) = (&resource_tx, held_minute.take()) {
+                match tx.try_send(ResourceMsg::Minute(minute)) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        let msg = match err {
+                            std::sync::mpsc::TrySendError::Full(msg)
+                            | std::sync::mpsc::TrySendError::Disconnected(msg) => msg,
+                        };
+                        if let ResourceMsg::Minute(minute) = msg {
+                            held_minute = Some(minute);
+                        }
+                    }
+                }
             }
         }
 
@@ -463,7 +500,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         resource_tracker.shutdown(chrono::Utc::now().timestamp_millis());
         if let Some(tx) = resource_tx {
             for snap in resource_tracker.take_snapshots() {
-                let _ = tx.send(snap);
+                let _ = tx.send(ResourceMsg::Anomaly(snap));
+            }
+            if let Some(minute) = held_minute.take().or_else(|| minute_history.preview()) {
+                let _ = tx.send(ResourceMsg::Minute(minute));
             }
         }
         if let Some(handle) = resource_thread {

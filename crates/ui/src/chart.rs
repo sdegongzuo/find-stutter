@@ -717,6 +717,44 @@ pub(crate) fn render_resource_chart<F>(
     on_done(Some(canvas.finish_with_labels(&labels)));
 }
 
+pub(crate) fn render_history_line(
+    values: &[Option<f64>],
+    w: u32,
+    h: u32,
+    rgb: [u8; 3],
+) -> SharedPixelBuffer<Rgb8Pixel> {
+    let mut canvas = Canvas::new(w, h, [0xff, 0xff, 0xff]);
+    let left = 8;
+    let right = (w as i32 - 8).max(left + 10);
+    let top = 12;
+    let bot = (h as i32 - 14).max(top + 10);
+    canvas.hline(left, right, bot, [0x98, 0xa2, 0xb3], 1.0);
+    let known: Vec<f64> = values.iter().copied().flatten().collect();
+    if known.len() >= 2 {
+        let min = known.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = known.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let span = (max - min).max(1.0);
+        let n = (values.len() - 1) as f32;
+        let mut seg = Vec::new();
+        for (i, value) in values.iter().enumerate() {
+            let Some(value) = value else {
+                if seg.len() >= 2 {
+                    canvas.draw_polyline(&seg, rgb, 1.6);
+                }
+                seg.clear();
+                continue;
+            };
+            let x = left as f32 + (i as f32 / n) * (right - left) as f32;
+            let y = bot as f32 - ((*value - min) / span) as f32 * (bot - top) as f32;
+            seg.push((x, y));
+        }
+        if seg.len() >= 2 {
+            canvas.draw_polyline(&seg, rgb, 1.6);
+        }
+    }
+    canvas.finish_with_labels(&[])
+}
+
 pub(crate) fn fmt_bytes(b: f64) -> String {
     if b >= 1e9 {
         format!("{:.1}G", b / 1e9)
