@@ -395,6 +395,30 @@ pub fn run() -> anyhow::Result<()> {
     )));
     let traffic_history_for_event = traffic_history.clone();
 
+    // C2: 旧库首次升级时在后台一次性回填每日流量汇总，打开历史流量时不再冷扫全部原始样本；
+    // 线程只做回填，结束后连接随之关闭，不在常驻悬浮窗里保留额外内存。
+    {
+        let db_path = config.storage.db_path.clone();
+        match std::thread::Builder::new()
+            .name("traffic-agg-init".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                match crate::analytics::open_report_writer(std::path::Path::new(&db_path)) {
+                    Ok(conn) => match find_stutter_core::logger::ensure_traffic_day_agg(&conn) {
+                        Ok(()) => log::info!(
+                            "每日流量汇总已就绪（{} ms）",
+                            started.elapsed().as_millis()
+                        ),
+                        Err(e) => log::warn!("每日流量汇总初始化失败：{e}"),
+                    },
+                    Err(e) => log::warn!("每日流量汇总：打开数据库失败：{e}"),
+                }
+            }) {
+            Ok(_) => {}
+            Err(e) => log::warn!("每日流量汇总初始化线程启动失败：{e}"),
+        }
+    }
+
     let open_process_for_res = open_process.clone();
     ui.on_resource_clicked(move |kind: slint::SharedString| {
         let Some(target) = crate::process_list::resource_sort(kind.as_str()) else {

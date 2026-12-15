@@ -353,6 +353,8 @@ pub fn load_culprits(
         b.count
             .cmp(&a.count)
             .then(b.total_duration_ms.cmp(&a.total_duration_ms))
+            // C2: count 与 duration 都相同时按名称升序，KPI 榜首不随 HashMap 遍历顺序漂移
+            .then_with(|| a.name.cmp(&b.name))
     });
     out.truncate(limit);
     Ok(out)
@@ -360,27 +362,10 @@ pub fn load_culprits(
 
 
 pub fn classify_cause(cause: &str) -> &'static str {
-    if cause.starts_with("CPU usage") {
-        "CPU 过高"
-    } else if cause.starts_with("CPU spike") {
-        "CPU 突增"
-    } else if cause.starts_with("Disk write") {
-        "磁盘突增"
-    } else if cause.starts_with("Network") {
-        "网络突增"
-    } else if cause.starts_with("Memory available") {
-        "内存骤降"
-    } else if cause.starts_with("Memory usage") {
-        "内存过高"
-    } else if cause.starts_with("Available memory") {
-        "内存不足"
-    } else if cause.starts_with("Commit charge") {
-        "提交电荷"
-    } else if cause.starts_with("Memory paging") {
-        "内存分页"
-    } else if cause.starts_with(BUILD_INDUCED_CAUSE_PREFIX) {
-
+    if cause.starts_with(BUILD_INDUCED_CAUSE_PREFIX) {
         "构建自伤"
+    } else if let Some(kind) = CauseKind::from_cause(cause) {
+        cause_kind_label(kind)
     } else {
         "其他"
     }
@@ -395,23 +380,40 @@ pub fn load_cause_types(
         return Ok(Vec::new());
     }
     let (start, end) = range.bounds();
+    // C2: 与 KPI 事件数口径一致——构建自伤事件不计入卡顿原因分布的分母与计数
+    let not_build = if has_column(conn, "stutter_events", "build_induced") {
+        " AND COALESCE(build_induced, 0) = 0"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(
-        "SELECT causes FROM stutter_events \
-         WHERE timestamp BETWEEN ?1 AND ?2 AND causes IS NOT NULL",
+        &format!(
+            "SELECT causes FROM stutter_events \
+             WHERE timestamp BETWEEN ?1 AND ?2 AND causes IS NOT NULL{not_build}",
+        ),
     )?;
     let rows = stmt.query_map(params![start, end], |row| row.get::<_, String>(0))?;
 
     use std::collections::HashMap;
     let mut tally: HashMap<&'static str, u32> = HashMap::new();
+    let mut events_with_causes: u32 = 0;
     for r in rows {
         let json = r?;
         let causes: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+        if causes.is_empty() {
+            continue;
+        }
+        events_with_causes += 1;
+        let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
         for c in causes {
-            *tally.entry(classify_cause(&c)).or_insert(0) += 1;
+            let cause_type = classify_cause(&c);
+            if seen.insert(cause_type) {
+                *tally.entry(cause_type).or_insert(0) += 1;
+            }
         }
     }
 
-    let total: u32 = tally.values().sum();
+    let total: u32 = events_with_causes;
     let mut out: Vec<CauseTypeCount> = if total == 0 {
         Vec::new()
     } else {
@@ -527,6 +529,10 @@ pub struct SampleRow {
     pub dpc_percent: Option<f64>,
     pub interrupt_percent: Option<f64>,
     pub context_switches_per_sec: Option<i64>,
+    // C2: 当时的内核池与全机句柄，Agent 据此回看卡顿时刻的系统资源
+    pub kernel_paged_bytes: Option<i64>,
+    pub kernel_nonpaged_bytes: Option<i64>,
+    pub handle_count: Option<i64>,
 }
 
 
@@ -543,7 +549,8 @@ pub fn load_samples_range(
                 net_sent_bps, net_recv_bps, net_sent_total, net_recv_total,
                 gpu_usage, cpu_temp, gpu_temp, process_count, thread_count,
                 commit_bytes, commit_limit, page_reads_per_sec,
-                dpc_percent, interrupt_percent, context_switches_per_sec
+                dpc_percent, interrupt_percent, context_switches_per_sec,
+                kernel_paged_bytes, kernel_nonpaged_bytes, handle_count
          FROM samples
          WHERE timestamp BETWEEN ?1 AND ?2
          ORDER BY timestamp DESC
@@ -578,6 +585,9 @@ pub fn load_samples_range(
             dpc_percent: row.get(24)?,
             interrupt_percent: row.get(25)?,
             context_switches_per_sec: row.get(26)?,
+            kernel_paged_bytes: row.get(27)?,
+            kernel_nonpaged_bytes: row.get(28)?,
+            handle_count: row.get(29)?,
         })
     })?;
     let mut out = Vec::new();
@@ -1326,12 +1336,21 @@ pub struct WeightedCulprit {
 
 fn cause_strength(event: &StutterEvent, kind: CauseKind) -> f64 {
     let s = &event.snapshot;
+    // C2: 有窗口峰值时用峰值衡量原因强度，快照是卡顿结束时的恢复态会低估主因
+    let p = event.peaks.as_ref();
     match kind {
-        CauseKind::CpuHigh | CauseKind::CpuSpike => (s.cpu_usage_percent / 100.0) as f64,
-        CauseKind::MemLow => (s.mem_usage_percent / 100.0) as f64,
-        CauseKind::DiskBusy => (s.disk_busy_percent / 100.0) as f64,
+        CauseKind::CpuHigh | CauseKind::CpuSpike => p
+            .map(|p| p.max_cpu_percent as f64 / 100.0)
+            .unwrap_or((s.cpu_usage_percent / 100.0) as f64),
+        CauseKind::MemLow => p
+            .map(|p| p.max_mem_percent as f64 / 100.0)
+            .unwrap_or((s.mem_usage_percent / 100.0) as f64),
+        CauseKind::DiskBusy => p
+            .map(|p| p.max_disk_busy_percent as f64 / 100.0)
+            .unwrap_or((s.disk_busy_percent / 100.0) as f64),
         CauseKind::DpcInterrupt | CauseKind::InterruptStorm => {
-            (s.dpc_percent.max(s.interrupt_percent) / 100.0) as f64
+            p.map(|p| p.max_dpc_percent.max(p.max_interrupt_percent) as f64 / 100.0)
+                .unwrap_or((s.dpc_percent.max(s.interrupt_percent) / 100.0) as f64)
         }
         CauseKind::ThermalThrottle => s.cpu_temp_celsius.map_or(0.5, |t| (t / 100.0) as f64),
 
@@ -1728,6 +1747,9 @@ pub struct EventRow {
     pub culprits_text: String,
 
     pub culprit_names: Vec<String>,
+
+    // C2: 事件距开机秒数，界面详情据此判断并显示启动风暴期
+    pub since_boot_secs: Option<u64>,
 }
 
 
@@ -1779,6 +1801,10 @@ pub fn load_full_events(
     let has_snapshot = has_column(conn, "stutter_events", "snapshot");
     let has_onset = has_column(conn, "stutter_events", "onset_ts");
     let has_build = has_column(conn, "stutter_events", "build_induced");
+    // C2: 旧库没有 peaks 列时按无峰值读取，不因缺列报错
+    let has_peaks = has_column(conn, "stutter_events", "peaks");
+    // C2: 旧库没有 since_boot_secs 列时按未记录读取（None），不因缺列报错
+    let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
 
     let causes_sql = if has_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
     let culprits_sql = if has_culprits {
@@ -1804,10 +1830,12 @@ pub fn load_full_events(
     };
     let onset_sql = if has_onset { "onset_ts" } else { "0" };
     let build_sql = if has_build { "build_induced" } else { "0" };
+    let peaks_sql = if has_peaks { "peaks" } else { "NULL" };
+    let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
 
     let sql = format!(
         "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, \
-         {kinds_sql}, {primary_sql}, {touch_sql}, {snapshot_sql}, {onset_sql}, {build_sql} \
+         {kinds_sql}, {primary_sql}, {touch_sql}, {snapshot_sql}, {onset_sql}, {build_sql}, {peaks_sql}, {since_boot_sql} \
          FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1825,6 +1853,8 @@ pub fn load_full_events(
             row.get::<_, String>(9)?,
             row.get::<_, i64>(10)?,
             row.get::<_, i64>(11)?,
+            row.get::<_, Option<String>>(12)?,
+            row.get::<_, Option<i64>>(13)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -1842,6 +1872,8 @@ pub fn load_full_events(
             snapshot_json,
             onset,
             build_induced,
+            peaks_json,
+            since_boot_raw,
         ) = r?;
         let timestamp = DateTime::parse_from_rfc3339(&ts)
             .map(|d| d.with_timezone(&Utc))
@@ -1856,6 +1888,13 @@ pub fn load_full_events(
             serde_json::from_str(&touch_json).unwrap_or_default();
         let snapshot: Sample = serde_json::from_str(&snapshot_json).unwrap_or_default();
         let culprits: Vec<ProcessBrief> = serde_json::from_str(&culprits_json).unwrap_or_default();
+        // C2: 峰值列存的是 EventPeaks JSON；NULL、空串或坏 JSON 都按无峰值处理，保留旧事件可读
+        let peaks: Option<crate::EventPeaks> = match peaks_json {
+            Some(s) if !s.trim().is_empty() && s != "null" => serde_json::from_str(&s).unwrap_or(None),
+            _ => None,
+        };
+        // C2: 事件距开机秒数；NULL 或负值（旧库脏数据）按未记录 None 处理
+        let since_boot_secs: Option<u64> = since_boot_raw.and_then(|v| u64::try_from(v).ok());
         out.push(StutterEvent {
             id,
             timestamp,
@@ -1869,6 +1908,10 @@ pub fn load_full_events(
             snapshot,
             culprits,
             build_induced: build_induced != 0,
+            // C2: 从库里读回事件窗口内峰值，Agent 分析时能看到当时最坏值
+            peaks,
+            // C2: 从库里读回事件距开机秒数，Agent 与界面据此识别启动风暴期卡顿
+            since_boot_secs,
         });
     }
     Ok(out)
@@ -1982,6 +2025,8 @@ pub fn load_events_sorted(
     let (start, end) = range.bounds();
     let has_causes = has_column(conn, "stutter_events", "causes");
     let has_culprits = has_column(conn, "stutter_events", "culprits");
+    // C2: 旧库无 since_boot_secs 列时按未记录读取
+    let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
 
     let causes_sql = if has_causes {
         "COALESCE(causes, '[]')"
@@ -1993,8 +2038,9 @@ pub fn load_events_sorted(
     } else {
         "'[]'"
     };
+    let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
     let sql = format!(
-        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql} \
+        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, {since_boot_sql} \
          FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
     );
 
@@ -2007,12 +2053,13 @@ pub fn load_events_sorted(
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, String>(5)?,
+            row.get::<_, Option<i64>>(6)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for r in rows {
-        let (id, ts, dur, sev, causes_json, culprits_json) = r?;
+        let (id, ts, dur, sev, causes_json, culprits_json, since_boot_raw) = r?;
 
         let time_local = DateTime::parse_from_rfc3339(&ts)
             .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
@@ -2032,6 +2079,7 @@ pub fn load_events_sorted(
             causes_text,
             culprits_text,
             culprit_names,
+            since_boot_secs: since_boot_raw.and_then(|v| u64::try_from(v).ok()),
         });
     }
 
@@ -2087,4 +2135,381 @@ pub fn export_events_csv(
     }
     wtr.flush()?;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod cause_classification_tests {
+    use super::*;
+    use crate::{Sample, Severity, StutterEvent};
+    use chrono::TimeZone;
+
+    // C2: 直接用内存库建与落库同结构的 stutter_events 表，统计口径测试不依赖真实数据库文件
+    fn in_memory_conn() -> Connection {
+        Connection::open_in_memory().unwrap()
+    }
+
+    fn event_at(sec: u32, causes: &[&str]) -> StutterEvent {
+        StutterEvent {
+            timestamp: Utc.with_ymd_and_hms(2026, 12, 14, 4, 0, sec).unwrap(),
+            duration_ms: 1500,
+            severity: Severity::Major,
+            causes: causes.iter().map(|c| c.to_string()).collect(),
+            snapshot: Sample::default(),
+            ..Default::default()
+        }
+    }
+
+    fn insert_event(conn: &Connection, event: &StutterEvent) {
+        conn.execute(
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                event.timestamp.to_rfc3339(),
+                event.duration_ms as i64,
+                event.severity.to_string(),
+                serde_json::to_string(&event.causes).unwrap(),
+                serde_json::to_string(&event.snapshot).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // C2: 检测器产出的原因文案需归到已有 CauseKind 标签，Agent 读到原因分类不再大多是「其他」
+    #[test]
+    fn c2_classify_cause_maps_detector_causes_to_cause_kind_labels() {
+        assert_eq!(classify_cause("Disk busy 100.0% (IO 32.0ms)"), "磁盘繁忙");
+        assert_eq!(classify_cause("DPC time 12.5% > 5%"), "DPC 风暴");
+        assert_eq!(classify_cause("CPU spike 55.0% > 30%"), "CPU 突增");
+        assert_eq!(classify_cause(&format!("{BUILD_INDUCED_CAUSE_PREFIX}：编译进程")), "构建自伤");
+        assert_eq!(classify_cause("完全未知的触发原因"), "其他");
+        assert_eq!(classify_cause("Disk write 10MB/s > 5MB/s"), "磁盘突增");
+        assert_eq!(classify_cause("Interrupt time 9.0% > 3%"), "中断风暴");
+        assert_eq!(classify_cause("Context switches 50000/s > 30000/s"), "上下文切换风暴");
+        assert_eq!(classify_cause("Thermal throttle: CPU 96°C"), "温度降频");
+        assert_eq!(classify_cause("UI frozen (前台窗口无响应 2000ms)"), "界面冻结");
+        assert_eq!(classify_cause("CPU usage 95.0% > 85%"), "CPU 占用高");
+    }
+
+    // C2: 原因分类按事件去重计数，percent 的分母是区间内 causes 非空的事件数，count/percent 与事件数口径一致
+    #[test]
+    fn c2_load_cause_types_dedups_per_event_and_uses_events_with_causes_as_denominator() {
+        let conn = in_memory_conn();
+        conn.execute_batch(
+            "CREATE TABLE stutter_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                causes TEXT NOT NULL,
+                snapshot TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        // C2: 事件1 两条原因同归「磁盘繁忙」只计一次
+        insert_event(&conn, &event_at(0, &["Disk busy 100.0% (IO 32.0ms)", "Disk busy 97.0% (IO 20.0ms)"]));
+        // C2: 事件2 磁盘繁忙 + CPU 突增
+        insert_event(&conn, &event_at(1, &["Disk busy 96.0% (IO 18.0ms)", "CPU spike 55.0% > 30%"]));
+        // C2: 事件3 构建自伤 + 未识别原因
+        insert_event(&conn, &event_at(2, &[&format!("{BUILD_INDUCED_CAUSE_PREFIX}：rustc"), "奇怪的新原因"]));
+        // C2: 事件4 causes 为空，不计入分母
+        insert_event(&conn, &event_at(3, &[]));
+        // C2: 区间外事件不参与统计
+        let mut outside = event_at(0, &[]);
+        outside.causes = vec!["DPC time 20.0% > 5%".to_string()];
+        outside.timestamp = Utc.with_ymd_and_hms(2026, 12, 15, 4, 0, 0).unwrap();
+        insert_event(&conn, &outside);
+
+        let range = TimeRange::Custom(
+            "2026-12-14T00:00:00+00:00".into(),
+            "2026-12-14T23:59:59+00:00".into(),
+        );
+        let types = load_cause_types(&conn, &range).unwrap();
+        let get = |name: &str| types.iter().find(|t| t.cause_type == name).cloned();
+
+        // C2: 磁盘繁忙在事件1、2 各计一次 = 2/3 事件
+        let disk = get("磁盘繁忙").expect("应归为磁盘繁忙");
+        assert_eq!(disk.count, 2);
+        assert!((disk.percent - 200.0 / 3.0).abs() < 0.01, "percent={}", disk.percent);
+
+        let spike = get("CPU 突增").unwrap();
+        assert_eq!(spike.count, 1);
+        assert!((spike.percent - 100.0 / 3.0).abs() < 0.01, "percent={}", spike.percent);
+        let build = get("构建自伤").unwrap();
+        assert_eq!(build.count, 1);
+        assert!((build.percent - 100.0 / 3.0).abs() < 0.01, "percent={}", build.percent);
+        let other = get("其他").unwrap();
+        assert_eq!(other.count, 1);
+        assert!((other.percent - 100.0 / 3.0).abs() < 0.01, "percent={}", other.percent);
+        assert!(get("DPC 风暴").is_none(), "区间外事件不应计入");
+
+        // C2: count 降序排序
+        assert_eq!(types[0].cause_type, "磁盘繁忙");
+        assert!(types.windows(2).all(|w| w[0].count >= w[1].count));
+        // C2: 事件2 的两条原因归两类各计一次，事件1 去重后只计一次，类别 count 之和 = 2 + 1 + 1 + 1
+        assert_eq!(types.iter().map(|t| t.count).sum::<u32>(), 5);
+
+        // C2: 只有空 causes 的区间返回空列表，不做除零
+        let empty_range = TimeRange::Custom(
+            "2026-12-14T04:00:03+00:00".into(),
+            "2026-12-14T04:00:03+00:00".into(),
+        );
+        assert!(load_cause_types(&conn, &empty_range).unwrap().is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod event_peaks_reader_tests {
+    use super::*;
+    use crate::EventPeaks;
+
+    // C2: 事件表按落库结构带 peaks 列（与 logger.rs 迁移后的正式结构一致）
+    fn create_event_table(conn: &Connection, with_peaks: bool) {
+        let peaks_col = if with_peaks { ", peaks TEXT" } else { "" };
+        conn.execute_batch(&format!(
+            "CREATE TABLE stutter_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                causes TEXT NOT NULL,
+                snapshot TEXT NOT NULL,
+                culprits TEXT,
+                cause_kinds TEXT,
+                primary_cause TEXT,
+                cause_first_touch TEXT,
+                onset_ts INTEGER NOT NULL DEFAULT 0,
+                build_induced INTEGER NOT NULL DEFAULT 0{peaks_col}
+             );"
+        ))
+        .unwrap();
+    }
+
+    fn insert(conn: &Connection, id: i64, ts: &str, peaks: Option<&str>) {
+        let sql = if peaks.is_some() {
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, peaks) VALUES (?1, ?2, 1200, 'major', '[\"Disk busy 100.0%\"]', '{}', ?3)"
+        } else {
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot) VALUES (?1, ?2, 1200, 'major', '[\"Disk busy 100.0%\"]', '{}')"
+        };
+        match peaks {
+            Some(p) => conn.execute(sql, params![id, ts, p]).unwrap(),
+            None => conn.execute(sql, params![id, ts]).unwrap(),
+        };
+    }
+
+    fn range() -> TimeRange {
+        TimeRange::Custom(
+            "2026-12-14T00:00:00+00:00".into(),
+            "2026-12-14T23:59:59+00:00".into(),
+        )
+    }
+
+    // C2: Agent 通过 load_full_events 读取事件时必须拿到窗口内峰值，而不是把 peaks 丢成 None
+    #[test]
+    fn c2_load_full_events_reads_peaks_json() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_event_table(&conn, true);
+        let peaks = EventPeaks {
+            max_cpu_percent: 88.5,
+            min_mem_available_mb: 1024,
+            max_dpc_percent: 21.0,
+            max_gpu_usage_percent: Some(7.0),
+            sample_count: 9,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&peaks).unwrap();
+        insert(&conn, 1, "2026-12-14T05:00:00+00:00", Some(&json));
+        // C2: 空字符串或坏 JSON 的峰值列按无峰值处理，不丢事件
+        insert(&conn, 2, "2026-12-14T06:00:00+00:00", Some(""));
+        insert(&conn, 3, "2026-12-14T07:00:00+00:00", Some("not-json"));
+
+        let events = load_full_events(&conn, &range()).unwrap();
+        assert_eq!(events.len(), 3);
+        let got = events[0].peaks.as_ref().expect("事件1应有峰值");
+        assert_eq!(got.max_cpu_percent, 88.5);
+        assert_eq!(got.min_mem_available_mb, 1024);
+        assert_eq!(got.max_dpc_percent, 21.0);
+        assert_eq!(got.max_gpu_usage_percent, Some(7.0));
+        assert_eq!(got.sample_count, 9);
+        assert!(events[1].peaks.is_none());
+        assert!(events[2].peaks.is_none());
+    }
+
+    // C2: 旧库 stutter_events 没有 peaks 列时读取不能报错，事件照常返回且 peaks 为 None
+    #[test]
+    fn c2_load_full_events_without_peaks_column_stays_readable() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_event_table(&conn, false);
+        insert(&conn, 1, "2026-12-14T05:00:00+00:00", None);
+        // C2: 旧库 peaks 为 SQL NULL 的行同样按无峰值
+        let events = load_full_events(&conn, &range()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, 1);
+        assert!(events[0].peaks.is_none());
+        assert_eq!(events[0].causes, vec!["Disk busy 100.0%".to_string()]);
+    }
+}
+
+
+#[cfg(test)]
+mod since_boot_reader_tests {
+    use super::*;
+    use crate::ProcessBrief;
+
+    // C2: 事件表按落库结构带 since_boot_secs 列，可选带 peaks 列以覆盖列索引
+    fn open_db(with_peaks: bool, with_since_boot: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        let peaks_col = if with_peaks { ", peaks TEXT" } else { "" };
+        let boot_col = if with_since_boot { ", since_boot_secs INTEGER" } else { "" };
+        conn.execute_batch(&format!(
+            "CREATE TABLE stutter_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                causes TEXT NOT NULL,
+                snapshot TEXT NOT NULL,
+                culprits TEXT,
+                cause_kinds TEXT,
+                primary_cause TEXT,
+                cause_first_touch TEXT,
+                onset_ts INTEGER NOT NULL DEFAULT 0,
+                build_induced INTEGER NOT NULL DEFAULT 0{peaks_col}{boot_col}
+             );"
+        ))
+        .unwrap();
+        conn
+    }
+
+    fn range() -> TimeRange {
+        TimeRange::Custom(
+            "2026-12-14T00:00:00+00:00".into(),
+            "2026-12-14T23:59:59+00:00".into(),
+        )
+    }
+
+    // C2: Agent 通过 load_full_events 读到事件距开机秒数；NULL 视为未记录 None，peaks 不被列顺序破坏
+    #[test]
+    fn c2_load_full_events_reads_since_boot_secs_and_keeps_peaks() {
+        let conn = open_db(true, true);
+        let peaks = serde_json::to_string(&serde_json::json!({"max_cpu_percent": 84.0, "sample_count": 3})).unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, peaks, since_boot_secs)
+             VALUES (1, '2026-12-14T03:10:00+00:00', 1500, 'major', '[\"CPU spike 60%\"]', '{}', ?1, 87)",
+            params![peaks],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, peaks, since_boot_secs)
+             VALUES (2, '2026-12-14T04:10:00+00:00', 1500, 'major', '[]', '{}', NULL, NULL)",
+            [],
+        )
+        .unwrap();
+
+        let events = load_full_events(&conn, &range()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].since_boot_secs, Some(87));
+        assert!(events[0].in_boot_storm());
+        assert_eq!(events[0].peaks.as_ref().map(|p| p.max_cpu_percent), Some(84.0));
+        assert_eq!(events[0].peaks.as_ref().map(|p| p.sample_count), Some(3));
+        assert_eq!(events[1].since_boot_secs, None);
+        assert!(!events[1].in_boot_storm());
+        assert!(events[1].peaks.is_none());
+
+        let rows = load_events_sorted(&conn, &range(), &EventSort::default()).unwrap();
+        assert_eq!(rows[0].since_boot_secs, Some(87));
+        assert_eq!(rows[1].since_boot_secs, None);
+    }
+
+    // C2: 旧库没有 since_boot_secs 列（也未迁移 peaks）时读取不报错，事件照常返回且字段为 None
+    #[test]
+    fn c2_load_full_events_without_since_boot_column_stays_readable() {
+        let conn = open_db(false, false);
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot)
+             VALUES (1, '2026-12-14T03:10:00+00:00', 1500, 'major', '[\"CPU spike 60%\"]', '{}')",
+            [],
+        )
+        .unwrap();
+        let events = load_full_events(&conn, &range()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, 1);
+        assert_eq!(events[0].since_boot_secs, None);
+        assert!(!events[0].in_boot_storm());
+        assert!(events[0].peaks.is_none());
+        let rows = load_events_sorted(&conn, &range(), &EventSort::default()).unwrap();
+        assert_eq!(rows[0].since_boot_secs, None);
+    }
+
+    // C2: 旧库有 since_boot_secs 列但值为 NULL，与新列 NULL 同按未记录处理
+    #[test]
+    fn c2_load_full_events_null_since_boot_is_none() {
+        let conn = open_db(true, true);
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, since_boot_secs)
+             VALUES (1, '2026-12-14T03:10:00+00:00', 1500, 'major', '[]', '{}', NULL)",
+            [],
+        )
+        .unwrap();
+        let events = load_full_events(&conn, &range()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].since_boot_secs, None);
+        assert!(!events[0].in_boot_storm());
+    }
+
+    // C2: 元凶排名 count 与总时长都相同时按名称升序，KPI 榜首不随 HashMap 遍历顺序变化
+    #[test]
+    fn c2_load_culprits_ties_break_by_name_ascending() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stutter_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                causes TEXT NOT NULL,
+                snapshot TEXT NOT NULL,
+                culprits TEXT
+             );",
+        )
+        .unwrap();
+        let brief = |name: &str| ProcessBrief { name: name.to_string(), ..Default::default() };
+        for (i, ends) in [("ChatGPT", "Memory Compression"), ("Memory Compression", "ChatGPT")].iter().enumerate() {
+            let culprits = serde_json::to_string(&vec![brief(ends.0), brief(ends.1)]).unwrap();
+            conn.execute(
+                "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES (?1, 1400, 'major', '[]', '{}', ?2)",
+                params![format!("2026-12-14T0{}:00:00+00:00", i + 5), culprits],
+            )
+            .unwrap();
+        }
+        let rows = load_culprits(&conn, &range(), 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.count == 2 && r.total_duration_ms == 2800));
+        assert_eq!(rows[0].name, "ChatGPT");
+        assert_eq!(rows[1].name, "Memory Compression");
+
+        // C2: 时长不等时仍先比总时长，count/duration 相同才按名称
+        conn.execute(
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T09:00:00+00:00', 1400, 'major', '[]', '{}', ?1)",
+            params![serde_json::to_string(&vec![brief("Zeta")]).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T10:00:00+00:00', 1400, 'major', '[]', '{}', ?1)",
+            params![serde_json::to_string(&vec![brief("Alpha")]).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T11:00:00+00:00', 9000, 'major', '[]', '{}', ?1)",
+            params![serde_json::to_string(&vec![brief("Zeta")]).unwrap()],
+        )
+        .unwrap();
+        let rows = load_culprits(&conn, &range(), 10).unwrap();
+        // C2: Zeta 与 ChatGPT/Memory Compression 均 count=2，但 Zeta 总时长 10400ms 更大排前；同为 2800ms 的仍按名称升序
+        assert_eq!(rows[0].name, "Zeta");
+        assert_eq!(rows[0].total_duration_ms, 10400);
+        assert_eq!(rows[1].name, "ChatGPT");
+        assert_eq!(rows[2].name, "Memory Compression");
+        assert_eq!(rows[3].name, "Alpha");
+    }
 }

@@ -233,7 +233,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 config.detection.handle_leak_growth_threshold,
                 config.detection.gdi_leak_threshold,
             );
-            let merged = merge_software_causes(event, sw);
+            let mut merged = merge_software_causes(event, sw);
+            // C2: 记录事件起始时刻距本次开机的秒数（检测器不持有开机时间，由服务在落库前补齐）；读不到则保持 None
+            merged.since_boot_secs = find_stutter_core::win32::uptime_secs()
+                .map(|now_uptime| now_uptime.saturating_sub(merged.duration_ms / 1000));
             info!(
                 "stutter detected: {:?} — {}",
                 merged.severity,

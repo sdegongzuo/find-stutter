@@ -1,7 +1,7 @@
 use crate::collector::probe_foreground_window_frozen;
 use crate::types::{
-    build_induced_note, build_induced_tools, cause_key, CauseKind, DetectionConfig, ProcessBrief,
-    Sample, Severity, StutterEvent,
+    build_induced_note, build_induced_tools, cause_key, CauseKind, DetectionConfig, EventPeaks,
+    ProcessBrief, Sample, Severity, StutterEvent,
 };
 use chrono::Utc;
 use std::collections::HashMap;
@@ -91,6 +91,10 @@ pub struct Detector {
 
 
     freq_peak: Option<f32>,
+
+
+    // C2: 事件窗口内逐 tick 累积的峰值，事件生成时随事件落库供 Agent 与根因分析读「当时最坏」
+    current_peaks: EventPeaks,
 }
 
 impl Detector {
@@ -131,6 +135,7 @@ impl Detector {
             last_event_at: None,
             last_event_primary: None,
             freq_peak: None,
+            current_peaks: EventPeaks::default(),
         }
     }
 
@@ -201,6 +206,10 @@ impl Detector {
         if !causes.is_empty() {
 
 
+            // C2: 本 tick 已进入卡顿（含刚触发这次），把它计入窗口峰值；结束 tick 不计入
+            self.current_peaks.observe(sample);
+
+
             let frame_confirmed = causes.iter().any(|c| {
                 !is_hysteresis_hold(c)
                     && matches!(CauseKind::from_cause(c), Some(k) if k.is_pressure())
@@ -230,8 +239,7 @@ impl Detector {
                     .current_culprits
                     .entry(p.pid)
                     .or_insert_with(|| p.clone());
-                entry.cpu_usage_percent = entry.cpu_usage_percent.max(p.cpu_usage_percent);
-                entry.mem_used_mb = entry.mem_used_mb.max(p.mem_used_mb);
+                Self::accumulate_culprit(entry, p);
             }
             if self.stutter_start.is_none() {
                 self.stutter_start = Some(now);
@@ -290,6 +298,7 @@ impl Detector {
                     self.current_cause_first_touch.clear();
                     self.current_cause_real_text.clear();
                     self.need_process_snapshot = false;
+                    self.current_peaks = EventPeaks::default();
                     return None;
                 }
 
@@ -327,6 +336,7 @@ impl Detector {
                     self.current_cause_real_text.clear();
                     self.session_confirmed_ms = 0;
                     self.need_process_snapshot = false;
+                    self.current_peaks = EventPeaks::default();
                     return None;
                 }
 
@@ -376,11 +386,15 @@ impl Detector {
                     snapshot: sample.clone(),
                     culprits,
                     build_induced,
+                    peaks: Some(self.current_peaks.clone()),
+                    // C2: 开机时刻由 service 侧在事件生成后补齐，检测器本身不持有开机时间
+                    since_boot_secs: None,
                 };
                 self.current_causes.clear();
                 self.current_cause_first_touch.clear();
                 self.current_cause_real_text.clear();
                 self.session_confirmed_ms = 0;
+                self.current_peaks = EventPeaks::default();
 
                 self.last_event_at = Some(SystemTime::now());
                 self.last_event_primary = primary_cause;
@@ -396,6 +410,7 @@ impl Detector {
             self.session_confirmed_ms = 0;
 
             self.need_process_snapshot = false;
+            self.current_peaks = EventPeaks::default();
             None
         } else {
             None
@@ -431,6 +446,7 @@ impl Detector {
         self.ctx_band_since = None;
         self.ctx_over_recent.clear();
         self.session_confirmed_ms = 0;
+        self.current_peaks = EventPeaks::default();
         self.history.clear();
     }
 
@@ -894,6 +910,18 @@ impl Detector {
         self.current_culprits.clear();
         ProcessBrief::merge_top(all, 3, 3, 6)
     }
+
+
+    // C2: 违规进程按事件窗口内的最坏占用累积。首个 tick 的指纹还没有 IO 基线（None），
+    // 若只保留首个 clone，后续 tick 拿到的真实读写速率会被永久丢掉，事件里 IO 恒为 None
+    fn accumulate_culprit(entry: &mut ProcessBrief, p: &ProcessBrief) {
+        entry.cpu_usage_percent = entry.cpu_usage_percent.max(p.cpu_usage_percent);
+        entry.mem_used_mb = entry.mem_used_mb.max(p.mem_used_mb);
+        entry.io_read_bps = max_option(entry.io_read_bps, p.io_read_bps);
+        entry.io_write_bps = max_option(entry.io_write_bps, p.io_write_bps);
+        entry.handle_count = max_option(entry.handle_count, p.handle_count);
+        entry.gdi_objects = max_option(entry.gdi_objects, p.gdi_objects);
+    }
 }
 
 
@@ -902,6 +930,16 @@ fn avg(v: &[f32]) -> f32 {
         0.0
     } else {
         v.iter().sum::<f32>() / v.len() as f32
+    }
+}
+
+
+// C2: 峰值累积要能跨越「首个 tick 没采到」的 None：任一时刻采到值就留下，之后取较大者
+fn max_option<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
     }
 }
 
@@ -938,5 +976,152 @@ fn band_hold_step(
 
         *active = false;
         *band_since = None;
+    }
+}
+
+
+#[cfg(test)]
+mod peaks_tests {
+    use super::*;
+
+    // C2: 事件必须带上窗口内峰值而不是结束瞬间的采样，Agent 才能据此判断真实根因
+    #[test]
+    fn c2_event_peaks_cover_window_not_exit_sample() {
+        let mut config = DetectionConfig::default();
+        config.sustained_seconds = 0;
+        config.event_cooldown_secs = 0;
+        let mut detector = Detector::new(&config);
+
+
+        let first = Sample {
+            cpu_usage_percent: 96.0,
+            mem_usage_percent: 91.0,
+            mem_available_mb: 700,
+            page_reads_per_sec: 120.0,
+            ..Default::default()
+        };
+        assert!(detector.analyze(&first).is_none());
+
+
+        let hotter = Sample {
+            cpu_usage_percent: 84.0,
+            mem_usage_percent: 92.0,
+            mem_available_mb: 400,
+            page_reads_per_sec: 15_769.0,
+            commit_bytes: 12_000_000_000,
+            disk_busy_percent: 97.0,
+            disk_avg_io_ms: 130.0,
+            ..Default::default()
+        };
+        assert!(detector.analyze(&hotter).is_none());
+
+
+        let recovered = Sample {
+            cpu_usage_percent: 5.0,
+            mem_usage_percent: 40.0,
+            mem_available_mb: 8_000,
+            ..Default::default()
+        };
+        let event = detector.analyze(&recovered).expect("卡顿结束时必须生成事件");
+
+        let peaks = event.peaks.expect("事件必须带窗口峰值");
+        assert_eq!(peaks.sample_count, 2);
+        assert_eq!(peaks.max_cpu_percent, 96.0);
+        assert_eq!(peaks.max_mem_percent, 92.0);
+        assert_eq!(peaks.min_mem_available_mb, 400);
+        assert_eq!(peaks.max_page_reads_per_sec, 15_769.0);
+        assert_eq!(peaks.max_commit_bytes, 12_000_000_000);
+        assert_eq!(peaks.max_disk_busy_percent, 97.0);
+        assert_eq!(peaks.max_disk_io_ms, 130.0);
+
+
+        assert_eq!(event.snapshot.cpu_usage_percent, 5.0);
+        assert_eq!(event.snapshot.mem_available_mb, 8_000);
+
+
+        assert_eq!(detector.current_peaks.sample_count, 0);
+        assert_eq!(detector.current_peaks.max_cpu_percent, 0.0);
+    }
+
+    // C2: 被冷却丢弃的事件不能把上一轮的峰值漏进下一次事件
+    #[test]
+    fn c2_discarded_cooldown_event_resets_peaks() {
+        let mut config = DetectionConfig::default();
+        config.sustained_seconds = 0;
+        config.event_cooldown_secs = 90;
+        let mut detector = Detector::new(&config);
+
+        let hot = Sample {
+            cpu_usage_percent: 96.0,
+            ..Default::default()
+        };
+        let calm = Sample {
+            cpu_usage_percent: 5.0,
+            mem_usage_percent: 40.0,
+            mem_available_mb: 8_000,
+            ..Default::default()
+        };
+
+        assert!(detector.analyze(&hot).is_none());
+        let first = detector.analyze(&calm).expect("第一轮必须生成事件");
+        assert_eq!(first.peaks.unwrap().max_cpu_percent, 96.0);
+
+
+        assert!(detector.analyze(&hot).is_none());
+        assert!(detector.analyze(&calm).is_none(), "同一首要原因的冷却期内应丢弃事件");
+        assert_eq!(detector.current_peaks.sample_count, 0);
+        assert_eq!(detector.current_peaks.max_cpu_percent, 0.0);
+    }
+
+    // C2: 首个 tick 的指纹还没建立 IO 基线（None），后续 tick 采到的读写速率必须补进 culprits
+    #[test]
+    fn c2_accumulate_culprit_keeps_later_io_and_maxima() {
+        let mut entry = ProcessBrief {
+            pid: 7,
+            name: "app".into(),
+            cpu_usage_percent: 10.0,
+            mem_used_mb: 100,
+            ..Default::default()
+        };
+        assert!(entry.io_read_bps.is_none());
+
+        let later = ProcessBrief {
+            pid: 7,
+            name: "app".into(),
+            cpu_usage_percent: 5.0,
+            mem_used_mb: 80,
+            io_read_bps: Some(1_000),
+            io_write_bps: Some(2_000),
+            handle_count: Some(300),
+            gdi_objects: Some(20),
+            ..Default::default()
+        };
+        Detector::accumulate_culprit(&mut entry, &later);
+        assert_eq!(entry.cpu_usage_percent, 10.0);
+        assert_eq!(entry.mem_used_mb, 100);
+        assert_eq!(entry.io_read_bps, Some(1_000));
+        assert_eq!(entry.io_write_bps, Some(2_000));
+        assert_eq!(entry.handle_count, Some(300));
+        assert_eq!(entry.gdi_objects, Some(20));
+
+
+        let lower = ProcessBrief {
+            pid: 7,
+            name: "app".into(),
+            cpu_usage_percent: 96.0,
+            mem_used_mb: 400,
+            io_read_bps: Some(500),
+            io_write_bps: None,
+            handle_count: Some(250),
+            gdi_objects: None,
+            ..Default::default()
+        };
+        Detector::accumulate_culprit(&mut entry, &lower);
+        assert_eq!(entry.cpu_usage_percent, 96.0);
+        assert_eq!(entry.mem_used_mb, 400);
+        assert_eq!(entry.io_read_bps, Some(1_000));
+        assert_eq!(entry.io_write_bps, Some(2_000));
+        assert_eq!(entry.handle_count, Some(300));
+        assert_eq!(entry.gdi_objects, Some(20));
     }
 }

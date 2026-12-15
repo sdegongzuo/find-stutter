@@ -1539,6 +1539,8 @@ export struct DiagFindingRow {
     locate-filter: string,
     restart-services: string,
     restart-label: string,
+    // C7: 图形驱动缓存这类可在线回收项，弹窗内直接给「一键重载驱动」按钮
+    reload-driver: bool,
 }
 
 export component ProcessList inherits Window {
@@ -1582,6 +1584,8 @@ export component ProcessList inherits Window {
     in property <string> diag-verdict-detail: "";
     in property <[DiagFindingRow]> diag-findings: [];
     in property <string> diag-handle-breakdown: "";
+    // C7: 被折叠的条目数，避免用户以为报告已列全
+    in property <int> diag-hidden-findings: 0;
     in property <string> diag-feedback-text: "";
     in property <int> diag-feedback-kind: 0;
 
@@ -1636,6 +1640,8 @@ export component ProcessList inherits Window {
     callback diag-copy();
     callback diag-locate(string);
     callback diag-restart-service(string, string);
+    // C7: 一键重载显卡驱动（等价 Win+Ctrl+Shift+B），无需用户自己记快捷键
+    callback diag-reload-driver();
 
     callback end-selected-requested();
     callback detail-selected-requested();
@@ -2996,6 +3002,15 @@ export component ProcessList inherits Window {
                                         clicked => { root.diag-restart-service(item.restart-services, item.title); }
                                     }
 
+                                    if item.reload-driver: ToolbarChip {
+                                        y: (parent.height - self.height) / 2;
+                                        height: 24px;
+                                        label: root.diag-action-busy ? "重载中…" : item.restart-label;
+                                        active: true;
+                                        enabled: !root.diag-action-busy && !root.diag-busy;
+                                        clicked => { root.diag-reload-driver(); }
+                                    }
+
                                     if item.locate-filter != "": ToolbarChip {
                                         y: (parent.height - self.height) / 2;
                                         height: 24px;
@@ -3024,6 +3039,18 @@ export component ProcessList inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                     }
+                    // C6: 一行放不下时，悬停可看完整的句柄构成与基线判定
+                    Tooltip { text: @markdown("\{root.diag-handle-breakdown}"); }
+                }
+
+                // C7: 明确交代还有多少条被折叠，避免用户以为报告已经列全
+                if root.diag-hidden-findings > 0: Text {
+                    height: 18px;
+                    text: "另有 " + root.diag-hidden-findings + " 条低优先级项未列出（刷新诊断可看实时全量）";
+                    color: #667085;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }

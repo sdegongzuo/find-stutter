@@ -5682,6 +5682,7 @@ impl ProcessListWindow {
                                 locate_filter: f.locate_filter.unwrap_or_default().into(),
                                 restart_services: f.restart_services.join(",").into(),
                                 restart_label: f.restart_label.into(),
+                                reload_driver: f.reload_driver,
                             })
                             .collect();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -5695,6 +5696,7 @@ impl ProcessListWindow {
                                     rows_ui,
                                 )));
                                 ui.set_diag_handle_breakdown(report.handle_breakdown.into());
+                                ui.set_diag_hidden_findings(report.hidden_findings as i32);
                             }
                         });
                     });
@@ -5786,6 +5788,50 @@ impl ProcessListWindow {
             let weak_diag = ui.as_weak();
             let runner = run_kernel_diag.clone();
             let sub_diag = sub_handle.clone();
+            // C7: 弹窗内一键重载显卡驱动，与手动按 Win+Ctrl+Shift+B 等价，用于回收图形缓存占用的内核池
+            ui.on_diag_reload_driver({
+                let weak_done = weak_diag.clone();
+                let runner_done = runner.clone();
+                let sub_done = sub_diag.clone();
+                move || {
+                    let Some(ui) = weak_done.upgrade() else {
+                        return;
+                    };
+                    if ui.get_diag_action_busy() {
+                        return;
+                    }
+                    ui.set_diag_action_busy(true);
+                    ui.set_diag_feedback_kind(1);
+                    ui.set_diag_feedback_text("正在重载显卡驱动（屏幕会短暂黑屏闪一下）…".into());
+                    let weak_after = weak_done.clone();
+                    let runner_after = runner_done.clone();
+                    let sub_after = sub_done.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("diag-reload-driver".into())
+                        .spawn(move || {
+                            let resp = find_stutter_core::win32::reload_graphics_driver();
+                            let ok = resp.is_ok();
+                            let msg = match resp {
+                                Ok(()) => "已发出显卡驱动重载请求（屏幕会短暂闪一下），内核池占用稍后自动回落。".to_string(),
+                                Err(e) => e,
+                            };
+                            if ok {
+                                std::thread::sleep(Duration::from_millis(1200));
+                                sub_after.request_sample_now();
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = weak_after.upgrade() {
+                                    ui.set_diag_action_busy(false);
+                                    ui.set_diag_feedback_kind(if ok { 2 } else { 3 });
+                                    ui.set_diag_feedback_text(msg.into());
+                                    if ok && ui.get_diag_visible() {
+                                        runner_after(&ui, false);
+                                    }
+                                }
+                            });
+                        });
+                }
+            });
             ui.on_diag_restart_service(move |services_csv: slint::SharedString, title: slint::SharedString| {
                 let Some(ui) = weak_diag.upgrade() else {
                     return;

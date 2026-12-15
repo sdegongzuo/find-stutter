@@ -2,6 +2,8 @@ pub mod collector;
 pub mod detector;
 pub mod logger;
 pub mod software_root_cause;
+// C7: 系统资源诊断引擎（内核池归因、System 句柄基线、可执行处置建议），供 GUI 与 CLI 共用
+pub mod resource_diag;
 pub mod stack_sampler;
 pub use stack_sampler::{SampleStats, StackSampler};
 pub mod net_tracer;

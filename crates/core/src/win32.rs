@@ -21,6 +21,14 @@ const EVENT_READ_BUF: usize = 64 * 1024;
 
 const MAX_RECORDS: usize = 5000;
 
+
+// C2: 本次开机后经过的秒数（系统单调运行时间），事件落库时据此识别重启后的启动风暴
+pub fn uptime_secs() -> Option<u64> {
+    unsafe { Some(windows::Win32::System::SystemInformation::GetTickCount64() / 1000) }
+}
+
+
+
 /// 各物理网卡的累计收发字节数：`(别名, 已发送, 已接收)`。
 /// 只取一次接口表，不解析 IP 地址；筛选口径与 sysinfo 的 Networks 一致
 /// （无链路速率、未连接、无物理地址的接口，以及同一网卡拆成多个条目的软件接口都不计）。
@@ -107,6 +115,35 @@ fn performance_info() -> Option<windows::Win32::System::ProcessStatus::PERFORMAN
     let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
     unsafe { GetPerformanceInfo(&mut info, size) }.ok()?;
     Some(info)
+}
+
+// C2: 内核池（分页/非分页）与全机句柄总数必须随每次采样落库，Agent 才能回看「当时内核池是多少」。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelPoolSample {
+    pub paged_bytes: u64,
+    pub nonpaged_bytes: u64,
+    pub handle_count: u32,
+    pub process_count: u32,
+}
+
+#[cfg(windows)]
+pub fn kernel_pool_sample() -> Option<KernelPoolSample> {
+    let info = performance_info()?;
+    let page = info.PageSize as u64;
+    if page == 0 {
+        return None;
+    }
+    Some(KernelPoolSample {
+        paged_bytes: (info.KernelPaged as u64).saturating_mul(page),
+        nonpaged_bytes: (info.KernelNonpaged as u64).saturating_mul(page),
+        handle_count: info.HandleCount,
+        process_count: info.ProcessCount,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn kernel_pool_sample() -> Option<KernelPoolSample> {
+    None
 }
 
 pub fn visit_system_handles(mut visit: impl FnMut(u32, usize, u16)) -> Option<()> {
@@ -635,6 +672,60 @@ pub fn trim_process_memory() {
     }
 }
 
+// C7: 一键重载显卡驱动 —— 等价用户按 Win+Ctrl+Shift+B，用于回收图形驱动缓存占用的内核池。
+// 系统会短暂黑屏/闪一下并播放提示音，随后显示恢复，不会终止任何程序。
+#[cfg(windows)]
+pub fn reload_graphics_driver() -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_SHIFT,
+    };
+
+    // Win + Ctrl + Shift + B
+    let combo = [VK_LWIN, VK_CONTROL, VK_SHIFT];
+    let mut events: Vec<INPUT> = combo
+        .iter()
+        .map(|vk| key_event(*vk, false))
+        .collect();
+    events.push(key_event(VIRTUAL_KEY(b'B' as u16), false));
+    events.push(key_event(VIRTUAL_KEY(b'B' as u16), true));
+    events.extend(combo.iter().rev().map(|vk| key_event(*vk, true)));
+
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == events.len() {
+        Ok(())
+    } else {
+        Err("系统拒绝了驱动重载请求（可能被前台窗口拦截），请手动按 Win + Ctrl + Shift + B".into())
+    }
+}
+
+// C7: 单个键盘输入事件（按下/抬起），供 win+ctrl+shift+b 组合键使用
+#[cfg(windows)]
+fn key_event(
+    vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+    up: bool,
+) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reload_graphics_driver() -> Result<(), String> {
+    Err("当前系统不支持".into())
+}
+
 pub fn compact_heaps() {
     use windows::Win32::System::Memory::{
         GetProcessHeap, HeapCompact, HeapOptimizeResources, HeapSetInformation, HEAP_FLAGS,
@@ -938,4 +1029,17 @@ pub fn snapshot_module_addrs(pid: u32) -> Vec<(String, u64, u64)> {
         out.push((path, me.modBaseAddr as u64, me.modBaseSize as u64));
     });
     out
+}
+
+
+#[cfg(test)]
+mod uptime_tests {
+    use super::*;
+
+    // C2: 开机后秒数必须可从系统单调运行时间读取到，事件才能记录距开机多久
+    #[test]
+    fn c2_uptime_secs_is_positive() {
+        let secs = uptime_secs().expect("应能读到开机后秒数");
+        assert!(secs > 0, "uptime_secs={secs}");
+    }
 }

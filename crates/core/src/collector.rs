@@ -5,7 +5,7 @@ use crate::win32::{
 };
 use chrono::Utc;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HANDLE, LPARAM, SetLastError, WPARAM,
@@ -363,6 +363,11 @@ pub struct Collector {
     net_baseline: NetRateBaseline,
     tick: u32,
     fingerprint: ProcessFingerprintSampler,
+
+
+    // C2: 最近一次选中的 top pid，用于卡顿发生前就建立 IO 基线（否则首个 tick 的 IO 速率必为 None）
+    last_top_pids: Vec<u32>,
+    last_fingerprint_refresh: Option<Instant>,
 }
 
 impl Collector {
@@ -385,6 +390,8 @@ impl Collector {
             net_baseline,
             tick: 0,
             fingerprint: ProcessFingerprintSampler::new(),
+            last_top_pids: Vec::new(),
+            last_fingerprint_refresh: None,
         }
     }
 
@@ -444,6 +451,8 @@ impl Collector {
         let (disk_read_bps, disk_write_bps, disk_busy_percent, disk_avg_io_ms) = self.disk.sample();
         let (commit, commit_limit) = commit_bytes().unwrap_or((0, 0));
         let (page_reads_per_sec, context_switches_per_sec) = self.perf.sample();
+        // C2: 内核池与句柄一并采样，诊断才有「当时」的历史可查
+        let pool = crate::win32::kernel_pool_sample().unwrap_or_default();
 
         let cpu_freq = if tick % SLOW_FREQ_TEMP_TICKS == 0 {
             current_cpu_freq_mhz()
@@ -454,6 +463,7 @@ impl Collector {
         let top_processes = if need_processes {
             self.collect_top_processes()
         } else {
+            self.refresh_idle_fingerprints();
             Vec::new()
         };
 
@@ -488,6 +498,9 @@ impl Collector {
             gpu_temp_celsius: None,
             process_count,
             thread_count: 0,
+            kernel_paged_bytes: pool.paged_bytes,
+            kernel_nonpaged_bytes: pool.nonpaged_bytes,
+            handle_count: pool.handle_count,
             top_processes,
         }
     }
@@ -540,7 +553,25 @@ impl Collector {
                 fp.apply_to(p);
             }
         }
+        self.last_top_pids = pids;
+        self.last_fingerprint_refresh = Some(Instant::now());
         top
+    }
+
+
+    // C2: 不采进程列表的 tick 也按约 1s 间隔刷新上次选中的 pid，卡顿一来就能算出真实 IO 速率
+    fn refresh_idle_fingerprints(&mut self) {
+        if self.last_top_pids.is_empty() {
+            return;
+        }
+        if let Some(at) = self.last_fingerprint_refresh {
+            if at.elapsed() < Duration::from_secs(1) {
+                return;
+            }
+        }
+        let pids = self.last_top_pids.clone();
+        let _ = self.fingerprint.sample(&pids);
+        self.last_fingerprint_refresh = Some(Instant::now());
     }
 }
 
@@ -573,4 +604,49 @@ pub fn aggregate_gpu_utilization(per_engine: &[Option<u64>]) -> Option<f32> {
         .iter()
         .fold(0u64, |acc, v| acc.saturating_add(v.unwrap_or(0)));
     Some((sum as f32).min(100.0))
+}
+
+
+#[cfg(test)]
+mod fingerprint_baseline_tests {
+    use super::*;
+
+    fn churn_io() {
+        let path = std::env::temp_dir()
+            .join(format!("find-stutter-io-probe-{}.tmp", std::process::id()));
+        let buf = vec![7u8; 4 * 1024 * 1024];
+        std::fs::write(&path, &buf).unwrap();
+        let back = std::fs::read(&path).unwrap();
+        assert_eq!(back.len(), buf.len());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // C2: 首次采样某 pid 时没有 IO 基线（None），第二次采样必须给出真实速率，事件里才有 IO 可读
+    #[test]
+    fn c2_second_fingerprint_sample_reports_io_rates() {
+        let pid = std::process::id();
+        let mut sampler = ProcessFingerprintSampler::new();
+
+        let first = sampler.sample(&[pid]);
+        assert!(first.get(&pid).unwrap().io_read_bps.is_none());
+
+        churn_io();
+        let second = sampler.sample(&[pid]);
+        let fp = second.get(&pid).unwrap();
+        assert!(fp.io_read_bps.is_some(), "第二次采样必须已有读速率");
+        assert!(fp.io_write_bps.is_some(), "第二次采样必须已有写速率");
+        assert!(fp.io_read_bps.unwrap() > 0, "刚读过 4MB，读速率不应为 0");
+    }
+
+    // C2: 不采进程列表的 tick 也要刷新上次选中的 pid，卡顿到来时才有 IO 基线而不是 None
+    #[test]
+    fn c2_idle_tick_refreshes_remembered_pids() {
+        let mut collector = Collector::new();
+        let pid = std::process::id();
+        collector.last_top_pids = vec![pid];
+        collector.last_fingerprint_refresh = None;
+
+        collector.refresh_idle_fingerprints();
+        assert!(collector.fingerprint.io_prev.contains_key(&pid));
+    }
 }

@@ -30,6 +30,7 @@ windows = { version = "0.101", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_System_ProcessStatus",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 csv = "1.4"

@@ -340,6 +340,15 @@ impl DbReader {
             if has_build_induced {
                 select.push_str(", build_induced");
             }
+            let has_peaks = columns.iter().any(|n| n == "peaks");
+            if has_peaks {
+                select.push_str(", peaks");
+            }
+            // C2: 旧库无 since_boot_secs 列时不查询，界面详情里按未记录处理
+            let has_since_boot = columns.iter().any(|n| n == "since_boot_secs");
+            if has_since_boot {
+                select.push_str(", since_boot_secs");
+            }
             let event_sql = format!(
                 "SELECT {} FROM stutter_events ORDER BY id DESC LIMIT 1",
                 select
@@ -393,6 +402,26 @@ impl DbReader {
                 } else {
                     false
                 };
+                if has_build_induced {
+                    idx += 1;
+                }
+                // C2: 事件窗口内峰值（旧库无 peaks 列或无记录时为 None，不伪造 0）
+                let peaks: Option<find_stutter_core::EventPeaks> = if has_peaks {
+                    row.get::<_, Option<String>>(idx)?
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                } else {
+                    None
+                };
+                if has_peaks {
+                    idx += 1;
+                }
+                // C2: 事件距开机秒数（旧库无列或 NULL 时为 None，不伪造 0）
+                let since_boot_secs: Option<u64> = if has_since_boot {
+                    row.get::<_, Option<i64>>(idx)?
+                        .and_then(|v| u64::try_from(v).ok())
+                } else {
+                    None
+                };
                 let mut event = StutterEvent {
                     id,
                     timestamp,
@@ -406,6 +435,8 @@ impl DbReader {
                     snapshot,
                     culprits,
                     build_induced,
+                    peaks,
+                    since_boot_secs,
                 };
 
 

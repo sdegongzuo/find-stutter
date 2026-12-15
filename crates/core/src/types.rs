@@ -83,6 +83,14 @@ pub struct Sample {
     pub process_count: usize,
     pub thread_count: usize,
 
+    // C2: 内核池与全机句柄（当时值），与卡顿事件一起落库供 Agent 回看
+    #[serde(default)]
+    pub kernel_paged_bytes: u64,
+    #[serde(default)]
+    pub kernel_nonpaged_bytes: u64,
+    #[serde(default)]
+    pub handle_count: u32,
+
 
     #[serde(default)]
     pub top_processes: Vec<ProcessBrief>,
@@ -121,6 +129,9 @@ impl Default for Sample {
             gpu_temp_celsius: None,
             process_count: 0,
             thread_count: 0,
+            kernel_paged_bytes: 0,
+            kernel_nonpaged_bytes: 0,
+            handle_count: 0,
             top_processes: Vec::new(),
         }
     }
@@ -419,6 +430,205 @@ pub struct StutterEvent {
 
     #[serde(default)]
     pub build_induced: bool,
+
+    // C2: 卡顿事件窗口内的资源峰值，Agent 与内置根因分析读事件时能看到「当时最坏」而不是结束瞬间
+    #[serde(default)]
+    pub peaks: Option<EventPeaks>,
+
+    // C2: 事件发生时距本次开机的秒数，用于识别重启后的启动风暴并与日常卡顿区分；旧事件/旧 JSON 没有此字段时为 None
+    #[serde(default)]
+    pub since_boot_secs: Option<u64>,
+}
+
+
+// C2: 开机后这段时间内的卡顿属于启动风暴期（实测有重启后 58 秒、87 秒的事件混在日常卡顿里）
+pub const BOOT_STORM_SECS: u64 = 120;
+
+
+impl StutterEvent {
+
+    // C2: Agent 与界面据此一眼判断该事件是否落在开机后的启动风暴期
+    pub fn in_boot_storm(&self) -> bool {
+        self.since_boot_secs.is_some_and(|s| s <= BOOT_STORM_SECS)
+    }
+}
+
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EventPeaks {
+    #[serde(default)]
+    pub max_cpu_percent: f32,
+    #[serde(default)]
+    pub max_mem_percent: f32,
+    #[serde(default)]
+    pub min_mem_available_mb: u64,
+    #[serde(default)]
+    pub max_commit_bytes: u64,
+    #[serde(default)]
+    pub max_disk_busy_percent: f32,
+    #[serde(default)]
+    pub max_disk_io_ms: f32,
+    #[serde(default)]
+    pub max_disk_read_bps: u64,
+    #[serde(default)]
+    pub max_disk_write_bps: u64,
+    #[serde(default)]
+    pub max_page_reads_per_sec: f32,
+    #[serde(default)]
+    pub max_dpc_percent: f32,
+    #[serde(default)]
+    pub max_interrupt_percent: f32,
+    #[serde(default)]
+    pub max_context_switches_per_sec: f32,
+    #[serde(default)]
+    pub max_net_sent_bps: u64,
+    #[serde(default)]
+    pub max_net_recv_bps: u64,
+    #[serde(default)]
+    pub max_gpu_usage_percent: Option<f32>,
+    #[serde(default)]
+    pub sample_count: u32,
+}
+
+impl EventPeaks {
+
+
+    pub fn observe(&mut self, s: &Sample) {
+        self.sample_count = self.sample_count.saturating_add(1);
+        self.max_cpu_percent = self.max_cpu_percent.max(s.cpu_usage_percent);
+        self.max_mem_percent = self.max_mem_percent.max(s.mem_usage_percent);
+
+
+        if s.mem_available_mb > 0 {
+            self.min_mem_available_mb = if self.min_mem_available_mb == 0 {
+                s.mem_available_mb
+            } else {
+                self.min_mem_available_mb.min(s.mem_available_mb)
+            };
+        }
+        self.max_commit_bytes = self.max_commit_bytes.max(s.commit_bytes);
+        self.max_disk_busy_percent = self.max_disk_busy_percent.max(s.disk_busy_percent);
+        self.max_disk_io_ms = self.max_disk_io_ms.max(s.disk_avg_io_ms);
+        self.max_disk_read_bps = self.max_disk_read_bps.max(s.disk_read_bps);
+        self.max_disk_write_bps = self.max_disk_write_bps.max(s.disk_write_bps);
+        self.max_page_reads_per_sec = self.max_page_reads_per_sec.max(s.page_reads_per_sec);
+        self.max_dpc_percent = self.max_dpc_percent.max(s.dpc_percent);
+        self.max_interrupt_percent = self.max_interrupt_percent.max(s.interrupt_percent);
+        self.max_context_switches_per_sec = self
+            .max_context_switches_per_sec
+            .max(s.context_switches_per_sec);
+        self.max_net_sent_bps = self.max_net_sent_bps.max(s.net_sent_bps);
+        self.max_net_recv_bps = self.max_net_recv_bps.max(s.net_recv_bps);
+        if let Some(g) = s.gpu_usage_percent {
+            self.max_gpu_usage_percent = Some(self.max_gpu_usage_percent.map_or(g, |p| p.max(g)));
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod event_peaks_tests {
+    use super::*;
+
+    // C2: 窗口峰值必须给出「窗口内最坏」而不是最后一个采样，Agent 才能据此定位卡顿原因
+    #[test]
+    fn c2_observe_keeps_window_maxima_and_ignores_unreported_minimum() {
+        let mut peaks = EventPeaks::default();
+        peaks.observe(&Sample {
+            mem_available_mb: 0,
+            ..Default::default()
+        });
+        assert_eq!(peaks.sample_count, 1);
+        assert_eq!(peaks.min_mem_available_mb, 0);
+
+        peaks.observe(&Sample {
+            cpu_usage_percent: 21.4,
+            mem_usage_percent: 62.0,
+            mem_available_mb: 6_100,
+            commit_bytes: 8_000_000_000,
+            disk_busy_percent: 12.0,
+            disk_avg_io_ms: 1.5,
+            disk_read_bps: 900,
+            disk_write_bps: 2_000,
+            page_reads_per_sec: 1.0,
+            dpc_percent: 2.0,
+            interrupt_percent: 3.0,
+            context_switches_per_sec: 1_400.0,
+            net_sent_bps: 700,
+            net_recv_bps: 9_000,
+            gpu_usage_percent: Some(11.0),
+            ..Default::default()
+        });
+        peaks.observe(&Sample {
+            cpu_usage_percent: 84.0,
+            mem_usage_percent: 71.0,
+            mem_available_mb: 900,
+            commit_bytes: 12_000_000_000,
+            disk_busy_percent: 96.0,
+            disk_avg_io_ms: 130.0,
+            disk_read_bps: 20_000,
+            disk_write_bps: 300,
+            page_reads_per_sec: 15_769.0,
+            dpc_percent: 21.0,
+            interrupt_percent: 1.0,
+            context_switches_per_sec: 90_000.0,
+            net_sent_bps: 400,
+            net_recv_bps: 60_000,
+            gpu_usage_percent: Some(4.0),
+            ..Default::default()
+        });
+
+        assert_eq!(peaks.sample_count, 3);
+        assert_eq!(peaks.max_cpu_percent, 84.0);
+        assert_eq!(peaks.max_mem_percent, 71.0);
+        assert_eq!(peaks.min_mem_available_mb, 900);
+        assert_eq!(peaks.max_commit_bytes, 12_000_000_000);
+        assert_eq!(peaks.max_disk_busy_percent, 96.0);
+        assert_eq!(peaks.max_disk_io_ms, 130.0);
+        assert_eq!(peaks.max_disk_read_bps, 20_000);
+        assert_eq!(peaks.max_disk_write_bps, 2_000);
+        assert_eq!(peaks.max_page_reads_per_sec, 15_769.0);
+        assert_eq!(peaks.max_dpc_percent, 21.0);
+        assert_eq!(peaks.max_interrupt_percent, 3.0);
+        assert_eq!(peaks.max_context_switches_per_sec, 90_000.0);
+        assert_eq!(peaks.max_net_sent_bps, 700);
+        assert_eq!(peaks.max_net_recv_bps, 60_000);
+        assert_eq!(peaks.max_gpu_usage_percent, Some(11.0));
+    }
+
+    // C2: 旧库旧 JSON 没有 peaks 字段时必须仍能解析成无峰值，而不是解析失败丢事件
+    #[test]
+    fn c2_event_without_peaks_deserializes_as_none() {
+        let mut old = serde_json::to_value(StutterEvent::default()).unwrap();
+        old.as_object_mut().unwrap().remove("peaks");
+        let event: StutterEvent = serde_json::from_value(old).unwrap();
+        assert!(event.peaks.is_none());
+    }
+
+    // C2: 开机后 120 秒内（含 120）算启动风暴期，超过或旧事件无记录（None）都不算
+    #[test]
+    fn c2_in_boot_storm_checks_since_boot_threshold() {
+        let at = |secs: Option<u64>| StutterEvent {
+            since_boot_secs: secs,
+            ..Default::default()
+        };
+        assert!(at(Some(0)).in_boot_storm());
+        assert!(at(Some(58)).in_boot_storm());
+        assert!(at(Some(87)).in_boot_storm());
+        assert!(at(Some(BOOT_STORM_SECS)).in_boot_storm());
+        assert!(!at(Some(BOOT_STORM_SECS + 1)).in_boot_storm());
+        assert!(!at(None).in_boot_storm());
+    }
+
+    // C2: 旧 JSON 没有 since_boot_secs 字段时按 None 解析，不丢事件
+    #[test]
+    fn c2_event_without_since_boot_deserializes_as_none() {
+        let mut old = serde_json::to_value(StutterEvent::default()).unwrap();
+        old.as_object_mut().unwrap().remove("since_boot_secs");
+        let event: StutterEvent = serde_json::from_value(old).unwrap();
+        assert_eq!(event.since_boot_secs, None);
+        assert!(!event.in_boot_storm());
+    }
 }
 
 

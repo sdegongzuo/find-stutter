@@ -125,6 +125,17 @@ pub fn event_to_json(e: &StutterEvent) -> Value {
 
     m.insert("build_induced".into(), json!(e.build_induced));
     m.insert("culprits".into(), culprits_json(&e.culprits));
+    // C2: 事件距开机秒数与是否处于启动风暴期直接输出给 Agent；旧事件为 null / false
+    m.insert("since_boot_secs".into(), json!(e.since_boot_secs));
+    m.insert("in_boot_storm".into(), json!(e.in_boot_storm()));
+    // C2: 事件窗口内峰值直接输出给 Agent；旧事件无峰值为 null，不伪造 0
+    m.insert(
+        "peaks".into(),
+        e.peaks
+            .as_ref()
+            .and_then(|p| serde_json::to_value(p).ok())
+            .unwrap_or(Value::Null),
+    );
 
 
     m.insert(
@@ -197,6 +208,9 @@ pub fn samples_json(
                 "dpc_percent": opt_f32(r.dpc_percent),
                 "interrupt_percent": opt_f32(r.interrupt_percent),
                 "context_switches_per_sec": r.context_switches_per_sec.unwrap_or(0),
+                "kernel_paged_bytes": r.kernel_paged_bytes,
+                "kernel_nonpaged_bytes": r.kernel_nonpaged_bytes,
+                "handle_count": r.handle_count,
             })
         })
         .collect();
@@ -327,4 +341,50 @@ pub fn config_json() -> Value {
         "db_path": db_path,
         "config": serde_json::to_value(&cfg).unwrap_or(Value::Null),
     })
+}
+
+
+#[cfg(test)]
+mod event_json_tests {
+    use super::*;
+    use find_stutter_core::EventPeaks;
+
+    // C2: Agent 通过 CLI 读事件时 peaks 以字段原样输出；旧事件无峰值为 null 而非伪造 0
+    #[test]
+    fn c2_event_to_json_exposes_peaks_or_null() {
+        let mut event = StutterEvent::default();
+        assert!(event_to_json(&event).get("peaks").is_some_and(Value::is_null));
+
+        event.peaks = Some(EventPeaks {
+            max_cpu_percent: 84.0,
+            min_mem_available_mb: 900,
+            max_dpc_percent: 21.0,
+            max_gpu_usage_percent: Some(4.0),
+            sample_count: 12,
+            ..Default::default()
+        });
+        let v = event_to_json(&event);
+        let peaks = v.get("peaks").expect("应有 peaks 字段");
+        assert_eq!(peaks["max_cpu_percent"], json!(84.0));
+        assert_eq!(peaks["min_mem_available_mb"], json!(900));
+        assert_eq!(peaks["max_dpc_percent"], json!(21.0));
+        assert_eq!(peaks["max_gpu_usage_percent"], json!(4.0));
+        assert_eq!(peaks["sample_count"], json!(12));
+    }
+
+    // C2: Agent 通过 CLI 读事件时 since_boot_secs 原样输出、in_boot_storm 按 120 秒阈值判定；旧事件为 null / false
+    #[test]
+    fn c2_event_to_json_exposes_since_boot_secs_and_boot_storm_flag() {
+        let mut event = StutterEvent::default();
+        let v = event_to_json(&event);
+        assert!(v.get("since_boot_secs").is_some_and(Value::is_null));
+        assert_eq!(v["in_boot_storm"], json!(false));
+
+        for (secs, storm) in [(0u64, true), (58, true), (87, true), (120, true), (121, false), (3600, false)] {
+            event.since_boot_secs = Some(secs);
+            let v = event_to_json(&event);
+            assert_eq!(v["since_boot_secs"], json!(secs), "secs={secs}");
+            assert_eq!(v["in_boot_storm"], json!(storm), "secs={secs}");
+        }
+    }
 }

@@ -362,9 +362,12 @@ impl AnalysisWindow {
                 }
             }
             ui.set_event_process_names(ModelRc::from(Rc::new(VecModel::from(names))));
-            ui.set_event_detail(format!("{} · {} · {}\n触发条件　{}",
+            // C2: 详情末尾追加事件距开机时长，开机后 120 秒内标注启动风暴期，Agent/用户一眼识别
+            let boot_note = event.since_boot_secs.map(format_boot_note).unwrap_or_default();
+            ui.set_event_detail(format!("{} · {} · {}\n触发条件　{}{}",
                 event.time_local, event.severity_cn, analytics::format_duration(event.duration_ms),
-                if event.causes_text.is_empty() { "未记录" } else { &event.causes_text }).into());
+                if event.causes_text.is_empty() { "未记录" } else { &event.causes_text },
+                boot_note).into());
             ui.set_history_sample("正在读取事件快照…".into());
             set_resource_marker(&ui, &refresh_select.hover.lock().unwrap());
             let db = refresh_select.db.clone();
@@ -1599,7 +1602,23 @@ fn event_evidence(db: &std::path::Path, id: i64) -> String {
     let Ok(conn) = analytics::open_readonly(db) else { return "事件快照读取失败".into() };
     let snapshot = read_event_json(&conn, id, "SELECT snapshot FROM stutter_events WHERE id = ?1");
     let culprits = read_event_json(&conn, id, "SELECT culprits FROM stutter_events WHERE id = ?1");
-    format_event_evidence(snapshot.as_ref(), culprits.as_ref())
+    let peaks = read_event_json(&conn, id, "SELECT peaks FROM stutter_events WHERE id = ?1");
+    format_event_evidence(snapshot.as_ref(), culprits.as_ref(), peaks.as_ref())
+}
+
+// C2: 详情里的开机时长文案：<=120 秒标注启动风暴期，其余写开机后 X 小时 Y 分/X 分 Y 秒
+fn format_boot_note(secs: u64) -> String {
+    if secs <= find_stutter_core::types::BOOT_STORM_SECS {
+        if secs < 60 {
+            format!("\n开机后 {} 秒（启动风暴期）", secs)
+        } else {
+            format!("\n开机后 {} 分 {} 秒（启动风暴期）", secs / 60, secs % 60)
+        }
+    } else if secs < 3600 {
+        format!("\n开机后 {} 分 {} 秒", secs / 60, secs % 60)
+    } else {
+        format!("\n开机后 {} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 fn read_event_json(conn: &rusqlite::Connection, id: i64, sql: &str) -> Option<serde_json::Value> {
@@ -1607,7 +1626,7 @@ fn read_event_json(conn: &rusqlite::Connection, id: i64, sql: &str) -> Option<se
     serde_json::from_str(&raw).ok()
 }
 
-fn format_event_evidence(snapshot: Option<&serde_json::Value>, culprits: Option<&serde_json::Value>) -> String {
+fn format_event_evidence(snapshot: Option<&serde_json::Value>, culprits: Option<&serde_json::Value>, peaks: Option<&serde_json::Value>) -> String {
     let metric = |field: &str| snapshot.and_then(|s| s.get(field)).and_then(|v| v.as_f64());
     let mut metrics = Vec::new();
     for (field, label) in [("cpu_usage", "CPU"), ("mem_usage_percent", "内存"), ("gpu_usage", "GPU")] {
@@ -1620,8 +1639,32 @@ fn format_event_evidence(snapshot: Option<&serde_json::Value>, culprits: Option<
         Some(format!("{}（PID {}）{}", p.get("name")?.as_str()?, p.get("pid")?.as_u64()?,
             p.get("handle_count")?.as_u64()?))
     }).collect::<Vec<_>>();
-    format!("当时采样　{}\n内核池及全机句柄　当时未采集\n已记录的进程句柄　{}",
+    // C2: 窗口内峰值（卡顿期间最坏值）与结束时快照分开显示，避免把恢复后的采样误读为现场
+    let peaks_text = peaks.and_then(|p| {
+        let num = |f: &str| p.get(f).and_then(|v| v.as_f64());
+        let mut parts = Vec::new();
+        if let Some(v) = num("max_cpu_percent") { parts.push(format!("CPU {v:.1}%")); }
+        if let Some(v) = num("max_mem_percent") { parts.push(format!("内存 {v:.1}%")); }
+        if let Some(v) = num("max_disk_busy_percent") { parts.push(format!("磁盘忙 {v:.1}%")); }
+        if let Some(v) = num("max_disk_io_ms") { parts.push(format!("IO 延迟 {v:.1}ms")); }
+        if let Some(v) = num("max_disk_read_bps") { parts.push(format!("磁盘读 {}/s", fmt_bytes(v))); }
+        if let Some(v) = num("max_disk_write_bps") { parts.push(format!("磁盘写 {}/s", fmt_bytes(v))); }
+        if let Some(v) = num("max_page_reads_per_sec") { parts.push(format!("硬缺页 {v:.0}/s")); }
+        if let Some(v) = num("max_context_switches_per_sec") { parts.push(format!("上下文切换 {v:.0}/s")); }
+        if let Some(v) = num("max_net_recv_bps") { parts.push(format!("网络接收 {}/s", fmt_bytes(v))); }
+        if let Some(v) = num("max_net_sent_bps") { parts.push(format!("网络发送 {}/s", fmt_bytes(v))); }
+        if let Some(v) = num("max_dpc_percent") { parts.push(format!("DPC {v:.1}%")); }
+        if let Some(v) = num("max_interrupt_percent") { parts.push(format!("中断 {v:.1}%")); }
+        if let Some(v) = num("sample_count") { parts.push(format!("共 {v:.0} 个采样")); }
+        if parts.is_empty() { None } else { Some(parts.join("  ")) }
+    });
+    let peaks_line = match peaks_text {
+        Some(t) => format!("窗口内峰值　{t}"),
+        None => "窗口内峰值　这条旧事件未记录".to_string(),
+    };
+    format!("结束时采样　{}\n{}\n内核池及全机句柄　当时未采集\n已记录的进程句柄　{}",
         if metrics.is_empty() { "当时未采集".into() } else { metrics.join("  ") },
+        peaks_line,
         if handles.is_empty() { "当时未采集".into() } else { handles.join("、") })
 }
 
@@ -1715,4 +1758,22 @@ fn export_current_range(db_path: &PathBuf, range: &TimeRange) -> anyhow::Result<
     analytics::ensure_indexes(&conn).ok();
     analytics::export_events_csv(&conn, range, &path)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+
+#[cfg(test)]
+mod boot_note_tests {
+    use super::*;
+
+    // C2: 详情里的开机时长说明：120 秒内含 120 标启动风暴期，分钟/秒与小時間分钟格式化正确
+    #[test]
+    fn c2_format_boot_note_marks_boot_storm_and_formats_duration() {
+        assert_eq!(format_boot_note(58), "\n开机后 58 秒（启动风暴期）");
+        assert_eq!(format_boot_note(87), "\n开机后 1 分 27 秒（启动风暴期）");
+        assert_eq!(format_boot_note(60), "\n开机后 1 分 0 秒（启动风暴期）");
+        assert_eq!(format_boot_note(120), "\n开机后 2 分 0 秒（启动风暴期）");
+        assert_eq!(format_boot_note(121), "\n开机后 2 分 1 秒");
+        assert_eq!(format_boot_note(3600), "\n开机后 1 小时 0 分");
+        assert_eq!(format_boot_note(7385), "\n开机后 2 小时 3 分");
+    }
 }

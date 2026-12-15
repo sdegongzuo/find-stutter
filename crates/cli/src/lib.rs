@@ -1,4 +1,5 @@
 pub mod compare;
+pub mod diagnose;
 pub mod elevate;
 pub mod maintenance;
 pub mod process_snapshot;
@@ -31,10 +32,12 @@ pub enum Commands {
 
     Events {
 
+        /// C2: 起始时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         from: Option<String>,
 
 
+        /// C2: 结束时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         to: Option<String>,
 
@@ -46,10 +49,12 @@ pub enum Commands {
 
     Samples {
 
+        /// C2: 起始时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         from: Option<String>,
 
 
+        /// C2: 结束时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         to: Option<String>,
 
@@ -61,10 +66,12 @@ pub enum Commands {
 
     Analysis {
 
+        /// C2: 起始时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         from: Option<String>,
 
 
+        /// C2: 结束时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         to: Option<String>,
     },
@@ -128,13 +135,18 @@ pub enum Commands {
         from_window: bool,
     },
 
+    /// 无头系统资源诊断：读取当前内核池/System 句柄，给出归因与可执行处置建议（JSON）
+    Diagnose,
+
 
     Export {
 
+        /// C2: 起始时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         from: String,
 
 
+        /// C2: 结束时间；不带时区按本机本地时间（Asia/Shanghai）解析，如 "2026-12-14" 或 "2026-12-14 19:00"；带偏移的 RFC3339 按其自身偏移解析
         #[arg(long)]
         to: String,
 
@@ -264,12 +276,33 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
             Ok(DispatchOutcome::Done)
         }
 
+        Some(Commands::Diagnose) => {
+            let (v, code) = diagnose::diagnose_json();
+            println_json(&v);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(DispatchOutcome::Done)
+        }
+
         Some(Commands::Export { from, to, output }) => {
+            // C2: export_csv 按 UTC RFC3339 字符串比较时间，这里先把本地时间/RFC3339 统一换算成与落库一致的 UTC 串
+            let parse_export_bound = |flag: &str, raw: &str| -> String {
+                match timeparse::export_bound_utc_rfc3339(raw) {
+                    Some(bound) => bound,
+                    None => {
+                        eprintln!("无法解析 {} \"{}\"（支持 YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS] 按本机本地时间，或带偏移的 RFC3339）", flag, raw);
+                        std::process::exit(1);
+                    }
+                }
+            };
+            let from_utc = parse_export_bound("--from", from);
+            let to_utc = parse_export_bound("--to", to);
 
             let config = find_stutter_core::Config::load("config.toml").unwrap_or_default();
             match find_stutter_core::Logger::new(&config.storage) {
                 Ok(logger) => {
-                    if let Err(e) = logger.export_csv(from, to, output) {
+                    if let Err(e) = logger.export_csv(&from_utc, &to_utc, output) {
                         eprintln!("导出失败: {}", e);
                         std::process::exit(1);
                     } else {
@@ -309,4 +342,25 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
 
 fn println_json(v: &serde_json::Value) {
     println!("{}", serde_json::to_string(v).unwrap_or_default());
+}
+
+
+#[cfg(test)]
+mod cli_help_tests {
+    use super::*;
+
+    // C2: 带 --from/--to 的子命令帮助里必须展示时间按本机本地时间（Asia/Shanghai）解析及 RFC3339 自身偏移的说明，Agent 才能直接照用
+    #[test]
+    fn c2_time_args_doc_is_shown_in_help() {
+        for sub in ["events", "samples", "analysis", "export"] {
+            let err = try_parse_args_from(["find-stutter", sub, "--help"])
+                .expect_err("--help 应返回展示帮助的 clap 错误");
+            let help = err.to_string();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{sub}: {help}");
+            assert!(help.contains("--from"), "{sub} 缺少 --from: {help}");
+            assert!(help.contains("--to"), "{sub} 缺少 --to: {help}");
+            assert!(help.contains("Asia/Shanghai"), "{sub} 缺少本地时区说明: {help}");
+            assert!(help.contains("RFC3339"), "{sub} 缺少 RFC3339 说明: {help}");
+        }
+    }
 }
