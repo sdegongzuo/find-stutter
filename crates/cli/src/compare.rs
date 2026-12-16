@@ -691,7 +691,7 @@ fn read_process_net_map(conn_opt: &mut Option<rusqlite::Connection>) -> HashMap<
     let Some((true, current_session)) = status else {
         return HashMap::new();
     };
-    let since = now.timestamp() - 60;
+    let since = now.timestamp() - 180;
     let rate_since = now.timestamp() - 5;
     let Ok(mut stmt) = conn.prepare(
         "SELECT pid, sent_bps, recv_bps, sent_total, recv_total, ts, session_id \

@@ -95,7 +95,7 @@ pub fn daily_process_traffic(
 
 
 const SAMPLE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-const HEARTBEAT_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
+const HEARTBEAT_FALLBACK_INTERVAL: Duration = Duration::from_secs(8);
 
 
 fn events_has_column(conn: &Connection, column: &str) -> bool {

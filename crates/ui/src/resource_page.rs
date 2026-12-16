@@ -1939,6 +1939,7 @@ fn inspect_live(db: &Path, event_id: i64, instance: Option<i64>) -> Result<(), S
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|err| format!("打不开记录：{err}"))?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(800));
+    let _ = conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0;");
     let detail = resource_store::event_detail_json(&conn, event_id).map_err(|err| format!("读异常失败：{err}"))?;
     let actors = detail.get("actors").and_then(|item| item.as_array()).cloned().unwrap_or_default();
     let actor = pick_subject(&actors, instance)?;

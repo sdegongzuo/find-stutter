@@ -98,13 +98,13 @@ const MIN_MANUAL_SAMPLE_GAP: Duration = Duration::from_millis(500);
 const NET_WINDOW_SECS: i64 = 5;
 
 
-const TOTAL_WINDOW_SECS: i64 = 60;
+const TOTAL_WINDOW_SECS: i64 = 180;
 
 
 const NET_STALE_SECS: i64 = 15;
 
 
-const NET_HEARTBEAT_STALE_SECS: i64 = 5;
+const NET_HEARTBEAT_STALE_SECS: i64 = 10;
 
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -260,12 +260,7 @@ impl ProcessNetReader {
         }
 
 
-        if max_ts.is_some() && !fresh {
-            return (HashMap::new(), false);
-        }
-
-
-        if max_ts.is_none() {
+        if !fresh {
             let heartbeat_ok = conn
                 .query_row(
                     "SELECT timestamp FROM service_heartbeat WHERE id = 1",
@@ -285,9 +280,9 @@ impl ProcessNetReader {
 
         let mut out: HashMap<u32, ProcessNetStat> = acc
             .into_iter()
-            .map(|(pid, (sum, n, latest_bps, total, _, _))| {
+            .map(|(pid, (sum, n, _latest_bps, total, _, _))| {
 
-                let bps = if n > 0 { sum / u64::from(n) } else { latest_bps };
+                let bps = if n > 0 { sum / u64::from(n) } else { 0 };
                 (pid, ProcessNetStat { bps, total })
             })
             .collect();

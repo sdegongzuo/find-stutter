@@ -19,7 +19,9 @@ fn collect_loop(db_path: &str) {
         return;
     };
     let _ = conn.busy_timeout(Duration::from_millis(800));
-    let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0;",
+    );
     if let Err(err) = resource_store::ensure_schema(&conn) {
         log::warn!("使用场景采集建表失败: {err}");
         return;

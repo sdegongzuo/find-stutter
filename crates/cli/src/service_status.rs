@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 pub const SERVICE_NAME: &str = "FindStutter";
 
 
-const HEARTBEAT_STALE_SECS: i64 = 5;
+const HEARTBEAT_STALE_SECS: i64 = 10;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

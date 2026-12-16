@@ -44,21 +44,36 @@ fn net_status_change(prev: bool, now: bool) -> Option<bool> {
 }
 
 
-fn net_rows(
+const NET_IDLE_KEEPALIVE_SECS: i64 = 120;
+
+fn filter_net_rows(
+    now_ts: i64,
     rates: &[find_stutter_core::NetRate],
+    last_written: &mut HashMap<(u32, u64), (i64, bool)>,
 ) -> Vec<find_stutter_core::logger::ProcessNetRow> {
-    rates
-        .iter()
-        .map(|r| find_stutter_core::logger::ProcessNetRow {
-            pid: r.pid,
-            session_id: r.session_id,
-            process_start_100ns: r.process_start_100ns,
-            sent_bps: r.sent_bps,
-            recv_bps: r.recv_bps,
-            sent_session_total_bytes: r.sent_session_total_bytes,
-            recv_session_total_bytes: r.recv_session_total_bytes,
-        })
-        .collect()
+    let mut out = Vec::new();
+    for r in rates {
+        let active = r.sent_bps > 0 || r.recv_bps > 0;
+        let key = (r.pid, r.process_start_100ns);
+        let (prev_ts, was_active) = last_written.get(&key).copied().unwrap_or((i64::MIN, false));
+        let due = active
+            || was_active
+            || prev_ts == i64::MIN
+            || now_ts.saturating_sub(prev_ts) >= NET_IDLE_KEEPALIVE_SECS;
+        if due {
+            last_written.insert(key, (now_ts, active));
+            out.push(find_stutter_core::logger::ProcessNetRow {
+                pid: r.pid,
+                session_id: r.session_id,
+                process_start_100ns: r.process_start_100ns,
+                sent_bps: r.sent_bps,
+                recv_bps: r.recv_bps,
+                sent_session_total_bytes: r.sent_session_total_bytes,
+                recv_session_total_bytes: r.recv_session_total_bytes,
+            });
+        }
+    }
+    out
 }
 
 
@@ -181,6 +196,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let mut net_process_names = HashMap::new();
 
     let mut net_pid_names: HashMap<u32, String> = HashMap::new();
+    let mut net_last_written: HashMap<(u32, u64), (i64, bool)> = HashMap::new();
 
 
     let mut net_enabled = net_tracer.enabled();
@@ -442,6 +458,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             let net_tick = net_tracer.take_rates(instance_snapshot.as_ref());
             if !net_tick.reused_pids.is_empty() {
                 net_process_names.retain(|(pid, _), _| !net_tick.reused_pids.contains(pid));
+                net_last_written.retain(|(pid, _), _| !net_tick.reused_pids.contains(pid));
                 for pid in &net_tick.reused_pids {
                     net_pid_names.remove(pid);
                 }
@@ -452,8 +469,11 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 ));
             }
             if !net_tick.rates.is_empty() {
-                let rows = net_rows(&net_tick.rates);
-                logger.write_process_net(sample.timestamp.timestamp(), &rows);
+                let ts = sample.timestamp.timestamp();
+                let rows = filter_net_rows(ts, &net_tick.rates, &mut net_last_written);
+                if !rows.is_empty() {
+                    logger.write_process_net(ts, &rows);
+                }
                 let active: Vec<_> = net_tick
                     .rates
                     .iter()
@@ -494,6 +514,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
                 net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
                 net_process_names.retain(|(pid, start), _| alive.get(pid) == Some(start));
+                net_last_written.retain(|(pid, start), _| alive.get(pid) == Some(start));
                 net_pid_names.retain(|pid, _| alive.contains_key(pid));
             }
             if count % net_status_every == 0 {
@@ -506,6 +527,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             let alive = collector.process_instances();
             net_tracer.retain_alive(&|pid| alive.contains_key(&pid));
             net_process_names.retain(|(pid, start), _| alive.get(pid) == Some(start));
+            net_last_written.retain(|(pid, start), _| alive.get(pid) == Some(start));
             net_pid_names.retain(|pid, _| alive.contains_key(pid));
         }
 
@@ -747,4 +769,37 @@ pub fn run_scm() -> anyhow::Result<()> {
     Err(anyhow::anyhow!(
         "Windows service mode is only available on Windows; use `run` instead"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rate(pid: u32, sent: u64, recv: u64, total: u64) -> find_stutter_core::NetRate {
+        find_stutter_core::NetRate {
+            pid,
+            session_id: 1,
+            process_start_100ns: 100,
+            sent_bps: sent,
+            recv_bps: recv,
+            sent_delta_bytes: sent,
+            recv_delta_bytes: recv,
+            local_sent_delta_bytes: 0,
+            local_recv_delta_bytes: 0,
+            sent_session_total_bytes: total,
+            recv_session_total_bytes: 0,
+        }
+    }
+
+    #[test]
+    // C2: 空闲进程在补一条零速率行后不再每秒重写，超过保活窗口再刷新一次以保住累计流量。
+    fn filter_net_rows_skips_idle_until_keepalive() {
+        let mut last = HashMap::new();
+        assert_eq!(filter_net_rows(1000, &[rate(1, 500, 0, 500)], &mut last).len(), 1);
+        assert_eq!(filter_net_rows(1001, &[rate(1, 0, 0, 500)], &mut last).len(), 1);
+        assert_eq!(filter_net_rows(1002, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
+        assert_eq!(filter_net_rows(1120, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
+        assert_eq!(filter_net_rows(1121, &[rate(1, 0, 0, 500)], &mut last).len(), 1);
+        assert_eq!(filter_net_rows(1122, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
+    }
 }

@@ -4,7 +4,8 @@ use crate::resource_history::{
 };
 use crate::resource_trend::{diagnose_trend, TrendMetric, TrendPoint};
 use crate::resource_track::{
-    decode_process_series, decode_system_series, PersistActor, PersistSnapshot,
+    decode_process_series, decode_system_series, encode_process_series, encode_system_series,
+    PersistActor, PersistSnapshot,
 };
 use crate::types::ResourceTrackConfig;
 use chrono::{DateTime, Utc};
@@ -14,8 +15,16 @@ use std::collections::HashMap;
 
 // C2: 写库持续失败时最多留这么多待写事件重试，避免内存无限增长。
 const MAX_PENDING_WRITES: usize = 128;
-// C2: 同一个进程实例五分钟内不重复写 process_instances，退出或第一次见到时仍要写。
-const INSTANCE_FLUSH_GAP_MS: i64 = 300_000;
+// C2: 同一个进程实例十五分钟内不重复写 process_instances，退出或第一次见到时仍要写。
+const INSTANCE_FLUSH_GAP_MS: i64 = 900_000;
+// C2: 进行中的异常只追加新点，攒到这么多点才固化成一块，避免每次 flush 重写整段曲线。
+const SERIES_TAIL_POINTS: usize = 180;
+const SERIES_TABLES: [&str; 4] = [
+    "resource_anomaly_series",
+    "resource_anomaly_series_chunk",
+    "resource_anomaly_series_tail",
+    "resource_anomaly_series_meta",
+];
 const CODEC_ZLIB_P1: i64 = 11;
 const CODEC_ZLIB_S1: i64 = 12;
 const CODEC_ZLIB_H1: i64 = 11;
@@ -128,6 +137,32 @@ CREATE TABLE IF NOT EXISTS resource_anomaly_series (
     blob BLOB NOT NULL,
     PRIMARY KEY (event_id, instance_id)
 );
+-- C2: 进行中的异常每 5 秒重发一次快照。曲线按增量追加，只把新点写进小表，
+-- 避免每次都把整段几十 KB 的曲线重新压一遍写一遍。
+CREATE TABLE IF NOT EXISTS resource_anomaly_series_chunk (
+    event_id INTEGER NOT NULL REFERENCES resource_anomaly_events(id) ON DELETE CASCADE,
+    instance_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    codec INTEGER NOT NULL,
+    blob BLOB NOT NULL,
+    PRIMARY KEY (event_id, instance_id, seq)
+);
+CREATE TABLE IF NOT EXISTS resource_anomaly_series_tail (
+    event_id INTEGER NOT NULL REFERENCES resource_anomaly_events(id) ON DELETE CASCADE,
+    instance_id INTEGER NOT NULL,
+    codec INTEGER NOT NULL,
+    blob BLOB NOT NULL,
+    PRIMARY KEY (event_id, instance_id)
+);
+CREATE TABLE IF NOT EXISTS resource_anomaly_series_meta (
+    event_id INTEGER NOT NULL REFERENCES resource_anomaly_events(id) ON DELETE CASCADE,
+    instance_id INTEGER NOT NULL,
+    first_ts INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL,
+    points INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (event_id, instance_id)
+);
 CREATE TABLE IF NOT EXISTS resource_minute_blocks (
     minute_ms INTEGER PRIMARY KEY,
     flags INTEGER NOT NULL,
@@ -229,6 +264,17 @@ pub fn apply_snapshot_cached(
 ) -> anyhow::Result<i64> {
     ensure_schema(conn)?;
     let tx = conn.unchecked_transaction()?;
+    let (event_id, touches) = apply_snapshot_in_tx(&tx, snap, cache)?;
+    tx.commit()?;
+    cache.accept(&touches);
+    Ok(event_id)
+}
+
+fn apply_snapshot_in_tx(
+    tx: &Connection,
+    snap: &PersistSnapshot,
+    cache: &InstanceWriteCache,
+) -> anyhow::Result<(i64, Vec<InstanceTouch>)> {
     tx.execute(
         "INSERT INTO resource_anomaly_events (
             track_key, prev_track_key, started_ms, triggered_ms, last_triggered_ms,
@@ -310,31 +356,140 @@ pub fn apply_snapshot_cached(
     let mut ids: Vec<(u32, u64, u32, i64)> = Vec::new();
     let mut touches: Vec<InstanceTouch> = Vec::new();
     for actor in &snap.actors {
-        let touch = resolve_actor(&tx, cache, actor)?;
+        let touch = resolve_actor(tx, cache, actor)?;
         ids.push((actor.pid, actor.created_at, actor.generation, touch.id));
         touches.push(touch);
     }
-    tx.execute("DELETE FROM resource_anomaly_actors WHERE event_id = ?1", [event_id])?;
-    tx.execute("DELETE FROM resource_anomaly_series WHERE event_id = ?1", [event_id])?;
+    // C2: 保留已有参与者行并就地更新，只在参与者被移出事件时删除，避免每次 flush 重建全部索引页。
+    let mut old_actor_ids: Vec<i64> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached("SELECT instance_id FROM resource_anomaly_actors WHERE event_id = ?1")?;
+        let rows = stmt.query_map([event_id], |r| r.get::<_, i64>(0))?;
+        for row in rows {
+            old_actor_ids.push(row?);
+        }
+    }
+    for old_id in old_actor_ids {
+        if !ids.iter().any(|row| row.3 == old_id) {
+            tx.execute(
+                "DELETE FROM resource_anomaly_actors WHERE event_id = ?1 AND instance_id = ?2",
+                params![event_id, old_id],
+            )?;
+            for table in SERIES_TABLES {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE event_id = ?1 AND instance_id = ?2"),
+                    params![event_id, old_id],
+                )?;
+            }
+        }
+    }
+    let mut upsert_actor = tx.prepare_cached(
+        "INSERT INTO resource_anomaly_actors (
+            event_id, instance_id, role, subject, parent_instance_id, parent_link,
+            exited, recovered, born_in_window, data_complete, attribution,
+            handles_start, handles_peak, handles_end, handles_peak_ms, handles_growth, handles_released, handles_released_on_exit,
+            commit_start, commit_peak, commit_end, commit_peak_ms, commit_growth, commit_released, commit_released_on_exit,
+            threads_start, threads_peak, threads_end, threads_peak_ms, threads_growth, threads_released,
+            ws_start, ws_peak, ws_end, private_ws_start, private_ws_peak, private_ws_end,
+            cpu_peak_x100, tree_handles_peak, tree_handles_peak_ms, tree_handles_growth,
+            tree_commit_peak, tree_commit_peak_ms, tree_commit_growth, rank_handles
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(event_id, instance_id) DO UPDATE SET
+            role=excluded.role,
+            subject=excluded.subject,
+            parent_instance_id=excluded.parent_instance_id,
+            parent_link=excluded.parent_link,
+            exited=excluded.exited,
+            recovered=excluded.recovered,
+            born_in_window=excluded.born_in_window,
+            data_complete=excluded.data_complete,
+            attribution=excluded.attribution,
+            handles_start=excluded.handles_start,
+            handles_peak=excluded.handles_peak,
+            handles_end=excluded.handles_end,
+            handles_peak_ms=excluded.handles_peak_ms,
+            handles_growth=excluded.handles_growth,
+            handles_released=excluded.handles_released,
+            handles_released_on_exit=excluded.handles_released_on_exit,
+            commit_start=excluded.commit_start,
+            commit_peak=excluded.commit_peak,
+            commit_end=excluded.commit_end,
+            commit_peak_ms=excluded.commit_peak_ms,
+            commit_growth=excluded.commit_growth,
+            commit_released=excluded.commit_released,
+            commit_released_on_exit=excluded.commit_released_on_exit,
+            threads_start=excluded.threads_start,
+            threads_peak=excluded.threads_peak,
+            threads_end=excluded.threads_end,
+            threads_peak_ms=excluded.threads_peak_ms,
+            threads_growth=excluded.threads_growth,
+            threads_released=excluded.threads_released,
+            ws_start=excluded.ws_start,
+            ws_peak=excluded.ws_peak,
+            ws_end=excluded.ws_end,
+            private_ws_start=excluded.private_ws_start,
+            private_ws_peak=excluded.private_ws_peak,
+            private_ws_end=excluded.private_ws_end,
+            cpu_peak_x100=excluded.cpu_peak_x100,
+            tree_handles_peak=excluded.tree_handles_peak,
+            tree_handles_peak_ms=excluded.tree_handles_peak_ms,
+            tree_handles_growth=excluded.tree_handles_growth,
+            tree_commit_peak=excluded.tree_commit_peak,
+            tree_commit_peak_ms=excluded.tree_commit_peak_ms,
+            tree_commit_growth=excluded.tree_commit_growth,
+            rank_handles=excluded.rank_handles
+        WHERE role IS NOT excluded.role
+           OR subject IS NOT excluded.subject
+           OR parent_instance_id IS NOT excluded.parent_instance_id
+           OR parent_link IS NOT excluded.parent_link
+           OR exited IS NOT excluded.exited
+           OR recovered IS NOT excluded.recovered
+           OR born_in_window IS NOT excluded.born_in_window
+           OR data_complete IS NOT excluded.data_complete
+           OR attribution IS NOT excluded.attribution
+           OR handles_start IS NOT excluded.handles_start
+           OR handles_peak IS NOT excluded.handles_peak
+           OR handles_end IS NOT excluded.handles_end
+           OR handles_peak_ms IS NOT excluded.handles_peak_ms
+           OR handles_growth IS NOT excluded.handles_growth
+           OR handles_released IS NOT excluded.handles_released
+           OR handles_released_on_exit IS NOT excluded.handles_released_on_exit
+           OR commit_start IS NOT excluded.commit_start
+           OR commit_peak IS NOT excluded.commit_peak
+           OR commit_end IS NOT excluded.commit_end
+           OR commit_peak_ms IS NOT excluded.commit_peak_ms
+           OR commit_growth IS NOT excluded.commit_growth
+           OR commit_released IS NOT excluded.commit_released
+           OR commit_released_on_exit IS NOT excluded.commit_released_on_exit
+           OR threads_start IS NOT excluded.threads_start
+           OR threads_peak IS NOT excluded.threads_peak
+           OR threads_end IS NOT excluded.threads_end
+           OR threads_peak_ms IS NOT excluded.threads_peak_ms
+           OR threads_growth IS NOT excluded.threads_growth
+           OR threads_released IS NOT excluded.threads_released
+           OR ws_start IS NOT excluded.ws_start
+           OR ws_peak IS NOT excluded.ws_peak
+           OR ws_end IS NOT excluded.ws_end
+           OR private_ws_start IS NOT excluded.private_ws_start
+           OR private_ws_peak IS NOT excluded.private_ws_peak
+           OR private_ws_end IS NOT excluded.private_ws_end
+           OR cpu_peak_x100 IS NOT excluded.cpu_peak_x100
+           OR tree_handles_peak IS NOT excluded.tree_handles_peak
+           OR tree_handles_peak_ms IS NOT excluded.tree_handles_peak_ms
+           OR tree_handles_growth IS NOT excluded.tree_handles_growth
+           OR tree_commit_peak IS NOT excluded.tree_commit_peak
+           OR tree_commit_peak_ms IS NOT excluded.tree_commit_peak_ms
+           OR tree_commit_growth IS NOT excluded.tree_commit_growth
+           OR rank_handles IS NOT excluded.rank_handles",
+    )?;
     for actor in &snap.actors {
         let instance_id = ids
             .iter()
             .find(|row| row.0 == actor.pid && row.1 == actor.created_at && row.2 == actor.generation)
             .map(|row| row.3)
             .ok_or_else(|| anyhow::anyhow!("实例未写入"))?;
-        let parent_instance_id = parent_instance_id(&tx, actor, &ids)?;
-        tx.execute(
-            "INSERT INTO resource_anomaly_actors (
-                event_id, instance_id, role, subject, parent_instance_id, parent_link,
-                exited, recovered, born_in_window, data_complete, attribution,
-                handles_start, handles_peak, handles_end, handles_peak_ms, handles_growth, handles_released, handles_released_on_exit,
-                commit_start, commit_peak, commit_end, commit_peak_ms, commit_growth, commit_released, commit_released_on_exit,
-                threads_start, threads_peak, threads_end, threads_peak_ms, threads_growth, threads_released,
-                ws_start, ws_peak, ws_end, private_ws_start, private_ws_peak, private_ws_end,
-                cpu_peak_x100, tree_handles_peak, tree_handles_peak_ms, tree_handles_growth,
-                tree_commit_peak, tree_commit_peak_ms, tree_commit_growth, rank_handles
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![
+        let parent_instance_id = parent_instance_id(tx, actor, &ids)?;
+        upsert_actor.execute(params![
                 event_id,
                 instance_id,
                 actor.role,
@@ -383,25 +538,133 @@ pub fn apply_snapshot_cached(
             ],
         )?;
     }
+    drop(upsert_actor);
     for series in &snap.series {
         if let Some(instance_id) = ids.iter().find(|row| row.0 == series.pid && row.1 == series.created_at && row.2 == series.generation).map(|row| row.3) {
-            let blob = zlib_compress_lv3(&series.blob)?;
-            tx.execute(
-                "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,?2,?3,?4)",
-                params![event_id, instance_id, CODEC_ZLIB_P1, blob],
+            let points = decode_process_series(&series.blob).unwrap_or_default();
+            write_series_points(
+                tx,
+                event_id,
+                instance_id,
+                CODEC_ZLIB_P1,
+                &points,
+                |p| p.ts_ms,
+                encode_process_series,
             )?;
         }
     }
     if !snap.system_series.is_empty() {
-        let blob = zlib_compress_lv3(&snap.system_series)?;
-        tx.execute(
-            "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,0,?2,?3)",
-            params![event_id, CODEC_ZLIB_S1, blob],
+        let points = decode_system_series(&snap.system_series).unwrap_or_default();
+        write_series_points(
+            tx,
+            event_id,
+            0,
+            CODEC_ZLIB_S1,
+            &points,
+            |p| p.ts_ms,
+            encode_system_series,
         )?;
     }
-    tx.commit()?;
-    cache.accept(&touches);
-    Ok(event_id)
+    Ok((event_id, touches))
+}
+
+#[derive(Clone, Copy)]
+struct SeriesState {
+    first_ts: i64,
+    last_ts: i64,
+    points: i64,
+    seq: i64,
+}
+
+fn read_series_state(conn: &Connection, event_id: i64, instance_id: i64) -> anyhow::Result<Option<SeriesState>> {
+    Ok(conn
+        .query_row(
+            "SELECT first_ts, last_ts, points, seq FROM resource_anomaly_series_meta WHERE event_id=?1 AND instance_id=?2",
+            params![event_id, instance_id],
+            |r| Ok(SeriesState {
+                first_ts: r.get(0)?,
+                last_ts: r.get(1)?,
+                points: r.get(2)?,
+                seq: r.get(3)?,
+            }),
+        )
+        .optional()?)
+}
+
+/// C2: 曲线按增量落库。首写或结构变化（补到更早的点、丢掉更早的点）时整段重写主行；
+/// 之后每次 flush 只把新点写进 tail，攒够一批再固化成不会改写的块。
+/// 最后一个点永远留在 tail 里，这样同一时刻的点被就地更新时还能写下去。
+fn write_series_points<P>(
+    conn: &Connection,
+    event_id: i64,
+    instance_id: i64,
+    codec: i64,
+    points: &[P],
+    ts_of: impl Fn(&P) -> i64,
+    encode: impl Fn(&[P]) -> Vec<u8>,
+) -> anyhow::Result<()> {
+    let first_ts = points.first().map(&ts_of).unwrap_or(0);
+    let last_ts = points.last().map(&ts_of).unwrap_or(0);
+    let state = read_series_state(conn, event_id, instance_id)?;
+    let prefix = state
+        .as_ref()
+        .map(|state| points.iter().take_while(|p| ts_of(p) <= state.last_ts).count())
+        .unwrap_or(0);
+    let full = state
+        .as_ref()
+        .is_none_or(|state| prefix != state.points as usize || state.first_ts != first_ts);
+    if full {
+        let blob = zlib_compress_lv3(&encode(points))?;
+        conn.execute(
+            "INSERT INTO resource_anomaly_series (event_id, instance_id, codec, blob) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(event_id, instance_id) DO UPDATE SET codec=excluded.codec, blob=excluded.blob",
+            params![event_id, instance_id, codec, blob],
+        )?;
+        conn.execute(
+            "DELETE FROM resource_anomaly_series_chunk WHERE event_id=?1 AND instance_id=?2",
+            params![event_id, instance_id],
+        )?;
+        conn.execute(
+            "DELETE FROM resource_anomaly_series_tail WHERE event_id=?1 AND instance_id=?2",
+            params![event_id, instance_id],
+        )?;
+        conn.execute(
+            "INSERT INTO resource_anomaly_series_meta (event_id, instance_id, first_ts, last_ts, points, seq)
+             VALUES (?1,?2,?3,?4,?5,0)
+             ON CONFLICT(event_id, instance_id) DO UPDATE SET
+                first_ts=excluded.first_ts, last_ts=excluded.last_ts, points=excluded.points, seq=0",
+            params![event_id, instance_id, first_ts, last_ts, points.len() as i64],
+        )?;
+        return Ok(());
+    }
+    let Some(state) = state else { return Ok(()) };
+    let fresh = &points[prefix..];
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let mut tail_from = prefix;
+    if fresh.len() > SERIES_TAIL_POINTS {
+        let commit = &fresh[..fresh.len() - 1];
+        let blob = zlib_compress_lv3(&encode(commit))?;
+        conn.execute(
+            "INSERT INTO resource_anomaly_series_chunk (event_id, instance_id, seq, codec, blob) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(event_id, instance_id, seq) DO UPDATE SET codec=excluded.codec, blob=excluded.blob",
+            params![event_id, instance_id, state.seq, codec, blob],
+        )?;
+        conn.execute(
+            "UPDATE resource_anomaly_series_meta SET last_ts=?1, points=points+?2, seq=seq+1
+             WHERE event_id=?3 AND instance_id=?4",
+            params![ts_of(commit.last().expect("commit")), commit.len() as i64, event_id, instance_id],
+        )?;
+        tail_from = prefix + commit.len();
+    }
+    let blob = zlib_compress_lv3(&encode(&points[tail_from..]))?;
+    conn.execute(
+        "INSERT INTO resource_anomaly_series_tail (event_id, instance_id, codec, blob) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(event_id, instance_id) DO UPDATE SET codec=excluded.codec, blob=excluded.blob",
+        params![event_id, instance_id, codec, blob],
+    )?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -671,7 +934,7 @@ pub fn run_resource_writer(
             match msg {
                 ResourceMsg::Anomaly(snap) => snaps.push(snap),
                 ResourceMsg::Minute(minute) => {
-                    if let Err(err) = write_minute_cached(&conn, &minute, &mut cache) {
+                    if let Err(err) = write_minute_inner(&conn, &minute, &mut cache, false) {
                         log::warn!("minute history write failed: {err}");
                     }
                 }
@@ -711,19 +974,50 @@ fn write_pending(
     if pending.is_empty() {
         return;
     }
+    let batch = std::mem::take(pending);
     let mut failed = Vec::new();
     let mut written = Vec::new();
-    for snap in std::mem::take(pending) {
-        match apply_snapshot_cached(conn, &snap, cache) {
-            Ok(_) => written.push(snap.track_key),
-            Err(err) => {
-                if !*reported {
-                    log::warn!("resource snapshot write failed, will retry: {err}");
-                    *reported = true;
-                } else {
-                    log::debug!("resource snapshot write retry failed: {err}");
+    // C2: 同批次多条异常快照合并进单个事务，避免每条异常单独刷 WAL。
+    let batch_ok = (|| -> anyhow::Result<(Vec<String>, Vec<InstanceTouch>)> {
+        let tx = conn.unchecked_transaction()?;
+        let mut keys = Vec::with_capacity(batch.len());
+        let mut all_touches = Vec::new();
+        for snap in &batch {
+            let (_, touches) = apply_snapshot_in_tx(&tx, snap, cache)?;
+            keys.push(snap.track_key.clone());
+            all_touches.extend(touches);
+        }
+        tx.commit()?;
+        Ok((keys, all_touches))
+    })();
+    match batch_ok {
+        Ok((keys, touches)) => {
+            cache.accept(&touches);
+            written = keys;
+        }
+        Err(_) => {
+            for snap in batch {
+                let single = (|| -> anyhow::Result<Vec<InstanceTouch>> {
+                    let tx = conn.unchecked_transaction()?;
+                    let (_, touches) = apply_snapshot_in_tx(&tx, &snap, cache)?;
+                    tx.commit()?;
+                    Ok(touches)
+                })();
+                match single {
+                    Ok(touches) => {
+                        cache.accept(&touches);
+                        written.push(snap.track_key);
+                    }
+                    Err(err) => {
+                        if !*reported {
+                            log::warn!("resource snapshot write failed, will retry: {err}");
+                            *reported = true;
+                        } else {
+                            log::debug!("resource snapshot write retry failed: {err}");
+                        }
+                        failed.push(snap);
+                    }
                 }
-                failed.push(snap);
             }
         }
     }
@@ -796,12 +1090,14 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
     let now = Utc::now().timestamp_millis();
     let detail = now - cfg.detail_retention_days as i64 * 86_400_000;
     let summary = now - cfg.summary_retention_days as i64 * 86_400_000;
-    conn.execute(
-        "DELETE FROM resource_anomaly_series WHERE event_id IN (
-            SELECT id FROM resource_anomaly_events WHERE triggered_ms < ?1
-        )",
-        [detail],
-    )?;
+    for table in SERIES_TABLES {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE event_id IN (
+                SELECT id FROM resource_anomaly_events WHERE triggered_ms < ?1)",
+            ),
+            [detail],
+        )?;
+    }
     conn.execute(
         "DELETE FROM resource_deep_snapshots WHERE event_id IN (
             SELECT id FROM resource_anomaly_events WHERE triggered_ms < ?1
@@ -822,7 +1118,9 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
     )?;
     for _ in 0..1000 {
         let bytes: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM resource_anomaly_series",
+            "SELECT COALESCE((SELECT SUM(LENGTH(blob)) FROM resource_anomaly_series), 0)
+                  + COALESCE((SELECT SUM(LENGTH(blob)) FROM resource_anomaly_series_chunk), 0)
+                  + COALESCE((SELECT SUM(LENGTH(blob)) FROM resource_anomaly_series_tail), 0)",
             [],
             |r| r.get(0),
         )?;
@@ -839,10 +1137,9 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
             )
             .optional()?;
         let Some(event_id) = old else { break };
-        conn.execute(
-            "DELETE FROM resource_anomaly_series WHERE event_id = ?1",
-            [event_id],
-        )?;
+        for table in SERIES_TABLES {
+            conn.execute(&format!("DELETE FROM {table} WHERE event_id = ?1"), [event_id])?;
+        }
     }
     // C2: 分钟历史是体积大头。先按保留时间分批删，容量仍超限时从最旧的分钟继续删，不动异常摘要。
     let minute_cut = now - cfg.minute_retention_hours as i64 * 3_600_000;
@@ -889,7 +1186,18 @@ fn write_minute_cached(
     minute: &ClosedMinute,
     cache: &mut InstanceWriteCache,
 ) -> anyhow::Result<()> {
-    ensure_schema(conn)?;
+    write_minute_inner(conn, minute, cache, true)
+}
+
+fn write_minute_inner(
+    conn: &Connection,
+    minute: &ClosedMinute,
+    cache: &mut InstanceWriteCache,
+    ensure: bool,
+) -> anyhow::Result<()> {
+    if ensure {
+        ensure_schema(conn)?;
+    }
     let tx = conn.unchecked_transaction()?;
     let mut ids = std::collections::HashMap::new();
     let mut touches = Vec::new();
@@ -2041,32 +2349,75 @@ fn decode_stored_minute(codec: i64, blob: &[u8]) -> Option<DecodedMinute> {
     decode_minute(&raw)
 }
 
+/// C2: 曲线分成主行 + 不可变增量块 + 待定 tail 三段存放，读的时候按顺序拼回去。
+fn load_series_blobs(conn: &Connection, event_id: i64, instance_id: i64) -> anyhow::Result<Vec<(i64, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut push = |sql: &str, sql_params: &[&dyn rusqlite::ToSql], optional_table: bool| -> anyhow::Result<()> {
+        let mut stmt = match conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(err) if optional_table && err.to_string().contains("no such table") => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let rows = stmt.query_map(sql_params, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(())
+    };
+    push(
+        "SELECT codec, blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=?2",
+        &[&event_id, &instance_id],
+        false,
+    )?;
+    push(
+        "SELECT codec, blob FROM resource_anomaly_series_chunk WHERE event_id=?1 AND instance_id=?2 ORDER BY seq",
+        &[&event_id, &instance_id],
+        true,
+    )?;
+    push(
+        "SELECT codec, blob FROM resource_anomaly_series_tail WHERE event_id=?1 AND instance_id=?2",
+        &[&event_id, &instance_id],
+        true,
+    )?;
+    Ok(out)
+}
+
 fn read_process_points(conn: &Connection, event_id: i64, instance_id: i64) -> anyhow::Result<Option<Vec<crate::resource_track::SeriesPoint>>> {
-    let row: Option<(i64, Vec<u8>)> = conn
-        .query_row(
-            "SELECT codec, blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=?2",
-            params![event_id, instance_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(row.and_then(|(codec, blob)| {
-        let raw = inflate_codec(codec, &blob)?;
-        decode_process_series(&raw)
-    }))
+    let blobs = load_series_blobs(conn, event_id, instance_id)?;
+    if blobs.is_empty() {
+        return Ok(None);
+    }
+    let mut out: Vec<crate::resource_track::SeriesPoint> = Vec::new();
+    for (codec, blob) in blobs {
+        let Some(points) = inflate_codec(codec, &blob).and_then(|raw| decode_process_series(&raw)) else {
+            continue;
+        };
+        for point in points {
+            if out.last().is_none_or(|last| last.ts_ms < point.ts_ms) {
+                out.push(point);
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 fn read_system_points(conn: &Connection, event_id: i64) -> anyhow::Result<Option<Vec<crate::resource_track::SysSeriesPoint>>> {
-    let row: Option<(i64, Vec<u8>)> = conn
-        .query_row(
-            "SELECT codec, blob FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=0",
-            [event_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(row.and_then(|(codec, blob)| {
-        let raw = inflate_codec(codec, &blob)?;
-        decode_system_series(&raw)
-    }))
+    let blobs = load_series_blobs(conn, event_id, 0)?;
+    if blobs.is_empty() {
+        return Ok(None);
+    }
+    let mut out: Vec<crate::resource_track::SysSeriesPoint> = Vec::new();
+    for (codec, blob) in blobs {
+        let Some(points) = inflate_codec(codec, &blob).and_then(|raw| decode_system_series(&raw)) else {
+            continue;
+        };
+        for point in points {
+            if out.last().is_none_or(|last| last.ts_ms < point.ts_ms) {
+                out.push(point);
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 fn dedup_series(parts: Vec<(u32, Vec<crate::resource_track::SeriesPoint>)>) -> Vec<crate::resource_track::SeriesPoint> {
@@ -4205,7 +4556,7 @@ mod tests {
         assert_eq!(last3, open.procs[0].last_seen_ms);
 
         let mut far = crate::resource_history::MinuteHistory::new(1000, 5000);
-        let later = open.procs[0].last_seen_ms + 300_000;
+        let later = open.procs[0].last_seen_ms + INSTANCE_FLUSH_GAP_MS;
         push_proc(&mut far, later, proc.clone());
         let far_minute = far.preview().unwrap();
         super::write_minute_cached(&conn, &far_minute, &mut cache).unwrap();
@@ -4380,7 +4731,7 @@ mod tests {
         other.role = "gpu-process".into();
         other.exe_path = Some(r"C:\App\other.exe".into());
         other.file_version = Some("9.9.9.9".into());
-        let far_ts = origin + 2_000 + 300_000;
+        let far_ts = origin + 2_000 + INSTANCE_FLUSH_GAP_MS;
         push_proc(&mut far_hist, far_ts, other);
         let far = far_hist.preview().unwrap();
         super::write_minute_cached(&conn, &far, &mut cache).unwrap();
@@ -4712,5 +5063,67 @@ mod tests {
         let req = gate.decide(&mem, now).expect("memory trigger");
         assert!(!req.include_handles);
         assert_eq!(req.phase, "trigger");
+    }
+
+    #[test]
+    // C2: 进行中的异常多次增量刷盘后，主行、固化块和 tail 必须完整拼回全部采样点，不能丢失早期曲线。
+    fn incremental_series_preserves_base_chunks_and_tail() {
+        let conn = mem_conn();
+        let mut cache = InstanceWriteCache::default();
+        let mut snap = ongoing_snapshot();
+        let first_points = decode_process_series(&snap.series[0].blob).unwrap();
+        let first_len = first_points.len();
+        let event_id = apply_snapshot_cached(&conn, &snap, &mut cache).unwrap();
+
+        let mut all_points = first_points.clone();
+        let mut ts = all_points.last().unwrap().ts_ms;
+        for step in 1..=(SERIES_TAIL_POINTS + 15) {
+            ts += 1_000;
+            let mut next = all_points.last().unwrap().clone();
+            next.ts_ms = ts;
+            next.handles = next.handles.map(|v| v + step as u32);
+            all_points.push(next);
+        }
+        snap.series[0].blob = encode_process_series(&all_points);
+        snap.updated_ms = ts;
+        apply_snapshot_cached(&conn, &snap, &mut cache).unwrap();
+
+        let instance_id: i64 = conn
+            .query_row(
+                "SELECT instance_id FROM resource_anomaly_actors WHERE event_id=?1 LIMIT 1",
+                [event_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let base_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_anomaly_series WHERE event_id=?1 AND instance_id=?2",
+                params![event_id, instance_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let chunk_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_anomaly_series_chunk WHERE event_id=?1 AND instance_id=?2",
+                params![event_id, instance_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tail_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_anomaly_series_tail WHERE event_id=?1 AND instance_id=?2",
+                params![event_id, instance_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(base_cnt, 1, "base series row must not be deleted on incremental flush");
+        assert_eq!(chunk_cnt, 1, "points beyond SERIES_TAIL_POINTS must flush into an immutable chunk");
+        assert_eq!(tail_cnt, 1, "latest point must remain in tail");
+
+        let read_back = read_process_points(&conn, event_id, instance_id).unwrap().unwrap();
+        assert_eq!(read_back.len(), all_points.len());
+        assert_eq!(read_back[0].ts_ms, first_points[0].ts_ms);
+        assert_eq!(read_back[first_len - 1].ts_ms, first_points[first_len - 1].ts_ms);
+        assert_eq!(read_back.last().unwrap().ts_ms, ts);
     }
 }

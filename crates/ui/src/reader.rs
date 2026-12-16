@@ -191,7 +191,7 @@ impl DbReader {
         Self {
             db_path: db_path.into(),
             conn: Mutex::new(None),
-            stale_threshold: Duration::from_secs(5),
+            stale_threshold: Duration::from_secs(10),
             traffic_refresh_every: TRAFFIC_REFRESH_EVERY,
             traffic_tick: std::sync::atomic::AtomicU32::new(0),
             traffic: Mutex::new(None),
