@@ -94,8 +94,8 @@ pub fn daily_process_traffic(
 }
 
 
-const SAMPLE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-const HEARTBEAT_FALLBACK_INTERVAL: Duration = Duration::from_secs(8);
+const SAMPLE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const HEARTBEAT_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 
 
 fn events_has_column(conn: &Connection, column: &str) -> bool {
@@ -534,10 +534,25 @@ impl Logger {
     pub fn write_sample(&mut self, mut sample: Sample) -> anyhow::Result<()> {
         sample.top_processes = Vec::new();
         self.buffer.push(sample);
-        if self.buffer.len() >= 10 || self.last_flush.elapsed() >= SAMPLE_FLUSH_INTERVAL {
+        if self.buffer.len() >= 60 || self.last_flush.elapsed() >= SAMPLE_FLUSH_INTERVAL {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// 返回当前尚未刷入 SQLite 的本地当日累计网卡字节数 (ymd, sent, recv)，供共享内存实时叠加。
+    pub fn unflushed_today_traffic(&self) -> (i32, u64, u64) {
+        let today = Local::now().date_naive();
+        let ymd = today.year() * 10_000 + (today.month() as i32) * 100 + (today.day() as i32);
+        let mut sent = 0u64;
+        let mut recv = 0u64;
+        for s in &self.buffer {
+            if s.timestamp.with_timezone(&Local).date_naive() == today {
+                sent = sent.saturating_add(s.net_sent_delta_bytes);
+                recv = recv.saturating_add(s.net_recv_delta_bytes);
+            }
+        }
+        (ymd, sent, recv)
     }
 
 

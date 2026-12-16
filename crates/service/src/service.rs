@@ -197,6 +197,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
     let mut net_pid_names: HashMap<u32, String> = HashMap::new();
     let mut net_last_written: HashMap<(u32, u64), (i64, bool)> = HashMap::new();
+    let mut latest_net_rates: Vec<find_stutter_core::NetRate> = Vec::new();
+    let mut latest_net_ts: i64 = 0;
+    let mut live_shm =
+        find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(&config.storage.db_path));
 
 
     let mut net_enabled = net_tracer.enabled();
@@ -470,6 +474,8 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             }
             if !net_tick.rates.is_empty() {
                 let ts = sample.timestamp.timestamp();
+                latest_net_ts = ts;
+                latest_net_rates = net_tick.rates.clone();
                 let rows = filter_net_rows(ts, &net_tick.rates, &mut net_last_written);
                 if !rows.is_empty() {
                     logger.write_process_net(ts, &rows);
@@ -532,11 +538,26 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         }
 
 
+        let mut live_sample = sample.clone();
+        live_sample.top_processes = Vec::new();
         if let Err(e) = logger.write_sample(sample) {
             warn!("write_sample failed: {}", e);
             if count <= 3 {
                 diag_log(&format!("run_foreground: tick={} write_sample failed: {}", count, e));
             }
+        }
+        if let Some(shm) = live_shm.as_mut() {
+            let (ymd, u_sent, u_recv) = logger.unflushed_today_traffic();
+            shm.publish(
+                &live_sample,
+                net_enabled,
+                net_tracer.session().id,
+                u_sent,
+                u_recv,
+                ymd,
+                latest_net_ts,
+                &latest_net_rates,
+            );
         }
 
         if count % 3600 == 0 {

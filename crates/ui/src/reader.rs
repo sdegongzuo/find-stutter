@@ -154,6 +154,10 @@ pub struct DbReader {
     db_path: PathBuf,
     conn: Mutex<Option<LiveConn>>,
 
+    shm: Mutex<Option<find_stutter_core::live_shm::LiveShmReader>>,
+
+    last_traffic_version: Mutex<Option<i64>>,
+
     pub stale_threshold: Duration,
 
 
@@ -191,6 +195,8 @@ impl DbReader {
         Self {
             db_path: db_path.into(),
             conn: Mutex::new(None),
+            shm: Mutex::new(None),
+            last_traffic_version: Mutex::new(None),
             stale_threshold: Duration::from_secs(10),
             traffic_refresh_every: TRAFFIC_REFRESH_EVERY,
             traffic_tick: std::sync::atomic::AtomicU32::new(0),
@@ -277,8 +283,25 @@ impl DbReader {
             };
         };
 
-        let LightRead { summary, heartbeat, event_at } = live.read_current(want_event_detail);
+        let LightRead { mut summary, mut heartbeat, event_at } = live.read_current(want_event_detail);
         let conn = &live.conn;
+
+        let live_snap = {
+            let mut shm_guard = self.shm.lock();
+            if shm_guard.is_none() {
+                *shm_guard = find_stutter_core::live_shm::LiveShmReader::open(&self.db_path);
+            }
+            shm_guard.as_ref().and_then(|r| r.read())
+        };
+        let live_fresh = live_snap.as_ref().and_then(|snap| {
+            let hb = snap.heartbeat_utc()?;
+            let age_ms = chrono::Utc::now().signed_duration_since(hb).num_milliseconds().max(0) as u64;
+            (Duration::from_millis(age_ms) < self.stale_threshold).then_some(snap)
+        });
+        if let Some(snap) = live_fresh {
+            summary = Some(snap.summary.clone());
+            heartbeat = snap.heartbeat_rfc3339();
+        }
 
 
         let today_event_count: u32 = {
@@ -300,15 +323,36 @@ impl DbReader {
 
 
         let (today_net_bytes, week_net_bytes) = {
+            let db_ver = conn
+                .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                .ok();
+            let ver_changed = {
+                let mut prev = self.last_traffic_version.lock();
+                if *prev != db_ver {
+                    *prev = db_ver;
+                    true
+                } else {
+                    false
+                }
+            };
             let tick = self
                 .traffic_tick
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if tick % self.traffic_refresh_every == 0 {
+            if ver_changed || tick % self.traffic_refresh_every == 0 {
                 if let Err(e) = self.refresh_traffic(conn) {
                     log::warn!("DbReader: 刷新累计流量失败，沿用上次缓存: {e}");
                 }
             }
-            self.cached_traffic()
+            let (mut today, mut week) = self.cached_traffic();
+            if let Some(snap) = live_fresh {
+                if snap.unflushed_today_ymd == find_stutter_core::live_shm::local_today_ymd() {
+                    today.0 = today.0.saturating_add(snap.unflushed_today_sent);
+                    today.1 = today.1.saturating_add(snap.unflushed_today_recv);
+                    week.0 = week.0.saturating_add(snap.unflushed_today_sent);
+                    week.1 = week.1.saturating_add(snap.unflushed_today_recv);
+                }
+            }
+            (today, week)
         };
 
 

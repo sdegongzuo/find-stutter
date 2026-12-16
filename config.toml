@@ -96,4 +96,4 @@ detail_retention_days = 7
 summary_retention_days = 30
 max_series_bytes = 67108864
 max_queue = 8
-flush_interval_ms = 30000
+flush_interval_ms = 120000

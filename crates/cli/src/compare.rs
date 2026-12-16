@@ -300,6 +300,7 @@ pub fn run_compare(opts: &CompareCliOptions) -> anyhow::Result<(Value, i32)> {
         .unwrap_or(1)
         .max(1) as f32;
     let db_path = crate::query::db_path_from_config();
+    let live_shm = find_stutter_core::live_shm::LiveShmReader::open(std::path::Path::new(&db_path));
     let mut net_conn = rusqlite::Connection::open_with_flags(
         &db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -338,7 +339,7 @@ pub fn run_compare(opts: &CompareCliOptions) -> anyhow::Result<(Value, i32)> {
             .saturating_duration_since(prev_io_at)
             .as_secs_f64()
             .max(0.001);
-        let net_map = read_process_net_map(&mut net_conn);
+        let net_map = read_process_net_map(&mut net_conn, live_shm.as_ref());
 
         let samples = sample_targets_from_table(
             &engine,
@@ -672,7 +673,26 @@ fn sample_targets_from_table(
     samples
 }
 
-fn read_process_net_map(conn_opt: &mut Option<rusqlite::Connection>) -> HashMap<u32, (u64, u64)> {
+fn read_process_net_map(
+    conn_opt: &mut Option<rusqlite::Connection>,
+    live_shm: Option<&find_stutter_core::live_shm::LiveShmReader>,
+) -> HashMap<u32, (u64, u64)> {
+    if let Some(snap) = live_shm.and_then(|r| r.read()) {
+        let now = chrono::Utc::now();
+        let fresh = snap.heartbeat_utc().is_some_and(|hb| {
+            now.signed_duration_since(hb) < chrono::Duration::seconds(10)
+        });
+        if fresh {
+            if !snap.net_enabled {
+                return HashMap::new();
+            }
+            return snap
+                .proc_net
+                .iter()
+                .map(|r| (r.pid, (r.sent_bps.saturating_add(r.recv_bps), r.sent_total.saturating_add(r.recv_total))))
+                .collect();
+        }
+    }
     let Some(conn) = conn_opt.as_ref() else {
         return HashMap::new();
     };

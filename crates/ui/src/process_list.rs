@@ -119,6 +119,8 @@ struct ProcessNetStat {
 struct ProcessNetReader {
     conn: Option<rusqlite::Connection>,
 
+    shm: Option<find_stutter_core::live_shm::LiveShmReader>,
+
     db_path: Option<std::path::PathBuf>,
 }
 
@@ -140,12 +142,40 @@ impl ProcessNetReader {
         let db_path = db_path.map(|p| p.to_path_buf());
         Self {
             conn: None,
+            shm: None,
             db_path,
         }
     }
 
 
     fn read(&mut self) -> (HashMap<u32, ProcessNetStat>, bool) {
+        if self.shm.is_none() {
+            if let Some(path) = self.db_path.as_deref() {
+                self.shm = find_stutter_core::live_shm::LiveShmReader::open(path);
+            }
+        }
+        if let Some(snap) = self.shm.as_ref().and_then(|r| r.read()) {
+            let now = chrono::Utc::now();
+            let fresh = snap.heartbeat_utc().is_some_and(|hb| {
+                now.signed_duration_since(hb) < chrono::Duration::seconds(NET_HEARTBEAT_STALE_SECS)
+            });
+            if fresh {
+                if !snap.net_enabled {
+                    return (HashMap::new(), false);
+                }
+                let mut out = HashMap::with_capacity(snap.proc_net.len());
+                for row in &snap.proc_net {
+                    out.insert(
+                        row.pid,
+                        ProcessNetStat {
+                            bps: row.sent_bps.saturating_add(row.recv_bps),
+                            total: row.sent_total.saturating_add(row.recv_total),
+                        },
+                    );
+                }
+                return (out, true);
+            }
+        }
 
 
         if self.conn.is_none() {

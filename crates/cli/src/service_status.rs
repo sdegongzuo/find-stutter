@@ -109,6 +109,22 @@ pub struct HeartbeatInfo {
 
 
 pub fn query_heartbeat(db_path: &Path) -> HeartbeatInfo {
+    if let Some(snap) = find_stutter_core::live_shm::read_live_snapshot(db_path) {
+        if let Some(parsed) = snap.heartbeat_utc() {
+            let age = Utc::now()
+                .signed_duration_since(parsed)
+                .num_milliseconds()
+                .max(0) as f64
+                / 1000.0;
+            if age < HEARTBEAT_STALE_SECS as f64 {
+                return HeartbeatInfo {
+                    health: HeartbeatHealth::Running,
+                    last_ts: snap.heartbeat_rfc3339(),
+                    age_secs: Some(age),
+                };
+            }
+        }
+    }
     if !db_path.exists() {
         return HeartbeatInfo {
             health: HeartbeatHealth::NoDatabase,

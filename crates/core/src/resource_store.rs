@@ -15,8 +15,8 @@ use std::collections::HashMap;
 
 // C2: 写库持续失败时最多留这么多待写事件重试，避免内存无限增长。
 const MAX_PENDING_WRITES: usize = 128;
-// C2: 同一个进程实例十五分钟内不重复写 process_instances，退出或第一次见到时仍要写。
-const INSTANCE_FLUSH_GAP_MS: i64 = 900_000;
+// C2: 同一个进程实例一小时内不重复写 process_instances，退出、首次见到或关闭收尾时仍要写。
+const INSTANCE_FLUSH_GAP_MS: i64 = 3_600_000;
 // C2: 进行中的异常只追加新点，攒到这么多点才固化成一块，避免每次 flush 重写整段曲线。
 const SERIES_TAIL_POINTS: usize = 180;
 const SERIES_TABLES: [&str; 4] = [

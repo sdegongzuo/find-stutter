@@ -28,35 +28,49 @@ fn collect_loop(db_path: &str) {
     }
     let mut prev_visible = HashSet::new();
     let mut last = None;
-    let mut last_write = Instant::now() - Duration::from_secs(120);
+    let mut last_record = Instant::now() - Duration::from_secs(120);
+    let mut last_flush = Instant::now();
+    let mut pending: Vec<find_stutter_core::win32::UsageContextSnapshot> = Vec::new();
     let mut reported = false;
     loop {
         let snap = sample_usage_context(&prev_visible);
         let next_visible: HashSet<u32> = snap.visible.iter().map(|row| row.pid).collect();
-        let elapsed = last_write.elapsed().as_millis() as u64;
+        let elapsed = last_record.elapsed().as_millis() as u64;
         if usage_context_should_record(last.as_ref(), &snap, elapsed) {
+            prev_visible = next_visible;
+            last = Some(snap.clone());
+            last_record = Instant::now();
+            pending.push(snap);
+        } else {
+            prev_visible = next_visible;
+        }
+        // C2: 切窗事件在内存中攒批，每 60 秒或满 32 条统一单事务落盘，避免每次切窗触发整页 WAL 写入。
+        if !pending.is_empty() && (pending.len() >= 32 || last_flush.elapsed() >= Duration::from_secs(60)) {
             let wrote = (|| -> anyhow::Result<()> {
                 let tx = conn.unchecked_transaction()?;
-                insert_usage_context(&tx, &snap)?;
+                for item in &pending {
+                    insert_usage_context(&tx, item)?;
+                }
                 tx.commit()?;
                 Ok(())
             })();
             match wrote {
                 Ok(()) => {
-                    prev_visible = next_visible;
-                    last = Some(snap);
-                    last_write = Instant::now();
+                    pending.clear();
+                    last_flush = Instant::now();
                     reported = false;
                 }
                 Err(err) => {
+                    if pending.len() > 128 {
+                        let drop_n = pending.len() - 128;
+                        pending.drain(0..drop_n);
+                    }
                     if !reported {
                         log::warn!("使用场景落盘失败: {err}");
                         reported = true;
                     }
                 }
             }
-        } else {
-            prev_visible = next_visible;
         }
         std::thread::sleep(Duration::from_secs(2));
     }
