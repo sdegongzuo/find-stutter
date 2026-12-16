@@ -2771,8 +2771,8 @@ export component ProcessList inherits Window {
     }
 
     // C7: 系统资源诊断与处理建议弹窗（明确区分关软件、一键重启服务、重载驱动与仅重启释放）
-    Rectangle {
-        visible: root.diag-visible;
+    // 按需实例化：关闭时不留常驻文本输入项与选择状态，打开后文字可拖选复制
+    if root.diag-visible: Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
@@ -2808,19 +2808,23 @@ export component ProcessList inherits Window {
                         horizontal-stretch: 1;
                         spacing: 2px;
 
-                        Text {
+                        TextInput {
                             text: "系统资源诊断与处理建议";
                             color: #18202c;
                             font-size: 14.5px;
                             font-weight: 700;
-                            overflow: elide;
+                            read-only: true;
+                            selection-background-color: #cfe4ff;
+                            selection-foreground-color: #18202c;
                         }
 
-                        Text {
+                        TextInput {
                             text: root.diag-busy ? "正在实时分析内核池与系统句柄…" : root.diag-summary;
                             color: #526071;
                             font-size: 11.5px;
-                            overflow: elide;
+                            read-only: true;
+                            selection-background-color: #cfe4ff;
+                            selection-foreground-color: #18202c;
                         }
                     }
 
@@ -2864,7 +2868,7 @@ export component ProcessList inherits Window {
                         : root.diag-feedback-kind == 3 ? #fecdca
                         : #bfdbfe;
 
-                    Text {
+                    TextInput {
                         x: 10px;
                         width: parent.width - 20px;
                         height: 100%;
@@ -2875,7 +2879,9 @@ export component ProcessList inherits Window {
                         font-size: 12px;
                         font-weight: 500;
                         vertical-alignment: center;
-                        overflow: elide;
+                        read-only: true;
+                        selection-background-color: #cfe4ff;
+                        selection-foreground-color: #18202c;
                     }
                 }
 
@@ -2893,21 +2899,29 @@ export component ProcessList inherits Window {
                         padding: 10px;
                         spacing: 4px;
 
-                        Text {
+                        TextInput {
                             text: root.diag-verdict-headline;
                             color: root.diag-verdict-level == 2 ? #b42318
                                 : root.diag-verdict-level == 1 ? #b54708
                                 : #067647;
                             font-size: 13px;
                             font-weight: 700;
+                            single-line: false;
                             wrap: word-wrap;
+                            read-only: true;
+                            selection-background-color: #cfe4ff;
+                            selection-foreground-color: #18202c;
                         }
 
-                        Text {
+                        TextInput {
                             text: root.diag-verdict-detail;
                             color: #344054;
                             font-size: 12px;
+                            single-line: false;
                             wrap: word-wrap;
+                            read-only: true;
+                            selection-background-color: #cfe4ff;
+                            selection-foreground-color: #18202c;
                         }
                     }
                 }
@@ -2926,7 +2940,7 @@ export component ProcessList inherits Window {
                             border-width: 1px;
                             border-color: #e5e9f0;
 
-                            Text {
+                            TextInput {
                                 width: 100%;
                                 height: 100%;
                                 text: "当前未检出异常的内核驱动或高占用后台项。";
@@ -2934,6 +2948,9 @@ export component ProcessList inherits Window {
                                 font-size: 12.5px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
+                                read-only: true;
+                                selection-background-color: #cfe4ff;
+                                selection-foreground-color: #18202c;
                             }
                         }
 
@@ -2967,7 +2984,7 @@ export component ProcessList inherits Window {
                                             : item.category-code == 4 ? #fecdca
                                             : #d0d7e2;
 
-                                        badge-txt := Text {
+                                        badge-txt := TextInput {
                                             width: 100%;
                                             height: 100%;
                                             text: item.category-badge;
@@ -2980,38 +2997,50 @@ export component ProcessList inherits Window {
                                             font-weight: 600;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
+                                            read-only: true;
+                                            selection-background-color: #cfe4ff;
+                                            selection-foreground-color: #18202c;
                                         }
                                     }
 
-                                    Text {
+                                    TextInput {
                                         horizontal-stretch: 1;
                                         text: item.title;
                                         color: #18202c;
                                         font-size: 12.5px;
                                         font-weight: 600;
                                         vertical-alignment: center;
-                                        overflow: elide;
+                                        read-only: true;
+                                        selection-background-color: #cfe4ff;
+                                        selection-foreground-color: #18202c;
                                     }
 
-                                    Text {
+                                    TextInput {
                                         text: item.metric;
                                         color: #475467;
                                         font-size: 11.5px;
                                         font-weight: 500;
                                         vertical-alignment: center;
+                                        read-only: true;
+                                        selection-background-color: #cfe4ff;
+                                        selection-foreground-color: #18202c;
                                     }
                                 }
 
                                 HorizontalLayout {
                                     spacing: 8px;
 
-                                    Text {
+                                    TextInput {
                                         horizontal-stretch: 1;
                                         text: item.action-text;
                                         color: #475467;
                                         font-size: 12px;
+                                        single-line: false;
                                         wrap: word-wrap;
                                         vertical-alignment: center;
+                                        read-only: true;
+                                        selection-background-color: #cfe4ff;
+                                        selection-foreground-color: #18202c;
                                     }
 
                                     if item.restart-services != "": ToolbarChip {
@@ -3050,7 +3079,7 @@ export component ProcessList inherits Window {
                     border-radius: 6px;
                     background: #f1f5f9;
 
-                    Text {
+                    TextInput {
                         x: 10px;
                         width: parent.width - 20px;
                         height: 100%;
@@ -3058,20 +3087,24 @@ export component ProcessList inherits Window {
                         color: #475467;
                         font-size: 11.5px;
                         vertical-alignment: center;
-                        overflow: elide;
+                        read-only: true;
+                        selection-background-color: #cfe4ff;
+                        selection-foreground-color: #18202c;
                     }
                     // C6: 一行放不下时，悬停可看完整的句柄构成与基线判定
                     Tooltip { text: @markdown("\{root.diag-handle-breakdown}"); }
                 }
 
                 // C7: 明确交代还有多少条被折叠，避免用户以为报告已经列全
-                if root.diag-hidden-findings > 0: Text {
+                if root.diag-hidden-findings > 0: TextInput {
                     height: 18px;
                     text: "另有 " + root.diag-hidden-findings + " 条低优先级项未列出（刷新诊断可看实时全量）";
                     color: #667085;
                     font-size: 11px;
                     vertical-alignment: center;
-                    overflow: elide;
+                    read-only: true;
+                    selection-background-color: #cfe4ff;
+                    selection-foreground-color: #18202c;
                 }
             }
         }
