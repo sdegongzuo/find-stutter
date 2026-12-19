@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Local};
-use find_stutter_core::resource_history::decode_minute;
 use find_stutter_core::resource_store::{self, EventFilter};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -825,30 +824,24 @@ fn present_minute(conn: &Connection, epoch: u64, ts: i64, sort: i32, search: &st
 }
 
 fn load_minute_index(conn: &Connection, epoch: u64, from_ms: i64, to_ms: i64, search: &str, coverage: String) -> Loaded {
-    let (low, high) = resource_store::minute_query_bounds(from_ms, to_ms);
     let mut rows = Vec::new();
     let mut banner = String::new();
-    match conn.prepare(
-        "SELECT minute_ms, process_count, flags FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms DESC",
-    ) {
-        Ok(mut stmt) => {
+    match resource_store::list_minute_summaries(conn, from_ms, to_ms) {
+        Ok(items) => {
             let needle = search.trim().to_ascii_lowercase();
-            if let Ok(mapped) = stmt.query_map([low, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))) {
-                for row in mapped.flatten() {
-                    let (minute, count, flags) = row;
-                    let time = local_text(minute);
-                    if !needle.is_empty() && !time.to_ascii_lowercase().contains(&needle) && !count.to_string().contains(&needle) {
-                        continue;
-                    }
-                    let state = if flags & 2 != 0 {
-                        "有中断"
-                    } else if flags & 1 == 0 {
-                        "未完成"
-                    } else {
-                        "分钟"
-                    };
-                    rows.push(line(fit_id(minute / 60_000), time, format!("{count} 个进程"), state, "", "可回看", ""));
+            for (minute, count, flags) in items {
+                let time = local_text(minute);
+                if !needle.is_empty() && !time.to_ascii_lowercase().contains(&needle) && !count.to_string().contains(&needle) {
+                    continue;
                 }
+                let state = if flags & 2 != 0 {
+                    "有中断"
+                } else if flags & 1 == 0 {
+                    "未完成"
+                } else {
+                    "分钟"
+                };
+                rows.push(line(fit_id(minute / 60_000), time, format!("{count} 个进程"), state, "", "可回看", ""));
             }
             if rows.is_empty() {
                 banner = "这个范围里没有分钟记录。没有采到的时间不会被补出来。".into();
@@ -974,24 +967,18 @@ fn load_app(
 }
 
 fn system_chart(conn: &Connection, from_ms: i64, to_ms: i64) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
-    let (low, high) = resource_store::minute_query_bounds(from_ms, to_ms);
-    let mut stmt = conn
-        .prepare("SELECT minute_ms, blob FROM resource_minute_blocks WHERE minute_ms>?1 AND minute_ms<?2 ORDER BY minute_ms")
-        .ok()?;
-    let rows = stmt.query_map([low, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).ok()?;
     let mut values = Vec::new();
     let mut prev: Option<i64> = None;
-    for row in rows.flatten() {
-        let (minute, blob) = row;
+    let _ = resource_store::for_each_minute(conn, from_ms, to_ms, |decoded| {
+        let minute = decoded.start_ms;
         if let Some(prev) = prev {
             if minute - prev > 60_000 {
                 values.push(None);
             }
         }
         prev = Some(minute);
-        let decoded = decode_minute(&blob);
-        values.push(decoded.and_then(|m| m.sys.handles.last).map(|v| v as f64));
-    }
+        values.push(decoded.sys.handles.last.map(|v| v as f64));
+    });
     if values.iter().any(|v| v.is_some()) {
         Some(crate::chart::render_history_line(&values, 960, 140, [0x16, 0x68, 0xdc], "系统句柄"))
     } else {

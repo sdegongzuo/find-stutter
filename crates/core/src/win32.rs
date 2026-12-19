@@ -1117,6 +1117,10 @@ impl FileVersionCache {
             return hit.clone();
         }
         let version = read_file_version(path);
+        if self.entries.len() >= 1024 {
+            self.entries.clear();
+            self.entries.shrink_to(256);
+        }
         self.entries.insert(key, version.clone());
         version
     }

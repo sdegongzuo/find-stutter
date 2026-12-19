@@ -301,8 +301,8 @@ impl Logger {
 
         // C2: 检查点太密会把同一页反复写进磁盘。放大自动检查点后，已提交的数据仍能被读到。
         let _ = conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; \
-             PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=524288;",
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; \
+             PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=524288;",
         );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS samples (
@@ -644,7 +644,7 @@ impl Logger {
                     if index > 0 {
                         core_str.push(',');
                     }
-                    write!(core_str, "{value}")?;
+                    write!(core_str, "{:.0}", value)?;
                 }
                 stmt.execute(params![
                     s.timestamp.to_rfc3339(),
@@ -940,6 +940,10 @@ impl Logger {
         Ok(())
     }
 
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn prepare_resource_track(&self) -> anyhow::Result<usize> {
         crate::resource_store::ensure_schema(&self.conn)?;
         crate::resource_store::finalize_interrupted(&self.conn)
@@ -957,10 +961,12 @@ impl Logger {
                 warn!("冷数据降采样失败（本轮跳过，不影响过期清理）: {}", e);
             }
         }
-        self.cleanup_inner(
+        let res = self.cleanup_inner(
             self.config.retention_days as i64,
             self.config.event_retention_days as i64,
-        )
+        );
+        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(512);");
+        res
     }
 
 

@@ -315,17 +315,113 @@ pub struct IngestInput<'a> {
     pub process_count: u32,
 }
 
+const PT_NONE_U32: u32 = u32::MAX;
+const PT_GAP_BIT: u32 = 1 << 30;
+const PT_MEM_HI_MASK: u32 = 0x3FF; // 10 bits high + 32 bits low = 42-bit exact bytes (up to 4 TiB)
+
 struct Pt {
     ts_ms: i64,
-    cpu_x100: Option<u32>,
+    commit_lo: u32,
+    ws_lo: u32,
+    private_ws_lo: u32,
+    mem_hi_flags: u32,
     handles: u32,
     threads: u32,
-    commit: u64,
-    ws: u64,
-    private_ws: u64,
-    read_delta: Option<u64>,
-    write_delta: Option<u64>,
-    gap_before: bool,
+    cpu_x100: u32,
+    read_delta: u32,
+    write_delta: u32,
+}
+
+impl Pt {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ts_ms: i64,
+        cpu_x100: Option<u32>,
+        handles: u32,
+        threads: u32,
+        commit: u64,
+        ws: u64,
+        private_ws: u64,
+        read_delta: Option<u64>,
+        write_delta: Option<u64>,
+        gap_before: bool,
+    ) -> Self {
+        let pack_mem = |v: u64| -> (u32, u32) {
+            let clamped = v.min((1u64 << 42) - 1);
+            (clamped as u32, ((clamped >> 32) as u32) & PT_MEM_HI_MASK)
+        };
+        let (commit_lo, commit_hi) = pack_mem(commit);
+        let (ws_lo, ws_hi) = pack_mem(ws);
+        let (private_ws_lo, pws_hi) = pack_mem(private_ws);
+        let mut mem_hi_flags = commit_hi | (ws_hi << 10) | (pws_hi << 20);
+        if gap_before {
+            mem_hi_flags |= PT_GAP_BIT;
+        }
+        let pack_opt_u64 = |v: Option<u64>| match v {
+            Some(n) => n.min((PT_NONE_U32 - 1) as u64) as u32,
+            None => PT_NONE_U32,
+        };
+        Self {
+            ts_ms,
+            commit_lo,
+            ws_lo,
+            private_ws_lo,
+            mem_hi_flags,
+            handles,
+            threads,
+            cpu_x100: cpu_x100.map_or(PT_NONE_U32, |v| v.min(PT_NONE_U32 - 1)),
+            read_delta: pack_opt_u64(read_delta),
+            write_delta: pack_opt_u64(write_delta),
+        }
+    }
+
+    #[inline]
+    fn commit(&self) -> u64 {
+        ((self.mem_hi_flags & PT_MEM_HI_MASK) as u64) << 32 | self.commit_lo as u64
+    }
+
+    #[inline]
+    fn ws(&self) -> u64 {
+        (((self.mem_hi_flags >> 10) & PT_MEM_HI_MASK) as u64) << 32 | self.ws_lo as u64
+    }
+
+    #[inline]
+    fn private_ws(&self) -> u64 {
+        (((self.mem_hi_flags >> 20) & PT_MEM_HI_MASK) as u64) << 32 | self.private_ws_lo as u64
+    }
+
+    #[inline]
+    fn gap_before(&self) -> bool {
+        (self.mem_hi_flags & PT_GAP_BIT) != 0
+    }
+
+    #[inline]
+    fn cpu_x100(&self) -> Option<u32> {
+        (self.cpu_x100 != PT_NONE_U32).then_some(self.cpu_x100)
+    }
+
+    #[inline]
+    fn read_delta(&self) -> Option<u64> {
+        (self.read_delta != PT_NONE_U32).then_some(self.read_delta as u64)
+    }
+
+    #[inline]
+    fn write_delta(&self) -> Option<u64> {
+        (self.write_delta != PT_NONE_U32).then_some(self.write_delta as u64)
+    }
+
+    #[inline]
+    fn same_metrics(&self, other: &Self) -> bool {
+        self.commit_lo == other.commit_lo
+            && self.ws_lo == other.ws_lo
+            && self.private_ws_lo == other.private_ws_lo
+            && (self.mem_hi_flags & !PT_GAP_BIT) == (other.mem_hi_flags & !PT_GAP_BIT)
+            && self.handles == other.handles
+            && self.threads == other.threads
+            && self.cpu_x100 == other.cpu_x100
+            && self.read_delta == other.read_delta
+            && self.write_delta == other.write_delta
+    }
 }
 
 struct Slot {
@@ -569,14 +665,14 @@ impl ResourceTracker {
                 parent_pid: slot.parent_pid,
                 parent_created_at: slot.parent_created_at,
                 parent_known: slot.parent_known,
-                cpu_x100: pt.cpu_x100,
+                cpu_x100: pt.cpu_x100(),
                 handles: Some(pt.handles),
                 threads: Some(pt.threads),
-                commit: Some(pt.commit),
-                working_set: Some(pt.ws),
-                private_ws: Some(pt.private_ws),
-                read_delta: pt.read_delta,
-                write_delta: pt.write_delta,
+                commit: Some(pt.commit()),
+                working_set: Some(pt.ws()),
+                private_ws: Some(pt.private_ws()),
+                read_delta: pt.read_delta(),
+                write_delta: pt.write_delta(),
                 exe_path: slot.exe_path.clone(),
                 file_version: slot.file_version.clone(),
                 role: slot.process_role.clone(),
@@ -832,33 +928,49 @@ impl ResourceTracker {
         slot.max_commit = slot.max_commit.max(row.commit_bytes);
         if let Some(back) = slot.points.back_mut() {
             if back.ts_ms == ts {
-                *back = Pt {
-                    ts_ms: ts,
-                    cpu_x100: cpu,
-                    handles: row.handle_count,
-                    threads: row.thread_count,
-                    commit: row.commit_bytes,
-                    ws: row.working_set,
-                    private_ws: row.private_working_set,
+                let gap_before = gap || back.gap_before();
+                *back = Pt::new(
+                    ts,
+                    cpu,
+                    row.handle_count,
+                    row.thread_count,
+                    row.commit_bytes,
+                    row.working_set,
+                    row.private_working_set,
                     read_delta,
                     write_delta,
-                    gap_before: gap || back.gap_before,
-                };
+                    gap_before,
+                );
                 return;
             }
         }
-        slot.points.push_back(Pt {
-            ts_ms: ts,
-            cpu_x100: cpu,
-            handles: row.handle_count,
-            threads: row.thread_count,
-            commit: row.commit_bytes,
-            ws: row.working_set,
-            private_ws: row.private_working_set,
+        let pt = Pt::new(
+            ts,
+            cpu,
+            row.handle_count,
+            row.thread_count,
+            row.commit_bytes,
+            row.working_set,
+            row.private_working_set,
             read_delta,
             write_delta,
-            gap_before: gap,
-        });
+            gap,
+        );
+        let len = slot.points.len();
+        if !gap && len >= 2 {
+            let prev = &slot.points[len - 1];
+            let prev2 = &slot.points[len - 2];
+            let max_span = (self.cfg.max_sample_gap_ms as i64).min(5_000);
+            if !prev.gap_before()
+                && prev.same_metrics(&pt)
+                && prev2.same_metrics(&pt)
+                && ts.saturating_sub(prev2.ts_ms) <= max_span
+            {
+                slot.points[len - 1].ts_ms = ts;
+                return;
+            }
+        }
+        slot.points.push_back(pt);
     }
 
     fn push_sys(&mut self, input: &IngestInput<'_>, gap: bool) {
@@ -926,9 +1038,19 @@ impl ResourceTracker {
 
     fn free_key(&mut self, key: InstKey) {
         let Some(idx) = self.live.remove(&key) else { return };
-        self.slots[idx].free = true;
-        self.slots[idx].points.clear();
+        let slot = &mut self.slots[idx];
+        slot.free = true;
+        slot.points = VecDeque::new();
+        slot.exe_path = None;
+        slot.file_version = None;
+        slot.process_role = String::new();
+        slot.framework = None;
         self.free_list.push(idx);
+        if self.generation_hint.len() > MAX_SLOTS {
+            let live_pids: HashSet<u32> = self.live.keys().map(|k| k.pid).collect();
+            self.generation_hint.retain(|pid, _| live_pids.contains(pid));
+            self.generation_hint.shrink_to(self.generation_hint.len().max(512));
+        }
     }
 
     fn collect_triggers(&mut self, now: i64) -> Vec<Trigger> {
@@ -999,7 +1121,7 @@ impl ResourceTracker {
                     triggers.push(self.process_trigger(key, Pattern::Spike, "process_handles", cfg.process_handle_window_ms, delta));
                 }
             }
-            if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_commit_window_ms, |p| p.commit as i64) {
+            if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_commit_window_ms, |p| p.commit() as i64) {
                 if span >= 1000 && delta >= cfg.process_commit_growth_bytes as i64 {
                     commit_hit.insert(key);
                     triggers.push(self.process_trigger(key, Pattern::Spike, "process_commit", cfg.process_commit_window_ms, delta));
@@ -1088,7 +1210,7 @@ impl ResourceTracker {
         let step_t = (self.cfg.process_thread_growth / self.cfg.sustained_windows.max(1)).max(1);
         let Some(cur) = self.slots[idx].points.back() else { return };
         let handles = cur.handles;
-        let commit = cur.commit;
+        let commit = cur.commit();
         let threads = cur.threads;
         let anchor_ms = self.slots[idx].anchor_ms;
         if now - anchor_ms < window {
@@ -1231,7 +1353,7 @@ impl ResourceTracker {
         let mut delta_sum = 0i64;
         for key in members {
             let slot = self.slot_ref(*key)?;
-            let (delta, span) = self.slot_delta_ref(slot, now, window_ms, |p| p.commit as i64)?;
+            let (delta, span) = self.slot_delta_ref(slot, now, window_ms, |p| p.commit() as i64)?;
             if span < 1000 {
                 return None;
             }
@@ -2042,8 +2164,9 @@ impl ResourceTracker {
         if slot.exited && slot.last_seen_ms <= target {
             return Some((0, now.saturating_sub(target).max(0)));
         }
-        // C2: 窗口内出生没有更早的基线。发现它的那一拍即使赶上采样中断，出生时的占用仍然是增长。
-        if slot.appeared {
+        // C2: 窗口内出生没有更早的基线。发现它的那一拍即使赶上采样中断，出生时的占用仍然是增长；
+        // 但活过窗口长度之后已有窗口起点的真实基线，必须按区间差分计算，不能把绝对存量当成每秒新增长。
+        if slot.appeared && slot.first_seen_ms > target {
             let first = slot.points.front()?;
             let cur_pt = slot.points.back()?;
             let cur = if slot.exited { 0 } else { pick(cur_pt) };
@@ -2061,7 +2184,7 @@ impl ResourceTracker {
             }
             return Some((level, span));
         }
-        if slot.points.iter().any(|p| p.ts_ms > target && p.gap_before) {
+        if slot.points.iter().any(|p| p.ts_ms > target && p.gap_before()) {
             return None;
         }
         let cur_pt = slot.points.back()?;
@@ -2075,7 +2198,7 @@ impl ResourceTracker {
         }
         let first = slot.points.front()?;
         let span = now - first.ts_ms;
-        if span < 1000 || first.gap_before {
+        if span < 1000 || first.gap_before() {
             return None;
         }
         Some((cur - pick(first), span))
@@ -2127,7 +2250,7 @@ impl ResourceTracker {
         let keys: Vec<InstKey> = self.live.keys().copied().collect();
         for key in keys {
             let Some(idx) = self.live.get(&key).copied() else { continue };
-            if let Some((delta, span)) = self.slot_delta(idx, now, window_ms, |p| p.commit as i64) {
+            if let Some((delta, span)) = self.slot_delta(idx, now, window_ms, |p| p.commit() as i64) {
                 if span >= 1000 && delta > 0 {
                     rows.push((key, delta));
                 }
@@ -2230,15 +2353,15 @@ fn born_since(created_at: u64, previous_ms: Option<i64>) -> bool {
 fn point_from(p: &Pt) -> SeriesPoint {
     SeriesPoint {
         ts_ms: p.ts_ms,
-        cpu_x100: p.cpu_x100,
+        cpu_x100: p.cpu_x100(),
         handles: Some(p.handles),
         threads: Some(p.threads),
-        commit: Some(p.commit),
-        working_set: Some(p.ws),
-        private_working_set: Some(p.private_ws),
-        read_delta: p.read_delta,
-        write_delta: p.write_delta,
-        gap_before: p.gap_before,
+        commit: Some(p.commit()),
+        working_set: Some(p.ws()),
+        private_working_set: Some(p.private_ws()),
+        read_delta: p.read_delta(),
+        write_delta: p.write_delta(),
+        gap_before: p.gap_before(),
     }
 }
 
@@ -3905,5 +4028,41 @@ mod tests {
         }
         assert!(later, "a still-climbing event was not split");
         assert!(!stabilized, "a still-climbing event was closed as stabilized");
+    }
+
+    #[test]
+    // C2: 启动后新出生的进程在活过采样窗口后已有真实基线，不能再把稳定存量当成每秒新增长反复触发异常。
+    fn born_process_does_not_refire_after_window_elapses() {
+        let mut cfg = ResourceTrackConfig::default();
+        cfg.process_commit_growth_bytes = 500;
+        cfg.process_commit_window_ms = 5_000;
+        cfg.post_secs = 2;
+        let mut tr = ResourceTracker::new(cfg);
+        let t0 = 5_000_000_000_000;
+        // 先预热一拍，让后续出现的进程被标记为 appeared=true
+        feed(&mut tr, t0, &[row(1, 1, 0, "base.exe", 50, 100, 1)], Some(50), Some(10_000));
+        let _ = tr.take_snapshots();
+        // 新进程出生即带 1000 commit（超过阈值 500），随后保持平稳 30 秒
+        let mut refired_after_window = false;
+        for sec in 1..=30 {
+            let now = t0 + sec * 1_000;
+            feed(
+                &mut tr,
+                now,
+                &[
+                    row(1, 1, 0, "base.exe", 50, 100, 1),
+                    row(200, 200, 1, "steady_born.exe", 50, 1000, 1),
+                ],
+                Some(100),
+                Some(9_000),
+            );
+            for snap in tr.take_snapshots() {
+                // 超过出生窗口(5s) + 稳定收尾后，不应再开出新的异常事件
+                if sec >= 15 && snap.started_ms > t0 + 10_000 {
+                    refired_after_window = true;
+                }
+            }
+        }
+        assert!(!refired_after_window, "steady born process kept re-triggering after window elapsed");
     }
 }

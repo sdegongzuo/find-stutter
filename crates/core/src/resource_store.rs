@@ -1,6 +1,6 @@
 use crate::resource_history::{
-    decode_minute, encode_minute, zlib_compress_lv3, zlib_decompress, ClosedMinute, DecodedMinute,
-    DecodedProc, InstKey, Level,
+    decode_minute, encode_minute, zlib_compress_lv3, zlib_decompress, zstd_compress_lv6,
+    zstd_decompress, ClosedMinute, DecodedMinute, DecodedProc, InstKey, Level,
 };
 use crate::resource_trend::{diagnose_trend, TrendMetric, TrendPoint};
 use crate::resource_track::{
@@ -169,6 +169,14 @@ CREATE TABLE IF NOT EXISTS resource_minute_blocks (
     ticks INTEGER NOT NULL,
     codec INTEGER NOT NULL,
     process_count INTEGER NOT NULL,
+    blob BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resource_hour_blocks (
+    hour_ms INTEGER PRIMARY KEY,
+    oldest_minute_ms INTEGER NOT NULL,
+    newest_minute_ms INTEGER NOT NULL,
+    minute_count INTEGER NOT NULL,
+    codec INTEGER NOT NULL,
     blob BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS usage_context_events (
@@ -690,6 +698,9 @@ pub struct InstanceWriteCache {
     dirty: std::collections::HashMap<InstKey, i64>,
 }
 
+const INSTANCE_CACHE_TTL_MS: i64 = 15 * 60 * 1000;
+const INSTANCE_CACHE_PRUNE_THRESHOLD: usize = 2048;
+
 impl InstanceWriteCache {
     fn accept(&mut self, touches: &[InstanceTouch]) {
         for touch in touches {
@@ -738,6 +749,18 @@ impl InstanceWriteCache {
         }
         self.dirty.retain(|key, seen| self.known.get(key).is_some_and(|row| *seen > row.last_seen_ms));
         Ok(())
+    }
+
+    pub fn prune(&mut self, conn: &Connection, now_ms: i64) {
+        let _ = self.flush_dirty(conn);
+        let cutoff = now_ms.saturating_sub(INSTANCE_CACHE_TTL_MS);
+        self.known.retain(|key, row| row.last_seen_ms >= cutoff || self.dirty.contains_key(key));
+        if self.known.capacity() > INSTANCE_CACHE_PRUNE_THRESHOLD * 2 {
+            self.known.shrink_to(self.known.len().max(512));
+        }
+        if self.dirty.capacity() > 512 {
+            self.dirty.shrink_to(self.dirty.len().max(128));
+        }
     }
 }
 
@@ -870,13 +893,16 @@ pub enum ResourceMsg {
     Anomaly(PersistSnapshot),
     Minute(ClosedMinute),
     DeepSnapshot(DeepSnapshotWrite),
+    Cleanup(ResourceTrackConfig),
 }
 
 fn configure_writer(conn: &Connection) -> anyhow::Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(3))?;
+    crate::logger::tune_sqlite_memory(conn);
     // C2: 资源写连接同样拉大检查点间隔，避免分钟块把 WAL 每几页就刷一遍。
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=4000;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; \
+         PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=524288;",
     )?;
     Ok(())
 }
@@ -930,6 +956,7 @@ pub fn run_resource_writer(
         }
         let mut snaps = Vec::new();
         let mut deeps = Vec::new();
+        let mut cleanup_cfg: Option<ResourceTrackConfig> = None;
         for msg in batch {
             match msg {
                 ResourceMsg::Anomaly(snap) => snaps.push(snap),
@@ -937,8 +964,12 @@ pub fn run_resource_writer(
                     if let Err(err) = write_minute_inner(&conn, &minute, &mut cache, false) {
                         log::warn!("minute history write failed: {err}");
                     }
+                    if cache.known.len() > INSTANCE_CACHE_PRUNE_THRESHOLD {
+                        cache.prune(&conn, minute.start_ms + 60_000);
+                    }
                 }
                 ResourceMsg::DeepSnapshot(row) => deeps.push(row),
+                ResourceMsg::Cleanup(cfg) => cleanup_cfg = Some(cfg),
             }
         }
         let mut order = Vec::new();
@@ -957,11 +988,75 @@ pub fn run_resource_writer(
         write_pending(&conn, &mut pending, &ack, &mut reported, &mut cache);
         pending_deep.extend(deeps);
         write_pending_deep(&conn, &mut pending_deep);
+        if let Some(cfg) = cleanup_cfg {
+            if let Err(err) = cleanup(&conn, &cfg) {
+                log::warn!("resource cleanup failed: {err}");
+            }
+            cache.prune(&conn, chrono::Utc::now().timestamp_millis());
+        }
+        crate::logger::shrink_sqlite_memory(&conn);
     }
     write_pending_deep(&conn, &mut pending_deep);
     if let Err(err) = cache.flush_dirty(&conn) {
         log::warn!("resource instance flush failed: {err}");
     }
+}
+
+pub fn write_minute_with_cache(
+    conn: &Connection,
+    minute: &ClosedMinute,
+    cache: &mut InstanceWriteCache,
+) -> anyhow::Result<()> {
+    let res = write_minute_inner(conn, minute, cache, false);
+    if cache.known.len() > INSTANCE_CACHE_PRUNE_THRESHOLD {
+        cache.prune(conn, minute.start_ms + 60_000);
+    }
+    crate::logger::shrink_sqlite_memory(conn);
+    res
+}
+
+pub fn write_snapshots_with_cache(
+    conn: &Connection,
+    pending: &mut Vec<PersistSnapshot>,
+    reported: &mut bool,
+    cache: &mut InstanceWriteCache,
+) -> Vec<String> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let mut order = Vec::new();
+    let mut map = std::collections::HashMap::new();
+    for snap in std::mem::take(pending) {
+        if !map.contains_key(&snap.track_key) {
+            order.push(snap.track_key.clone());
+        }
+        map.insert(snap.track_key.clone(), snap);
+    }
+    for key in order {
+        if let Some(snap) = map.remove(&key) {
+            pending.push(snap);
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    write_pending(conn, pending, &Some(tx), reported, cache);
+    crate::logger::shrink_sqlite_memory(conn);
+    rx.try_iter().flatten().collect()
+}
+
+pub fn write_deep_batch(conn: &Connection, pending: &mut Vec<DeepSnapshotWrite>) {
+    if pending.is_empty() {
+        return;
+    }
+    write_pending_deep(conn, pending);
+    crate::logger::shrink_sqlite_memory(conn);
+}
+
+pub fn cleanup_db_file(db: &str, cfg: &ResourceTrackConfig) -> anyhow::Result<()> {
+    let conn = Connection::open(db)?;
+    configure_writer(&conn)?;
+    cleanup(&conn, cfg)?;
+    crate::logger::shrink_sqlite_memory(&conn);
+    Ok(())
 }
 
 fn write_pending(
@@ -1099,10 +1194,10 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
         )?;
     }
     conn.execute(
-        "DELETE FROM resource_deep_snapshots WHERE event_id IN (
+        "DELETE FROM resource_deep_snapshots WHERE ts_ms < ?1 OR event_id IN (
             SELECT id FROM resource_anomaly_events WHERE triggered_ms < ?1
         )",
-        [summary],
+        [detail],
     )?;
     conn.execute(
         "DELETE FROM resource_anomaly_events WHERE triggered_ms < ?1",
@@ -1110,39 +1205,64 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
     )?;
     // C2: 使用场景只留摘要那么久，过期后不再拿旧前台窗口去解释更早的资源曲线。
     conn.execute("DELETE FROM usage_context_events WHERE ts_ms < ?1", [summary])?;
+    // C2: 清理早于分钟历史窗口且未被异常/深层快照引用的孤立短命进程（如 git.exe / conhost.exe）。
+    let minute_cut = now - cfg.minute_retention_hours as i64 * 3_600_000;
+    let instance_cut = minute_cut.min(summary);
     conn.execute(
-        "DELETE FROM process_instances WHERE last_seen_ms < ?1 AND id NOT IN (
-            SELECT instance_id FROM resource_anomaly_actors
-        )",
-        [summary],
+        "DELETE FROM process_instances WHERE last_seen_ms < ?1
+         AND id NOT IN (SELECT instance_id FROM resource_anomaly_actors)
+         AND id NOT IN (SELECT instance_id FROM resource_deep_snapshots WHERE instance_id IS NOT NULL)",
+        [instance_cut],
     )?;
-    for _ in 0..1000 {
-        let bytes: i64 = conn.query_row(
-            "SELECT COALESCE((SELECT SUM(LENGTH(blob)) FROM resource_anomaly_series), 0)
-                  + COALESCE((SELECT SUM(LENGTH(blob)) FROM resource_anomaly_series_chunk), 0)
-                  + COALESCE((SELECT SUM(LENGTH(blob)) FROM resource_anomaly_series_tail), 0)",
-            [],
-            |r| r.get(0),
+    // C2: 单次扫描汇总每个事件的曲线字节数并按最旧优先分批淘汰，避免每删一条就重扫全表阻塞服务。
+    let series_by_event: Vec<(i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT e.id, SUM(u.b) AS bytes
+             FROM (
+                 SELECT event_id, LENGTH(blob) AS b FROM resource_anomaly_series
+                 UNION ALL
+                 SELECT event_id, LENGTH(blob) AS b FROM resource_anomaly_series_chunk
+                 UNION ALL
+                 SELECT event_id, LENGTH(blob) AS b FROM resource_anomaly_series_tail
+             ) u
+             JOIN resource_anomaly_events e ON e.id = u.event_id
+             GROUP BY e.id
+             ORDER BY e.triggered_ms ASC, e.id ASC",
         )?;
-        if bytes <= cfg.max_series_bytes as i64 {
-            break;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut series_bytes: i64 = series_by_event.iter().map(|(_, b)| *b).sum();
+    let max_series = i64::try_from(cfg.max_series_bytes).unwrap_or(i64::MAX);
+    if series_bytes > max_series {
+        let mut evict_ids = Vec::new();
+        for (event_id, bytes) in series_by_event {
+            if series_bytes <= max_series {
+                break;
+            }
+            evict_ids.push(event_id);
+            series_bytes -= bytes;
         }
-        let old: Option<i64> = conn
-            .query_row(
-                "SELECT s.event_id FROM resource_anomaly_series s
-                 JOIN resource_anomaly_events e ON e.id = s.event_id
-                 ORDER BY e.triggered_ms ASC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(event_id) = old else { break };
-        for table in SERIES_TABLES {
-            conn.execute(&format!("DELETE FROM {table} WHERE event_id = ?1"), [event_id])?;
+        for chunk in evict_ids.chunks(200) {
+            let tx = conn.unchecked_transaction()?;
+            for table in SERIES_TABLES {
+                let mut del = tx.prepare_cached(&format!("DELETE FROM {table} WHERE event_id = ?1"))?;
+                for &event_id in chunk {
+                    del.execute([event_id])?;
+                }
+            }
+            tx.commit()?;
         }
     }
-    // C2: 分钟历史是体积大头。先按保留时间分批删，容量仍超限时从最旧的分钟继续删，不动异常摘要。
-    let minute_cut = now - cfg.minute_retention_hours as i64 * 3_600_000;
+    // C2: 冷热分层——超过 24 小时的整点分钟块按小时无损合包强压缩进 resource_hour_blocks，保留完整 1 分钟精度。
+    let _ = compact_cold_minutes(conn, now, 24);
+    // C2: 分钟历史是体积大头。先按保留时间分批删，容量仍超限时从最旧的小时/分钟继续删，不动异常摘要。
+    if hour_blocks_ready(conn) {
+        conn.execute(
+            "DELETE FROM resource_hour_blocks WHERE newest_minute_ms < ?1",
+            [minute_cut],
+        )?;
+    }
     for _ in 0..8 {
         let n = conn.execute(
             "DELETE FROM resource_minute_blocks WHERE minute_ms IN (
@@ -1154,26 +1274,327 @@ pub fn cleanup(conn: &Connection, cfg: &ResourceTrackConfig) -> anyhow::Result<(
             break;
         }
     }
-    for _ in 0..40 {
-        let bytes: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM resource_minute_blocks",
-            [],
-            |r| r.get(0),
+    let mut entries: Vec<(bool, i64, i64)> = Vec::new();
+    if hour_blocks_ready(conn) {
+        let mut stmt = conn.prepare(
+            "SELECT hour_ms, LENGTH(blob) FROM resource_hour_blocks ORDER BY hour_ms ASC",
         )?;
-        if bytes <= cfg.max_minute_bytes as i64 {
-            break;
-        }
-        let n = conn.execute(
-            "DELETE FROM resource_minute_blocks WHERE minute_ms IN (
-                SELECT minute_ms FROM resource_minute_blocks ORDER BY minute_ms LIMIT 30
-            )",
-            [],
-        )?;
-        if n == 0 {
-            break;
+        for r in stmt.query_map([], |r| Ok((true, r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            entries.push(r?);
         }
     }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT minute_ms, LENGTH(blob) FROM resource_minute_blocks ORDER BY minute_ms ASC",
+        )?;
+        for r in stmt.query_map([], |r| Ok((false, r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            entries.push(r?);
+        }
+    }
+    entries.sort_by_key(|&(_, key, _)| key);
+    let mut total_bytes: i64 = entries.iter().map(|(_, _, b)| *b).sum();
+    let max_minute = i64::try_from(cfg.max_minute_bytes).unwrap_or(i64::MAX);
+    if total_bytes > max_minute {
+        let mut evict_hours = Vec::new();
+        let mut evict_minutes = Vec::new();
+        for (is_hour, key_ms, bytes) in entries {
+            if total_bytes <= max_minute {
+                break;
+            }
+            if is_hour {
+                evict_hours.push(key_ms);
+            } else {
+                evict_minutes.push(key_ms);
+            }
+            total_bytes -= bytes;
+        }
+        if !evict_hours.is_empty() {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut del = tx.prepare_cached("DELETE FROM resource_hour_blocks WHERE hour_ms = ?1")?;
+                for &h in &evict_hours {
+                    del.execute([h])?;
+                }
+            }
+            tx.commit()?;
+        }
+        for chunk in evict_minutes.chunks(200) {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut del =
+                    tx.prepare_cached("DELETE FROM resource_minute_blocks WHERE minute_ms = ?1")?;
+                for &minute_ms in chunk {
+                    del.execute([minute_ms])?;
+                }
+            }
+            tx.commit()?;
+        }
+    }
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum(512);");
     Ok(())
+}
+
+const HOUR_MS: i64 = 3_600_000;
+const HOT_MINUTE_MS: i64 = 24 * HOUR_MS;
+const CODEC_ZLIB_HB1: i64 = 3;
+const CODEC_ZSTD_HB1: i64 = 4;
+
+struct HourBundleEntry {
+    minute_ms: i64,
+    flags: u8,
+    process_count: u32,
+    raw_h1: Vec<u8>,
+}
+
+fn hour_blocks_ready(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='resource_hour_blocks'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn encode_hour_bundle(entries: &[HourBundleEntry]) -> anyhow::Result<Vec<u8>> {
+    let raw_cap: usize = 5 + entries.iter().map(|e| 17 + e.raw_h1.len()).sum::<usize>();
+    let mut raw = Vec::with_capacity(raw_cap);
+    raw.extend_from_slice(b"HB1");
+    raw.extend_from_slice(&(entries.len().min(u16::MAX as usize) as u16).to_le_bytes());
+    for e in entries.iter().take(u16::MAX as usize) {
+        raw.extend_from_slice(&e.minute_ms.to_le_bytes());
+        raw.push(e.flags);
+        raw.extend_from_slice(&e.process_count.to_le_bytes());
+        raw.extend_from_slice(&(e.raw_h1.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&e.raw_h1);
+    }
+    Ok(zstd_compress_lv6(&raw)?)
+}
+
+fn decode_hour_bundle(codec: i64, blob: &[u8]) -> Option<Vec<HourBundleEntry>> {
+    let raw = match codec {
+        CODEC_ZLIB_HB1 => zlib_decompress(blob)?,
+        CODEC_ZSTD_HB1 => zstd_decompress(blob)?,
+        _ => return None,
+    };
+    if raw.len() < 5 || &raw[0..3] != b"HB1" {
+        return None;
+    }
+    let count = u16::from_le_bytes([raw[3], raw[4]]) as usize;
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 5usize;
+    for _ in 0..count {
+        if pos + 17 > raw.len() {
+            return None;
+        }
+        let minute_ms = i64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?);
+        let flags = raw[pos + 8];
+        let process_count = u32::from_le_bytes(raw[pos + 9..pos + 13].try_into().ok()?);
+        let len = u32::from_le_bytes(raw[pos + 13..pos + 17].try_into().ok()?) as usize;
+        pos += 17;
+        if pos + len > raw.len() {
+            return None;
+        }
+        out.push(HourBundleEntry {
+            minute_ms,
+            flags,
+            process_count,
+            raw_h1: raw[pos..pos + len].to_vec(),
+        });
+        pos += len;
+    }
+    Some(out)
+}
+
+/// C2: 把超过 24 小时的整点分钟块按小时无损合包强压缩到 resource_hour_blocks，保留 1 分钟精度。
+pub fn compact_cold_minutes(conn: &Connection, now_ms: i64, max_hours: usize) -> anyhow::Result<usize> {
+    if !minutes_ready(conn) {
+        return Ok(0);
+    }
+    if !hour_blocks_ready(conn) {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS resource_hour_blocks (
+                hour_ms INTEGER PRIMARY KEY,
+                oldest_minute_ms INTEGER NOT NULL,
+                newest_minute_ms INTEGER NOT NULL,
+                minute_count INTEGER NOT NULL,
+                codec INTEGER NOT NULL,
+                blob BLOB NOT NULL
+            );",
+        )?;
+    }
+    let cold_cutoff = (now_ms - HOT_MINUTE_MS).div_euclid(HOUR_MS) * HOUR_MS;
+    let hours: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT h FROM (
+                SELECT DISTINCT (minute_ms / 3600000) * 3600000 AS h
+                FROM resource_minute_blocks
+                WHERE minute_ms < ?1
+                UNION
+                SELECT hour_ms AS h
+                FROM resource_hour_blocks
+                WHERE codec != ?2
+            ) ORDER BY h ASC
+             LIMIT ?3",
+        )?;
+        stmt.query_map(params![cold_cutoff, CODEC_ZSTD_HB1, max_hours as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut compacted = 0usize;
+    for hour_ms in hours {
+        let end_ms = hour_ms + HOUR_MS;
+        let mut by_minute: std::collections::BTreeMap<i64, HourBundleEntry> =
+            std::collections::BTreeMap::new();
+        if let Some((codec, blob)) = conn
+            .query_row(
+                "SELECT codec, blob FROM resource_hour_blocks WHERE hour_ms = ?1",
+                [hour_ms],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+        {
+            if let Some(existing) = decode_hour_bundle(codec, &blob) {
+                for e in existing {
+                    by_minute.insert(e.minute_ms, e);
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT minute_ms, flags, process_count, codec, blob
+                 FROM resource_minute_blocks
+                 WHERE minute_ms >= ?1 AND minute_ms < ?2
+                 ORDER BY minute_ms ASC",
+            )?;
+            let rows = stmt.query_map(params![hour_ms, end_ms], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (minute_ms, flags, proc_cnt, codec, blob) = row?;
+                let Some(raw_h1) = inflate_codec(codec, &blob) else { continue };
+                by_minute.insert(
+                    minute_ms,
+                    HourBundleEntry {
+                        minute_ms,
+                        flags: flags.clamp(0, 255) as u8,
+                        process_count: proc_cnt.max(0) as u32,
+                        raw_h1,
+                    },
+                );
+            }
+        }
+        if by_minute.is_empty() {
+            continue;
+        }
+        let entries: Vec<HourBundleEntry> = by_minute.into_values().collect();
+        let oldest = entries.first().map(|e| e.minute_ms).unwrap_or(hour_ms);
+        let newest = entries.last().map(|e| e.minute_ms).unwrap_or(hour_ms);
+        let blob = encode_hour_bundle(&entries)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO resource_hour_blocks (hour_ms, oldest_minute_ms, newest_minute_ms, minute_count, codec, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(hour_ms) DO UPDATE SET
+                oldest_minute_ms = excluded.oldest_minute_ms,
+                newest_minute_ms = excluded.newest_minute_ms,
+                minute_count = excluded.minute_count,
+                codec = excluded.codec,
+                blob = excluded.blob",
+            params![hour_ms, oldest, newest, entries.len() as i64, CODEC_ZSTD_HB1, blob],
+        )?;
+        tx.execute(
+            "DELETE FROM resource_minute_blocks WHERE minute_ms >= ?1 AND minute_ms < ?2",
+            params![hour_ms, end_ms],
+        )?;
+        tx.commit()?;
+        compacted += 1;
+    }
+    Ok(compacted)
+}
+
+pub fn load_minute(conn: &Connection, minute_ms: i64) -> anyhow::Result<Option<DecodedMinute>> {
+    if minutes_ready(conn) {
+        if let Some((codec, blob)) = conn
+            .query_row(
+                "SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms = ?1",
+                [minute_ms],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(decode_stored_minute(codec, &blob));
+        }
+    }
+    if hour_blocks_ready(conn) {
+        let hour_ms = minute_ms.div_euclid(HOUR_MS) * HOUR_MS;
+        if let Some((codec, blob)) = conn
+            .query_row(
+                "SELECT codec, blob FROM resource_hour_blocks WHERE hour_ms = ?1",
+                [hour_ms],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+        {
+            if let Some(entries) = decode_hour_bundle(codec, &blob) {
+                if let Some(found) = entries.into_iter().find(|e| e.minute_ms == minute_ms) {
+                    return Ok(decode_minute(&found.raw_h1));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn list_minute_summaries(conn: &Connection, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<(i64, i64, i64)>> {
+    let (low, high) = minute_query_bounds(from_ms, to_ms);
+    let mut by_minute: std::collections::BTreeMap<i64, (i64, i64)> = std::collections::BTreeMap::new();
+    if hour_blocks_ready(conn) {
+        let h_low = low.div_euclid(HOUR_MS) * HOUR_MS;
+        let mut stmt = conn.prepare(
+            "SELECT codec, blob FROM resource_hour_blocks WHERE hour_ms >= ?1 AND hour_ms < ?2 ORDER BY hour_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![h_low, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (codec, blob) = row?;
+            if let Some(entries) = decode_hour_bundle(codec, &blob) {
+                for e in entries {
+                    if e.minute_ms > low && e.minute_ms < high {
+                        by_minute.insert(e.minute_ms, (i64::from(e.process_count), i64::from(e.flags)));
+                    }
+                }
+            }
+        }
+    }
+    if minutes_ready(conn) {
+        let mut stmt = conn.prepare(
+            "SELECT minute_ms, process_count, flags FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2",
+        )?;
+        let rows = stmt.query_map(params![low, high], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (m, cnt, flags) = row?;
+            by_minute.insert(m, (cnt, flags));
+        }
+    }
+    Ok(by_minute.into_iter().rev().map(|(m, (c, f))| (m, c, f)).collect())
+}
+
+pub fn for_each_minute(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    visit: impl FnMut(DecodedMinute),
+) -> anyhow::Result<usize> {
+    each_minute(conn, from_ms, to_ms, visit)
 }
 
 pub fn write_minute(conn: &Connection, minute: &ClosedMinute) -> anyhow::Result<()> {
@@ -1296,17 +1717,63 @@ fn minute_overlaps(start_ms: i64, from_ms: i64, to_ms: i64) -> bool {
 
 fn each_minute(conn: &Connection, from_ms: i64, to_ms: i64, mut visit: impl FnMut(DecodedMinute)) -> anyhow::Result<usize> {
     let (low, high) = minute_query_bounds(from_ms, to_ms);
-    let mut stmt = conn.prepare(
-        "SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms",
-    )?;
-    let rows = stmt.query_map(params![low, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    let mut hot_minutes = std::collections::HashSet::new();
+    let mut hot_rows = Vec::new();
+    if minutes_ready(conn) {
+        let mut stmt = conn.prepare(
+            "SELECT minute_ms, codec, blob FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms",
+        )?;
+        let rows = stmt.query_map(params![low, high], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+        })?;
+        for row in rows {
+            let (m, codec, blob) = row?;
+            hot_minutes.insert(m);
+            hot_rows.push((m, codec, blob));
+        }
+    }
     let mut n = 0usize;
-    for row in rows {
-        let (codec, blob) = row?;
-        let Some(minute) = decode_stored_minute(codec, &blob) else { continue };
-        if minute_overlaps(minute.start_ms, from_ms, to_ms) {
-            n += 1;
-            visit(minute);
+    let mut hot_idx = 0usize;
+    if hour_blocks_ready(conn) {
+        let h_low = low.div_euclid(HOUR_MS) * HOUR_MS;
+        let mut stmt = conn.prepare(
+            "SELECT codec, blob FROM resource_hour_blocks WHERE hour_ms >= ?1 AND hour_ms < ?2 ORDER BY hour_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![h_low, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (codec, blob) = row?;
+            let Some(entries) = decode_hour_bundle(codec, &blob) else { continue };
+            for e in entries {
+                if e.minute_ms <= low || e.minute_ms >= high || hot_minutes.contains(&e.minute_ms) {
+                    continue;
+                }
+                while hot_idx < hot_rows.len() && hot_rows[hot_idx].0 < e.minute_ms {
+                    let (_, hc, ref hb) = hot_rows[hot_idx];
+                    hot_idx += 1;
+                    if let Some(minute) = decode_stored_minute(hc, hb) {
+                        if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+                            n += 1;
+                            visit(minute);
+                        }
+                    }
+                }
+                if let Some(minute) = decode_minute(&e.raw_h1) {
+                    if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+                        n += 1;
+                        visit(minute);
+                    }
+                }
+            }
+        }
+    }
+    while hot_idx < hot_rows.len() {
+        let (_, hc, ref hb) = hot_rows[hot_idx];
+        hot_idx += 1;
+        if let Some(minute) = decode_stored_minute(hc, hb) {
+            if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+                n += 1;
+                visit(minute);
+            }
         }
     }
     Ok(n)
@@ -1463,14 +1930,32 @@ pub fn history_coverage_json(conn: &Connection) -> anyhow::Result<Value> {
     if !minutes_ready(conn) {
         return Ok(no_minutes("history_coverage"));
     }
-    let (oldest, newest, count, bytes): (Option<i64>, Option<i64>, i64, i64) = conn.query_row(
+    let (mut oldest, mut newest, mut count, mut bytes): (Option<i64>, Option<i64>, i64, i64) = conn.query_row(
         "SELECT MIN(minute_ms), MAX(minute_ms), COUNT(*), COALESCE(SUM(LENGTH(blob)), 0) FROM resource_minute_blocks",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    let hot_newest = newest;
+    if hour_blocks_ready(conn) {
+        let (h_old, h_new, h_cnt, h_bytes): (Option<i64>, Option<i64>, i64, i64) = conn.query_row(
+            "SELECT MIN(oldest_minute_ms), MAX(newest_minute_ms), COALESCE(SUM(minute_count), 0), COALESCE(SUM(LENGTH(blob)), 0) FROM resource_hour_blocks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        oldest = match (oldest, h_old) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        newest = match (newest, h_new) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        count += h_cnt;
+        bytes += h_bytes;
+    }
     // C2: 最新一块若还没标完成，查询已经能读到当前这一分钟，不能再报告未包含。
-    let includes_open_minute = match newest {
-        Some(ms) => {
+    let includes_open_minute = match hot_newest {
+        Some(ms) if Some(ms) == newest => {
             let flags: i64 = conn.query_row(
                 "SELECT flags FROM resource_minute_blocks WHERE minute_ms=?1",
                 [ms],
@@ -1478,7 +1963,7 @@ pub fn history_coverage_json(conn: &Connection) -> anyhow::Result<Value> {
             )?;
             flags & 1 == 0
         }
-        None => false,
+        _ => false,
     };
     Ok(json!({
         "precision": "minute",
@@ -1621,14 +2106,7 @@ pub fn history_at_json(
         return Ok(no_minutes("history_at"));
     }
     let minute_ms = ts_ms.div_euclid(60_000) * 60_000;
-    let stored: Option<(i64, Vec<u8>)> = conn
-        .query_row(
-            "SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms = ?1",
-            [minute_ms],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((codec, blob)) = stored else {
+    let Some(minute) = load_minute(conn, minute_ms)? else {
         return Ok(json!({
             "precision": "minute",
             "minute_ms": minute_ms,
@@ -1636,9 +2114,6 @@ pub fn history_at_json(
             "rows": [],
             "process_count": 0,
         }));
-    };
-    let Some(minute) = decode_stored_minute(codec, &blob) else {
-        anyhow::bail!("minute blob cannot be read");
     };
     let meta = instance_meta(conn)?;
     let mut children: std::collections::HashMap<(u32, i64), u32> = std::collections::HashMap::new();
@@ -1805,16 +2280,8 @@ pub fn history_compare_json(
     }
     let a_minute = a_ms.div_euclid(60_000) * 60_000;
     let b_minute = b_ms.div_euclid(60_000) * 60_000;
-    let load = |ms: i64| -> anyhow::Result<Option<DecodedMinute>> {
-        let stored: Option<(i64, Vec<u8>)> = conn
-            .query_row("SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms=?1", [ms], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        Ok(stored.and_then(|(codec, blob)| decode_stored_minute(codec, &blob)))
-    };
-    let a = load(a_minute)?;
-    let b = load(b_minute)?;
+    let a = load_minute(conn, a_minute)?;
+    let b = load_minute(conn, b_minute)?;
     let meta = instance_meta(conn)?;
     let mut ids = std::collections::BTreeSet::new();
     if let Some(m) = &a {
@@ -3434,6 +3901,13 @@ impl DeepSnapshotGate {
     }
 
     pub fn mark(&mut self, snap: &PersistSnapshot, now_ms: i64) {
+        if self.rows.len() > 256 {
+            let cutoff = now_ms.saturating_sub(30 * 60 * 1000);
+            self.rows.retain(|_, row| row.last_deep_ms >= cutoff);
+            if self.rows.capacity() > 512 {
+                self.rows.shrink_to(self.rows.len().max(64));
+            }
+        }
         self.rows.insert(
             snap.track_key.clone(),
             DeepGateRow {
@@ -4004,6 +4478,58 @@ mod tests {
         let events: i64 = conn.query_row("SELECT COUNT(*) FROM resource_anomaly_events WHERE id=?1", [id], |r| r.get(0)).unwrap();
         assert_eq!(series, 0);
         assert_eq!(events, 1);
+    }
+
+    #[test]
+    // C2: 曲线超限时按最旧事件顺序单次批量淘汰，仅含 tail/chunk 的事件也会被正确淘汰且保留较新事件。
+    fn retention_evicts_oldest_series_including_tail_and_preserves_newest() {
+        let conn = mem_conn();
+        let now = Utc::now().timestamp_millis();
+        let mut ids = Vec::new();
+        for idx in 0..3_i64 {
+            let mut snap = closed_snapshot();
+            snap.track_key = format!("evict-{idx}");
+            snap.triggered_ms = now - (3 - idx) * 60_000;
+            let id = apply_snapshot(&conn, &snap).unwrap();
+            ids.push(id);
+        }
+        // 模拟最旧事件只有 tail 数据（无 legacy series 行）
+        conn.execute("DELETE FROM resource_anomaly_series WHERE event_id=?1", [ids[0]]).unwrap();
+        conn.execute(
+            "INSERT INTO resource_anomaly_series_tail (event_id, instance_id, codec, blob) VALUES (?1, 0, 11, zeroblob(4096))",
+            [ids[0]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_anomaly_series_tail (event_id, instance_id, codec, blob) VALUES (?1, 0, 11, zeroblob(4096))",
+            [ids[1]],
+        )
+        .unwrap();
+        let newest_bytes: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM resource_anomaly_series WHERE event_id=?1",
+                [ids[2]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut cfg = cfg();
+        cfg.detail_retention_days = 7;
+        cfg.summary_retention_days = 30;
+        cfg.max_series_bytes = (newest_bytes + 100) as u64;
+        cleanup(&conn, &cfg).unwrap();
+
+        let tail0: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_anomaly_series_tail WHERE event_id=?1", [ids[0]], |r| r.get(0))
+            .unwrap();
+        let tail1: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_anomaly_series_tail WHERE event_id=?1", [ids[1]], |r| r.get(0))
+            .unwrap();
+        let series2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_anomaly_series WHERE event_id=?1", [ids[2]], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tail0, 0);
+        assert_eq!(tail1, 0);
+        assert!(series2 > 0);
     }
 
     #[test]
@@ -5125,5 +5651,91 @@ mod tests {
         assert_eq!(read_back[0].ts_ms, first_points[0].ts_ms);
         assert_eq!(read_back[first_len - 1].ts_ms, first_points[first_len - 1].ts_ms);
         assert_eq!(read_back.last().unwrap().ts_ms, ts);
+    }
+
+    #[test]
+    // C2: 超过 24 小时的分钟块按小时无损合包后，单分钟查询、区间遍历、覆盖率与列表摘要全部保持 1 分钟精度。
+    fn compact_cold_minutes_preserves_minute_queries() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        let hour0 = 1_797_000_000_000i64.div_euclid(HOUR_MS) * HOUR_MS;
+        let hot_hour = hour0 + 30 * HOUR_MS;
+        let now_ms = hot_hour + 10 * 60_000;
+        let mut hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        let mk_tick = |ts_ms: i64, handles: u32| crate::resource_history::HistoryTick {
+            ts_ms,
+            gap: false,
+            sys_handles: Some(u64::from(10_000 + handles)),
+            sys_avail: Some(8_000_000),
+            sys_commit: Some(4_000_000),
+            procs: vec![crate::resource_history::ProcSample {
+                key: InstKey { pid: 42, created_at: 100, generation: 0 },
+                name: "app.exe".into(),
+                parent_pid: None,
+                parent_created_at: None,
+                parent_known: false,
+                cpu_x100: Some(100),
+                handles: Some(handles),
+                threads: Some(4),
+                commit: Some(1024 * 1024),
+                working_set: Some(1024 * 1024),
+                private_ws: Some(512 * 1024),
+                read_delta: None,
+                write_delta: None,
+                exe_path: None,
+                file_version: None,
+                role: "main".into(),
+                framework: None,
+            }],
+        };
+        for m in 0..3 {
+            let base = hour0 + m * 60_000;
+            hist.push(&mk_tick(base, 100 + m as u32));
+            hist.push(&mk_tick(base + 30_000, 110 + m as u32));
+            if let Some(closed) = hist.push(&mk_tick(base + 60_000, 120 + m as u32)) {
+                write_minute(&conn, &closed).unwrap();
+            }
+        }
+        // 写一个热区（24h 内）的分钟块
+        let mut hot_hist = crate::resource_history::MinuteHistory::new(1000, 5000);
+        hot_hist.push(&mk_tick(hot_hour, 500));
+        if let Some(closed) = hot_hist.push(&mk_tick(hot_hour + 60_000, 510)) {
+            write_minute(&conn, &closed).unwrap();
+        }
+
+        let compacted = compact_cold_minutes(&conn, now_ms, 24).unwrap();
+        assert_eq!(compacted, 1, "expected 1 cold hour compacted");
+
+        let hot_left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_minute_blocks", [], |r| r.get(0))
+            .unwrap();
+        let cold_hours: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_hour_blocks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hot_left, 1, "only hot minute should remain in resource_minute_blocks");
+        assert_eq!(cold_hours, 1, "cold hour should be stored in resource_hour_blocks");
+
+        // 单分钟查询冷区
+        let m1 = load_minute(&conn, hour0 + 60_000).unwrap().expect("cold minute missing");
+        assert_eq!(m1.start_ms, hour0 + 60_000);
+        assert_eq!(m1.procs.len(), 1);
+        assert_eq!(m1.procs[0].handles.first, Some(120));
+
+        // 跨冷热区间遍历
+        let mut seen = Vec::new();
+        for_each_minute(&conn, hour0, hot_hour + 60_000, |m| seen.push(m.start_ms)).unwrap();
+        assert_eq!(seen, vec![hour0, hour0 + 60_000, hour0 + 120_000, hot_hour]);
+
+        // 覆盖率合并统计
+        let cov = history_coverage_json(&conn).unwrap();
+        assert_eq!(cov["minutes"].as_i64(), Some(4));
+        assert_eq!(cov["oldest_ms"].as_i64(), Some(hour0));
+        assert_eq!(cov["newest_ms"].as_i64(), Some(hot_hour));
+
+        // UI 列表摘要
+        let summaries = list_minute_summaries(&conn, hour0, hot_hour + 60_000).unwrap();
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(summaries[0].0, hot_hour);
+        assert_eq!(summaries[3].0, hour0);
     }
 }

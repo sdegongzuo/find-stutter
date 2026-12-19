@@ -1087,7 +1087,7 @@ fn default_event_retention_days() -> u32 {
 }
 
 fn default_hot_retention_days() -> u32 {
-    3
+    1
 }
 
 impl Default for StorageConfig {

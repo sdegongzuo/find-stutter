@@ -799,6 +799,28 @@ pub fn zlib_compress_lv3(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     enc.finish()
 }
 
+pub fn zlib_compress_lv6(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    enc.write_all(raw)?;
+    enc.finish()
+}
+
+pub fn zstd_compress_lv6(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    zstd::bulk::compress(raw, 6)
+}
+
+pub fn zstd_decompress(blob: &[u8]) -> Option<Vec<u8>> {
+    let out = zstd::stream::decode_all(blob).ok()?;
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 pub fn zlib_decompress(blob: &[u8]) -> Option<Vec<u8>> {
     use flate2::read::ZlibDecoder;
     use std::io::Read;

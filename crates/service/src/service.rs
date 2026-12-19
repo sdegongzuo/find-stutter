@@ -4,8 +4,11 @@ use find_stutter_core::software_root_cause::{
 use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
 use find_stutter_core::types::{ProcessModule, WindowsEventRecord};
 use find_stutter_core::resource_history::{ClosedMinute, MinuteHistory};
-use find_stutter_core::resource_store::{DeepSnapshotGate, ResourceMsg};
-use find_stutter_core::resource_track::{IngestInput, ResourceTracker};
+use find_stutter_core::resource_store::{
+    cleanup_db_file, write_deep_batch, write_minute_with_cache, write_snapshots_with_cache,
+    DeepSnapshotGate, DeepSnapshotWrite, InstanceWriteCache,
+};
+use find_stutter_core::resource_track::{IngestInput, PersistSnapshot, ResourceTracker};
 use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
 use std::collections::HashMap;
@@ -104,17 +107,17 @@ pub fn diag_log(msg: &str) {
 
 
 fn start_deep_worker(
-    tx: Option<std::sync::mpsc::SyncSender<ResourceMsg>>,
+    done_tx: std::sync::mpsc::SyncSender<DeepSnapshotWrite>,
 ) -> Option<(
     std::sync::mpsc::SyncSender<find_stutter_core::resource_store::DeepSnapshotRequest>,
     std::thread::JoinHandle<()>,
 )> {
-    let tx = tx?;
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<
         find_stutter_core::resource_store::DeepSnapshotRequest,
     >(8);
     let handle = std::thread::Builder::new()
         .name("deep-snapshot".into())
+        .stack_size(256 * 1024)
         .spawn(move || {
             while let Ok(req) = job_rx.recv() {
                 for target in req.targets {
@@ -127,7 +130,7 @@ fn start_deep_worker(
                         ts_ms,
                         &collected,
                     );
-                    let _ = tx.try_send(ResourceMsg::DeepSnapshot(row));
+                    let _ = done_tx.try_send(row);
                 }
             }
         })
@@ -234,24 +237,22 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let tick = Duration::from_millis(config.sampling.interval_ms);
     let mut count: u64 = 0;
     let track_enabled = config.resource_track.enabled;
-    let (resource_tx, resource_written, resource_thread) = if track_enabled {
+    if track_enabled {
         if let Err(e) = logger.prepare_resource_track() {
             warn!("prepare resource track failed: {}", e);
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(config.resource_track.max_queue.max(1) as usize);
-        let (written_tx, written_rx) = std::sync::mpsc::channel();
-        let db = config.storage.db_path.clone();
-        let handle = std::thread::Builder::new()
-            .name("resource-writer".into())
-            .spawn(move || find_stutter_core::resource_store::run_resource_writer(db, rx, Some(written_tx)))
-            .ok();
-        (Some(tx), Some(written_rx), handle)
-    } else {
-        (None, None, None)
-    };
+    }
+    let mut resource_cache = InstanceWriteCache::default();
+    let mut pending_anomalies: Vec<PersistSnapshot> = Vec::new();
+    let mut pending_deep: Vec<DeepSnapshotWrite> = Vec::new();
+    let mut anomaly_reported = false;
+    let (deep_done_tx, deep_done_rx) = std::sync::mpsc::sync_channel::<DeepSnapshotWrite>(16);
     let mut resource_tracker = ResourceTracker::new(config.resource_track.clone());
     let mut deep_gate = DeepSnapshotGate::default();
-    let deep_job = start_deep_worker(resource_tx.clone());
+    let mut deep_job: Option<(
+        std::sync::mpsc::SyncSender<find_stutter_core::resource_store::DeepSnapshotRequest>,
+        std::thread::JoinHandle<()>,
+    )> = None;
     let mut minute_history = MinuteHistory::new(
         config.sampling.interval_ms.max(1).min(u64::from(u32::MAX)) as u32,
         config.resource_track.max_sample_gap_ms.min(u64::from(u32::MAX)) as u32,
@@ -297,37 +298,39 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 sys_commit_bytes: collector.sys_commit_bytes(),
                 process_count: collector.sampled_process_count(),
             });
-            if let Some(tx) = &resource_tx {
-                // C2: 只有写库线程确认落库的快照才算已发送，避免队列淘汰掉还没写进去的事件。
-                if let Some(rx) = &resource_written {
-                    let written: Vec<String> = rx.try_iter().flatten().collect();
-                    if !written.is_empty() {
-                        resource_tracker.ack_sent(&written);
+            let batch = resource_tracker.take_snapshots();
+            let now_ms = sample.timestamp.timestamp_millis();
+            for snap in &batch {
+                if let Some(req) = deep_gate.decide(snap, now_ms) {
+                    if deep_job.is_none() {
+                        deep_job = start_deep_worker(deep_done_tx.clone());
                     }
-                }
-                let batch = resource_tracker.take_snapshots();
-                let now_ms = sample.timestamp.timestamp_millis();
-                if let Some((job_tx, _)) = &deep_job {
-                    for snap in &batch {
-                        if let Some(req) = deep_gate.decide(snap, now_ms) {
-                            if job_tx.try_send(req).is_ok() {
-                                deep_gate.mark(snap, now_ms);
-                            }
+                    if let Some((job_tx, _)) = &deep_job {
+                        if job_tx.try_send(req).is_ok() {
+                            deep_gate.mark(snap, now_ms);
                         }
                     }
                 }
-                let mut failed = Vec::new();
-                for snap in batch {
-                    match tx.try_send(ResourceMsg::Anomaly(snap)) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(ResourceMsg::Anomaly(snap))
-                            | std::sync::mpsc::TrySendError::Disconnected(ResourceMsg::Anomaly(snap))) => {
-                            failed.push(snap);
-                        }
-                        Err(_) => {}
-                    }
+            }
+            if !batch.is_empty() {
+                pending_anomalies.extend(batch);
+            }
+            if !pending_anomalies.is_empty() {
+                let written = write_snapshots_with_cache(
+                    logger.conn(),
+                    &mut pending_anomalies,
+                    &mut anomaly_reported,
+                    &mut resource_cache,
+                );
+                if !written.is_empty() {
+                    resource_tracker.ack_sent(&written);
                 }
-                resource_tracker.return_unsent(failed);
+            }
+            while let Ok(row) = deep_done_rx.try_recv() {
+                pending_deep.push(row);
+            }
+            if !pending_deep.is_empty() {
+                write_deep_batch(logger.conn(), &mut pending_deep);
             }
             // C2: 只在整分钟封口时写库。进行中的这一分钟留在内存里，退出时再补写。
             if let Some(closed) = resource_tracker.feed_history(&mut minute_history) {
@@ -338,18 +341,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 }
                 held_minute = Some(closed);
             }
-            if let (Some(tx), Some(minute)) = (&resource_tx, held_minute.take()) {
-                match tx.try_send(ResourceMsg::Minute(minute)) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        let msg = match err {
-                            std::sync::mpsc::TrySendError::Full(msg)
-                            | std::sync::mpsc::TrySendError::Disconnected(msg) => msg,
-                        };
-                        if let ResourceMsg::Minute(minute) = msg {
-                            held_minute = Some(minute);
-                        }
-                    }
+            if let Some(minute) = held_minute.take() {
+                if let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
+                    warn!("minute history write failed: {err}");
+                    held_minute = Some(minute);
                 }
             }
         }
@@ -560,15 +555,28 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             );
         }
 
+        if count == 150 || count % 600 == 0 {
+            find_stutter_core::win32::trim_process_memory();
+        }
         if count % 3600 == 0 {
             if let Err(e) = logger.cleanup() {
                 warn!("cleanup failed: {}", e);
             }
             if track_enabled {
-                if let Err(e) = logger.cleanup_resource(&config.resource_track) {
-                    warn!("resource cleanup failed: {}", e);
-                }
+                resource_cache.prune(logger.conn(), chrono::Utc::now().timestamp_millis());
+                // C14: 资源库容量清理改由短命后台线程执行，既不阻塞主采样与心跳循环，也不常驻第二条 SQLite 连接。
+                let cleanup_db = worker_db.clone();
+                let cleanup_cfg = config.resource_track.clone();
+                let _ = std::thread::Builder::new()
+                    .name("resource-cleanup".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        if let Err(e) = cleanup_db_file(&cleanup_db, &cleanup_cfg) {
+                            warn!("resource cleanup failed: {}", e);
+                        }
+                    });
             }
+            find_stutter_core::win32::trim_process_memory();
         }
 
         std::thread::sleep(tick);
@@ -595,24 +603,38 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             drop(job_tx);
             let _ = handle.join();
         }
-        if let Some(tx) = resource_tx {
-            for snap in final_snaps {
-                let _ = tx.send(ResourceMsg::Anomaly(snap));
+        pending_anomalies.extend(final_snaps);
+        if !pending_anomalies.is_empty() {
+            let _ = write_snapshots_with_cache(
+                logger.conn(),
+                &mut pending_anomalies,
+                &mut anomaly_reported,
+                &mut resource_cache,
+            );
+        }
+        while let Ok(row) = deep_done_rx.try_recv() {
+            pending_deep.push(row);
+        }
+        if !pending_deep.is_empty() {
+            write_deep_batch(logger.conn(), &mut pending_deep);
+        }
+        // C2: 退出时先送出还没写进去的整分钟，再补写当前未封口的半分钟。
+        let held = held_minute.take();
+        let held_start = held.as_ref().map(|minute| minute.start_ms);
+        if let Some(minute) = held {
+            if let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
+                warn!("final held minute write failed: {err}");
             }
-            // C2: 退出时先送出还没写进去的整分钟，再补写当前未封口的半分钟。
-            let held = held_minute.take();
-            let held_start = held.as_ref().map(|minute| minute.start_ms);
-            if let Some(minute) = held {
-                let _ = tx.send(ResourceMsg::Minute(minute));
-            }
-            if let Some(minute) = minute_history.preview() {
-                if minute.ticks > 0 && Some(minute.start_ms) != held_start {
-                    let _ = tx.send(ResourceMsg::Minute(minute));
+        }
+        if let Some(minute) = minute_history.preview() {
+            if minute.ticks > 0 && Some(minute.start_ms) != held_start {
+                if let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
+                    warn!("final preview minute write failed: {err}");
                 }
             }
         }
-        if let Some(handle) = resource_thread {
-            let _ = handle.join();
+        if let Err(err) = resource_cache.flush_dirty(logger.conn()) {
+            warn!("resource instance flush failed: {err}");
         }
         if let Err(e) = logger.cleanup_resource(&config.resource_track) {
             warn!("resource cleanup failed: {}", e);

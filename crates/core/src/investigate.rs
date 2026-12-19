@@ -1,7 +1,6 @@
 //! C2: 把本机已经采到的进程、异常、分钟曲线和卡顿读成一份可追溯的诊断。
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::resource_history::decode_minute;
 use crate::resource_store::{self, TrendRequest};
 use crate::resource_trend::TrendMetric;
 use chrono::{DateTime, Utc};
@@ -1448,33 +1447,15 @@ fn minute_coverage(
             0,
         ));
     };
-    let (low, high) = resource_store::minute_query_bounds(from_ms, to_ms);
-    let rows = query_values(
-        conn,
-        "SELECT minute_ms, codec, blob FROM resource_minute_blocks WHERE minute_ms > ?1 AND minute_ms < ?2 ORDER BY minute_ms",
-        &[SqlValue::Integer(low), SqlValue::Integer(high)],
-    )?;
     let want = focus_id.and_then(|id| u32::try_from(id).ok());
     let member_set: HashSet<u32> = members.iter().filter_map(|id| u32::try_from(*id).ok()).collect();
     let mut decoded = 0usize;
-    let mut failures = 0usize;
+    let failures = 0usize;
     let mut with_target = 0usize;
     let mut without_target = 0usize;
     let mut outside_alert = 0usize;
-    let mut blob_missing = 0usize;
-    for row in &rows {
-        let Some(blob) = row.get("_blob").and_then(|v| v.as_array()) else {
-            blob_missing += 1;
-            continue;
-        };
-        let bytes: Vec<u8> = blob.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect();
-        let Some(minute) = decode_minute(&bytes) else {
-            failures += 1;
-            continue;
-        };
-        if minute.start_ms >= to_ms || minute.start_ms.saturating_add(60_000) <= from_ms {
-            continue;
-        }
+    let blob_missing = 0usize;
+    resource_store::for_each_minute(conn, from_ms, to_ms, |minute| {
         decoded += 1;
         let hit = minute.procs.iter().any(|proc| {
             want.is_some_and(|id| proc.instance_id == id) || member_set.contains(&proc.instance_id)
@@ -1491,7 +1472,7 @@ fn minute_coverage(
         } else {
             without_target += 1;
         }
-    }
+    })?;
     Ok((
         json!({
             "available": true,

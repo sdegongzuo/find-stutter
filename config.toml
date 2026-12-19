@@ -58,7 +58,7 @@ snap_threshold = 16.0
 db_path = "stutter.db"
 retention_days = 30
 event_retention_days = 7
-hot_retention_days = 3
+hot_retention_days = 1
 
 [notifications]
 stutter_alert = true

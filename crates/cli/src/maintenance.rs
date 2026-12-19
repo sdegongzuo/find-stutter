@@ -67,13 +67,27 @@ pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
         json(serde_json::json!({"phase": "downsample", "status": "skipped", "reason": "hot_retention_days=0"}));
         0
     };
+    if config.resource_track.enabled {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let compacted = find_stutter_core::resource_store::compact_cold_minutes(logger.conn(), now_ms, 1000)?;
+        let _ = logger.cleanup_resource(&config.resource_track);
+        json(serde_json::json!({"phase": "compact_cold_minutes", "compacted_hours": compacted}));
+    }
 
     let mid = collect_stats(&db_path)?;
     let page_size: i64 = 4096;
     let free_ratio = mid.freelist_pages as f64 / mid.page_count.max(1) as f64;
+    let auto_vac: i64 = logger.conn().query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
 
     if skip_vacuum {
         json(serde_json::json!({"phase": "vacuum", "status": "skipped", "reason": "--skip-vacuum"}));
+    } else if auto_vac != 2 && !svc_running {
+        json(serde_json::json!({"phase": "vacuum", "status": "started", "reason": "enable_incremental_auto_vacuum", "reclaimable_mb": mb(mid.freelist_pages, page_size)}));
+        let _ = logger.conn().execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
+        match logger.vacuum() {
+            Ok(()) => json(serde_json::json!({"phase": "vacuum", "status": "ok", "auto_vacuum": "INCREMENTAL"})),
+            Err(e) => json(serde_json::json!({"phase": "vacuum", "status": "failed", "error": e.to_string()})),
+        }
     } else if mid.freelist_pages == 0 || free_ratio < 0.05 {
         json(serde_json::json!({"phase": "vacuum", "status": "skipped", "reason": "空闲页不足 5%，无可回收空间", "free_ratio": free_ratio}));
     } else {
