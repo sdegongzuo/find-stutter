@@ -3,9 +3,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 type IconPixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
-const ICON_SIZE: i32 = 24;
+const ICON_SIZE: i32 = 48;
 const MAX_CACHED_ICONS: usize = 256;
-const MAX_CACHED_ICON_BYTES: usize = 256 * 1024;
+const MAX_CACHED_ICON_BYTES: usize = 2 * 1024 * 1024;
 
 struct CachedIcon {
     pixels: Option<IconPixels>,
