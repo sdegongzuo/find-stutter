@@ -26,6 +26,8 @@ pub struct ProcessRow {
     pub display_name: String,
 
     pub exe_path: Option<String>,
+    /// 路径来自真实进程查询（而不是按 EXE 名猜的 System32 兜底）。
+    pub exe_path_verified: bool,
 
     pub cpu_usage: f32,
 
@@ -72,7 +74,7 @@ pub struct ProcessSampler {
 
     port_cache: HashMap<u32, Vec<u16>>,
 
-    name_cache: HashMap<u32, (String, String, Option<String>)>,
+    name_cache: HashMap<u32, (String, Option<u64>, String, Option<String>, bool)>,
 
     role_cache: HashMap<(u32, u64), Option<ChromiumRole>>,
 
@@ -506,6 +508,7 @@ impl ProcessSampler {
                 parent_pid: row.parent_pid,
                 display_name: name.clone(),
                 exe_path: None,
+                exe_path_verified: false,
                 name,
                 cpu_usage: 0.0,
                 memory_bytes,
@@ -521,6 +524,14 @@ impl ProcessSampler {
                 status: "运行中".into(),
             });
         }
+        for r in &mut out {
+            let (display, exe_path, verified) =
+                self.cached_display_info(r.pid, &r.name, r.created_at);
+            r.display_name = display;
+            r.exe_path = exe_path;
+            r.exe_path_verified = verified;
+        }
+        prune_exe_path_cache(&out);
         out
     }
 
@@ -603,6 +614,7 @@ impl ProcessSampler {
                 name,
                 display_name: String::new(),
                 exe_path: None,
+                exe_path_verified: false,
                 cpu_usage: self.cpu_table.cpu.get(&pid_u32).copied().unwrap_or_default(),
                 memory_bytes: mem,
                 physical_mem_bytes: pws,
@@ -623,29 +635,43 @@ impl ProcessSampler {
         self.role_cache.retain(|k, _| self.prev_io.contains_key(k));
 
         for r in &mut rows {
-            let (display, exe_path) = self.cached_display_info(r.pid, &r.name);
+            let (display, exe_path, verified) =
+                self.cached_display_info(r.pid, &r.name, r.created_at);
             r.display_name = display;
             r.exe_path = exe_path;
+            r.exe_path_verified = verified;
         }
 
         if !roles.is_empty() {
             annotate_chromium_rows(&mut rows, &roles);
         }
 
-        let present: std::collections::HashSet<u32> =
-            rows.iter().map(|r| r.pid).collect();
-        self.name_cache.retain(|pid, _| present.contains(pid));
+        let live_identities: std::collections::HashSet<(u32, Option<u64>)> =
+            rows.iter().map(|r| (r.pid, r.created_at)).collect();
+        self.name_cache.retain(|pid, entry| {
+            live_identities.contains(&(*pid, entry.1))
+        });
+        prune_exe_path_cache(&rows);
 
         rows
     }
 
-    fn cached_display_info(&mut self, pid: u32, exe_name: &str) -> (String, Option<String>) {
-        if let Some((cached_exe, cached_display, cached_path)) = self.name_cache.get(&pid) {
-            if cached_exe == exe_name {
-                return (cached_display.clone(), cached_path.clone());
+    fn cached_display_info(
+        &mut self,
+        pid: u32,
+        exe_name: &str,
+        created_at: Option<u64>,
+    ) -> (String, Option<String>, bool) {
+        if let Some((cached_exe, cached_created, cached_display, cached_path, cached_verified)) =
+            self.name_cache.get(&pid)
+        {
+            if cached_exe == exe_name && *cached_created == created_at {
+                return (cached_display.clone(), cached_path.clone(), *cached_verified);
             }
         }
-        let exe_path = process_exe_path(pid).or_else(|| system32_fallback_path(exe_name));
+        let verified_path = cached_process_exe_path(pid, created_at);
+        let verified = verified_path.is_some();
+        let exe_path = verified_path.or_else(|| system32_fallback_path(exe_name));
         if let Some(path) = exe_path.as_deref() {
             let _ = crate::process_icons::icon_for_exe_path(path);
         }
@@ -655,9 +681,15 @@ impl ProcessSampler {
             .unwrap_or_else(|| exe_name.to_string());
         self.name_cache.insert(
             pid,
-            (exe_name.to_string(), display.clone(), exe_path.clone()),
+            (
+                exe_name.to_string(),
+                created_at,
+                display.clone(),
+                exe_path.clone(),
+                verified,
+            ),
         );
-        (display, exe_path)
+        (display, exe_path, verified)
     }
 
     pub fn ports_of(&self, pid: u32) -> Vec<u16> {
@@ -711,7 +743,166 @@ impl GroupedProcess {
 
 
 fn group_key(g: &GroupedProcess) -> String {
-    format!("{}:{}", g.name.to_ascii_lowercase(), g.root.pid)
+    match g.root.created_at {
+        Some(created) => format!("{}:{}:{}", g.name.to_ascii_lowercase(), g.root.pid, created),
+        None => format!("{}:{}", g.name.to_ascii_lowercase(), g.root.pid),
+    }
+}
+
+fn parse_pid_key(key: &str) -> Option<(u32, Option<u64>)> {
+    let rest = key.strip_prefix("p:")?;
+    let mut parts = rest.split(':');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let created = match parts.next() {
+        Some(value) => Some(value.parse::<u64>().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((pid, created))
+}
+
+fn process_row_key(r: &ProcessRow) -> String {
+    match r.created_at {
+        Some(created) => format!("p:{}:{}", r.pid, created),
+        None => format!("p:{}", r.pid),
+    }
+}
+
+/// 旧标识没有创建时间时不匹配任何真实实例（真实进程都有创建时间），避免 PID 复用串用。
+fn find_pid_row<'a>(
+    rows: &'a [ProcessRow],
+    pid: u32,
+    created: Option<u64>,
+) -> Option<&'a ProcessRow> {
+    rows.iter().find(|r| r.pid == pid && r.created_at == created)
+}
+
+fn normalize_exe_path(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_matches('"').replace('/', "\\");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in trimmed.split('\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then(|| parts.join("\\").to_ascii_lowercase())
+}
+
+fn group_verified_exe_path(g: &GroupedProcess) -> Option<&str> {
+    if g.root.exe_path_verified {
+        g.root.exe_path.as_deref().filter(|p| !p.trim().is_empty())
+    } else {
+        g.children
+            .iter()
+            .find(|c| c.exe_path_verified)
+            .and_then(|c| c.exe_path.as_deref())
+            .filter(|p| !p.trim().is_empty())
+    }
+}
+
+fn group_path_key(g: &GroupedProcess) -> Option<String> {
+    group_verified_exe_path(g).and_then(normalize_exe_path)
+}
+
+fn group_has_window(
+    g: &GroupedProcess,
+    windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
+) -> bool {
+    std::iter::once(&g.root)
+        .chain(g.children.iter())
+        .any(|r| windows.get(&r.pid).is_some_and(|ws| !ws.is_empty()))
+}
+
+fn root_order_key(r: &ProcessRow) -> (u64, u32) {
+    (r.created_at.unwrap_or(0), r.pid)
+}
+
+fn merge_group_into(target: &mut GroupedProcess, incoming: GroupedProcess) {
+    if target.origin.is_none() {
+        target.origin = incoming.origin;
+    }
+    target.children.push(incoming.root);
+    target.children.extend(incoming.children);
+}
+
+struct PreGroup {
+    group: GroupedProcess,
+    has_window: bool,
+    path_key: Option<String>,
+    independent: bool,
+}
+
+fn merge_path_bucket(bucket: Vec<PreGroup>) -> Vec<GroupedProcess> {
+    let windowed = bucket.iter().filter(|p| p.has_window).count();
+    let mut items: Vec<GroupedProcess> = bucket.into_iter().map(|p| p.group).collect();
+    if windowed >= 2 {
+        // 同一路径下多个各自拥有可见窗口的根：是同时运行的独立实例，不按路径/名称强行合并。
+        return items;
+    }
+    items.sort_by_key(|g| root_order_key(&g.root));
+    let mut base = items.remove(0);
+    for incoming in items {
+        merge_group_into(&mut base, incoming);
+    }
+    base.children.sort_by_key(|r| r.pid);
+    vec![base]
+}
+
+/// 同名分组二次归并：先按真实 EXE 路径区分安装/实例；同一路径仅合并碎片，
+/// 多个带窗口的根各自保留；手动规则/同 EXE 拆出的独立根不参与（C8/C10）。
+fn merge_same_name_groups(pre_groups: Vec<PreGroup>) -> Vec<GroupedProcess> {
+    let mut out: Vec<GroupedProcess> = Vec::new();
+    let mut name_order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, Vec<PreGroup>> = HashMap::new();
+    for pre in pre_groups {
+        let lower = pre.group.name.to_ascii_lowercase();
+        let unmerged = is_unmerged_exe(&lower) || !pre.group.services.is_empty();
+        let independent = pre.independent;
+        if unmerged || independent {
+            out.push(pre.group);
+            continue;
+        }
+        if !buckets.contains_key(&lower) {
+            name_order.push(lower.clone());
+        }
+        buckets.entry(lower).or_default().push(pre);
+    }
+    for name in name_order {
+        let Some(candidates) = buckets.remove(&name) else {
+            continue;
+        };
+        let mut known_order: Vec<String> = Vec::new();
+        let mut known: HashMap<String, Vec<PreGroup>> = HashMap::new();
+        let mut unknown: Vec<PreGroup> = Vec::new();
+        for pre in candidates {
+            match pre.path_key.clone() {
+                Some(key) => {
+                    if !known.contains_key(&key) {
+                        known_order.push(key.clone());
+                    }
+                    known.entry(key).or_default().push(pre);
+                }
+                None => unknown.push(pre),
+            }
+        }
+        for key in known_order {
+            if let Some(bucket) = known.remove(&key) {
+                out.extend(merge_path_bucket(bucket));
+            }
+        }
+        if !unknown.is_empty() {
+            out.extend(merge_path_bucket(unknown));
+        }
+    }
+    out.sort_by_key(|g| g.root.pid);
+    out
 }
 
 
@@ -724,6 +915,38 @@ fn system32_fallback_path(exe_name: &str) -> Option<String> {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let p = root.join("System32").join(exe_name);
     p.is_file().then(|| p.to_string_lossy().into_owned())
+}
+
+/// 真实 exe 路径缓存：按 (PID, 创建时间) 定位实例，PID 复用不会命中旧路径。
+fn exe_path_cache() -> &'static Mutex<HashMap<(u32, u64), Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u64), Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_process_exe_path(pid: u32, created_at: Option<u64>) -> Option<String> {
+    let Some(created) = created_at else {
+        return process_exe_path(pid);
+    };
+    let key = (pid, created);
+    if let Some(hit) = exe_path_cache().lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    let path = process_exe_path(pid);
+    let mut cache = exe_path_cache().lock().unwrap();
+    if cache.len() > 4096 {
+        cache.clear();
+    }
+    cache.insert(key, path.clone());
+    path
+}
+
+fn prune_exe_path_cache(rows: &[ProcessRow]) {
+    let live: std::collections::HashSet<(u32, u64)> = rows
+        .iter()
+        .filter_map(|r| r.created_at.map(|created| (r.pid, created)))
+        .collect();
+    let mut cache = exe_path_cache().lock().unwrap();
+    cache.retain(|key, _| live.contains(key));
 }
 
 fn is_launcher_boundary(name_lower: &str) -> bool {
@@ -779,7 +1002,14 @@ pub fn group_processes(
     services: &std::collections::HashMap<u32, Vec<String>>,
     windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
 ) -> Vec<GroupedProcess> {
-    build_groups(rows, services, windows, legacy_owner_map(rows), &HashMap::new())
+    build_groups(
+        rows,
+        services,
+        windows,
+        legacy_owner_map(rows),
+        &HashMap::new(),
+        &std::collections::HashSet::new(),
+    )
 }
 
 /// C8/C9: 按独立应用边界分组（视觉归属 = 资源统计范围 = 结束任务范围）。
@@ -795,7 +1025,14 @@ pub fn group_processes_with(
     } else {
         outcome.owner_of
     };
-    build_groups(rows, services, windows, owner_of, &outcome.origins)
+    build_groups(
+        rows,
+        services,
+        windows,
+        owner_of,
+        &outcome.origins,
+        &outcome.independent_roots,
+    )
 }
 
 fn build_groups(
@@ -804,6 +1041,7 @@ fn build_groups(
     windows: &std::collections::HashMap<u32, Vec<crate::window::AppWindowInfo>>,
     owner_of: HashMap<u32, u32>,
     origins: &HashMap<u32, crate::app_split::OriginInfo>,
+    independent_roots: &std::collections::HashSet<u32>,
 ) -> Vec<GroupedProcess> {
 
     let mut trees: std::collections::BTreeMap<u32, Vec<ProcessRow>> = Default::default();
@@ -812,48 +1050,35 @@ fn build_groups(
         trees.entry(root_pid).or_default().push(r.clone());
     }
 
-    let mut pre_groups: Vec<GroupedProcess> = Vec::with_capacity(trees.len());
+    let mut pre_groups: Vec<PreGroup> = Vec::with_capacity(trees.len());
     for (root_pid, mut members) in trees {
         let root_pos = members.iter().position(|r| r.pid == root_pid).unwrap_or(0);
         let root = members.swap_remove(root_pos);
         members.sort_by_key(|r| r.pid);
         let svc = services.get(&root.pid).cloned().unwrap_or_default();
-        pre_groups.push(GroupedProcess {
+        let group = GroupedProcess {
             name: root.name.clone(),
             root,
             children: members,
             services: svc,
             windows: Vec::new(),
             origin: origins.get(&root_pid).cloned(),
+        };
+        let has_window = group_has_window(&group, windows);
+        let path_key = group_path_key(&group);
+        let independent = independent_roots.contains(&root_pid);
+        pre_groups.push(PreGroup {
+            group,
+            has_window,
+            path_key,
+            independent,
         });
     }
 
-    let mut merged_by_name: HashMap<String, usize> = HashMap::new();
-    let mut out: Vec<GroupedProcess> = Vec::with_capacity(pre_groups.len());
-    for g in pre_groups {
-        let lower = g.name.to_ascii_lowercase();
-        if !is_unmerged_exe(&lower) && g.services.is_empty() {
-            if let Some(&idx) = merged_by_name.get(&lower) {
-                let target = &mut out[idx];
-                let incoming_bigger = g.total_count() > target.total_count()
-                    || (g.total_count() == target.total_count()
-                        && g.root.physical_mem_bytes > target.root.physical_mem_bytes);
-                if incoming_bigger {
-                    let old_root = std::mem::replace(&mut target.root, g.root);
-                    target.children.push(old_root);
-                    target.children.extend(g.children);
-                } else {
-                    target.children.push(g.root);
-                    target.children.extend(g.children);
-                }
-                continue;
-            }
-            merged_by_name.insert(lower, out.len());
-        }
-        out.push(g);
-    }
+    let mut out = merge_same_name_groups(pre_groups);
 
     for g in &mut out {
+        g.windows.clear();
         let mut seen_hwnd = std::collections::HashSet::new();
         for pid in std::iter::once(g.root.pid).chain(g.children.iter().map(|c| c.pid)) {
             if let Some(ws) = windows.get(&pid) {
@@ -2488,6 +2713,7 @@ pub struct RowSpec {
     pub pid: u32,
     pub name: String,
     pub name_full: String,
+    pub variant: String,
     pub group_key: String,
     pub icon: Option<slint::Image>,
     pub cpu: String,
@@ -2533,6 +2759,7 @@ pub fn row_to_slint(spec: RowSpec) -> crate::ProcessRowData {
         pid: spec.pid as i32,
         name: SharedString::from(spec.name),
         name_full: SharedString::from(spec.name_full),
+        variant: SharedString::from(spec.variant),
         group_key: SharedString::from(spec.group_key),
         icon: spec.icon.unwrap_or_default(),
         has_icon,
@@ -2581,6 +2808,7 @@ fn row_display(
     is_child: bool,
     is_main_child: bool,
     rates_ready: bool,
+    variant: &str,
 ) -> crate::ProcessRowData {
     let display = if is_main_child {
         format!("{}（主进程）", r.display_name)
@@ -2592,6 +2820,7 @@ fn row_display(
     } else {
         format!("{} · PID {}", r.name, r.pid)
     };
+    let full_name = with_path_line(full_name, r.exe_path.as_deref());
     let cpu_pct = (r.cpu_usage / nb_cpus as f32).clamp(0.0, 100.0);
     let (c_heat, c_idle) = cpu_heat(cpu_pct, highlight_pct, rates_ready);
     let cpu_text = if !rates_ready {
@@ -2610,10 +2839,11 @@ fn row_display(
     let icon = crate::process_icons::ui_icon(r.exe_path.as_deref());
 
     row_to_slint(RowSpec {
-        row_key: format!("p:{}", r.pid),
+        row_key: process_row_key(r),
         pid: r.pid,
         name: display,
         name_full: full_name,
+        variant: variant.to_string(),
         group_key: String::new(),
         icon,
         cpu: cpu_text,
@@ -2653,6 +2883,206 @@ fn row_display(
 }
 
 
+fn with_path_line(mut text: String, exe_path: Option<&str>) -> String {
+    if let Some(path) = exe_path.filter(|p| !p.trim().is_empty()) {
+        text.push_str(&format!("\n路径: {path}"));
+    }
+    text
+}
+
+fn group_title(g: &GroupedProcess) -> String {
+    if g.name.eq_ignore_ascii_case("svchost.exe") {
+        if g.services.is_empty() {
+            "服务宿主: svchost".to_string()
+        } else {
+            let shown: Vec<String> = g.services.iter().take(2).cloned().collect();
+            let more = if g.services.len() > 2 {
+                format!(" 等 {} 项", g.services.len())
+            } else {
+                String::new()
+            };
+            format!("服务宿主: {}{}", shown.join(", "), more)
+        }
+    } else if !g.root.display_name.is_empty() && g.root.display_name != g.name {
+        g.root.display_name.clone()
+    } else {
+        g.name.clone()
+    }
+}
+
+fn group_exe_path_for_display(g: &GroupedProcess) -> Option<&str> {
+    g.root
+        .exe_path
+        .as_deref()
+        .or_else(|| g.children.iter().find_map(|c| c.exe_path.as_deref()))
+}
+
+fn group_full_name(g: &GroupedProcess, count: i32) -> String {
+    let pid = g.root.pid;
+    let base = if g.name.eq_ignore_ascii_case("svchost.exe") {
+        if g.services.is_empty() {
+            format!("服务宿主: svchost.exe（{} 个进程 · PID {}）", count, pid)
+        } else {
+            format!(
+                "服务宿主: {}（PID {}，{} 个进程）\n托管服务: {}",
+                g.services.join(", "),
+                pid,
+                count,
+                g.services.join(", ")
+            )
+        }
+    } else if !g.root.display_name.is_empty() && g.root.display_name != g.name {
+        format!(
+            "{}（{}，{} 个进程 · 主 PID {}）",
+            g.root.display_name, g.name, count, pid
+        )
+    } else {
+        format!("{}（{} 个进程 · 主 PID {}）", g.name, count, pid)
+    };
+    with_path_line(base, group_exe_path_for_display(g))
+}
+
+fn group_variant_eligible(g: &GroupedProcess) -> bool {
+    !is_unmerged_exe(&g.name.to_ascii_lowercase())
+}
+
+fn variant_dir_parts(path: &str) -> Vec<String> {
+    let normalized = path.trim().trim_matches('"').replace('/', "\\");
+    let mut parts: Vec<String> = normalized
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parts.len() <= 1 {
+        return Vec::new();
+    }
+    parts.pop(); // exe 文件名
+    if parts.first().is_some_and(|part| part.ends_with(':')) {
+        parts.remove(0);
+    }
+    parts
+}
+
+fn variant_start_index(parts: &[String], path: &str) -> Option<usize> {
+    if parts.is_empty() {
+        return None;
+    }
+    if let Some(root) = crate::app_split::install_root_of(path) {
+        let lower = root.to_ascii_lowercase();
+        if let Some(label) = lower.rsplit('\\').next() {
+            if let Some(index) = parts
+                .iter()
+                .rposition(|part| part.to_ascii_lowercase() == label)
+            {
+                return Some(index);
+            }
+        }
+    }
+    const SKIP: &[&str] = &[
+        "bin",
+        "native",
+        "x64",
+        "win-x64",
+        "win32",
+        "x86",
+        "resources",
+        "app",
+        "node_modules",
+        "temp",
+        "tmp",
+        "windows",
+        "system32",
+        "syswow64",
+        "winsxs",
+        "windowsapps",
+    ];
+    for index in (0..parts.len()).rev() {
+        let lower = parts[index].to_ascii_lowercase();
+        if lower.starts_with('@') || SKIP.contains(&lower.as_str()) {
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
+/// 同名应用分组 → 低对比度短目录标识；同一路径/无路径冲突时回退 PID。
+fn compute_group_variants(groups: &[GroupedProcess]) -> HashMap<String, String> {
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, g) in groups.iter().enumerate() {
+        if !group_variant_eligible(g) {
+            continue;
+        }
+        by_title
+            .entry(group_title(g).to_ascii_lowercase())
+            .or_default()
+            .push(index);
+    }
+    let mut out = HashMap::new();
+    for indices in by_title.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        struct Info {
+            key: String,
+            parts: Vec<String>,
+            start: Option<usize>,
+        }
+        let mut infos: Vec<Info> = indices
+            .iter()
+            .map(|&index| {
+                let g = &groups[index];
+                let path = group_verified_exe_path(g).map(str::to_string);
+                let parts = path.as_deref().map(variant_dir_parts).unwrap_or_default();
+                let start = path.as_deref().and_then(|p| variant_start_index(&parts, p));
+                Info {
+                    key: group_key(g),
+                    parts,
+                    start,
+                }
+            })
+            .collect();
+        let mut labels: Vec<Option<String>> = infos
+            .iter()
+            .map(|info| info.start.map(|start| info.parts[start].clone()))
+            .collect();
+        loop {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for label in labels.iter().flatten() {
+                *counts.entry(label.to_ascii_lowercase()).or_default() += 1;
+            }
+            let mut changed = false;
+            for (index, info) in infos.iter_mut().enumerate() {
+                let Some(label) = &labels[index] else {
+                    continue;
+                };
+                if counts.get(&label.to_ascii_lowercase()).copied().unwrap_or(0) <= 1 {
+                    continue;
+                }
+                match info.start {
+                    Some(start) if start > 0 => {
+                        info.start = Some(start - 1);
+                        labels[index] = Some(info.parts[start - 1].clone());
+                    }
+                    _ => labels[index] = None,
+                }
+                changed = true;
+            }
+            if !changed || labels.iter().all(Option::is_none) {
+                break;
+            }
+        }
+        for (index, info) in infos.iter().enumerate() {
+            let g = &groups[indices[index]];
+            let label = labels[index]
+                .clone()
+                .unwrap_or_else(|| format!("PID {}", g.root.pid));
+            out.insert(info.key.clone(), label);
+        }
+    }
+    out
+}
+
 fn group_display(
     g: &GroupedProcess,
     agg: &ProcessRow,
@@ -2661,6 +3091,7 @@ fn group_display(
     total_mem: u64,
     rates_ready: bool,
     is_expanded: bool,
+    variant: &str,
 ) -> crate::ProcessRowData {
     let cpu_pct = (agg.cpu_usage / nb_cpus as f32).clamp(0.0, 100.0);
     let mem_share = mem_pct(agg.memory_bytes, total_mem);
@@ -2682,48 +3113,9 @@ fn group_display(
     let count = g.total_count() as i32;
 
     let gkey = group_key(g);
-    let (title, full_name, group_key_str) = if g.name.eq_ignore_ascii_case("svchost.exe") {
-        if g.services.is_empty() {
-            (
-                "服务宿主: svchost".to_string(),
-                format!("服务宿主: svchost.exe（{} 个进程 · PID {}）", count, agg.pid),
-                gkey,
-            )
-        } else {
-            let shown: Vec<String> = g.services.iter().take(2).cloned().collect();
-            let more = if g.services.len() > 2 {
-                format!(" 等 {} 项", g.services.len())
-            } else {
-                String::new()
-            };
-            (
-                format!("服务宿主: {}{}", shown.join(", "), more),
-                format!(
-                    "服务宿主: {}（PID {}，{} 个进程）\n托管服务: {}",
-                    g.services.join(", "),
-                    agg.pid,
-                    count,
-                    g.services.join(", ")
-                ),
-                gkey,
-            )
-        }
-    } else if g.root.display_name != g.name {
-        (
-            g.root.display_name.clone(),
-            format!(
-                "{}（{}，{} 个进程 · 主 PID {}）",
-                g.root.display_name, g.name, count, agg.pid
-            ),
-            gkey,
-        )
-    } else {
-        (
-            g.name.clone(),
-            format!("{}（{} 个进程 · 主 PID {}）", g.name, count, agg.pid),
-            gkey,
-        )
-    };
+    let title = group_title(g);
+    let full_name = group_full_name(g, count);
+    let group_key_str = gkey;
 
     let mut all_ports: Vec<Vec<u16>> = Vec::with_capacity(1 + g.children.len());
     all_ports.push(g.root.ports.clone());
@@ -2743,6 +3135,7 @@ fn group_display(
         pid: agg.pid,
         name: title,
         name_full: full_name,
+        variant: variant.to_string(),
         group_key: group_key_str,
         icon,
         cpu: cpu_text,
@@ -3653,20 +4046,21 @@ fn collect_group_pids(
     split: &Mutex<SplitSettings>,
 ) -> Vec<u32> {
     let snapshot = cache.lock().unwrap().clone();
-    if let Some(gkey) = row_key.strip_prefix("g:") {
-        let groups = snapshot.memberships(&split.lock().unwrap());
-        if let Some(group) = groups.iter().find(|group| group.key == gkey) {
-            return std::iter::once(group.root)
-                .chain(group.children.iter().copied())
-                .map(|index| snapshot.rows[index].pid)
-                .collect();
-        }
+    let Some(gkey) = row_key.strip_prefix("g:") else {
+        return Vec::new();
+    };
+    let groups = snapshot.memberships(&split.lock().unwrap());
+    let Some(group) = groups.iter().find(|group| group.key == gkey) else {
+        // 旧标识或已退出的实例：不再按 PID 兜底，避免 PID 复用误杀新实例（C8）。
+        return Vec::new();
+    };
+    if pid > 0 && snapshot.rows[group.root].pid != pid {
+        return Vec::new();
     }
-    if pid > 0 {
-        vec![pid]
-    } else {
-        Vec::new()
-    }
+    std::iter::once(group.root)
+        .chain(group.children.iter().copied())
+        .map(|index| snapshot.rows[index].pid)
+        .collect()
 }
 
 /// C8: 结束进程树时只包含本组内归属该进程的子树，被拆出的独立应用不受影响。
@@ -3679,29 +4073,52 @@ fn collect_tree_pids_in_group(
     let snapshot = cache.lock().unwrap().clone();
     let groups = snapshot.groups(&split.lock().unwrap());
 
-    let owner = |target: u32| -> Option<String> {
-        groups
-            .iter()
-            .find(|g| g.root.pid == target || g.children.iter().any(|c| c.pid == target))
-            .map(group_key)
+    let (target_pid, target_created) = if let Some(gkey) = row_key.strip_prefix("g:") {
+        let Some(group) = groups.iter().find(|g| group_key(g) == gkey) else {
+            return Vec::new();
+        };
+        (group.root.pid, group.root.created_at)
+    } else if let Some((key_pid, key_created)) = parse_pid_key(row_key) {
+        let Some(row) = find_pid_row(&snapshot.rows, key_pid, key_created) else {
+            return Vec::new();
+        };
+        (row.pid, row.created_at)
+    } else {
+        return Vec::new();
     };
-    let Some(root_key) = row_key
-        .strip_prefix("g:")
-        .map(str::to_string)
-        .or_else(|| owner(pid))
+    if pid != 0 && pid != target_pid {
+        return Vec::new();
+    }
+    let Some(root_key) = groups
+        .iter()
+        .find(|g| {
+            (g.root.pid == target_pid && g.root.created_at == target_created)
+                || g.children
+                    .iter()
+                    .any(|c| c.pid == target_pid && c.created_at == target_created)
+        })
+        .map(group_key)
     else {
-        return vec![pid];
+        return Vec::new();
     };
+    let owner_map: HashMap<u32, String> = groups
+        .iter()
+        .flat_map(|g| {
+            let key = group_key(g);
+            std::iter::once((g.root.pid, key.clone()))
+                .chain(g.children.iter().map(move |c| (c.pid, key.clone())))
+        })
+        .collect();
 
     let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
     for r in &snapshot.rows {
         children_of.entry(r.parent_pid).or_default().push(r.pid);
     }
 
-    let mut out: Vec<u32> = vec![pid];
+    let mut out: Vec<u32> = vec![target_pid];
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    seen.insert(pid);
-    let mut stack = vec![pid];
+    seen.insert(target_pid);
+    let mut stack = vec![target_pid];
     while let Some(cur) = stack.pop() {
         let Some(kids) = children_of.get(&cur) else {
             continue;
@@ -3711,7 +4128,7 @@ fn collect_tree_pids_in_group(
                 continue;
             }
             // 被拆出的独立应用整棵子树都不属于本组，直接跳过
-            if owner(*kid).as_deref() != Some(root_key.as_str()) {
+            if owner_map.get(kid).map(String::as_str) != Some(root_key.as_str()) {
                 continue;
             }
             out.push(*kid);
@@ -3725,33 +4142,47 @@ fn collect_tree_pids_in_group(
 fn build_compare_target(
     row_key: &str,
     pid: u32,
-    name: &str,
+    _name: &str,
     is_group: bool,
     cache: &ProcessSnapshotCache,
     split: &Mutex<SplitSettings>,
 ) -> Option<CompareTarget> {
     let snapshot = cache.lock().unwrap().clone();
+    let groups = snapshot.groups(&split.lock().unwrap());
+    let variants = compute_group_variants(&groups);
+    let disambiguated_title = |g: &GroupedProcess| {
+        let title = group_title(g);
+        match variants.get(&group_key(g)) {
+            // C25: 对比条/浮窗标题宽度有限，把短目录放前面，截断时也能分清同名实例
+            Some(variant) if !variant.is_empty() => format!("{variant} · {title}"),
+            _ => title,
+        }
+    };
     if is_group {
         let gkey = row_key.strip_prefix("g:")?;
-        let groups = snapshot.memberships(&split.lock().unwrap());
-        let group = groups.iter().find(|group| group.key == gkey)?;
-        let root = &snapshot.rows[group.root];
+        let group = groups.iter().find(|group| group_key(group) == gkey)?;
+        let title = disambiguated_title(group);
         return Some(CompareTarget {
             key: row_key.to_string(),
-            pid: root.pid,
+            pid: group.root.pid,
             is_group: true,
-            name: root.display_name.clone(),
-            app_name: root.display_name.clone(),
-            label: name.to_string(),
+            name: title.clone(),
+            app_name: title.clone(),
+            label: title,
         });
     }
 
-    let row = snapshot.rows.iter().find(|r| r.pid == pid)?;
-    let groups = snapshot.groups(&split.lock().unwrap());
+    let (key_pid, key_created) = parse_pid_key(row_key).unwrap_or((pid, None));
+    let row = find_pid_row(&snapshot.rows, key_pid, key_created)?;
     let app_name = groups
         .iter()
-        .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
-        .map(|g| g.root.display_name.clone())
+        .find(|g| {
+            (g.root.pid == row.pid && g.root.created_at == row.created_at)
+                || g.children
+                    .iter()
+                    .any(|c| c.pid == row.pid && c.created_at == row.created_at)
+        })
+        .map(disambiguated_title)
         .unwrap_or_else(|| row.display_name.clone());
     let own = if row.display_name.is_empty() {
         row.name.clone()
@@ -3759,12 +4190,12 @@ fn build_compare_target(
         row.display_name.clone()
     };
     Some(CompareTarget {
-        key: format!("p:{pid}"),
-        pid,
+        key: row_key.to_string(),
+        pid: row.pid,
         is_group: false,
         name: own.clone(),
         app_name: app_name.clone(),
-        label: format!("{own}（{app_name} · PID {pid}）"),
+        label: format!("{own}（{app_name} · PID {}）", row.pid),
     })
 }
 
@@ -3856,13 +4287,11 @@ impl crate::compare::CompareSource for SnapshotCompareSource {
                             (result, pids, pid_metrics)
                         })
                 } else {
-                    key.strip_prefix("p:")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .and_then(|pid| {
-                            snapshot.rows.iter().find(|r| r.pid == pid).map(|r| {
-                                (r.clone(), vec![r.pid], vec![to_pid_metric(r)])
-                            })
+                    parse_pid_key(key).and_then(|(pid, created)| {
+                        find_pid_row(&snapshot.rows, pid, created).map(|r| {
+                            (r.clone(), vec![r.pid], vec![to_pid_metric(r)])
                         })
+                    })
                 };
                 match agg {
                     Some((r, pids, pid_metrics)) => crate::compare::CompareSample {
@@ -3978,19 +4407,19 @@ impl crate::compare::CompareSource for LightweightCompareSource {
         let nb_cpus = self.nb_cpus;
         let has_group_keys = keys.iter().any(|k| k.starts_with("g:"));
         if !has_group_keys {
-            let by_pid: HashMap<u32, &find_stutter_core::win32::TableProcess> =
-                st.cpu_table.rows.iter().map(|r| (r.pid, r)).collect();
             return keys
                 .iter()
                 .map(|key| {
-                    let Some(pid) = key.strip_prefix("p:").and_then(|s| s.parse::<u32>().ok()) else {
+                    let Some((pid, created)) = parse_pid_key(key) else {
                         return crate::compare::CompareSample {
                             key: key.clone(),
                             alive: false,
                             ..Default::default()
                         };
                     };
-                    let Some(p) = by_pid.get(&pid).copied() else {
+                    let Some(p) = st.cpu_table.rows.iter().find(|p| {
+                        p.pid == pid && (p.created_at != 0).then_some(p.created_at) == created
+                    }) else {
                         return crate::compare::CompareSample {
                             key: key.clone(),
                             alive: false,
@@ -4047,15 +4476,19 @@ impl crate::compare::CompareSource for LightweightCompareSource {
                 } else {
                     p.name.clone()
                 };
+                let created_at = (p.created_at != 0).then_some(p.created_at);
+                let exe_path = cached_process_exe_path(pid, created_at);
+                let verified = exe_path.is_some();
                 ProcessRow {
                     pid,
-                    created_at: (p.created_at != 0).then_some(p.created_at),
+                    created_at,
                     handle_count: Some(p.handle_count),
                     thread_count: Some(p.thread_count),
                     parent_pid: p.parent_pid,
+                    display_name: name.clone(),
                     name,
-                    display_name: String::new(),
-                    exe_path: None,
+                    exe_path,
+                    exe_path_verified: verified,
                     cpu_usage: st.cpu_table.cpu.get(&pid).copied().unwrap_or_default(),
                     memory_bytes: p.commit_bytes,
                     physical_mem_bytes: p.private_working_set,
@@ -4071,6 +4504,7 @@ impl crate::compare::CompareSource for LightweightCompareSource {
                 }
             })
             .collect();
+        prune_exe_path_cache(&rows);
         let services = st.cached_services.clone();
         drop(st);
 
@@ -4109,13 +4543,10 @@ impl crate::compare::CompareSource for LightweightCompareSource {
                             (result, pids, pid_metrics)
                         })
                 } else {
-                    key.strip_prefix("p:")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .and_then(|pid| {
-                            rows.iter()
-                                .find(|r| r.pid == pid)
-                                .map(|r| (r.clone(), vec![r.pid], vec![to_pid_metric(r)]))
-                        })
+                    parse_pid_key(key).and_then(|(pid, created)| {
+                        find_pid_row(&rows, pid, created)
+                            .map(|r| (r.clone(), vec![r.pid], vec![to_pid_metric(r)]))
+                    })
                 };
                 match agg {
                     Some((r, pids, pid_metrics)) => crate::compare::CompareSample {
@@ -5120,7 +5551,8 @@ impl ProcessListWindow {
             let (pids, tree) = if sel.is_group {
                 (
                     collect_group_pids(sel.pid, &sel.row_key, &cache_end_sel, &shared_end_sel.split),
-                    true,
+                    // C8: pids 已是该实例整组快照；不再让底层按树扩展，避免扩到被拆出的独立应用。
+                    false,
                 )
             } else {
                 // C8: 子进程结束只在所属应用分组内展开，不会连带被拆出的独立应用
@@ -5259,7 +5691,7 @@ impl ProcessListWindow {
                                         &cache_rowmenu,
                                         &shared_rowmenu.split,
                                     ),
-                                    true,
+                                    false,
                                 )
                             } else {
                                 (
@@ -5301,7 +5733,7 @@ impl ProcessListWindow {
                             trigger_smart_kill(
                                 &ui,
                                 pids,
-                                true,
+                                false,
                                 cur_name.clone(),
                                 gen_rowmenu.clone(),
                                 sub_rowmenu.clone(),
@@ -6857,6 +7289,7 @@ fn render(
         }
         snapshot.groups(&settings)
     };
+    let group_variants = compute_group_variants(&groups);
     let total_groups = groups.len();
     let total_procs = snapshot.rows.len();
     if total_procs > 0 {
@@ -6897,11 +7330,18 @@ fn render(
         for key in &compare_keys {
             let found = if let Some(gk) = key.strip_prefix("g:") {
                 groups.iter().find(|g| group_key(g) == gk).cloned()
-            } else if let Some(pid) = key.strip_prefix("p:").and_then(|s| s.parse::<u32>().ok()) {
-                groups
-                    .iter()
-                    .find(|g| g.root.pid == pid || g.children.iter().any(|c| c.pid == pid))
-                    .cloned()
+            } else if let Some((pid, created)) = parse_pid_key(key) {
+                find_pid_row(&snapshot.rows, pid, created).and_then(|row| {
+                    groups
+                        .iter()
+                        .find(|g| {
+                            (g.root.pid == row.pid && g.root.created_at == row.created_at)
+                                || g.children.iter().any(|c| {
+                                    c.pid == row.pid && c.created_at == row.created_at
+                                })
+                        })
+                        .cloned()
+                })
             } else {
                 None
             };
@@ -6985,8 +7425,16 @@ fn render(
     groups.splice(0..0, pinned_groups.iter().cloned());
 
     let mut items: Vec<crate::ProcessRowData> = Vec::new();
-    let make_row = |r: &ProcessRow, is_child: bool, is_main_child: bool| {
-        let mut item = row_display(r, nb_cpus, highlight_pct, is_child, is_main_child, rates_ready);
+    let make_row = |r: &ProcessRow, is_child: bool, is_main_child: bool, variant: &str| {
+        let mut item = row_display(
+            r,
+            nb_cpus,
+            highlight_pct,
+            is_child,
+            is_main_child,
+            rates_ready,
+            variant,
+        );
         apply_handle_badge(
             &mut item,
             r.pid,
@@ -7007,10 +7455,11 @@ fn render(
         item
     };
     for g in &groups {
+        let gkey = group_key(g);
+        let variant = group_variants.get(&gkey).map(String::as_str).unwrap_or("");
         if g.children.is_empty() && g.services.is_empty() && g.windows.is_empty() {
-            items.push(make_row(&g.root, false, false));
+            items.push(make_row(&g.root, false, false, variant));
         } else {
-            let gkey = group_key(g);
             // C11: 置顶只决定位置，不强制展开——否则对比项一直摊开，
             // 会把搜索命中的其他行挤出视口，也让人没法把它收起来
             let is_expanded = expanded_set.contains(&gkey);
@@ -7023,6 +7472,7 @@ fn render(
                 total_mem,
                 rates_ready,
                 is_expanded,
+                variant,
             );
             let largest = highest_handles(
                 std::iter::once(&g.root).chain(&g.children),
@@ -7105,11 +7555,11 @@ fn render(
                 }
 
                 if !g.children.is_empty() {
-                    items.push(make_row(&g.root, true, true));
+                    items.push(make_row(&g.root, true, true, ""));
                     let mut kids = g.children.clone();
                     sort_child_rows(&mut kids, &column, ascending);
                     for r in &kids {
-                        items.push(make_row(r, true, false));
+                        items.push(make_row(r, true, false, ""));
                     }
                 }
             }
@@ -7188,12 +7638,18 @@ fn filter_groups(groups: &[GroupedProcess], keyword: &str) -> Vec<GroupedProcess
             haystacks.push(g.name.to_ascii_lowercase());
             haystacks.push(g.root.pid.to_string());
             haystacks.push(g.root.display_name.to_ascii_lowercase());
+            if let Some(path) = g.root.exe_path.as_deref() {
+                haystacks.push(path.to_ascii_lowercase());
+            }
             for w in &g.windows {
                 haystacks.push(w.title.to_ascii_lowercase());
             }
             for c in &g.children {
                 haystacks.push(c.pid.to_string());
                 haystacks.push(c.display_name.to_ascii_lowercase());
+                if let Some(path) = c.exe_path.as_deref() {
+                    haystacks.push(path.to_ascii_lowercase());
+                }
             }
             crate::compare::matches_any_keyword(&keywords, &haystacks)
         })
@@ -7228,6 +7684,7 @@ mod tests {
             name: "node.exe".into(),
             display_name: "Node.js".into(),
             exe_path: None,
+            exe_path_verified: false,
             cpu_usage: 0.0,
             memory_bytes: 200 * 1024 * 1024,
             physical_mem_bytes: 180 * 1024 * 1024,
@@ -7246,7 +7703,7 @@ mod tests {
     #[test]
     fn c4_dev_columns_data_preserved_while_idle_zeroes_muted() {
         let row = sample_process_row();
-        let ui_row = row_display(&row, 8, 30.0, false, false, true);
+        let ui_row = row_display(&row, 8, 30.0, false, false, true, "");
         assert_eq!(ui_row.pid, 4242);
         assert_eq!(ui_row.disk.as_str(), "—");
         assert!(ui_row.disk_idle);
@@ -7356,5 +7813,333 @@ mod tests {
         let clamped = crate::window::clamp_rect_to_work(2400, 900, 880, 580, (0, 0, 1920, 1040));
         assert!(clamped.0 >= 0 && clamped.0 + clamped.2 <= 1920);
         assert!(clamped.1 >= 0 && clamped.1 + clamped.3 <= 1040);
+    }
+
+    use crate::window::AppWindowInfo;
+
+    fn c25_row(
+        pid: u32,
+        parent: u32,
+        name: &str,
+        display: &str,
+        path: &str,
+        created: u64,
+    ) -> ProcessRow {
+        let mut row = sample_process_row();
+        row.pid = pid;
+        row.parent_pid = parent;
+        row.name = name.to_string();
+        row.display_name = display.to_string();
+        row.exe_path = Some(path.to_string());
+        row.exe_path_verified = true;
+        row.created_at = Some(created);
+        row.cpu_usage = 0.0;
+        row.memory_bytes = 0;
+        row.physical_mem_bytes = 0;
+        row.ports.clear();
+        row.handle_count = Some(10);
+        row.thread_count = Some(1);
+        row
+    }
+
+    fn c25_window(pid: u32, hwnd: usize, title: &str) -> AppWindowInfo {
+        AppWindowInfo {
+            hwnd,
+            pid,
+            title: title.to_string(),
+        }
+    }
+
+    fn c25_hub(
+        rows: Vec<ProcessRow>,
+        windows: HashMap<u32, Vec<AppWindowInfo>>,
+        settings: SplitSettings,
+    ) -> Arc<SharedProcessSampler> {
+        let hub = SharedProcessSampler::new(
+            Some(PathBuf::from(format!("c25-test-{}", rows.first().map(|r| r.pid).unwrap_or(0)))),
+            Arc::new(|_| unreachable!()),
+            SamplerTiming::default(),
+        );
+        *hub.cache.lock().unwrap() = Arc::new(ProcessSnapshot {
+            rows,
+            windows: Arc::new(windows),
+            nb_cpus: 8,
+            total_mem: 16 * 1024 * 1024 * 1024,
+            ..ProcessSnapshot::default()
+        });
+        *hub.split.lock().unwrap() = settings;
+        hub
+    }
+
+    #[test]
+    fn c8_c25_same_name_different_install_groups_stay_independent() {
+        const MIB: u64 = 1024 * 1024;
+        let daily_path = r"D:\app\dsh\app\DeepSeek Harness.exe";
+        let test_path = r"D:\dsh-build\portable-test\app\DeepSeek Harness.exe";
+        let mut daily_root = c25_row(100, 0, "DeepSeek Harness.exe", "DeepSeek Harness", daily_path, 1000);
+        daily_root.cpu_usage = 10.0;
+        daily_root.memory_bytes = 100 * MIB;
+        daily_root.physical_mem_bytes = 80 * MIB;
+        let mut daily_child = c25_row(101, 100, "DeepSeek Harness.exe", "DeepSeek Harness", daily_path, 1001);
+        daily_child.cpu_usage = 5.0;
+        daily_child.memory_bytes = 50 * MIB;
+        daily_child.physical_mem_bytes = 40 * MIB;
+        let mut daily_grand = c25_row(102, 101, "DeepSeek Harness.exe", "DeepSeek Harness", daily_path, 1002);
+        daily_grand.cpu_usage = 2.0;
+        daily_grand.memory_bytes = 20 * MIB;
+        daily_grand.physical_mem_bytes = 10 * MIB;
+        let mut test_root = c25_row(200, 0, "DeepSeek Harness.exe", "DeepSeek Harness", test_path, 2000);
+        test_root.cpu_usage = 7.0;
+        test_root.memory_bytes = 70 * MIB;
+        test_root.physical_mem_bytes = 60 * MIB;
+        let mut test_child = c25_row(201, 200, "DeepSeek Harness.exe", "DeepSeek Harness", test_path, 2001);
+        test_child.cpu_usage = 3.0;
+        test_child.memory_bytes = 30 * MIB;
+        test_child.physical_mem_bytes = 15 * MIB;
+        let mut other = c25_row(300, 0, "other.exe", "Other", r"D:\app\other\other.exe", 1500);
+        other.cpu_usage = 1.0;
+        let rows = vec![daily_root, daily_child, daily_grand, test_root, test_child, other];
+        let windows: HashMap<u32, Vec<AppWindowInfo>> = HashMap::from([
+            (100, vec![c25_window(100, 1, "daily")]),
+            (200, vec![c25_window(200, 2, "test")]),
+            (300, vec![c25_window(300, 3, "other")]),
+        ]);
+        let settings = SplitSettings::default();
+        let groups = group_processes_with(&rows, &HashMap::new(), &windows, &settings);
+        assert_eq!(groups.len(), 3, "两个安装目录各自成组，其他单进程应用不受影响");
+        let daily = groups.iter().find(|g| g.root.pid == 100).unwrap();
+        let test = groups.iter().find(|g| g.root.pid == 200).unwrap();
+        assert_eq!(daily.total_count(), 3);
+        assert!(daily.children.iter().any(|c| c.pid == 101));
+        assert!(daily.children.iter().any(|c| c.pid == 102));
+        assert_eq!(daily.windows.len(), 1);
+        assert_eq!(daily.windows[0].title, "daily");
+        assert_eq!(test.total_count(), 2);
+        assert!(test.children.iter().any(|c| c.pid == 201));
+        assert_eq!(test.windows.len(), 1);
+        assert_eq!(test.windows[0].title, "test");
+        let daily_agg = group_aggregate(daily);
+        assert!((daily_agg.cpu_usage - 17.0).abs() < 0.01);
+        assert_eq!(daily_agg.memory_bytes, 170 * MIB);
+        assert_eq!(daily_agg.physical_mem_bytes, 130 * MIB);
+        let test_agg = group_aggregate(test);
+        assert!((test_agg.cpu_usage - 10.0).abs() < 0.01);
+        assert_eq!(test_agg.memory_bytes, 100 * MIB);
+        assert_eq!(test_agg.physical_mem_bytes, 75 * MIB);
+
+        let daily_key = group_key(daily);
+        let test_key = group_key(test);
+        assert_eq!(daily_key, "deepseek harness.exe:100:1000");
+        assert_eq!(test_key, "deepseek harness.exe:200:2000");
+        assert_ne!(daily_key, test_key);
+        let variants = compute_group_variants(&groups);
+        assert_eq!(variants.get(&daily_key).map(String::as_str), Some("dsh"));
+        assert_eq!(variants.get(&test_key).map(String::as_str), Some("portable-test"));
+        assert!(!variants.contains_key(&group_key(groups.iter().find(|g| g.root.pid == 300).unwrap())));
+
+        let display = group_display(
+            daily,
+            &daily_agg,
+            8,
+            30.0,
+            16 * 1024 * MIB,
+            true,
+            false,
+            variants.get(&daily_key).unwrap(),
+        );
+        assert_eq!(display.name.as_str(), "DeepSeek Harness");
+        assert_eq!(display.variant.as_str(), "dsh");
+        assert_eq!(display.child_count, 3);
+        assert!(display.name_full.contains(daily_path));
+
+        let filtered = filter_groups(&groups, "portable-test");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].root.pid, 200);
+
+        let hub = c25_hub(rows, windows, settings);
+        let cache = &hub.cache;
+        let split = &hub.split;
+        let daily_row_key = format!("g:{daily_key}");
+        let test_row_key = format!("g:{test_key}");
+        let daily_target = build_compare_target(&daily_row_key, 100, "DeepSeek Harness", true, cache, split).unwrap();
+        let test_target = build_compare_target(&test_row_key, 200, "DeepSeek Harness", true, cache, split).unwrap();
+        assert_eq!(daily_target.key, daily_row_key);
+        assert_eq!(test_target.key, test_row_key);
+        assert_eq!(daily_target.name, "dsh · DeepSeek Harness");
+        assert_eq!(test_target.name, "portable-test · DeepSeek Harness");
+        assert_eq!(collect_group_pids(100, &daily_row_key, cache, split), vec![100, 101, 102]);
+        assert_eq!(collect_group_pids(200, &test_row_key, cache, split), vec![200, 201]);
+        assert_eq!(collect_tree_pids_in_group(101, "p:101:1001", cache, split), vec![101, 102]);
+        let child_target = build_compare_target("p:102:1002", 102, "DeepSeek Harness", false, cache, split).unwrap();
+        assert_eq!(child_target.key, "p:102:1002");
+        assert_eq!(child_target.app_name, "dsh · DeepSeek Harness");
+        assert!(child_target.label.contains("dsh · DeepSeek Harness"));
+    }
+
+    #[test]
+    fn c8_c10_manual_same_exe_independent_not_merged_back() {
+        let path = r"D:\app\acme\app.exe";
+        let root = c25_row(100, 0, "app.exe", "App", path, 1000);
+        let child = c25_row(101, 100, "app.exe", "App", path, 1001);
+        let grand = c25_row(102, 101, "app.exe", "App", path, 1002);
+        let rows = vec![root, child, grand];
+        let windows: HashMap<u32, Vec<AppWindowInfo>> =
+            HashMap::from([(100, vec![c25_window(100, 1, "app")])]);
+        let mut settings = SplitSettings::default();
+        settings.set_relation("app.exe", "app.exe", Some(crate::app_split::RelationMode::Independent));
+        let groups = group_processes_with(&rows, &HashMap::new(), &windows, &settings);
+        assert_eq!(groups.len(), 3, "手动独立规则必须立即生效，且不得在二次合并中被吞并");
+        let mut roots: Vec<u32> = groups.iter().map(|g| g.root.pid).collect();
+        roots.sort_unstable();
+        assert_eq!(roots, vec![100, 101, 102]);
+        let variants = compute_group_variants(&groups);
+        for g in &groups {
+            assert_eq!(
+                variants.get(&group_key(g)).cloned(),
+                Some(format!("PID {}", g.root.pid))
+            );
+        }
+
+        settings.set_relation("app.exe", "app.exe", Some(crate::app_split::RelationMode::KeepMerged));
+        let merged = group_processes_with(&rows, &HashMap::new(), &windows, &settings);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].root.pid, 100);
+        assert_eq!(merged[0].total_count(), 3);
+    }
+
+    #[test]
+    fn c8_c25_same_path_window_evidence_and_stable_root() {
+        let path_a = r"D:\app\acme\app.exe";
+        let rows = vec![
+            c25_row(100, 0, "app.exe", "App", path_a, 1000),
+            c25_row(200, 0, "app.exe", "App", path_a, 2000),
+            c25_row(300, 0, "app.exe", "App", path_a, 3000),
+        ];
+        let windows: HashMap<u32, Vec<AppWindowInfo>> = HashMap::from([
+            (100, vec![c25_window(100, 1, "a")]),
+            (200, vec![c25_window(200, 2, "b")]),
+        ]);
+        let groups = group_processes_with(&rows, &HashMap::new(), &windows, &SplitSettings::default());
+        assert_eq!(groups.len(), 3, "同一路径多个带窗口的根是同时运行的独立实例，不合并");
+        let variants = compute_group_variants(&groups);
+        let mut labels: Vec<String> = groups.iter().filter_map(|g| variants.get(&group_key(g)).cloned()).collect();
+        labels.sort();
+        assert_eq!(labels, vec!["PID 100", "PID 200", "PID 300"]);
+
+        let path_b = r"D:\app\acme\helper.exe";
+        let mut big = c25_row(600, 0, "helper.exe", "Helper", path_b, 3000);
+        big.memory_bytes = 900 * 1024 * 1024;
+        big.physical_mem_bytes = 800 * 1024 * 1024;
+        let child = c25_row(601, 600, "helper.exe", "Helper", path_b, 3001);
+        let main = c25_row(602, 0, "helper.exe", "Helper", path_b, 2000);
+        let fragment = c25_row(603, 0, "helper.exe", "Helper", path_b, 2500);
+        let rows2 = vec![big, child, main, fragment];
+        let windows2: HashMap<u32, Vec<AppWindowInfo>> =
+            HashMap::from([(602, vec![c25_window(602, 4, "main")])]);
+        let groups2 = group_processes_with(&rows2, &HashMap::new(), &windows2, &SplitSettings::default());
+        assert_eq!(groups2.len(), 1, "同路径唯一带窗口实例吸收同路径无窗口碎片");
+        assert_eq!(groups2[0].root.pid, 602, "根选择按最早创建时间，不随进程数/内存翻转");
+        assert_eq!(groups2[0].total_count(), 4);
+        assert_eq!(group_key(&groups2[0]), "helper.exe:602:2000");
+    }
+
+    #[test]
+    fn c25_pid_reuse_and_stale_keys_do_not_bind_or_kill_new_instance() {
+        let path = r"D:\app\acme\app.exe";
+        let old_rows = vec![c25_row(100, 0, "app.exe", "App", path, 1000)];
+        let old_group_key = "g:app.exe:100:1000";
+        let hub = c25_hub(old_rows, HashMap::new(), SplitSettings::default());
+        let cache = &hub.cache;
+        let split = &hub.split;
+        assert_eq!(collect_group_pids(100, old_group_key, cache, split), vec![100]);
+        assert!(build_compare_target(old_group_key, 100, "App", true, cache, split).is_some());
+
+        let new_rows = vec![c25_row(100, 0, "app.exe", "App", path, 2000)];
+        *hub.cache.lock().unwrap() = Arc::new(ProcessSnapshot {
+            rows: new_rows,
+            nb_cpus: 8,
+            total_mem: 16 * 1024 * 1024 * 1024,
+            ..ProcessSnapshot::default()
+        });
+        assert!(collect_group_pids(100, old_group_key, cache, split).is_empty(), "旧分组标识不能结束复用 PID 的新实例");
+        assert!(collect_tree_pids_in_group(100, "p:100:1000", cache, split).is_empty());
+        assert!(build_compare_target(old_group_key, 100, "App", true, cache, split).is_none());
+        assert!(build_compare_target("p:100:1000", 100, "App", false, cache, split).is_none());
+        let new_group_key = "g:app.exe:100:2000";
+        assert_eq!(collect_group_pids(100, new_group_key, cache, split), vec![100]);
+        let target = build_compare_target(new_group_key, 100, "App", true, cache, split).unwrap();
+        assert_eq!(target.key, new_group_key);
+    }
+
+    #[test]
+    fn c8_c25_kill_scope_stops_at_independent_app_boundary() {
+        let path = r"D:\app\acme\shared.exe";
+        let launcher = c25_row(100, 0, "launcher.exe", "Launcher", r"D:\app\acme\launcher.exe", 1000);
+        let app = c25_row(101, 100, "app.exe", "App", path, 1001);
+        let grand = c25_row(102, 101, "app.exe", "App", path, 1002);
+        let other_app = c25_row(103, 100, "app.exe", "App", path, 1003);
+        let rows = vec![launcher, app, grand, other_app];
+        let windows: HashMap<u32, Vec<AppWindowInfo>> =
+            HashMap::from([(100, vec![c25_window(100, 1, "launcher")])]);
+        let mut settings = SplitSettings::default();
+        settings.set_relation("launcher.exe", "app.exe", Some(crate::app_split::RelationMode::Independent));
+        let groups = group_processes_with(&rows, &HashMap::new(), &windows, &settings);
+        assert_eq!(groups.len(), 3, "拆出的两个独立应用即使同名同路径也必须各自成组");
+        let hub = c25_hub(rows, windows, settings);
+        let cache = &hub.cache;
+        let split = &hub.split;
+        let group_101 = "g:app.exe:101:1001";
+        let group_103 = "g:app.exe:103:1003";
+        assert_eq!(collect_group_pids(101, group_101, cache, split), vec![101, 102]);
+        assert_eq!(collect_group_pids(103, group_103, cache, split), vec![103]);
+        assert_eq!(collect_tree_pids_in_group(101, "p:101:1001", cache, split), vec![101, 102]);
+        assert_eq!(collect_tree_pids_in_group(102, "p:102:1002", cache, split), vec![102]);
+        assert!(!collect_group_pids(101, group_101, cache, split).contains(&103));
+        assert!(!collect_tree_pids_in_group(101, "p:101:1001", cache, split).contains(&103));
+    }
+
+    #[test]
+    fn c9_c25_system_and_service_groups_keep_existing_behavior() {
+        let rows = vec![
+            c25_row(400, 0, "svchost.exe", "服务宿主", r"C:\Windows\System32\svchost.exe", 1000),
+            c25_row(401, 0, "svchost.exe", "服务宿主", r"C:\Windows\System32\svchost.exe", 1100),
+            c25_row(410, 0, "conhost.exe", "控制台窗口主机", r"C:\Windows\System32\conhost.exe", 1200),
+            c25_row(411, 0, "conhost.exe", "控制台窗口主机", r"C:\Windows\System32\conhost.exe", 1300),
+            c25_row(420, 0, "WUDFHost.exe", "WUDFHost", r"C:\Windows\System32\WUDFHost.exe", 1400),
+            c25_row(421, 0, "WUDFHost.exe", "WUDFHost", r"C:\Windows\System32\WUDFHost.exe", 1500),
+            c25_row(430, 0, "svc.exe", "Svc", r"C:\Program Files\Svc\svc.exe", 1600),
+            c25_row(431, 0, "svc.exe", "Svc", r"C:\Program Files\Svc\svc.exe", 1700),
+        ];
+        let services = HashMap::from([
+            (430, vec!["ServiceA".to_string()]),
+            (431, vec!["ServiceB".to_string()]),
+        ]);
+        let groups = group_processes_with(&rows, &services, &HashMap::new(), &SplitSettings::default());
+        assert_eq!(groups.iter().filter(|g| g.name.eq_ignore_ascii_case("svchost.exe")).count(), 2);
+        assert_eq!(groups.iter().filter(|g| g.name.eq_ignore_ascii_case("conhost.exe")).count(), 2);
+        let wudf: Vec<_> = groups.iter().filter(|g| g.name.eq_ignore_ascii_case("WUDFHost.exe")).collect();
+        assert_eq!(wudf.len(), 1);
+        assert_eq!(wudf[0].total_count(), 2);
+        assert_eq!(groups.iter().filter(|g| g.name.eq_ignore_ascii_case("svc.exe")).count(), 2);
+        let variants = compute_group_variants(&groups);
+        for g in groups.iter().filter(|g| is_unmerged_exe(&g.name.to_ascii_lowercase())) {
+            assert!(!variants.contains_key(&group_key(g)), "系统/控制台边界进程保持简洁，不加重名标识");
+        }
+    }
+
+    #[test]
+    fn c25_variant_extends_parent_dirs_until_unique() {
+        let rows = vec![
+            c25_row(100, 0, "tool.exe", "Tool", r"C:\one\dsh\app\tool.exe", 1000),
+            c25_row(200, 0, "tool.exe", "Tool", r"D:\two\dsh\app\tool.exe", 2000),
+        ];
+        let windows: HashMap<u32, Vec<AppWindowInfo>> = HashMap::from([
+            (100, vec![c25_window(100, 1, "one")]),
+            (200, vec![c25_window(200, 2, "two")]),
+        ]);
+        let groups = group_processes_with(&rows, &HashMap::new(), &windows, &SplitSettings::default());
+        let variants = compute_group_variants(&groups);
+        assert_eq!(variants.get(&group_key(&groups[0])).map(String::as_str), Some("one"));
+        assert_eq!(variants.get(&group_key(&groups[1])).map(String::as_str), Some("two"));
     }
 }

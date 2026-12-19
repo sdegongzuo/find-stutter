@@ -59,6 +59,8 @@ pub struct SplitOutcome {
     pub owner_of: HashMap<u32, u32>,
     /// 被拆出的独立应用根 PID → 启动来源。
     pub origins: HashMap<u32, OriginInfo>,
+    /// 手动规则或同 EXE 父子被拆出的根；后续合并不得再吞并它们（C8/C10）。
+    pub independent_roots: HashSet<u32>,
 }
 
 /// 落盘用的镜像结构：字符串化便于向后兼容。
@@ -273,6 +275,10 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
                 continue;
             }
             if is_system_entry(&parent_exe) {
+                continue;
+            }
+            // 同名父子进程随父进程退出是常规生命周期，不能据此拆成独立应用。
+            if child_exe.as_str() == parent_exe.as_str() {
                 continue;
             }
             out.survived.push((parent_exe.clone(), child_exe.clone()));
@@ -669,28 +675,28 @@ fn link_decision(
     parent: &ProcessRow,
     ctx: &ProbeContext,
     settings: &SplitSettings,
-) -> Link {
+) -> (Link, bool) {
     let parent_exe = parent.name.to_ascii_lowercase();
     let child_exe = child.name.to_ascii_lowercase();
 
     // (1) 用户手动规则（C10）
     if settings.is_launcher(&parent_exe) {
-        return Link::Split;
+        return (Link::Split, true);
     }
     match settings.relation(&parent_exe, &child_exe) {
-        Some(RelationMode::KeepMerged) => return Link::Merge,
-        Some(RelationMode::Independent) => return Link::Split,
+        Some(RelationMode::KeepMerged) => return (Link::Merge, false),
+        Some(RelationMode::Independent) => return (Link::Split, true),
         None => {}
     }
 
     // (2) 自学习铁证：父退出子仍活
-    if settings.has_survived(&parent_exe, &child_exe) {
-        return Link::Split;
+    if child_exe != parent_exe && settings.has_survived(&parent_exe, &child_exe) {
+        return (Link::Split, false);
     }
 
     // (4) 寄生/内嵌组件始终跟随宿主
     if is_parasitic_component(&child_exe) {
-        return Link::Merge;
+        return (Link::Merge, false);
     }
 
     // (5) 启动者角色：系统入口与自学习启动器都不吞并所启动的应用
@@ -698,7 +704,9 @@ fn link_decision(
 
     // (5) 软件身份 + 程序形态
     let auto_split = if launcher_like {
-        true
+        // 自学习启动器拉起同 EXE 子进程时，属于应用自身多进程树（Electron/Chromium 等）；
+        // 系统入口下的同名子进程（如命令行嵌套）仍保持独立会话。
+        child_exe != parent_exe || is_system_entry(&parent_exe)
     } else if child_exe == parent_exe {
         false
     } else {
@@ -709,14 +717,14 @@ fn link_decision(
     };
 
     if !auto_split {
-        return Link::Merge;
+        return (Link::Merge, false);
     }
 
     // (3) 系统级「父亡子灭」强绑定：只在将要拆开时检测，命中就不拆（C9）
     if ctx.is_job_bound(child, parent) {
-        return Link::Merge;
+        return (Link::Merge, false);
     }
-    Link::Split
+    (Link::Split, child_exe == parent_exe)
 }
 
 /// 现有分组边界（与 process_list 的名单一致，主代理保留作兜底）。
@@ -773,6 +781,7 @@ pub fn resolve_ownership_with(
     let mut outcome = SplitOutcome {
         owner_of: HashMap::with_capacity(rows.len()),
         origins: HashMap::new(),
+        independent_roots: HashSet::new(),
     };
 
     for r in rows {
@@ -811,11 +820,14 @@ pub fn resolve_ownership_with(
                 break;
             }
             match link_decision(cur_row, parent_row, ctx, settings) {
-                Link::Merge => {
+                (Link::Merge, _) => {
                     root = p;
                     cur = p;
                 }
-                Link::Split => {
+                (Link::Split, independent) => {
+                    if independent {
+                        outcome.independent_roots.insert(root);
+                    }
                     record_origin(&mut outcome, root, p, parent_row);
                     break;
                 }
@@ -1291,6 +1303,7 @@ mod tests {
             name: name.to_string(),
             display_name: name.to_string(),
             exe_path: path.map(|p| p.to_string()),
+            exe_path_verified: path.is_some(),
             cpu_usage: 0.0,
             memory_bytes: 0,
             physical_mem_bytes: 0,
@@ -1699,6 +1712,72 @@ mod tests {
         s.launcher_roles.insert("launcher.exe".to_string());
         let out = resolve_ownership_with(&rows, &ctx, &s);
         assert_eq!(out.owner_of[&200], 200, "自学习启动器拉起的对象一律拆开");
+    }
+
+    #[test]
+    fn c9_c25_same_exe_learned_facts_keep_app_tree_together() {
+        let parent = row(100, 0, "DeepSeek Harness.exe", Some(r"d:\app\dsh\app\DeepSeek Harness.exe"));
+        let child = row(200, 100, "DeepSeek Harness.exe", Some(r"d:\app\dsh\app\DeepSeek Harness.exe"));
+        let rows = vec![parent, child];
+        let ctx = ctx_with(
+            &[
+                (r"d:\app\dsh\app\DeepSeek Harness.exe", ident(Some(r"d:\app\dsh"), "DeepSeek Harness", "DeepSeek")),
+            ],
+            &[(r"d:\app\dsh\app\DeepSeek Harness.exe", Subsystem::Gui)],
+        );
+        let mut s = SplitSettings::default();
+        s.survived.insert("deepseek harness.exe>deepseek harness.exe".to_string());
+        s.launcher_roles.insert("deepseek harness.exe".to_string());
+        let out = resolve_ownership_with(&rows, &ctx, &s);
+        assert_eq!(out.owner_of[&200], 100, "同 EXE 父子属于同一应用多进程树，不能因自学习记录拆开");
+        assert!(!out.independent_roots.contains(&200));
+    }
+
+    #[test]
+    fn c8_c10_manual_rules_still_split_same_exe_and_mark_independent() {
+        let parent = row(100, 0, "app.exe", Some(r"c:\program files\acme\app.exe"));
+        let child = row(200, 100, "app.exe", Some(r"c:\program files\acme\app.exe"));
+        let rows = vec![parent, child];
+        let ctx = ctx_with(
+            &[(r"c:\program files\acme\app.exe", ident(Some(r"c:\program files\acme"), "Acme", "Acme Inc"))],
+            &[(r"c:\program files\acme\app.exe", Subsystem::Gui)],
+        );
+        let mut s = SplitSettings::default();
+        s.set_launcher("app.exe", true);
+        let out = resolve_ownership_with(&rows, &ctx, &s);
+        assert_eq!(out.owner_of[&200], 200);
+        assert!(out.independent_roots.contains(&200));
+        assert_eq!(out.origins[&200].launcher_pid, 100);
+
+        let mut rel = SplitSettings::default();
+        rel.set_relation("app.exe", "app.exe", Some(RelationMode::Independent));
+        let out2 = resolve_ownership_with(&rows, &ctx, &rel);
+        assert_eq!(out2.owner_of[&200], 200);
+        assert!(out2.independent_roots.contains(&200));
+    }
+
+    #[test]
+    fn c9_system_entry_same_exe_children_stay_separate() {
+        let parent = row(100, 0, "cmd.exe", Some(r"c:\windows\system32\cmd.exe"));
+        let child = row(200, 100, "cmd.exe", Some(r"c:\windows\system32\cmd.exe"));
+        let rows = vec![parent, child];
+        let ctx = ctx_with(
+            &[(r"c:\windows\system32\cmd.exe", ident(Some(r"c:\windows\system32"), "", ""))],
+            &[(r"c:\windows\system32\cmd.exe", Subsystem::Cui)],
+        );
+        let out = resolve_ownership_with(&rows, &ctx, &SplitSettings::default());
+        assert_eq!(out.owner_of[&200], 200);
+        assert!(out.independent_roots.contains(&200));
+    }
+
+    #[test]
+    fn c9_same_exe_survival_is_not_learned_as_evidence() {
+        let mut st = LearnState::new();
+        let parent = row(100, 0, "node.exe", Some(r"c:\program files\node\node.exe"));
+        let child = row(200, 100, "node.exe", Some(r"c:\program files\node\node.exe"));
+        observe_survival_into(&mut st, &[parent, child.clone()]);
+        let learned = observe_survival_into(&mut st, &[child]);
+        assert!(learned.survived.is_empty(), "同 EXE 父子随父退出是常规生命周期，不产生独立应用铁证");
     }
 
     #[test]

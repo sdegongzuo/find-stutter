@@ -665,6 +665,8 @@ struct ProcessRowData {
     pid: int,
     name: string,
     name-full: string,
+    // 同名应用分组的低对比度短目录标识；未重名时为空
+    variant: string = "",
     group-key: string,
     icon: image,
     has-icon: bool,
@@ -1136,7 +1138,8 @@ component ProcessRow inherits Rectangle {
                 x: root.data.is-child ? 22px : 2px;
                 width: parent.width - (root.data.is-child ? 26px : 6px);
                 height: 100%;
-                spacing: 6px;
+                // C25: 带同名短目录标识的行收紧间距，让名称与短目录完整可见、资源列不变
+                spacing: root.data.variant != "" ? 3px : 6px;
 
                 Rectangle {
                     width: 20px;
@@ -1269,7 +1272,7 @@ component ProcessRow inherits Rectangle {
 
                 if root.data.is-group && root.data.child-count > 1: Rectangle {
                     y: (parent.height - 18px) / 2;
-                    width: count-lbl.preferred-width + 10px;
+                    width: count-lbl.preferred-width + (root.data.variant != "" ? 6px : 10px);
                     height: 18px;
                     border-radius: 9px;
                     background: root.selected ? #cfe4ff : #edf1f6;
@@ -1286,9 +1289,23 @@ component ProcessRow inherits Rectangle {
                     Tooltip { text: @markdown("共 \{root.data.child-count} 个进程"); }
                 }
 
+                if root.data.variant != "": Text {
+                    min-width: self.preferred-width > 96px ? 96px : self.preferred-width;
+                    max-width: 96px;
+                    height: 100%;
+                    text: root.data.variant;
+                    color: #8b97a8;
+                    font-size: 10.5px;
+                    font-weight: 500;
+                    overflow: elide;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    Tooltip { text: @markdown("\{root.data.name-full}"); }
+                }
+
                 if root.data.is-group && root.data.window-count > 0: Rectangle {
                     y: (parent.height - 18px) / 2;
-                    width: wcount-lbl.preferred-width + 10px;
+                    width: wcount-lbl.preferred-width + (root.data.variant != "" ? 6px : 10px);
                     height: 18px;
                     border-radius: 9px;
                     background: #e0f2fe;
