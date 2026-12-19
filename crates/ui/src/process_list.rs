@@ -7272,6 +7272,7 @@ fn render(
     let total_mem = snapshot.total_mem;
     let rates_ready = snapshot.full_at.is_some();
     let highlight_pct = shared.highlight_pct;
+    crate::process_icons::set_list_scale(ui.window().scale_factor());
     let sys_status = render_resource_summary(ui, &snapshot, shared);
 
     let (column, ascending) = {

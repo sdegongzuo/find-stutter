@@ -1138,8 +1138,8 @@ component ProcessRow inherits Rectangle {
                 x: root.data.is-child ? 22px : 2px;
                 width: parent.width - (root.data.is-child ? 26px : 6px);
                 height: 100%;
-                // C25: 带同名短目录标识的行收紧间距，让名称与短目录完整可见、资源列不变
-                spacing: root.data.variant != "" ? 3px : 6px;
+                // C25: 所有行统一留出短目录所需空间，保持图标和名称对齐
+                spacing: 3px;
 
                 Rectangle {
                     width: 20px;

@@ -3,7 +3,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 type IconPixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
-const ICON_SIZE: i32 = 48;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+static ICON_SIZE: AtomicI32 = AtomicI32::new(32);
+
+pub fn set_list_scale(scale: f32) {
+    ICON_SIZE.store((16.0 * scale).round().max(1.0) as i32, Ordering::Relaxed);
+}
 const MAX_CACHED_ICONS: usize = 256;
 const MAX_CACHED_ICON_BYTES: usize = 2 * 1024 * 1024;
 
@@ -49,7 +55,7 @@ static DEFAULT_EXE_ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
 
 fn default_exe_icon() -> Option<IconPixels> {
     DEFAULT_EXE_ICON
-        .get_or_init(|| extract_generic_exe_icon(ICON_SIZE))
+        .get_or_init(|| extract_generic_exe_icon(32))
         .clone()
 }
 
@@ -67,11 +73,13 @@ pub fn icon_for_exe_path(path: &str) -> Option<IconPixels> {
     if key.is_empty() {
         return default_exe_icon();
     }
+    let size = ICON_SIZE.load(Ordering::Relaxed);
+    let key = format!("{size}:{key}");
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(IconCache::default()));
     if let Some(cached) = cache.lock().unwrap().get(&key) {
         return cached.or_else(default_exe_icon);
     }
-    let extracted = extract_icon_from_path(path.trim(), ICON_SIZE);
+    let extracted = extract_icon_from_path(path.trim(), size);
     let mut cache = cache.lock().unwrap();
     if let Some(cached) = cache.get(&key) {
         return cached.or_else(default_exe_icon);
