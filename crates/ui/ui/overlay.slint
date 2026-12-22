@@ -15,6 +15,7 @@ component MetricRowCell inherits Rectangle {
     in property <length> value-size: 15px;
     in property <int> value-weight: 600;
     in property <bool> hovered: false;
+    in property <color> hover-bg: #8cffffff;
     in property <string> tooltip-text: "";
 
     accessible-role: button;
@@ -34,7 +35,7 @@ component MetricRowCell inherits Rectangle {
 
     height: 19px;
     border-radius: 5px;
-    background: root.hovered ? #ffffff8c : transparent;
+    background: root.hovered ? root.hover-bg : transparent;
 
     prefix-txt := Text {
         x: root.pad-x;
@@ -78,9 +79,13 @@ export component Overlay inherits Window {
     // C13: 正常态缩小占屏面积并放大核心字号，异常/暂停时临时展开底部状态条
     in property <length> skin-width: 246px;
     in property <length> skin-height: 48px;
+    in property <length> outer-border-width: 0px;
+    in property <color> outer-border-color: transparent;
+    in property <color> outer-halo-color: #f7fbff;
+    in property <length> top-cap-height: 0px;
     in property <bool> show-alert-bar: false;
     // C19: 各列至少放下本列两行里更宽的那一项；窗口取皮肤宽度、数字所需宽度、告警条文案宽度的较大者，短数字仍保持原占位
-    property <length> edge-pad: 6px;
+    in property <length> edge-pad: 6px;
     property <length> col-gap: 3px;
     property <length> col-div: 1px;
     property <length> col1-min: max(cpu-cell.content-width, mem-cell.content-width);
@@ -89,8 +94,9 @@ export component Overlay inherits Window {
     property <length> badge-min: max(24px, badge-label.preferred-width + 8px);
     out property <length> metrics-min: root.edge-pad * 2 + root.col1-min + root.col2-min + root.col3-min + root.badge-min + (root.col-gap * 2 + root.col-div) * 3;
     property <length> alert-need: root.show-alert-bar ? alert-measure.preferred-width + 22px : 0px;
-    width: max(root.skin-width, root.metrics-min, root.alert-need);
-    property <length> slack-total: max(0px, root.width - root.metrics-min);
+    property <length> card-width: max(root.skin-width, root.metrics-min, root.alert-need);
+    width: root.card-width + root.outer-border-width * 2;
+    property <length> slack-total: max(0px, root.card-width - root.metrics-min);
     property <length> slack-each: root.slack-total / 3;
     property <length> col1-w: root.col1-min + root.slack-each;
     property <length> col2-w: root.col2-min + root.slack-each;
@@ -102,7 +108,7 @@ export component Overlay inherits Window {
     property <length> col3-x: root.div2-x + root.col-div + root.col-gap;
     property <length> div3-x: root.col3-x + root.col3-w + root.col-gap;
     property <length> badge-x: root.div3-x + root.col-div + root.col-gap;
-    height: root.show-alert-bar ? root.skin-height + 18px : root.skin-height;
+    height: root.top-cap-height + root.outer-border-width * 2 + (root.show-alert-bar ? root.skin-height + 18px : root.skin-height);
     callback layout-resized(length, length);
     changed width => { root.layout-resized(self.width, self.height); }
     changed height => { root.layout-resized(self.width, self.height); }
@@ -149,6 +155,18 @@ export component Overlay inherits Window {
     in property <color> badge-active-border: #b45309;
     in property <color> badge-active-fg: #ffffff;
     in property <color> badge-active-dot: #fef08a;
+    in property <length> badge-radius: 7px;
+    in property <bool> badge-sparkle: false;
+    in property <color> hover-bg: #8cffffff;
+    in property <color> badge-hover-bg: #88ffffff;
+    in property <color> badge-hover-active-bg: #33d97706;
+    in property <image> top-cap-image;
+    in property <bool> top-cap-visible: false;
+    in property <image> corner-left-image;
+    in property <bool> corner-left-visible: false;
+    in property <image> corner-right-image;
+    in property <bool> corner-right-visible: false;
+    in property <length> corner-width: 68px;
 
     in property <string> service-status: "● 检测中";
     in property <brush> service-status-color: #647a61;
@@ -235,7 +253,7 @@ export component Overlay inherits Window {
         ? mem-cell.absolute-position.y
         : tooltip-target == TooltipTarget.event-count
         ? stutter-badge.absolute-position.y
-        : root.skin-height;
+        : root.top-cap-height + root.outer-border-width + root.skin-height;
 
     changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
 
@@ -266,7 +284,7 @@ export component Overlay inherits Window {
     }
 
     function tooltip-hit(x: length, y: length) -> TooltipTarget {
-        if (root.show-alert-bar && y >= root.skin-height) { return TooltipTarget.service; }
+        if (root.show-alert-bar && y >= root.top-cap-height + root.outer-border-width + root.skin-height) { return TooltipTarget.service; }
         if (root.event-count-hit(x, y)) { return TooltipTarget.event-count; }
         let traffic = root.traffic-target(x, y);
         if (traffic != TooltipTarget.none) { return traffic; }
@@ -324,28 +342,74 @@ export component Overlay inherits Window {
         }
     }
 
-    // C16: 沿用温和浅草绿底色并辅以柔和渐变与鼠尾草绿描边，清新自然且在白底上清晰可辨
-    Rectangle {
-        width: 100%;
-        height: 100%;
-        clip: true;
-        background: root.stutter-alert-active
-            ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
-            : @linear-gradient(180deg, root.card-top 0%, root.card-mid 55%, root.card-bottom 100%);
-        border-width: root.stutter-alert-active ? 1.5px : 1px;
-        border-color: root.stutter-alert-active ? root.flash-border : root.skin-border-color;
-        border-radius: root.skin-border-radius;
+    // 顶沿装饰（例如 Antigravity 冰霜皮肤的积雪帽与飘雪）：位于卡片上沿外侧，随窗口动态宽度铺展
+    if root.top-cap-visible : Image {
+        x: max(6px, root.skin-border-radius - 4px);
+        y: 0px;
+        width: max(0px, parent.width - max(6px, root.skin-border-radius - 4px) * 2);
+        height: root.top-cap-height + 2px;
+        source: root.top-cap-image;
+        image-fit: fill;
+    }
 
-        // 内侧一圈轻盈细腻白边，保留通透清新层次感而不显厚重
+    // 双层外框（仅在皮肤配置 outer-border-width > 0 时显式包裹，兼容 Antigravity 同款双边胶囊）
+    Rectangle {
+        x: 0px;
+        y: root.top-cap-height;
+        width: parent.width;
+        height: parent.height - root.top-cap-height;
+        border-radius: root.skin-border-radius + root.outer-border-width;
+        border-width: root.outer-border-width;
+        border-color: root.outer-border-width > 0px
+            ? (root.stutter-alert-active ? root.flash-border.with-alpha(0.72) : root.outer-border-color)
+            : transparent;
+        background: root.outer-border-width > 0px
+            ? (root.stutter-alert-active ? root.flash-top : root.outer-halo-color)
+            : transparent;
+
+        // C16: 沿用皮肤底色渐变与描边，清新自然且在白底上清晰可辨
         Rectangle {
-            x: 1px;
-            y: 1px;
-            width: parent.width - 2px;
-            height: parent.height - 2px;
-            border-radius: max(0px, root.skin-border-radius - 1px);
-            border-width: 1px;
-            border-color: root.inner-border-color;
-        }
+            x: root.outer-border-width;
+            y: root.outer-border-width;
+            width: parent.width - root.outer-border-width * 2;
+            height: parent.height - root.outer-border-width * 2;
+            clip: true;
+            background: root.stutter-alert-active
+                ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
+                : @linear-gradient(180deg, root.card-top 0%, root.card-mid 55%, root.card-bottom 100%);
+            border-width: root.stutter-alert-active ? 1.5px : 1px;
+            border-color: root.stutter-alert-active ? root.flash-border : root.skin-border-color;
+            border-radius: root.skin-border-radius;
+
+            // 四角装饰（如冰晶霜雪）：锚定左右两侧不随动态宽度拉伸，保证文字区域通透清晰
+            if root.corner-left-visible : Image {
+                x: 0px;
+                y: 0px;
+                width: root.corner-width;
+                height: root.skin-height;
+                source: root.corner-left-image;
+                image-fit: contain;
+            }
+
+            if root.corner-right-visible : Image {
+                x: parent.width - self.width;
+                y: 0px;
+                width: root.corner-width;
+                height: root.skin-height;
+                source: root.corner-right-image;
+                image-fit: contain;
+            }
+
+            // 内侧一圈轻盈细腻白边，保留通透清新层次感而不显厚重
+            Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                border-radius: max(0px, root.skin-border-radius - 1px);
+                border-width: 1px;
+                border-color: root.inner-border-color;
+            }
 
         // C19: 与底部告警条同一字号字重，用来量出文案实际宽度
         alert-measure := Text {
@@ -382,6 +446,7 @@ export component Overlay inherits Window {
                     value-size: root.text-size;
                     value-weight: 700;
                     tooltip-text: "点击查看占用 CPU 最高的进程";
+                    hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("cpu"); }
                 }
@@ -399,6 +464,7 @@ export component Overlay inherits Window {
                     value-size: root.text-size;
                     value-weight: 700;
                     tooltip-text: "点击查看占用内存最高的进程";
+                    hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("mem"); }
                 }
@@ -434,6 +500,7 @@ export component Overlay inherits Window {
                     value-size: max(13px, root.text-size - 0.5px);
                     value-weight: 600;
                     tooltip-text: root.net-up-tip;
+                    hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.traffic-clicked(); }
                 }
@@ -452,6 +519,7 @@ export component Overlay inherits Window {
                     value-size: max(13px, root.text-size - 0.5px);
                     value-weight: 600;
                     tooltip-text: root.net-down-tip;
+                    hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.traffic-clicked(); }
                 }
@@ -487,6 +555,7 @@ export component Overlay inherits Window {
                     value-size: max(13px, root.text-size - 0.5px);
                     value-weight: 600;
                     tooltip-text: "点击查看实时网络占用最高的进程";
+                    hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("net"); }
                 }
@@ -505,6 +574,7 @@ export component Overlay inherits Window {
                     value-size: max(13px, root.text-size - 0.5px);
                     value-weight: 600;
                     tooltip-text: "点击查看实时网络占用最高的进程";
+                    hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("net"); }
                 }
@@ -529,24 +599,35 @@ export component Overlay inherits Window {
                 accessible-role: button;
                 accessible-label: "今日卡顿 " + root.event-count-num + " 次，点击打开卡顿分析";
                 accessible-action-default => { root.event-count-clicked(); }
-                border-radius: 7px;
+                border-radius: root.badge-radius;
                 border-width: root.stutter-alert-active ? 1px : 0px;
                 border-color: root.stutter-alert-active ? root.badge-active-border : transparent;
                 background: root.stutter-alert-active
                     ? root.badge-active-bg
                     : root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height)
-                        ? (root.event-count-num > 0 ? #33d97706 : #88ffffff)
+                        ? (root.event-count-num > 0 ? root.badge-hover-active-bg : root.badge-hover-bg)
                         : root.event-count-num > 0
                             ? root.badge-bg
                             : transparent;
 
-                if root.stutter-alert-active : Rectangle {
+                if root.stutter-alert-active && !root.badge-sparkle : Rectangle {
                     x: parent.width - 6px;
                     y: 3px;
                     width: 4px;
                     height: 4px;
                     border-radius: 2px;
                     background: root.badge-active-dot;
+                }
+
+                if root.stutter-alert-active && root.badge-sparkle : Path {
+                    x: parent.width - 8.5px;
+                    y: 2.5px;
+                    width: 7px;
+                    height: 7px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    fill: root.badge-active-dot;
+                    commands: "M 5 0 L 6.3 3.7 L 10 5 L 6.3 6.3 L 5 10 L 3.7 6.3 L 0 5 L 3.7 3.7 Z";
                 }
 
                 badge-label := Text {
@@ -593,6 +674,7 @@ export component Overlay inherits Window {
                 accessible-role: text;
                 accessible-label: root.alert-bar-text;
             }
+        }
         }
     }
 }
@@ -5748,8 +5830,17 @@ export struct ThemeOption {
     card-mid: color,
     card-bottom: color,
     border: color,
+    outer-border: color,
+    outer-border-width: length,
+    outer-halo: color,
+    radius: length,
     text: color,
     label: color,
+    top-cap-image: image,
+    top-cap-visible: bool,
+    corner-left-image: image,
+    corner-right-image: image,
+    corner-visible: bool,
 }
 
 export component Settings inherits Window {
@@ -5921,27 +6012,74 @@ export component Settings inherits Window {
                         background: root.current == idx ? #e8f2ff : #ffffff;
                         width: 100%;
 
-                        // 62x34 的悬浮窗缩略色块：真实三段渐变 + 主题描边 + 主题数值色
+                        // 62x34 的悬浮窗缩略色块：真实三段渐变 + 可选双层描边、顶沿装饰与角落冰晶
                         Rectangle {
                             x: 8px;
-                            y: (parent.height - self.height) / 2;
+                            y: (parent.height - self.height) / 2 - (theme.top-cap-visible ? 1.5px : 0px);
                             width: 62px;
-                            height: 34px;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: theme.border;
-                            background: @linear-gradient(180deg, theme.card-top 0%, theme.card-mid 55%, theme.card-bottom 100%);
+                            height: theme.top-cap-visible ? 40px : 34px;
+                            background: transparent;
 
-                            // 缩略色块里放一个示例数值，一眼看出这套主题的底色与字色
-                            Text {
-                                width: 100%;
-                                height: 100%;
-                                text: "26%";
-                                color: theme.text;
-                                font-size: 13px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            if theme.top-cap-visible : Image {
+                                x: 6px;
+                                y: 0px;
+                                width: parent.width - 12px;
+                                height: 7.5px;
+                                source: theme.top-cap-image;
+                                image-fit: fill;
+                            }
+
+                            Rectangle {
+                                x: 0px;
+                                y: theme.top-cap-visible ? 6px : 0px;
+                                width: parent.width;
+                                height: 34px;
+                                border-radius: theme.radius > 0px ? theme.radius + theme.outer-border-width : 6px;
+                                border-width: theme.outer-border-width;
+                                border-color: theme.outer-border-width > 0px ? theme.outer-border : transparent;
+                                background: theme.outer-border-width > 0px ? theme.outer-halo : transparent;
+
+                                Rectangle {
+                                    x: theme.outer-border-width;
+                                    y: theme.outer-border-width;
+                                    width: parent.width - theme.outer-border-width * 2;
+                                    height: parent.height - theme.outer-border-width * 2;
+                                    clip: true;
+                                    border-radius: theme.radius > 0px ? theme.radius : 6px;
+                                    border-width: 1px;
+                                    border-color: theme.border;
+                                    background: @linear-gradient(180deg, theme.card-top 0%, theme.card-mid 55%, theme.card-bottom 100%);
+
+                                    if theme.corner-visible : Image {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: 24px;
+                                        height: parent.height;
+                                        source: theme.corner-left-image;
+                                        image-fit: contain;
+                                    }
+
+                                    if theme.corner-visible : Image {
+                                        x: parent.width - self.width;
+                                        y: 0px;
+                                        width: 24px;
+                                        height: parent.height;
+                                        source: theme.corner-right-image;
+                                        image-fit: contain;
+                                    }
+
+                                    // 缩略色块里放一个示例数值，一眼看出这套主题的底色与字色
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "26%";
+                                        color: theme.text;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                         }
 

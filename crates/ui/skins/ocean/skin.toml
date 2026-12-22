@@ -1,0 +1,50 @@
+name = "晴海浪花"
+description = "清透海玻璃双边胶囊，顶沿起伏浪花、四角涟漪气泡"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#EFFAFC"
+border_color = "#C3E5EA"
+outer_border_color = "#77B6C2"
+outer_border_width = 1.5
+outer_halo_color = "#F4FCFD"
+border_radius = 17.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#4B747E"
+
+text_color = "#12343E"
+muted_color = "#86A8B1"
+card_top = "#FFFFFF"
+card_mid = "#F4FCFD"
+card_bottom = "#E0F4F7"
+inner_border_color = "#D8FFFFFF"
+divider_color = "#C5E4E8"
+uplink_arrow_color = "#0284C7"
+downlink_arrow_color = "#0D9488"
+hover_bg = "#140284C7"
+
+flash_top = "#F0FAFF"
+flash_bottom = "#D0EFFB"
+flash_border = "#0284C7"
+divider_flash_color = "#660284C7"
+badge_radius = 12.0
+badge_sparkle = true
+badge_bg = "#1C0E7490"
+badge_fg = "#0F4C5C"
+badge_idle_fg = "#6D939C"
+badge_hover_bg = "#140E7490"
+badge_hover_active_bg = "#2D0E7490"
+badge_active_bg = "#0C2D3D"
+badge_active_border = "#051924"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#67E8F9"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

@@ -519,6 +519,10 @@ fn apply_skin(
 ) {
     ui.set_skin_width(skin.width);
     ui.set_skin_height(skin.height);
+    ui.set_outer_border_width(skin.outer_border_width.max(0.0));
+    ui.set_outer_border_color(color_of(&skin.outer_border_color, Color::from_argb_u8(0, 0, 0, 0)));
+    ui.set_outer_halo_color(color_of(&skin.outer_halo_color, color_u8(0xf7, 0xfb, 0xff)));
+    ui.set_edge_pad(skin.edge_pad.max(4.0));
     ui.set_text_size(skin.font_size);
     ui.set_skin_bg(Brush::SolidColor(color_of(&skin.background_color, color_u8(0xea, 0xf6, 0xe8))));
     ui.set_skin_border_color(color_of(&skin.border_color, color_u8(0xb5, 0xdc, 0xb0)));
@@ -540,6 +544,11 @@ fn apply_skin(
     ui.set_badge_active_border(color_of(&skin.badge_active_border, color_u8(0xb4, 0x53, 0x09)));
     ui.set_badge_active_fg(color_of(&skin.badge_active_fg, color_u8(0xff, 0xff, 0xff)));
     ui.set_badge_active_dot(color_of(&skin.badge_active_dot, color_u8(0xfe, 0xf0, 0x8a)));
+    ui.set_badge_radius(skin.badge_radius.max(0.0));
+    ui.set_badge_sparkle(skin.badge_sparkle);
+    ui.set_hover_bg(color_of(&skin.hover_bg, color_rgba_u8(0xff, 0xff, 0xff, 0x8c)));
+    ui.set_badge_hover_bg(color_of(&skin.badge_hover_bg, color_rgba_u8(0xff, 0xff, 0xff, 0x88)));
+    ui.set_badge_hover_active_bg(color_of(&skin.badge_hover_active_bg, color_rgba_u8(0xd9, 0x77, 0x06, 0x33)));
     ui.set_uplink_arrow_color(up_arrow_active);
     ui.set_downlink_arrow_color(down_arrow_active);
 
@@ -548,10 +557,35 @@ fn apply_skin(
     ui.set_hb_color(label_color);
     let mascot = skin
         .mascot_file
-        .as_ref()
-        .and_then(|path| slint::Image::load_from_path(path).ok());
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
     ui.set_mascot_visible(mascot.is_some());
     ui.set_mascot_image(mascot.unwrap_or_default());
+    let top_cap = skin
+        .top_cap_file
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
+    let top_cap_h = if top_cap.is_some() {
+        skin.top_cap_height.max(0.0)
+    } else {
+        0.0
+    };
+    ui.set_top_cap_visible(top_cap.is_some() && top_cap_h > 0.0);
+    ui.set_top_cap_height(top_cap_h);
+    ui.set_top_cap_image(top_cap.unwrap_or_default());
+    let corner_left = skin
+        .corner_left_file
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
+    let corner_right = skin
+        .corner_right_file
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
+    ui.set_corner_left_visible(corner_left.is_some());
+    ui.set_corner_left_image(corner_left.unwrap_or_default());
+    ui.set_corner_right_visible(corner_right.is_some());
+    ui.set_corner_right_image(corner_right.unwrap_or_default());
+    ui.set_corner_width(skin.corner_width.max(0.0));
     ui.set_show_gpu(false);
 }
 

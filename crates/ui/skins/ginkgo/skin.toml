@@ -1,0 +1,50 @@
+name = "晨露银杏"
+description = "暖米纸感金边胶囊，顶沿金黄银杏、温润不刺眼"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#FBF4E5"
+border_color = "#EAD8B8"
+outer_border_color = "#C9A266"
+outer_border_width = 1.5
+outer_halo_color = "#FFFDF8"
+border_radius = 17.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#7C634B"
+
+text_color = "#362618"
+muted_color = "#AE9880"
+card_top = "#FFFDF9"
+card_mid = "#FDF7EC"
+card_bottom = "#F5E9D3"
+inner_border_color = "#D8FFFFFF"
+divider_color = "#E5D2B3"
+uplink_arrow_color = "#C26A18"
+downlink_arrow_color = "#4B7A47"
+hover_bg = "#14C2821B"
+
+flash_top = "#FFF8E8"
+flash_bottom = "#FDE5B8"
+flash_border = "#D97706"
+divider_flash_color = "#66D97706"
+badge_radius = 12.0
+badge_sparkle = true
+badge_bg = "#1FB8822D"
+badge_fg = "#6E4312"
+badge_idle_fg = "#9C846B"
+badge_hover_bg = "#14B8822D"
+badge_hover_active_bg = "#30B8822D"
+badge_active_bg = "#271A10"
+badge_active_border = "#140D07"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#FDE047"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

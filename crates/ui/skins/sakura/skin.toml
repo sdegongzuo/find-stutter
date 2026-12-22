@@ -1,0 +1,50 @@
+name = "樱吹雪"
+description = "春樱粉白双边胶囊，顶沿花瓣轻落、四角淡樱柔雾"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#FFF4F8"
+border_color = "#F3D3DE"
+outer_border_color = "#D19EAE"
+outer_border_width = 1.5
+outer_halo_color = "#FFF9FB"
+border_radius = 17.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#7E5C68"
+
+text_color = "#3B232B"
+muted_color = "#B296A0"
+card_top = "#FFFFFF"
+card_mid = "#FFF9FB"
+card_bottom = "#FFECF3"
+inner_border_color = "#D8FFFFFF"
+divider_color = "#F0D2DC"
+uplink_arrow_color = "#D9487B"
+downlink_arrow_color = "#4E7AC7"
+hover_bg = "#14D9487B"
+
+flash_top = "#FFF3F8"
+flash_bottom = "#FFD8E7"
+flash_border = "#DE4F83"
+divider_flash_color = "#66DE4F83"
+badge_radius = 12.0
+badge_sparkle = true
+badge_bg = "#1CD9487B"
+badge_fg = "#8A284B"
+badge_idle_fg = "#9E7E89"
+badge_hover_bg = "#14D9487B"
+badge_hover_active_bg = "#2DD9487B"
+badge_active_bg = "#2B121D"
+badge_active_border = "#14080D"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#FBCFE8"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

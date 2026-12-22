@@ -22,17 +22,7 @@ impl SettingsWindow {
 
         let themes: Vec<crate::ThemeOption> = crate::skin::SkinConfig::catalog()
             .iter()
-            .map(|skin| crate::ThemeOption {
-                id: SharedString::from(skin.id.as_str()),
-                name: SharedString::from(skin.name.as_str()),
-                description: SharedString::from(skin.description.as_str()),
-                card_top: theme_color(&skin.card_top, 0xf3, 0xfb, 0xf1),
-                card_mid: theme_color(&skin.card_mid, 0xe7, 0xf5, 0xe4),
-                card_bottom: theme_color(&skin.card_bottom, 0xdf, 0xf1, 0xdc),
-                border: theme_color(&skin.border_color, 0xb5, 0xdc, 0xb0),
-                text: theme_color(&skin.text_color, 0x26, 0x35, 0x24),
-                label: theme_color(&skin.label_color, 0x64, 0x7a, 0x61),
-            })
+            .map(theme_option_from_skin)
             .collect();
 
         let index = themes
@@ -166,6 +156,48 @@ fn index_of(ui: &crate::Settings, id: &str) -> Option<i32> {
     (0..themes.row_count())
         .find(|i| themes.row_data(*i).is_some_and(|t| t.id.as_str() == id))
         .map(|i| i as i32)
+}
+
+pub fn theme_option_from_skin(skin: &crate::skin::SkinConfig) -> crate::ThemeOption {
+    let top_cap = skin
+        .top_cap_file
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
+    let corner_left = skin
+        .corner_left_file
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
+    let corner_right = skin
+        .corner_right_file
+        .as_deref()
+        .and_then(crate::skin::load_skin_image);
+    let corner_visible = corner_left.is_some() || corner_right.is_some();
+    let preview_radius = if skin.outer_border_width > 0.0 {
+        (skin.border_radius * 0.65).clamp(6.0, 12.0)
+    } else {
+        6.0
+    };
+    crate::ThemeOption {
+        id: SharedString::from(skin.id.as_str()),
+        name: SharedString::from(skin.name.as_str()),
+        description: SharedString::from(skin.description.as_str()),
+        card_top: theme_color(&skin.card_top, 0xf3, 0xfb, 0xf1),
+        card_mid: theme_color(&skin.card_mid, 0xe7, 0xf5, 0xe4),
+        card_bottom: theme_color(&skin.card_bottom, 0xdf, 0xf1, 0xdc),
+        border: theme_color(&skin.border_color, 0xb5, 0xdc, 0xb0),
+        outer_border: crate::overlay::parse_color(&skin.outer_border_color)
+            .unwrap_or_else(|| slint::Color::from_argb_u8(0, 0, 0, 0)),
+        outer_border_width: skin.outer_border_width.max(0.0).min(1.5),
+        outer_halo: theme_color(&skin.outer_halo_color, 0xf7, 0xfb, 0xff),
+        radius: preview_radius,
+        text: theme_color(&skin.text_color, 0x26, 0x35, 0x24),
+        label: theme_color(&skin.label_color, 0x64, 0x7a, 0x61),
+        top_cap_visible: top_cap.is_some(),
+        top_cap_image: top_cap.unwrap_or_default(),
+        corner_left_image: corner_left.unwrap_or_default(),
+        corner_right_image: corner_right.unwrap_or_default(),
+        corner_visible,
+    }
 }
 
 fn theme_color(raw: &str, r: u8, g: u8, b: u8) -> slint::Color {

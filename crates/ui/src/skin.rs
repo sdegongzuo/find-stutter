@@ -79,6 +79,34 @@ pub struct SkinConfig {
     pub badge_active_fg: String,
     #[serde(default = "default_badge_active_dot")]
     pub badge_active_dot: String,
+    #[serde(default)]
+    pub outer_border_color: String,
+    #[serde(default)]
+    pub outer_border_width: f32,
+    #[serde(default = "default_outer_halo_color")]
+    pub outer_halo_color: String,
+    #[serde(default = "default_edge_pad")]
+    pub edge_pad: f32,
+    #[serde(default = "default_badge_radius")]
+    pub badge_radius: f32,
+    #[serde(default)]
+    pub badge_sparkle: bool,
+    #[serde(default = "default_hover_bg")]
+    pub hover_bg: String,
+    #[serde(default = "default_badge_hover_bg")]
+    pub badge_hover_bg: String,
+    #[serde(default = "default_badge_hover_active_bg")]
+    pub badge_hover_active_bg: String,
+    #[serde(default)]
+    pub top_cap: String,
+    #[serde(default)]
+    pub top_cap_height: f32,
+    #[serde(default)]
+    pub corner_left: String,
+    #[serde(default)]
+    pub corner_right: String,
+    #[serde(default = "default_corner_width")]
+    pub corner_width: f32,
 
     #[serde(default = "default_layout")]
     pub layout: String,
@@ -88,6 +116,12 @@ pub struct SkinConfig {
 
     #[serde(skip)]
     pub mascot_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub top_cap_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub corner_left_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub corner_right_file: Option<PathBuf>,
 }
 
 fn default_width() -> f32 { 246.0 }
@@ -124,6 +158,13 @@ fn default_badge_active_bg() -> String { "#C96A0A".into() }
 fn default_badge_active_border() -> String { "#B45309".into() }
 fn default_badge_active_fg() -> String { "#FFFFFF".into() }
 fn default_badge_active_dot() -> String { "#FEF08A".into() }
+fn default_outer_halo_color() -> String { "#F7FBFF".into() }
+fn default_edge_pad() -> f32 { 6.0 }
+fn default_badge_radius() -> f32 { 7.0 }
+fn default_hover_bg() -> String { "#8CFFFFFF".into() }
+fn default_badge_hover_bg() -> String { "#88FFFFFF".into() }
+fn default_badge_hover_active_bg() -> String { "#33D97706".into() }
+fn default_corner_width() -> f32 { 68.0 }
 
 impl Default for SkinConfig {
     fn default() -> Self {
@@ -164,9 +205,26 @@ impl Default for SkinConfig {
             badge_active_border: default_badge_active_border(),
             badge_active_fg: default_badge_active_fg(),
             badge_active_dot: default_badge_active_dot(),
+            outer_border_color: String::new(),
+            outer_border_width: 0.0,
+            outer_halo_color: default_outer_halo_color(),
+            edge_pad: default_edge_pad(),
+            badge_radius: default_badge_radius(),
+            badge_sparkle: false,
+            hover_bg: default_hover_bg(),
+            badge_hover_bg: default_badge_hover_bg(),
+            badge_hover_active_bg: default_badge_hover_active_bg(),
+            top_cap: String::new(),
+            top_cap_height: 0.0,
+            corner_left: String::new(),
+            corner_right: String::new(),
+            corner_width: default_corner_width(),
             layout: "card".into(),
             mascot: String::new(),
             mascot_file: None,
+            top_cap_file: None,
+            corner_left_file: None,
+            corner_right_file: None,
         }
     }
 }
@@ -205,13 +263,18 @@ impl SkinConfig {
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let mut skin: SkinConfig = toml::from_str(&content).unwrap_or_default();
                 skin.id = name.to_string();
-                if !skin.mascot.is_empty() {
-                    if let Some(dir) = find_skin_dir(name) {
-                        let p = dir.join(&skin.mascot);
-                        if p.is_file() {
-                            skin.mascot_file = Some(p);
+                if let Some(dir) = find_skin_dir(name) {
+                    let resolve_asset = |rel: &str| -> Option<PathBuf> {
+                        if rel.is_empty() {
+                            return None;
                         }
-                    }
+                        let p = dir.join(rel);
+                        p.is_file().then_some(p)
+                    };
+                    skin.mascot_file = resolve_asset(&skin.mascot);
+                    skin.top_cap_file = resolve_asset(&skin.top_cap);
+                    skin.corner_left_file = resolve_asset(&skin.corner_left);
+                    skin.corner_right_file = resolve_asset(&skin.corner_right);
                 }
                 return skin;
             }
@@ -282,4 +345,17 @@ pub fn save_skin(name: &str) -> bool {
         return false;
     }
     std::fs::rename(&tmp, &path).is_ok()
+}
+
+pub fn load_skin_image(path: &std::path::Path) -> Option<slint::Image> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        let data = std::fs::read(path).ok()?;
+        slint::Image::load_from_svg_data(&data).ok()
+    } else {
+        slint::Image::load_from_path(path).ok()
+    }
 }

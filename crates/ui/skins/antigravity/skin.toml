@@ -1,0 +1,49 @@
+name = "Antigravity 冰霜"
+description = "Antigravity 输入框同款霜雪白底，顶沿积雪与冰晶"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#F4F9FE"
+border_color = "#DCE7F3"
+outer_border_color = "#B7C7DA"
+outer_border_width = 1.5
+border_radius = 17.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#5F6368"
+
+text_color = "#202124"
+muted_color = "#9AA0A6"
+card_top = "#FFFFFF"
+card_mid = "#FCFEFF"
+card_bottom = "#EFF6FE"
+inner_border_color = "#D8FFFFFF"
+divider_color = "#D7E3F0"
+uplink_arrow_color = "#1A73E8"
+downlink_arrow_color = "#0D8A7B"
+hover_bg = "#144285F4"
+
+flash_top = "#F5FAFF"
+flash_bottom = "#DCEDFD"
+flash_border = "#4F93D8"
+divider_flash_color = "#664F93D8"
+badge_radius = 12.0
+badge_sparkle = true
+badge_bg = "#1A4D8FD6"
+badge_fg = "#1E3A5F"
+badge_idle_fg = "#7A8694"
+badge_hover_bg = "#144D8FD6"
+badge_hover_active_bg = "#2B4D8FD6"
+badge_active_bg = "#111317"
+badge_active_border = "#000000"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#BAE6FD"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "frost_left.svg"
+corner_right = "frost_right.svg"
+corner_width = 68.0
+
+mascot = ""
