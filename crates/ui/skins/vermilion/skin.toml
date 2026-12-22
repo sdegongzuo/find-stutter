@@ -1,0 +1,50 @@
+name = "故宫朱砂"
+description = "宫墙朱红鎏金双边，顶沿祥云金箔与回纹角饰"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#851815"
+border_color = "#C9932C"
+outer_border_color = "#EAB308"
+outer_border_width = 1.5
+outer_halo_color = "#590E0D"
+border_radius = 14.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#F3D59B"
+
+text_color = "#FFFBF2"
+muted_color = "#C88A78"
+card_top = "#9E1F1B"
+card_mid = "#851815"
+card_bottom = "#6B1210"
+inner_border_color = "#30FDE047"
+divider_color = "#66F5D073"
+uplink_arrow_color = "#FDE047"
+downlink_arrow_color = "#99F6E4"
+hover_bg = "#24FEF08A"
+
+flash_top = "#B4231D"
+flash_bottom = "#7F1412"
+flash_border = "#FACC15"
+divider_flash_color = "#80FACC15"
+badge_radius = 10.0
+badge_sparkle = true
+badge_bg = "#33FACC15"
+badge_fg = "#FEF08A"
+badge_idle_fg = "#E6B89C"
+badge_hover_bg = "#24FACC15"
+badge_hover_active_bg = "#4CFACC15"
+badge_active_bg = "#FFFBF2"
+badge_active_border = "#EAB308"
+badge_active_fg = "#851815"
+badge_active_dot = "#D97706"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

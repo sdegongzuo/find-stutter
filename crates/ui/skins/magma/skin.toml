@@ -1,0 +1,50 @@
+name = "熔岩曜金"
+description = "火山玄黑熔金边框，顶沿跃动火舌与裂隙余烬"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#160D0B"
+border_color = "#EA580C"
+outer_border_color = "#F59E0B"
+outer_border_width = 1.5
+outer_halo_color = "#2A150E"
+border_radius = 15.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#D6A58A"
+
+text_color = "#FFF7ED"
+muted_color = "#7B5748"
+card_top = "#221410"
+card_mid = "#170E0B"
+card_bottom = "#0F0807"
+inner_border_color = "#26FBBF24"
+divider_color = "#4A271A"
+uplink_arrow_color = "#FBBF24"
+downlink_arrow_color = "#FB7185"
+hover_bg = "#24F97316"
+
+flash_top = "#331608"
+flash_bottom = "#1C0B05"
+flash_border = "#FF6B00"
+divider_flash_color = "#66FF6B00"
+badge_radius = 11.0
+badge_sparkle = true
+badge_bg = "#33F59E0B"
+badge_fg = "#FDE68A"
+badge_idle_fg = "#9E7058"
+badge_hover_bg = "#22F59E0B"
+badge_hover_active_bg = "#4CF59E0B"
+badge_active_bg = "#FDE047"
+badge_active_border = "#F97316"
+badge_active_fg = "#1A0A04"
+badge_active_dot = "#EA580C"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

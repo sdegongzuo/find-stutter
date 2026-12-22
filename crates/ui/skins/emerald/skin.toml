@@ -1,0 +1,50 @@
+name = "翡翠星穹"
+description = "深邃丝绒翡翠金边，顶沿旭日钻冠与装饰拱纹"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#092E24"
+border_color = "#2C7A62"
+outer_border_color = "#D4AF37"
+outer_border_width = 1.5
+outer_halo_color = "#08261E"
+border_radius = 15.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#A7C9BC"
+
+text_color = "#F8FAFC"
+muted_color = "#4B7A6B"
+card_top = "#0E4032"
+card_mid = "#092E24"
+card_bottom = "#051F18"
+inner_border_color = "#2AFDE68A"
+divider_color = "#55D4AF37"
+uplink_arrow_color = "#FDE047"
+downlink_arrow_color = "#5EEAD4"
+hover_bg = "#22D4AF37"
+
+flash_top = "#0F4C3A"
+flash_bottom = "#07261D"
+flash_border = "#FBBF24"
+divider_flash_color = "#77FBBF24"
+badge_radius = 11.0
+badge_sparkle = true
+badge_bg = "#30D4AF37"
+badge_fg = "#FDE68A"
+badge_idle_fg = "#7AA697"
+badge_hover_bg = "#22D4AF37"
+badge_hover_active_bg = "#4AD4AF37"
+badge_active_bg = "#FBBF24"
+badge_active_border = "#FEF08A"
+badge_active_fg = "#06221B"
+badge_active_dot = "#FFFFFF"
+
+top_cap = "top_cap.svg"
+top_cap_height = 10.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

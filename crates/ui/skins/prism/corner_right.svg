@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 68 48" width="68" height="48">
+  <defs>
+    <radialGradient id="prPink" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E879F9" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#C4B5FD" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="prCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.36"/>
+      <stop offset="60%" stop-color="#6EE7B7" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="prGold" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#FBCFE8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="64" cy="4" rx="48" ry="26" fill="url(#prPink)"/>
+  <ellipse cx="60" cy="46" rx="50" ry="24" fill="url(#prCyan)"/>
+  <polygon points="68,0 48,10 68,26" fill="#C4B5FD" fill-opacity="0.30" stroke="#8B5CF6" stroke-width="0.6" stroke-opacity="0.45"/>
+  <polygon points="68,26 42,48 68,48" fill="#7DD3FC" fill-opacity="0.30" stroke="#0EA5E9" stroke-width="0.6" stroke-opacity="0.42"/>
+  <polygon points="56,0 44,18 68,8" fill="#FBCFE8" fill-opacity="0.28" stroke="#EC4899" stroke-width="0.5" stroke-opacity="0.38"/>
+  <line x1="68" y1="6" x2="36" y2="38" stroke="#FFFFFF" stroke-width="1.8" stroke-opacity="0.55"/>
+  <line x1="68" y1="14" x2="40" y2="42" stroke="#F472B6" stroke-width="0.8" stroke-opacity="0.28"/>
+  <line x1="68" y1="20" x2="46" y2="42" stroke="#38BDF8" stroke-width="0.8" stroke-opacity="0.28"/>
+  <path d="M 56.00 6.50 L 56.62 8.38 L 58.50 9.00 L 56.62 9.62 L 56.00 11.50 L 55.38 9.62 L 53.50 9.00 L 55.38 8.38 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+  <path d="M 58.00 36.90 L 58.52 38.48 L 60.10 39.00 L 58.52 39.52 L 58.00 41.10 L 57.48 39.52 L 55.90 39.00 L 57.48 38.48 Z" fill="#38BDF8" fill-opacity="0.72"/>
+</svg>

@@ -1,0 +1,50 @@
+name = "幻彩棱镜"
+description = "珠光白底虹彩双边，顶沿光谱棱带与切面折射"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#F6F3FF"
+border_color = "#38BDF8"
+outer_border_color = "#8B5CF6"
+outer_border_width = 1.5
+outer_halo_color = "#F5F3FF"
+border_radius = 17.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#5B5288"
+
+text_color = "#1E1B4B"
+muted_color = "#9C94BC"
+card_top = "#FFFFFF"
+card_mid = "#FAF8FF"
+card_bottom = "#EEF8FF"
+inner_border_color = "#D8FFFFFF"
+divider_color = "#D7D2F0"
+uplink_arrow_color = "#7C3AED"
+downlink_arrow_color = "#0284C7"
+hover_bg = "#188B5CF6"
+
+flash_top = "#FDF4FF"
+flash_bottom = "#E0E7FF"
+flash_border = "#D946EF"
+divider_flash_color = "#66D946EF"
+badge_radius = 12.0
+badge_sparkle = true
+badge_bg = "#228B5CF6"
+badge_fg = "#4C1D95"
+badge_idle_fg = "#7A70A3"
+badge_hover_bg = "#188B5CF6"
+badge_hover_active_bg = "#338B5CF6"
+badge_active_bg = "#1E1B4B"
+badge_active_border = "#0F0D2B"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#67E8F9"
+
+top_cap = "top_cap.svg"
+top_cap_height = 8.0
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

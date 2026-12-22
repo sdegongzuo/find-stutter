@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 236 9" width="236" height="9" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="cloudGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FEF08A" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#EAB308" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#B45309" stop-opacity="0.82"/>
+    </linearGradient>
+  </defs>
+
+  <path d="M 14 8.5 Q 24 4.2, 34 6.5 Q 44 1.6, 56 4.8 Q 68 2.8, 78 6.8 Q 92 5.2, 104 6.6 Q 118 0.9, 132 6.6 Q 144 5.2, 158 6.8 Q 168 2.8, 180 4.8 Q 192 1.6, 202 6.5 Q 212 4.2, 222 8.5 Z" fill="url(#cloudGold)" stroke="#FDE047" stroke-width="0.9" stroke-opacity="0.92" stroke-linejoin="round"/>
+  <path d="M 110 6.2 C 110 3.5, 114 2.2, 118 2.2 C 122 2.2, 126 3.5, 126 6.2" fill="none" stroke="#FEF08A" stroke-width="0.65" stroke-opacity="0.80"/>
+  <circle cx="48" cy="2.0" r="0.85" fill="#FEF08A" fill-opacity="0.90"/>
+  <circle cx="94" cy="1.8" r="0.65" fill="#FDE047" fill-opacity="0.82"/>
+  <circle cx="142" cy="1.8" r="0.65" fill="#FDE047" fill-opacity="0.82"/>
+  <circle cx="188" cy="2.0" r="0.85" fill="#FEF08A" fill-opacity="0.90"/>
+</svg>

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 68 48" width="68" height="48">
+  <defs>
+    <radialGradient id="vGold" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FACC15" stop-opacity="0.30"/>
+      <stop offset="58%" stop-color="#D97706" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#851815" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="2" cy="44" rx="44" ry="24" fill="url(#vGold)"/>
+  <ellipse cx="4" cy="6" rx="34" ry="20" fill="url(#vGold)"/>
+  <path d="M 2 4 L 15 4 L 15 9 L 11 9 L 11 6.5 L 6 6.5 L 6 14 L 2 14" fill="none" stroke="#F5D073" stroke-width="0.8" stroke-opacity="0.34"/>
+  <path d="M 2 44 L 15 44 L 15 39 L 11 39 L 11 41.5 L 6 41.5 L 6 34 L 2 34" fill="none" stroke="#F5D073" stroke-width="0.8" stroke-opacity="0.34"/>
+  <path d="M 0 25 C 8 25, 10 30, 6 33 C 4 34, 2 32, 3.5 30" fill="none" stroke="#FDE047" stroke-width="0.75" stroke-opacity="0.30" stroke-linecap="round"/>
+  <path d="M 11.00 34.60 L 11.35 35.65 L 12.40 36.00 L 11.35 36.35 L 11.00 37.40 L 10.65 36.35 L 9.60 36.00 L 10.65 35.65 Z" fill="#FEF08A" fill-opacity="0.50"/>
+</svg>

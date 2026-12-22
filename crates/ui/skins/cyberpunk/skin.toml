@@ -1,0 +1,50 @@
+name = "赛博霓虹"
+description = "深紫夜空双霓虹边，电光青粉波纹与赛博电路"
+layout = "card"
+
+width = 258.0
+height = 48.0
+background_color = "#0D0A19"
+border_color = "#22D3EE"
+outer_border_color = "#D946EF"
+outer_border_width = 1.5
+outer_halo_color = "#1E1036"
+border_radius = 15.0
+edge_pad = 9.0
+font_size = 15.0
+label_color = "#C4B5FD"
+
+text_color = "#F8FAFC"
+muted_color = "#6E5A94"
+card_top = "#180E2B"
+card_mid = "#0E0B1D"
+card_bottom = "#091224"
+inner_border_color = "#24FFFFFF"
+divider_color = "#3A275A"
+uplink_arrow_color = "#22D3EE"
+downlink_arrow_color = "#F472B6"
+hover_bg = "#24E879F9"
+
+flash_top = "#280B2E"
+flash_bottom = "#120A2A"
+flash_border = "#FACC15"
+divider_flash_color = "#66FACC15"
+badge_radius = 11.0
+badge_sparkle = true
+badge_bg = "#33EC4899"
+badge_fg = "#FBCFE8"
+badge_idle_fg = "#8B75B0"
+badge_hover_bg = "#2422D3EE"
+badge_hover_active_bg = "#4AFFFFFF"
+badge_active_bg = "#FF1F5A"
+badge_active_border = "#FEF08A"
+badge_active_fg = "#FFFFFF"
+badge_active_dot = "#FEF08A"
+
+top_cap = "top_cap.svg"
+top_cap_height = 9.5
+corner_left = "corner_left.svg"
+corner_right = "corner_right.svg"
+corner_width = 68.0
+
+mascot = ""

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 68 48" width="68" height="48">
+  <defs>
+    <radialGradient id="vGold" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FACC15" stop-opacity="0.30"/>
+      <stop offset="58%" stop-color="#D97706" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#851815" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="64" cy="6" rx="44" ry="26" fill="url(#vGold)"/>
+  <ellipse cx="62" cy="44" rx="48" ry="24" fill="url(#vGold)"/>
+  <path d="M 66 4 L 50 4 L 50 9 L 55 9 L 55 6.5 L 61 6.5 L 61 15 L 66 15" fill="none" stroke="#F5D073" stroke-width="0.85" stroke-opacity="0.46"/>
+  <path d="M 66 44 L 50 44 L 50 39 L 55 39 L 55 41.5 L 61 41.5 L 61 33 L 66 33" fill="none" stroke="#F5D073" stroke-width="0.85" stroke-opacity="0.46"/>
+  <path d="M 68 25 C 58 25, 55 19, 60 16 C 63 14, 66 17, 64 20" fill="none" stroke="#FDE047" stroke-width="0.85" stroke-opacity="0.42" stroke-linecap="round"/>
+  <path d="M 54.00 13.20 L 54.45 14.55 L 55.80 15.00 L 54.45 15.45 L 54.00 16.80 L 53.55 15.45 L 52.20 15.00 L 53.55 14.55 Z" fill="#FEF08A" fill-opacity="0.72"/>
+  <path d="M 56.00 33.50 L 56.38 34.62 L 57.50 35.00 L 56.38 35.38 L 56.00 36.50 L 55.62 35.38 L 54.50 35.00 L 55.62 34.62 Z" fill="#FDE047" fill-opacity="0.60"/>
+</svg>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 68 48" width="68" height="48">
+  <defs>
+    <radialGradient id="prPink" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E879F9" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#C4B5FD" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="prCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.36"/>
+      <stop offset="60%" stop-color="#6EE7B7" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="prGold" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#FBCFE8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="2" cy="46" rx="46" ry="24" fill="url(#prGold)"/>
+  <ellipse cx="4" cy="4" rx="34" ry="20" fill="url(#prPink)"/>
+  <polygon points="0,24 22,48 0,48" fill="#FDE68A" fill-opacity="0.30" stroke="#F59E0B" stroke-width="0.6" stroke-opacity="0.38"/>
+  <polygon points="0,0 24,14 0,24" fill="#F5D0FE" fill-opacity="0.26" stroke="#A855F7" stroke-width="0.55" stroke-opacity="0.36"/>
+  <line x1="0" y1="42" x2="28" y2="14" stroke="#FFFFFF" stroke-width="1.6" stroke-opacity="0.52"/>
+  <path d="M 10.00 37.80 L 10.55 39.45 L 12.20 40.00 L 10.55 40.55 L 10.00 42.20 L 9.45 40.55 L 7.80 40.00 L 9.45 39.45 Z" fill="#F472B6" fill-opacity="0.68"/>
+  <path d="M 8.00 6.20 L 8.45 7.55 L 9.80 8.00 L 8.45 8.45 L 8.00 9.80 L 7.55 8.45 L 6.20 8.00 L 7.55 7.55 Z" fill="#8B5CF6" fill-opacity="0.58"/>
+</svg>
