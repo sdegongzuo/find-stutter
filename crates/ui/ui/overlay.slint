@@ -23,15 +23,46 @@ component MetricRowCell inherits Rectangle {
 
     property <length> pad-x: 3px;
     property <length> unit-gap: root.unit != "" ? 1.5px : 0px;
-    // C19: 按前缀、数字、单位的实际字宽算出本行所需宽度，供所在列取两行中的较大值
-    out property <length> content-width:
-        root.pad-x * 2
-        + prefix-txt.preferred-width
+    property <length> prefix-size: 10.5px;
+    property <length> unit-size: 10px;
+
+    // C19 + C26: 用原始字号的隐藏文本量出本行自然内容宽度，列宽固定后仅在放不下时等比缩小字号
+    prefix-measure := Text {
+        y: -40px;
+        text: root.prefix;
+        font-size: root.prefix-size;
+        font-weight: root.prefix-weight;
+        color: transparent;
+    }
+
+    value-measure := Text {
+        y: -40px;
+        text: root.value;
+        font-size: root.value-size;
+        font-weight: root.value-weight;
+        color: transparent;
+    }
+
+    unit-measure := Text {
+        y: -40px;
+        text: root.unit;
+        font-size: root.unit-size;
+        font-weight: 500;
+        color: transparent;
+    }
+
+    property <length> natural-text-width:
+        prefix-measure.preferred-width
         + 2px
-        + value-txt.preferred-width
+        + value-measure.preferred-width
         + root.unit-gap
-        + unit-txt.preferred-width
+        + unit-measure.preferred-width
         + 1px;
+    out property <length> content-width: root.pad-x * 2 + root.natural-text-width;
+    out property <float> fit:
+        root.width > 0px && root.natural-text-width > 0px
+            ? min(1.0, max(0.0, (root.width - root.pad-x * 2 - 0.5px) / root.natural-text-width))
+            : 1.0;
 
     height: 19px;
     border-radius: 5px;
@@ -43,7 +74,7 @@ component MetricRowCell inherits Rectangle {
         vertical-alignment: center;
         text: root.prefix;
         color: root.prefix-color;
-        font-size: 10.5px;
+        font-size: root.prefix-size * root.fit;
         font-weight: root.prefix-weight;
     }
 
@@ -55,18 +86,18 @@ component MetricRowCell inherits Rectangle {
         vertical-alignment: center;
         text: root.unit;
         color: root.unit-color;
-        font-size: 10px;
+        font-size: root.unit-size * root.fit;
         font-weight: 500;
     }
 
-    // C19: 数字按自身字宽排在单位左侧，不设省略
+    // C19 + C26: 数字按缩小后的自身字宽排在单位左侧，不设省略也不与前缀重叠
     value-txt := Text {
-        x: unit-txt.x - self.preferred-width - root.unit-gap;
+        x: unit-txt.x - self.preferred-width - root.unit-gap * root.fit;
         height: 100%;
         vertical-alignment: center;
         text: root.value;
         color: root.value-color;
-        font-size: root.value-size;
+        font-size: root.value-size * root.fit;
         font-weight: root.value-weight;
     }
 }
@@ -84,23 +115,24 @@ export component Overlay inherits Window {
     in property <color> outer-halo-color: #f7fbff;
     in property <length> top-cap-height: 0px;
     in property <bool> show-alert-bar: false;
-    // C19: 各列至少放下本列两行里更宽的那一项；窗口取皮肤宽度、数字所需宽度、告警条文案宽度的较大者，短数字仍保持原占位
+    // C26: 窗口宽度只取当前主题设定的固定宽度，数字、网速或卡顿数变化都不再改变窗口宽度和分栏位置
     in property <length> edge-pad: 6px;
     property <length> col-gap: 3px;
     property <length> col-div: 1px;
-    property <length> col1-min: max(cpu-cell.content-width, mem-cell.content-width);
-    out property <length> col2-min: max(today-up-cell.content-width, today-down-cell.content-width);
-    property <length> col3-min: max(live-send-cell.content-width, live-recv-cell.content-width);
-    property <length> badge-min: max(24px, badge-label.preferred-width + 8px);
-    out property <length> metrics-min: root.edge-pad * 2 + root.col1-min + root.col2-min + root.col3-min + root.badge-min + (root.col-gap * 2 + root.col-div) * 3;
-    property <length> alert-need: root.show-alert-bar ? alert-measure.preferred-width + 22px : 0px;
-    property <length> card-width: max(root.skin-width, root.metrics-min, root.alert-need);
+    property <length> badge-w: 24px;
+    property <length> badge-font-size: root.event-count-num >= 100 ? 11px : 13px;
+    property <int> badge-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
+    out property <float> badge-fit:
+        badge-measure.preferred-width > 0px
+            ? min(1.0, max(0.0, (root.badge-w - 4px) / badge-measure.preferred-width))
+            : 1.0;
+    out property <length> card-width: root.skin-width;
     width: root.card-width + root.outer-border-width * 2;
-    property <length> slack-total: max(0px, root.card-width - root.metrics-min);
-    property <length> slack-each: root.slack-total / 3;
-    property <length> col1-w: root.col1-min + root.slack-each;
-    property <length> col2-w: root.col2-min + root.slack-each;
-    property <length> col3-w: root.col3-min + root.slack-total - root.slack-each * 2;
+    // C26: 三列按可用宽度固定三等分，剩余像素归第三列，数字变化时列宽和分隔线都不移动
+    property <length> cols-total: max(0px, root.card-width - root.edge-pad * 2 - (root.col-gap * 2 + root.col-div) * 3 - root.badge-w);
+    out property <length> col1-w: root.cols-total / 3;
+    out property <length> col2-w: root.cols-total / 3;
+    out property <length> col3-w: root.cols-total - root.col1-w - root.col2-w;
     property <length> col1-x: root.edge-pad;
     property <length> div1-x: root.col1-x + root.col1-w + root.col-gap;
     property <length> col2-x: root.div1-x + root.col-div + root.col-gap;
@@ -108,6 +140,10 @@ export component Overlay inherits Window {
     property <length> col3-x: root.div2-x + root.col-div + root.col-gap;
     property <length> div3-x: root.col3-x + root.col3-w + root.col-gap;
     property <length> badge-x: root.div3-x + root.col-div + root.col-gap;
+    out property <float> min-fit: min(
+        min(cpu-cell.fit, mem-cell.fit),
+        min(min(today-up-cell.fit, today-down-cell.fit), min(live-send-cell.fit, live-recv-cell.fit))
+    );
     height: root.top-cap-height + root.outer-border-width * 2 + (root.show-alert-bar ? root.skin-height + 18px : root.skin-height);
     callback layout-resized(length, length);
     changed width => { root.layout-resized(self.width, self.height); }
@@ -411,12 +447,12 @@ export component Overlay inherits Window {
                 border-color: root.inner-border-color;
             }
 
-        // C19: 与底部告警条同一字号字重，用来量出文案实际宽度
-        alert-measure := Text {
+        // C19 + C26: 按固定徽标宽度量出卡顿数字所需字号比例，99+ 也完整居中不溢出
+        badge-measure := Text {
             y: -40px;
-            text: root.alert-bar-text;
-            font-size: 10.5px;
-            font-weight: 600;
+            text: root.event-badge-text;
+            font-size: root.badge-font-size;
+            font-weight: root.badge-weight;
             color: transparent;
         }
 
@@ -593,7 +629,7 @@ export component Overlay inherits Window {
             stutter-badge := Rectangle {
                 x: root.badge-x;
                 y: 8px;
-                width: root.badge-min;
+                width: root.badge-w;
                 height: parent.height - 16px;
 
                 accessible-role: button;
@@ -641,8 +677,8 @@ export component Overlay inherits Window {
                         : root.event-count-num > 0
                             ? root.badge-fg
                             : root.badge-idle-fg;
-                    font-size: root.event-count-num >= 100 ? 11px : 13px;
-                    font-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
+                    font-size: root.badge-font-size * root.badge-fit;
+                    font-weight: root.badge-weight;
                 }
             }
         }

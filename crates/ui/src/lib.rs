@@ -144,7 +144,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let ui = Overlay::new()?;
 
-    // C19: 数字变长把悬浮窗撑宽后，贴边的那一侧留在屏幕内，避免新露出的数字被屏幕边缘裁掉
+    // C14: 告警条展开/收起让悬浮窗变高后，贴边的那一侧留在屏幕内
     let weak_ui_for_layout = ui.as_weak();
     ui.on_layout_resized(move |logical_w, logical_h| {
         if let Some(ui) = weak_ui_for_layout.upgrade() {

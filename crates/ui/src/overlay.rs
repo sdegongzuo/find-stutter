@@ -344,46 +344,56 @@ pub fn format_today_down_traffic(recv: u64) -> String {
     format!("↓{}", crate::process_list::format_bytes(recv))
 }
 
-pub fn format_bytes_parts(bytes: u64) -> (String, String) {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-    let v = bytes as f64;
-    if v >= TB {
-        (format!("{:.1}", v / TB), "T".to_string())
-    } else if v >= GB {
-        (format!("{:.1}", v / GB), "G".to_string())
-    } else if v >= MB {
-        (format!("{:.1}", v / MB), "M".to_string())
-    } else if v >= KB {
-        (format!("{:.1}", v / KB), "K".to_string())
-    } else {
-        (bytes.to_string(), "B".to_string())
+// C26: 固定宽度下优先减少显示位数/精度，今日流量数字最多 5 个字符，实时网速最多 4 个字符
+const MAX_BYTES_DIGIT_CHARS: usize = 5;
+const MAX_BPS_DIGIT_CHARS: usize = 4;
+const BYTE_UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+const BPS_UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+
+fn format_scaled_parts(
+    mut value: f64,
+    mut unit: usize,
+    units: &[&str],
+    max_digit_chars: usize,
+) -> (String, String) {
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    loop {
+        // C26: 带小数的写法放不下就退到整数，四舍五入到 1000 以上则进位到下一个单位，继续保持位数上限
+        let mut text = if unit > 0 {
+            let one_decimal = format!("{value:.1}");
+            if one_decimal.len() <= max_digit_chars {
+                one_decimal
+            } else {
+                format!("{value:.0}")
+            }
+        } else {
+            format!("{value:.0}")
+        };
+        let rounded = text.parse::<f64>().unwrap_or(value);
+        if rounded >= 1000.0 && unit + 1 < units.len() {
+            value = rounded / 1024.0;
+            unit += 1;
+            continue;
+        }
+        text = text.trim_end_matches('.').to_string();
+        return (text, units[unit].to_string());
     }
 }
 
+pub fn format_bytes_parts(bytes: u64) -> (String, String) {
+    format_scaled_parts(
+        bytes as f64,
+        0,
+        &BYTE_UNITS,
+        MAX_BYTES_DIGIT_CHARS,
+    )
+}
+
 pub fn format_bps_parts(bps: u64) -> (String, String) {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let v = bps as f64;
-    let fmt = |n: f64| {
-        if n >= 100.0 {
-            format!("{n:.0}")
-        } else {
-            format!("{n:.1}")
-        }
-    };
-    if v >= GB {
-        (fmt(v / GB), "GB/s".to_string())
-    } else if v >= MB {
-        (fmt(v / MB), "MB/s".to_string())
-    } else if v >= KB {
-        (fmt(v / KB), "KB/s".to_string())
-    } else {
-        (bps.to_string(), "B/s".to_string())
-    }
+    format_scaled_parts(bps as f64, 0, &BPS_UNITS, MAX_BPS_DIGIT_CHARS)
 }
 
 pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
@@ -774,42 +784,134 @@ mod tests {
         assert!(!state.is_stutter_alert_active(t1));
     }
 
-    // C19: 今日流量数字变长时，该列和整窗跟着变宽，不再停在会打出省略号的固定宽度上
+    // C26: 数字格式化优先限制显示位数，放不下时降精度或进位单位
     #[test]
-    fn c19_longer_traffic_figure_widens_its_column() {
+    fn c26_formatters_cap_displayed_digits() {
+        for bytes in [
+            0u64,
+            1023,
+            1024,
+            999 * 1024,
+            999 * 1024 * 1024,
+            (1023.9 * 1024.0 * 1024.0) as u64,
+            (1023.9 * 1024.0 * 1024.0 * 1024.0) as u64,
+        ] {
+            let (num, unit) = format_bytes_parts(bytes);
+            assert!(
+                num.len() <= MAX_BYTES_DIGIT_CHARS,
+                "bytes {bytes} rendered as {num} {unit}, exceeding the digit cap"
+            );
+        }
+        let (num, unit) = format_bytes_parts((802.7 * 1024.0 * 1024.0) as u64);
+        assert_eq!((num.as_str(), unit.as_str()), ("802.7", "M"));
+        let (num, unit) = format_bytes_parts((1023.9 * 1024.0 * 1024.0) as u64);
+        assert_eq!((num.as_str(), unit.as_str()), ("1.0", "G"));
+
+        for bps in [
+            0u64,
+            999,
+            1023 * 1024,
+            999 * 1024 * 1024,
+            (1023.9 * 1024.0 * 1024.0) as u64,
+            (1023.9 * 1024.0 * 1024.0 * 1024.0) as u64,
+        ] {
+            let (num, unit) = format_bps_parts(bps);
+            assert!(
+                num.len() <= MAX_BPS_DIGIT_CHARS,
+                "bps {bps} rendered as {num} {unit}, exceeding the digit cap"
+            );
+        }
+        let (num, unit) = format_bps_parts((37.8 * 1024.0) as u64);
+        assert_eq!((num.as_str(), unit.as_str()), ("37.8", "KB/s"));
+        let (num, unit) = format_bps_parts((1023.9 * 1024.0 * 1024.0) as u64);
+        assert_eq!((num.as_str(), unit.as_str()), ("1.0", "GB/s"));
+    }
+
+    // C19 + C26: 悬浮窗宽度固定为皮肤宽度，优先用限位数适配；仅 100% 这种无法再减位数的情况才缩字号
+    #[test]
+    fn c19_c26_overlay_width_stays_fixed_for_longer_figures() {
         let ui = crate::Overlay::new().expect("overlay");
+        ui.set_skin_width(258.0);
+        ui.set_edge_pad(9.0);
         ui.set_text_size(15.0);
-        ui.set_cpu_value("13".into());
+        ui.set_outer_border_width(1.5);
+        ui.set_cpu_value("2".into());
         ui.set_cpu_unit("%".into());
         ui.set_mem_label("内存".into());
-        ui.set_mem_value("73".into());
+        ui.set_mem_value("62".into());
         ui.set_mem_unit("%".into());
-        ui.set_net_send_value("316".into());
-        ui.set_net_send_unit("B/s".into());
-        ui.set_net_recv_value("502".into());
-        ui.set_net_recv_unit("B/s".into());
-        ui.set_net_today_up_value("62.6".into());
+        ui.set_net_send_value("37.8".into());
+        ui.set_net_send_unit("KB/s".into());
+        ui.set_net_recv_value("4.5".into());
+        ui.set_net_recv_unit("KB/s".into());
+        ui.set_net_today_up_value("802.7".into());
         ui.set_net_today_up_unit("M".into());
-        ui.set_net_today_down_value("62.6".into());
-        ui.set_net_today_down_unit("M".into());
-        ui.set_event_badge_text("2".into());
-        let short_col = ui.get_col2_min();
-        let short_metrics = ui.get_metrics_min();
-        ui.set_net_today_down_value("1023.9".into());
-        let long_col = ui.get_col2_min();
-        let long_metrics = ui.get_metrics_min();
+        ui.set_net_today_down_value("1.5".into());
+        ui.set_net_today_down_unit("G".into());
+        ui.set_event_badge_text("8".into());
+        ui.set_event_count_num(8);
+
+        let fixed_card = ui.get_card_width();
+        let fixed_cols = (ui.get_col1_w(), ui.get_col2_w(), ui.get_col3_w());
+        assert_eq!(fixed_card, 258.0);
         assert!(
-            short_col > 1.0,
-            "today column should follow rendered text, got {short_col}"
+            ui.get_min_fit() > 0.99,
+            "normal figures should render at full size, fit={}",
+            ui.get_min_fit()
+        );
+
+        ui.set_cpu_value("99".into());
+        ui.set_mem_value("99".into());
+        let (up_num, up_unit) = format_bytes_parts(999 * 1024 * 1024);
+        let (down_num, down_unit) = format_bytes_parts(999 * 1024 * 1024);
+        ui.set_net_today_up_value(up_num.into());
+        ui.set_net_today_up_unit(up_unit.into());
+        ui.set_net_today_down_value(down_num.into());
+        ui.set_net_today_down_unit(down_unit.into());
+        let (send_num, send_unit) = format_bps_parts(999 * 1024 * 1024);
+        let (recv_num, recv_unit) = format_bps_parts(999 * 1024 * 1024);
+        ui.set_net_send_value(send_num.into());
+        ui.set_net_send_unit(send_unit.into());
+        ui.set_net_recv_value(recv_num.into());
+        ui.set_net_recv_unit(recv_unit.into());
+        ui.set_event_badge_text("99+".into());
+        ui.set_event_count_num(120);
+        ui.set_show_alert_bar(true);
+        ui.set_alert_bar_text("● 数据延迟（心跳 23:59）".into());
+
+        assert_eq!(
+            ui.get_card_width(),
+            fixed_card,
+            "longer figures and alert bar must not widen the overlay"
+        );
+        assert_eq!(
+            (ui.get_col1_w(), ui.get_col2_w(), ui.get_col3_w()),
+            fixed_cols,
+            "columns must stay in place when figures change"
         );
         assert!(
-            long_col > short_col + 4.0,
-            "1023.9 should take more room than 62.6 ({short_col} -> {long_col})"
+            ui.get_min_fit() > 0.99,
+            "digit-capped longest figures should keep full font size, fit={}",
+            ui.get_min_fit()
         );
-        assert!(long_metrics > short_metrics);
         assert!(
-            long_col > 56.0,
-            "today column must exceed the old 56px that produced the ellipsis, got {long_col}"
+            ui.get_badge_fit() > 0.9,
+            "99+ badge should fit the fixed badge width, fit={}",
+            ui.get_badge_fit()
+        );
+
+        // 100% 已无法再减少位数，此时才允许最后兜底缩小字号
+        ui.set_cpu_value("100".into());
+        ui.set_mem_value("100".into());
+        assert_eq!(ui.get_card_width(), fixed_card);
+        assert_eq!(
+            (ui.get_col1_w(), ui.get_col2_w(), ui.get_col3_w()),
+            fixed_cols
+        );
+        assert!(
+            ui.get_min_fit() < 1.0 && ui.get_min_fit() > 0.85,
+            "100% should slightly shrink as the last resort, fit={}",
+            ui.get_min_fit()
         );
     }
 
@@ -836,4 +938,5 @@ mod tests {
             skin.border_color
         );
     }
+
 }
