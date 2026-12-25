@@ -406,6 +406,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     diag_log("run_foreground: Collector created");
     let mut detector = Detector::new(&config.detection);
     diag_log("run_foreground: Detector created");
+    if let Err(e) = find_stutter_core::elevate::ensure_no_reparse_in_chain(std::path::Path::new(
+        &config.storage.db_path,
+    )) {
+        diag_log(&format!(
+            "run_foreground: refuse db path with reparse point: {} ({e})",
+            config.storage.db_path
+        ));
+        return Err(e);
+    }
     let mut logger = match Logger::new(&config.storage) {
         Ok(l) => {
             diag_log(&format!("run_foreground: Logger created, db={}", config.storage.db_path));

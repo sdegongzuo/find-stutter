@@ -990,7 +990,7 @@ fn load_wide_sample_points(
 ) -> anyhow::Result<Vec<ResourcePoint>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT ?6, {SAMPLE_STATISTICS}, COUNT(*) FROM samples
-         WHERE timestamp >= ?1 AND timestamp < ?2 AND timestamp <= ?3
+         WHERE timestamp >= ?1 AND timestamp < ?2 AND timestamp < ?3
          AND ((timestamp >= ?7 AND timestamp < ?8)
               OR ((CAST(strftime('%s', timestamp) AS INTEGER) - ?4) / ?5) = ?6)",
     ))?;
@@ -2983,4 +2983,40 @@ fn c2_c29_ranges_and_snapshot_index() {
     let kpi = load_kpi(&conn, &range).unwrap();
     assert_eq!((kpi.event_count, kpi.worst_duration_ms), (2, 0));
     assert_eq!(load_real_stutter_events(&conn, &range).unwrap().len(), 2);
+}
+
+// C2: 资源曲线宽区间分支同样遵守半开区间，恰好落在结束边界上的采样不得计入
+#[test]
+fn c2_load_wide_sample_points_excludes_exclusive_end() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE samples(timestamp TEXT, cpu_usage REAL, mem_usage_percent REAL,
+            disk_read_bps REAL, disk_write_bps REAL, gpu_usage REAL);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO samples VALUES('1970-01-01T00:00:09', 50.0, 1.0, 0.0, 0.0, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO samples VALUES('1970-01-01T00:00:10', 99.0, 1.0, 0.0, 0.0, NULL)",
+        [],
+    )
+    .unwrap();
+    let points = load_wide_sample_points(
+        &conn,
+        "1970-01-01T00:00:00",
+        "1970-01-01T00:00:10",
+        0,
+        100_000,
+        0..1,
+    )
+    .unwrap();
+    assert_eq!(points.len(), 1);
+    assert!(
+        (points[0].cpu_avg_pct - 50.0).abs() < 0.01,
+        "{:?}",
+        points[0]
+    );
 }

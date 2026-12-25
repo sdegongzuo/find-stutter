@@ -36,16 +36,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       # 需要真实交互桌面的示例单独验证，工作区测试使用无头环境。
       - name: 运行工作区测试
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
           New-Item -ItemType Directory -Force target | Out-Null
           cargo test --workspace --no-fail-fast -- --test-threads=2 2>&1 | Tee-Object -FilePath target/test-output.log
           exit $LASTEXITCODE
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: 失败时上传日志
         if: failure()

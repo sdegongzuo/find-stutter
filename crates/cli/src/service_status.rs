@@ -82,6 +82,7 @@ pub fn query_scm_state() -> anyhow::Result<ScmState> {
 pub enum HeartbeatHealth {
     Running,
     Stale,
+    Paused,
     Stopped,
     NoDatabase,
 }
@@ -91,9 +92,22 @@ impl HeartbeatHealth {
         match self {
             HeartbeatHealth::Running => "running",
             HeartbeatHealth::Stale => "stale",
+            HeartbeatHealth::Paused => "paused",
             HeartbeatHealth::Stopped => "stopped",
             HeartbeatHealth::NoDatabase => "no_database",
         }
+    }
+}
+
+fn effective_heartbeat_health(
+    health: HeartbeatHealth,
+    clean_paused: bool,
+    scm_running: bool,
+) -> HeartbeatHealth {
+    if clean_paused && scm_running && health == HeartbeatHealth::Stale {
+        HeartbeatHealth::Paused
+    } else {
+        health
     }
 }
 
@@ -188,10 +202,17 @@ pub fn query_heartbeat(db_path: &Path) -> HeartbeatInfo {
 
 pub fn status_json() -> Value {
     let db_path = crate::query::db_path_from_config();
-    let scm = query_scm_state()
+    let clean_paused = find_stutter_core::desktop_probe_shm::clean_paused(Path::new(&db_path));
+    let scm_state = query_scm_state();
+    let mut hb = query_heartbeat(Path::new(&db_path));
+    hb.health = effective_heartbeat_health(
+        hb.health,
+        clean_paused == Some(true),
+        matches!(scm_state, Ok(ScmState::Running)),
+    );
+    let scm = scm_state
         .map(|s| json!({"state": s.as_str(), "exit_code": s.exit_code()}))
         .unwrap_or_else(|e| json!({"state": "error", "error": e.to_string()}));
-    let hb = query_heartbeat(Path::new(&db_path));
     let prefs=find_stutter_core::power::read_persisted_probe_prefs(Path::new(&db_path));
     let on_battery=find_stutter_core::power::query_on_battery();
     json!({
@@ -200,7 +221,7 @@ pub fn status_json() -> Value {
             "ac_only":prefs.ac_only,
             "on_battery":on_battery,
             "battery_paused":prefs.enabled && prefs.ac_only && on_battery,
-            "clean_paused":find_stutter_core::desktop_probe_shm::clean_paused(Path::new(&db_path)),
+            "clean_paused":clean_paused,
         },
         "scm": scm,
         "heartbeat": {
@@ -213,4 +234,31 @@ pub fn status_json() -> Value {
             "exists": Path::new(&db_path).exists(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // C33: 纯净暂停期间心跳停止但服务仍在运行，健康度应报告 paused 而不是 stale
+    #[test]
+    fn c33_clean_paused_heartbeat_health_is_paused() {
+        assert_eq!(
+            effective_heartbeat_health(HeartbeatHealth::Stale, true, true),
+            HeartbeatHealth::Paused
+        );
+        assert_eq!(
+            effective_heartbeat_health(HeartbeatHealth::Stale, false, true),
+            HeartbeatHealth::Stale
+        );
+        assert_eq!(
+            effective_heartbeat_health(HeartbeatHealth::Stale, true, false),
+            HeartbeatHealth::Stale
+        );
+        assert_eq!(
+            effective_heartbeat_health(HeartbeatHealth::Running, true, true),
+            HeartbeatHealth::Running
+        );
+        assert_eq!(HeartbeatHealth::Paused.as_str(), "paused");
+    }
 }

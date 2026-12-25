@@ -430,6 +430,7 @@ fn write_preferences(prefs: &Preferences) -> bool {
     let path = pref_path();
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, json).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
     std::fs::rename(&tmp, &path).inspect_err(|_|{let _=std::fs::remove_file(&tmp);}).is_ok()

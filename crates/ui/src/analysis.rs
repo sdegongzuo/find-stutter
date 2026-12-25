@@ -14,6 +14,14 @@ use crate::analytics::{self, EventRow, ResourceView, TimeRange};
 const ANALYSIS_LOGICAL_W: f32 = 1020.0;
 const ANALYSIS_LOGICAL_H: f32 = 700.0;
 
+struct ResetFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub struct AnalysisWindow {
     ui: crate::Analysis,
     refresh: Arc<AnalysisRefresh>,
@@ -224,7 +232,7 @@ impl AnalysisWindow {
                 && s >= e {
                     if let Some(ui) = weak_apply.upgrade() {
                         ui.set_export_is_error(true);
-                        ui.set_export_status(SharedString::from("开始时间不能晚于结束时间"));
+                        ui.set_export_status(SharedString::from("开始时间必须早于结束时间"));
                     }
                     return;
                 }
@@ -232,6 +240,7 @@ impl AnalysisWindow {
             *custom_for_apply.lock().unwrap() = Some((from_s, to_s));
             *current_for_apply.lock().unwrap() = range.clone();
             if let Some(ui) = weak_apply.upgrade() {
+                ui.set_export_is_error(false);
                 ui.set_export_status(SharedString::default());
                 refresh_for_apply.reload_list(&ui, range);
             }
@@ -281,9 +290,17 @@ impl AnalysisWindow {
             let range = resolve_range(base, &custom_for_export.lock().unwrap());
             *current_for_export.lock().unwrap() = range.clone();
             std::thread::spawn(move || {
+                let _reset = ResetFlag(busy);
                 let result = export_current_range(&db_for_export, &range);
+                match &result {
+                    Ok((path, count)) => log::info!(
+                        "卡顿分析：已导出 {} 条真实卡顿 CSV → {}",
+                        count,
+                        path
+                    ),
+                    Err(e) => log::warn!("卡顿分析：导出 CSV 失败 ({})", e),
+                }
                 let _ = slint::invoke_from_event_loop(move || {
-                    busy.store(false, std::sync::atomic::Ordering::Release);
                     if let Some(ui) = weak_export.upgrade() {
                         ui.set_export_is_error(result.is_err());
                         ui.set_export_status(
@@ -303,6 +320,7 @@ impl AnalysisWindow {
         let refresh_for_button = refresh.clone();
         ui.on_refresh_requested(move || {
             if let Some(ui) = weak_refresh.upgrade() {
+                ui.set_export_is_error(false);
                 ui.set_export_status(SharedString::default());
                 refresh_for_button.reload_list(&ui, current_for_refresh.lock().unwrap().clone());
             }

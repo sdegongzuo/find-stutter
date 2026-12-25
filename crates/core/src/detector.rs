@@ -659,7 +659,7 @@ impl Detector {
         // C29: 仅在真正会导致分配/换页阻塞（可用物理内存枯竭或提交上限逼近 98%）时触发内存硬阈值，避免静态高占用但流畅操作时误报
         let avail_under_entry = sample.mem_total_mb > 0
             && (sample.mem_available_mb as f32) < self.config.mem_threshold_mb as f32;
-        let threshold = self.config.commit_threshold_percent.clamp(98.0, 100.0);
+        let threshold = self.config.commit_threshold_percent.clamp(85.0, 100.0);
         let commit_over_entry = sample.commit_limit_bytes > 0
             && (sample.commit_bytes as f64 / sample.commit_limit_bytes as f64)
                 >= threshold / 100.0;

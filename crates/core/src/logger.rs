@@ -1182,8 +1182,11 @@ pub struct LatestSampleSummary {
 pub fn local_today_bounds_utc() -> (DateTime<Utc>, DateTime<Utc>) {
     let now_local = Local::now();
     let midnight_local = now_local.date_naive().and_hms_opt(0, 0, 0).unwrap();
+    let tomorrow_local = (now_local.date_naive() + ChronoDuration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
     let start=crate::analytics::local_to_utc(midnight_local).expect("local day");
-    let end = Utc::now();
+    let end = crate::analytics::local_to_utc(tomorrow_local).expect("local next day");
     (start, end)
 }
 
@@ -2308,6 +2311,23 @@ mod since_boot_persistence_tests {
             )
             .unwrap();
         assert_eq!(stored, None);
+    }
+
+    // C2: 今日区间是 [本地 00:00, 本地次日 00:00)，必须包含当前时刻及恰好落在 now 的记录
+    #[test]
+    fn c2_local_today_bounds_include_now_and_end_at_next_midnight() {
+        let now = Utc::now();
+        let (start, end) = local_today_bounds_utc();
+        assert!(start <= now && now < end);
+        let end_local = end.with_timezone(&Local);
+        assert_eq!(
+            end_local.time(),
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            end_local.date_naive(),
+            Local::now().date_naive() + ChronoDuration::days(1)
+        );
     }
 
     // C2: 旧库没有 since_boot_secs 列时 Logger::new 自动补列，旧事件为 NULL，新写入可回读

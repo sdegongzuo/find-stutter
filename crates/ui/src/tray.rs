@@ -227,6 +227,12 @@ pub fn apply_command(
         TrayCommand::ShowHide => {
             if is_clean_mode {
                 toggle_clean_mode();
+                let mut s = state.lock();
+                crate::overlay::apply_metrics(ui, &mut s);
+                drop(s);
+                if let Err(e) = ui.show() {
+                    log::warn!("托盘：退出纯净模式后显示悬浮窗失败: {e}");
+                }
             } else if ui.window().is_visible() {
                 log::info!("托盘：隐藏悬浮窗");
                 ui.hide().ok();

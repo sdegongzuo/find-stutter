@@ -53,7 +53,6 @@ struct LightRead {
     summary: Option<LatestSampleSummary>,
     heartbeat: Option<String>,
     event_at: Option<chrono::DateTime<chrono::Utc>>,
-    last_id: i64,
 }
 
 impl LiveConn {
@@ -82,16 +81,14 @@ impl LiveConn {
                 |row| row.get::<_, String>(0),
             )
             .optional();
-        let mut last_id = 0;
         let event_at = if want_event_detail {
             Ok(None)
         } else {
             self.conn
                 .query_row(
-                    "SELECT timestamp,id FROM stutter_events ORDER BY id DESC LIMIT 1",
+                    "SELECT timestamp FROM stutter_events ORDER BY id DESC LIMIT 1",
                     [],
                     |row| {
-                        last_id = row.get(1)?;
                         let timestamp: String = row.get(0)?;
                         Ok(chrono::DateTime::parse_from_rfc3339(&timestamp)
                             .ok()
@@ -105,14 +102,7 @@ impl LiveConn {
             version.filter(|_| summary.is_ok() && heartbeat.is_ok() && event_at.is_ok());
         let conn = &self.conn;
         // C14, C29: 悬浮窗今日卡顿数字与「卡顿分析 → 今日」共用真实卡顿过滤口径，避免徽章显示 >0 而点开为空
-        let today_event_count: u32 = if !want_event_detail
-            && let Some((_, previous)) = &self.light_read
-            && previous.today == today
-            && previous.last_id == last_id
-            && previous.event_at == event_at.as_ref().ok().copied().flatten()
-        {
-            previous.today_event_count
-        } else {
+        let today_event_count: u32 = {
             let (start, end) = find_stutter_core::logger::local_today_bounds();
             let causes_sql = if self.events_causes {
                 "COALESCE(causes, '[]')"
@@ -164,7 +154,6 @@ impl LiveConn {
             summary: summary.ok().flatten(),
             heartbeat: heartbeat.ok().flatten(),
             event_at: event_at.ok().flatten(),
-            last_id,
         };
         if !want_event_detail {
             self.light_read = cache_version.map(|version| (version, read.clone()));

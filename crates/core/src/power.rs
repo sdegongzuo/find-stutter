@@ -109,7 +109,7 @@ impl PowerGate {
     }
 
     pub fn set_on_change(&self, cb: impl Fn() + Send + Sync + 'static) {
-        *self.on_change.lock().unwrap() = Some(Box::new(cb));
+        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(cb));
     }
 
     pub fn in_standby(&self) -> bool {
@@ -137,9 +137,8 @@ impl PowerGate {
     }
 
     fn fire_on_change(&self) {
-        if let Ok(guard) = self.on_change.lock()
-            && let Some(cb) = guard.as_ref()
-        {
+        let guard = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cb) = guard.as_ref() {
             cb();
         }
     }
@@ -187,7 +186,7 @@ impl PowerGate {
         let mut was_blocked = false;
         while is_blocked() {
             was_blocked = true;
-            guard = cvar.wait(guard).unwrap();
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             if self.is_stopped() {
                 return WaitOutcome::Stopped;
             }
@@ -196,14 +195,16 @@ impl PowerGate {
             return WaitOutcome::ResumedFromBlock;
         }
 
-        let (mut guard, _) = cvar.wait_timeout(guard, step).unwrap();
+        let (mut guard, _) = cvar
+            .wait_timeout(guard, step)
+            .unwrap_or_else(|e| e.into_inner());
         if self.is_stopped() {
             return WaitOutcome::Stopped;
         }
 
         while is_blocked() {
             was_blocked = true;
-            guard = cvar.wait(guard).unwrap();
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             if self.is_stopped() {
                 return WaitOutcome::Stopped;
             }

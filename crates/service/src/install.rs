@@ -17,32 +17,37 @@ pub enum ScmError {
 
 pub type ScmResult<T> = Result<T, ScmError>;
 
-fn ensure_failure_recovery() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("sc")
-        .args([
-            "failure",
-            SERVICE_NAME,
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/5000/restart/10000/restart/30000",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
+#[cfg(windows)]
+fn ensure_failure_recovery(service: &windows_service::service::Service) {
+    use std::time::Duration;
+    use windows_service::service::{
+        ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
+    };
+    let failure_actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(30),
+            },
+        ]),
+    };
+    match service.update_failure_actions(failure_actions) {
+        Ok(()) => {
             log::info!("service 失败恢复策略已配置（崩溃后 5s/10s/30s 自动重启）");
         }
-        Ok(o) => {
-            log::warn!(
-                "sc failure 配置未成功（忽略，不影响安装）: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-        }
         Err(e) => {
-            log::warn!("sc failure 调用失败（忽略，不影响安装）: {}", e);
+            log::warn!("service 失败恢复策略配置失败（忽略，不影响安装）: {}", e);
         }
     }
 }
@@ -82,7 +87,7 @@ pub(crate) fn install_with(launch_args: &[&str]) -> ScmResult<Option<std::path::
             refresh()?;
         }
         match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
-            Ok(_s) => {
+            Ok(service) => {
                 if !prepared {
                     refresh()?;
                 }
@@ -92,7 +97,7 @@ pub(crate) fn install_with(launch_args: &[&str]) -> ScmResult<Option<std::path::
                     exe_path.display()
                 );
 
-                ensure_failure_recovery();
+                ensure_failure_recovery(&service);
 
                 let start_handle = manager.open_service(SERVICE_NAME, ServiceAccess::START)?;
                 start_handle.start(&[] as &[&str])?;
@@ -129,19 +134,32 @@ pub(crate) fn install_with(launch_args: &[&str]) -> ScmResult<Option<std::path::
                     current_path.display(),
                     exe_path.display()
                 );
-                let status_before = existing.query_status()?;
-                if matches!(
-                    status_before.current_state,
-                    ServiceState::Running | ServiceState::StopPending
-                ) {
-                    if matches!(status_before.current_state, ServiceState::Running) {
-                        log::info!("service 在跑，先停再换 binary");
-                        let _ = existing.stop();
+                let mut state = existing.query_status()?.current_state;
+                if matches!(state, ServiceState::StartPending) {
+                    for _ in 0..40 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        state = existing.query_status()?.current_state;
+                        if matches!(state, ServiceState::Running | ServiceState::Stopped) {
+                            break;
+                        }
                     }
+                }
+                let was_active = matches!(
+                    state,
+                    ServiceState::Running
+                        | ServiceState::Paused
+                        | ServiceState::StopPending
+                );
+                if matches!(state, ServiceState::Running | ServiceState::Paused) {
+                    log::info!("service 在跑或已暂停，先停再换 binary");
+                    let _ = existing.stop();
+                }
+                if was_active {
                     for _ in 0..40 {
                         std::thread::sleep(Duration::from_millis(250));
                         let s = existing.query_status()?;
-                        if matches!(s.current_state, ServiceState::Stopped) {
+                        state = s.current_state;
+                        if matches!(state, ServiceState::Stopped) {
                             break;
                         }
                     }
@@ -160,6 +178,7 @@ pub(crate) fn install_with(launch_args: &[&str]) -> ScmResult<Option<std::path::
                         exe_path.display()
                     )))
                 })?;
+                ensure_failure_recovery(&existing);
 
                 existing.start(&[] as &[&str])?;
                 Ok(Some(current_path))

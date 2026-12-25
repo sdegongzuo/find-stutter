@@ -195,8 +195,8 @@ pub fn cleanup_legacy_copy(previous: &std::path::Path) {
         return;
     };
     let file = base.join("FindStutter").join("find-stutter-service.exe");
-    let command = previous.to_string_lossy();
-    let path = file.to_string_lossy();
+    let command = previous.to_string_lossy().to_ascii_lowercase();
+    let path = file.to_string_lossy().to_ascii_lowercase();
     if !(command == path
         || command.starts_with(&format!("{path} "))
         || command.starts_with(&format!("\"{path}\"")))
@@ -302,6 +302,23 @@ fn check_service_path(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn ensure_no_reparse_in_chain(path: &std::path::Path) -> anyhow::Result<()> {
+    check_service_path(path)?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    check_service_path(std::path::Path::new(&wal))?;
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    check_service_path(std::path::Path::new(&shm))?;
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        check_service_path(ancestor)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn c28_service_path_rejects_reparse_points() {
     let users = known_folder(&windows::Win32::UI::Shell::FOLDERID_UserProfiles).unwrap();
@@ -310,4 +327,35 @@ fn c28_service_path_rejects_reparse_points() {
         assert!(check_service_path(&alias).is_err());
     }
     assert!(service_copy_path().is_absolute());
+}
+
+#[test]
+fn c28_reparse_chain_rejects_junction() {
+    let base = std::env::temp_dir().join(format!(
+        "find-stutter-junction-{}",
+        std::process::id()
+    ));
+    let target = base.join("target");
+    let link = base.join("link");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&target).unwrap();
+    let cmd = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("cmd.exe");
+    let status = std::process::Command::new(cmd)
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(ensure_no_reparse_in_chain(&link).is_err());
+    assert!(ensure_no_reparse_in_chain(&link.join("stutter.db")).is_err());
+    assert!(ensure_no_reparse_in_chain(&target.join("stutter.db")).is_ok());
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&base);
 }

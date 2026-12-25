@@ -136,7 +136,10 @@ pub fn trend(args: TrendArgs<'_>) -> anyhow::Result<serde_json::Value> {
         (Some(from), Some(to)) => {
             let from_dt = parse_time_arg(from).ok_or_else(|| anyhow::anyhow!("无法解析 --from \"{from}\""))?;
             let to_dt = find_stutter_core::analytics::parse_time_bound_exclusive(to, true)?;
-            (Some(from_dt.timestamp_millis()), Some(to_dt.timestamp_millis()))
+            let from_ms = from_dt.timestamp_millis();
+            let to_ms = end_ms_exclusive(to_dt);
+            anyhow::ensure!(from_ms < to_ms, "开始时间必须早于结束时间");
+            (Some(from_ms), Some(to_ms))
         }
         _ => anyhow::bail!("需要同时给出 --from 和 --to"),
     };
@@ -225,7 +228,10 @@ pub fn investigate(args: InvestigateArgs<'_>) -> anyhow::Result<serde_json::Valu
     let to_ms = args.to
         .map(|raw| find_stutter_core::analytics::parse_time_bound_exclusive(raw, true))
         .transpose()?
-        .map(|dt| dt.timestamp_millis());
+        .map(end_ms_exclusive);
+    if let (Some(from_ms), Some(to_ms)) = (from_ms, to_ms) {
+        anyhow::ensure!(from_ms < to_ms, "开始时间必须早于结束时间");
+    }
     let q = find_stutter_core::investigate::InvestigateQuery {
         name: args.name.map(str::to_string),
         pid: args.pid,
@@ -264,7 +270,19 @@ fn range_ms(from: Option<&str>, to: Option<&str>) -> anyhow::Result<(i64, i64)> 
         Some(raw) => parse_time_arg(raw).ok_or_else(|| anyhow::anyhow!("无法解析 --from \"{raw}\""))?,
         None => to_dt - Duration::hours(24),
     };
-    Ok((from_dt.timestamp_millis(), to_dt.timestamp_millis()))
+    let from_ms = from_dt.timestamp_millis();
+    let to_ms = end_ms_exclusive(to_dt);
+    anyhow::ensure!(from_ms < to_ms, "开始时间必须早于结束时间");
+    Ok((from_ms, to_ms))
+}
+
+fn end_ms_exclusive(dt: chrono::DateTime<Utc>) -> i64 {
+    let ms = dt.timestamp_millis();
+    if !dt.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+        ms + 1
+    } else {
+        ms
+    }
 }
 
 #[cfg(test)]
@@ -622,5 +640,26 @@ mod tests {
             .unwrap();
         assert_eq!(phase, "manual");
         let _ = std::fs::remove_file(&path);
+    }
+
+    // C2: 结束边界为毫秒半开区间，亚毫秒余数必须向上取整，非法范围返回明确错误
+    #[test]
+    fn c2_exclusive_end_rounds_up_and_range_is_validated() {
+        let with_nanos = chrono::DateTime::parse_from_rfc3339("2026-12-15T10:00:00.123456789Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(end_ms_exclusive(with_nanos), with_nanos.timestamp_millis() + 1);
+        let whole = chrono::DateTime::parse_from_rfc3339("2026-12-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(end_ms_exclusive(whole), whole.timestamp_millis());
+        let removed = whole + Duration::nanoseconds(1);
+        assert_eq!(end_ms_exclusive(removed), whole.timestamp_millis() + 1);
+        let err = range_ms(
+            Some("2026-12-15T10:00:01Z"),
+            Some("2026-12-15T10:00:00Z"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("开始时间必须早于结束时间"));
     }
 }
