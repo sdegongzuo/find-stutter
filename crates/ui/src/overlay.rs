@@ -25,6 +25,7 @@ pub struct OverlayState {
     pub today_net_bytes: (u64, u64),
     pub week_net_bytes: (u64, u64),
     pub paused: bool,
+    pub show_event_badge: bool,
     pub click_through: bool,
     skin_dirty: bool,
     initialized: bool,
@@ -45,6 +46,7 @@ impl OverlayState {
             today_net_bytes: (0, 0),
             week_net_bytes: (0, 0),
             paused: false,
+            show_event_badge: true,
             click_through: false,
             skin_dirty: true,
             initialized: false,
@@ -688,6 +690,7 @@ fn apply_live_metrics(
     ui.set_net_down_tip(SharedString::from(net_down_tip));
 
     let flash_active = state.is_stutter_alert_active(Instant::now());
+    ui.set_show_event_badge(state.show_event_badge);
     ui.set_event_count_num(state.today_event_count as i32);
     ui.set_event_badge_text(SharedString::from(format_event_badge_text(
         state.today_event_count,
@@ -827,12 +830,12 @@ mod tests {
         assert_eq!((num.as_str(), unit.as_str()), ("1.0", "GB/s"));
     }
 
-    // C19 + C26: 悬浮窗宽度固定为皮肤宽度，优先用限位数适配；仅 100% 这种无法再减位数的情况才缩字号
+    // C19 + C26 + C27: 悬浮窗宽度固定为皮肤宽度，优先用限位数适配；仅 100% 这种无法再减位数的情况才缩字号；隐藏卡顿数字只收起它的占位
     #[test]
-    fn c19_c26_overlay_width_stays_fixed_for_longer_figures() {
+    fn c19_c26_c27_overlay_width_and_badge_layout() {
         let ui = crate::Overlay::new().expect("overlay");
-        ui.set_skin_width(258.0);
-        ui.set_edge_pad(9.0);
+        ui.set_skin_width(233.0);
+        ui.set_edge_pad(7.0);
         ui.set_text_size(15.0);
         ui.set_outer_border_width(1.5);
         ui.set_cpu_value("2".into());
@@ -853,7 +856,7 @@ mod tests {
 
         let fixed_card = ui.get_card_width();
         let fixed_cols = (ui.get_col1_w(), ui.get_col2_w(), ui.get_col3_w());
-        assert_eq!(fixed_card, 258.0);
+        assert_eq!(fixed_card, 233.0);
         assert!(
             ui.get_min_fit() > 0.99,
             "normal figures should render at full size, fit={}",
@@ -912,6 +915,20 @@ mod tests {
             ui.get_min_fit() < 1.0 && ui.get_min_fit() > 0.85,
             "100% should slightly shrink as the last resort, fit={}",
             ui.get_min_fit()
+        );
+
+        // C27: 隐藏今日卡顿数字时收起徽标与间距，三列宽度位置不变；重新显示恢复原宽度
+        ui.set_show_event_badge(false);
+        assert_eq!(ui.get_card_width(), fixed_card - 24.0 - 4.0);
+        assert_eq!(
+            (ui.get_col1_w(), ui.get_col2_w(), ui.get_col3_w()),
+            fixed_cols
+        );
+        ui.set_show_event_badge(true);
+        assert_eq!(ui.get_card_width(), fixed_card);
+        assert_eq!(
+            (ui.get_col1_w(), ui.get_col2_w(), ui.get_col3_w()),
+            fixed_cols
         );
     }
 

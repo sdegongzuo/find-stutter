@@ -21,7 +21,7 @@ component MetricRowCell inherits Rectangle {
     accessible-role: button;
     accessible-label: root.tooltip-text != "" ? root.tooltip-text : (root.prefix + " " + root.value + root.unit);
 
-    property <length> pad-x: 3px;
+    property <length> pad-x: 2px;
     property <length> unit-gap: root.unit != "" ? 1.5px : 0px;
     property <length> prefix-size: 10.5px;
     property <length> unit-size: 10px;
@@ -115,10 +115,11 @@ export component Overlay inherits Window {
     in property <color> outer-halo-color: #f7fbff;
     in property <length> top-cap-height: 0px;
     in property <bool> show-alert-bar: false;
+    // C27: 今日卡顿数字入口可由用户控制显示/隐藏；隐藏时同步收起徽标占位让窗口收窄
+    in-out property <bool> show-event-badge: true;
     // C26: 窗口宽度只取当前主题设定的固定宽度，数字、网速或卡顿数变化都不再改变窗口宽度和分栏位置
     in property <length> edge-pad: 6px;
-    property <length> col-gap: 3px;
-    property <length> col-div: 1px;
+    property <length> col-gap: 4px;
     property <length> badge-w: 24px;
     property <length> badge-font-size: root.event-count-num >= 100 ? 11px : 13px;
     property <int> badge-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
@@ -126,20 +127,17 @@ export component Overlay inherits Window {
         badge-measure.preferred-width > 0px
             ? min(1.0, max(0.0, (root.badge-w - 4px) / badge-measure.preferred-width))
             : 1.0;
-    out property <length> card-width: root.skin-width;
+    out property <length> card-width: root.skin-width - (root.show-event-badge ? 0px : root.badge-w + root.col-gap);
     width: root.card-width + root.outer-border-width * 2;
-    // C26: 三列按可用宽度固定三等分，剩余像素归第三列，数字变化时列宽和分隔线都不移动
-    property <length> cols-total: max(0px, root.card-width - root.edge-pad * 2 - (root.col-gap * 2 + root.col-div) * 3 - root.badge-w);
-    out property <length> col1-w: root.cols-total / 3;
-    out property <length> col2-w: root.cols-total / 3;
+    // C26 + C27: 三列按固定比例分配（数值列略宽），数字变化时列宽不移动，隐藏徽标只收起右侧占位
+    property <length> cols-total: max(0px, root.card-width - root.edge-pad * 2 - root.col-gap * (root.show-event-badge ? 3 : 2) - (root.show-event-badge ? root.badge-w : 0px));
+    out property <length> col1-w: root.cols-total * 335 / 1000;
+    out property <length> col2-w: root.cols-total * 325 / 1000;
     out property <length> col3-w: root.cols-total - root.col1-w - root.col2-w;
     property <length> col1-x: root.edge-pad;
-    property <length> div1-x: root.col1-x + root.col1-w + root.col-gap;
-    property <length> col2-x: root.div1-x + root.col-div + root.col-gap;
-    property <length> div2-x: root.col2-x + root.col2-w + root.col-gap;
-    property <length> col3-x: root.div2-x + root.col-div + root.col-gap;
-    property <length> div3-x: root.col3-x + root.col3-w + root.col-gap;
-    property <length> badge-x: root.div3-x + root.col-div + root.col-gap;
+    property <length> col2-x: root.col1-x + root.col1-w + root.col-gap;
+    property <length> col3-x: root.col2-x + root.col2-w + root.col-gap;
+    property <length> badge-x: root.col3-x + root.col3-w + root.col-gap;
     out property <float> min-fit: min(
         min(cpu-cell.fit, mem-cell.fit),
         min(min(today-up-cell.fit, today-down-cell.fit), min(live-send-cell.fit, live-recv-cell.fit))
@@ -306,7 +304,7 @@ export component Overlay inherits Window {
     }
 
     function event-count-hit(x: length, y: length) -> bool {
-        return root.in-elem(x, y, stutter-badge.absolute-position.x, stutter-badge.absolute-position.y, stutter-badge.width, stutter-badge.height);
+        return root.show-event-badge && root.in-elem(x, y, stutter-badge.absolute-position.x, stutter-badge.absolute-position.y, stutter-badge.width, stutter-badge.height);
     }
 
     function traffic-target(x: length, y: length) -> TooltipTarget {
@@ -506,15 +504,6 @@ export component Overlay inherits Window {
                 }
             }
 
-            // Divider 1
-            Rectangle {
-                x: root.div1-x;
-                y: 11px;
-                width: root.col-div;
-                height: parent.height - 22px;
-                background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
-            }
-
             // Col 2: 今日累计流量
             Rectangle {
                 x: root.col2-x;
@@ -559,15 +548,6 @@ export component Overlay inherits Window {
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.traffic-clicked(); }
                 }
-            }
-
-            // Divider 2
-            Rectangle {
-                x: root.div2-x;
-                y: 11px;
-                width: root.col-div;
-                height: parent.height - 22px;
-                background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
             }
 
             // Col 3: 实时网速
@@ -616,21 +596,13 @@ export component Overlay inherits Window {
                 }
             }
 
-            // Divider 3
-            Rectangle {
-                x: root.div3-x;
-                y: 11px;
-                width: root.col-div;
-                height: parent.height - 22px;
-                background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
-            }
-
-            // C14: 平时保留柔和克制的数字入口，新卡顿刚发生时短暂亮起提醒
+            // C14 + C27: 平时保留柔和克制的数字入口（可隐藏），新卡顿刚发生时短暂亮起提醒
             stutter-badge := Rectangle {
                 x: root.badge-x;
                 y: 8px;
                 width: root.badge-w;
                 height: parent.height - 16px;
+                visible: root.show-event-badge;
 
                 accessible-role: button;
                 accessible-label: "今日卡顿 " + root.event-count-num + " 次，点击打开卡顿分析";

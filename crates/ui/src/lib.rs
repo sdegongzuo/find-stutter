@@ -135,7 +135,9 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     let skin_cfg = skin::SkinConfig::load(&config.ui.skin);
-    let state = Arc::new(Mutex::new(OverlayState::new(skin_cfg)));
+    let mut initial_state = OverlayState::new(skin_cfg);
+    initial_state.show_event_badge = skin::saved_show_event_badge();
+    let state = Arc::new(Mutex::new(initial_state));
 
 
     let reader = Arc::new(DbReader::new(config.storage.db_path.clone()));
@@ -517,10 +519,20 @@ pub fn run() -> anyhow::Result<()> {
     let open_process_for_menu = open_process.clone();
     let open_settings_for_menu = open_settings.clone();
     ui.on_menu_requested(move |x: f32, y: f32| {
-        let paused = state_for_menu.lock().paused;
+        let (paused, show_event_badge) = {
+            let s = state_for_menu.lock();
+            (s.paused, s.show_event_badge)
+        };
         if let Some(ui) = weak_ui_for_menu.upgrade() {
             let allow_hide = tray_ok_for_menu.load(std::sync::atomic::Ordering::Relaxed);
-            let cmd = crate::window::show_context_menu(&ui, x, y, paused, allow_hide);
+            let cmd = crate::window::show_context_menu(
+                &ui,
+                x,
+                y,
+                paused,
+                allow_hide,
+                show_event_badge,
+            );
             match cmd {
                 Some(crate::window::NativeMenuCmd::TogglePause) => {
                     let mut s = state_for_menu.lock();
@@ -540,6 +552,21 @@ pub fn run() -> anyhow::Result<()> {
                     match crate::window::set_click_through_for(&ui, enable) {
                         Ok(()) => log::info!("点击穿透 {}", if enable { "开" } else { "关" }),
                         Err(e) => log::warn!("点击穿透切换失败: {}", e),
+                    }
+                }
+                Some(crate::window::NativeMenuCmd::ToggleEventBadge) => {
+                    let mut s = state_for_menu.lock();
+                    s.show_event_badge = !s.show_event_badge;
+                    let show = s.show_event_badge;
+                    if !skin::save_show_event_badge(show) {
+                        log::warn!("保存卡顿数字显示偏好失败");
+                    }
+                    log::info!(
+                        "右键菜单{}今日卡顿数字",
+                        if show { "显示" } else { "隐藏" }
+                    );
+                    if let Some(ui2) = weak_ui_for_menu.upgrade() {
+                        overlay::apply_metrics(&ui2, &mut s);
                     }
                 }
                 Some(crate::window::NativeMenuCmd::ProcessList) => {

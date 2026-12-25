@@ -1114,6 +1114,8 @@ pub enum NativeMenuCmd {
     HideOverlay = 6,
 
     Settings = 7,
+
+    ToggleEventBadge = 8,
 }
 
 
@@ -1123,10 +1125,11 @@ pub fn show_context_menu(
     y_logical: f32,
     paused: bool,
     allow_hide: bool,
+    show_event_badge: bool,
 ) -> Option<NativeMenuCmd> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_STRING, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_CHECKED, MF_STRING,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     };
 
     let hwnd = extract_hwnd(window)?;
@@ -1148,6 +1151,17 @@ pub fn show_context_menu(
             MF_STRING,
             NativeMenuCmd::ToggleClickThrough as usize,
             wide("点击穿透"),
+        );
+        let badge_flags = if show_event_badge {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            hmenu,
+            badge_flags,
+            NativeMenuCmd::ToggleEventBadge as usize,
+            wide("显示卡顿数字"),
         );
         let _ = AppendMenuW(
             hmenu,
@@ -1206,6 +1220,7 @@ pub fn show_context_menu(
             5 => Some(NativeMenuCmd::Analysis),
             6 => Some(NativeMenuCmd::HideOverlay),
             7 => Some(NativeMenuCmd::Settings),
+            8 => Some(NativeMenuCmd::ToggleEventBadge),
             _ => None,
         }
     }

@@ -316,10 +316,25 @@ impl SkinConfig {
 // 用户在设置页选定的主题单独保存在小 json 里，不重写 config.toml（避免丢掉注释与手工配置）
 const PREF_FILE: &str = "ui_preferences.json";
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Preferences {
     #[serde(default)]
     skin: String,
+    #[serde(default = "default_show_event_badge")]
+    show_event_badge: bool,
+}
+
+fn default_show_event_badge() -> bool {
+    true
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            skin: String::new(),
+            show_event_badge: true,
+        }
+    }
 }
 
 fn pref_path() -> PathBuf {
@@ -328,15 +343,15 @@ fn pref_path() -> PathBuf {
         .join(PREF_FILE)
 }
 
-pub fn saved_skin() -> Option<String> {
-    let raw = std::fs::read_to_string(pref_path()).ok()?;
-    let prefs: Preferences = serde_json::from_str(&raw).ok()?;
-    find_skin_dir(&prefs.skin)?;
-    (!prefs.skin.is_empty()).then_some(prefs.skin)
+fn read_preferences() -> Preferences {
+    std::fs::read_to_string(pref_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
-pub fn save_skin(name: &str) -> bool {
-    let Ok(json) = serde_json::to_string_pretty(&Preferences { skin: name.to_string() }) else {
+fn write_preferences(prefs: &Preferences) -> bool {
+    let Ok(json) = serde_json::to_string_pretty(prefs) else {
         return false;
     };
     let path = pref_path();
@@ -345,6 +360,29 @@ pub fn save_skin(name: &str) -> bool {
         return false;
     }
     std::fs::rename(&tmp, &path).is_ok()
+}
+
+pub fn saved_skin() -> Option<String> {
+    let prefs = read_preferences();
+    find_skin_dir(&prefs.skin)?;
+    (!prefs.skin.is_empty()).then_some(prefs.skin)
+}
+
+pub fn save_skin(name: &str) -> bool {
+    let mut prefs = read_preferences();
+    prefs.skin = name.to_string();
+    write_preferences(&prefs)
+}
+
+// C27: 今日卡顿数字入口的显示/隐藏随主题偏好一起持久化，旧偏好文件缺少该字段时默认显示
+pub fn saved_show_event_badge() -> bool {
+    read_preferences().show_event_badge
+}
+
+pub fn save_show_event_badge(show: bool) -> bool {
+    let mut prefs = read_preferences();
+    prefs.show_event_badge = show;
+    write_preferences(&prefs)
 }
 
 pub fn load_skin_image(path: &std::path::Path) -> Option<slint::Image> {
@@ -357,5 +395,20 @@ pub fn load_skin_image(path: &std::path::Path) -> Option<slint::Image> {
         slint::Image::load_from_svg_data(&data).ok()
     } else {
         slint::Image::load_from_path(path).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // C27: 旧偏好文件缺少显示开关时默认显示卡顿数字，显式关闭后可正确读回
+    #[test]
+    fn c27_preferences_default_to_showing_event_badge() {
+        let legacy: Preferences = serde_json::from_str(r#"{"skin":"sakura"}"#).unwrap();
+        assert!(legacy.show_event_badge);
+        let hidden: Preferences =
+            serde_json::from_str(r#"{"skin":"sakura","show_event_badge":false}"#).unwrap();
+        assert!(!hidden.show_event_badge);
     }
 }
