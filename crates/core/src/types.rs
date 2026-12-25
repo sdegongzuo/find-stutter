@@ -185,7 +185,7 @@ impl ProcessBrief {
         });
         let cpu_top: Vec<ProcessBrief> = all.iter().take(cpu_take).cloned().collect();
 
-        all.sort_by(|a, b| b.mem_used_mb.cmp(&a.mem_used_mb));
+        all.sort_by_key(|a| std::cmp::Reverse(a.mem_used_mb));
         let mem_top: Vec<ProcessBrief> = all.into_iter().take(mem_take).collect();
 
 
@@ -780,6 +780,8 @@ pub struct DetectionConfig {
     pub thermal_freq_peak_decay: f32,
 
 
+    #[serde(default="default_commit_threshold_percent")]
+    pub commit_threshold_percent: f64,
     #[serde(default = "default_handle_leak_threshold")]
     pub handle_leak_threshold: u32,
 
@@ -830,6 +832,7 @@ impl Default for DetectionConfig {
             thermal_threshold_celsius: 85.0,
             thermal_freq_drop_ratio: 0.85,
             thermal_freq_peak_decay: default_thermal_freq_peak_decay(),
+            commit_threshold_percent:default_commit_threshold_percent(),
             handle_leak_threshold: default_handle_leak_threshold(),
             handle_leak_growth_threshold: default_handle_leak_growth_threshold(),
             gdi_leak_threshold: default_gdi_leak_threshold(),
@@ -967,6 +970,9 @@ fn default_thermal_freq_drop_ratio() -> f32 {
 }
 
 
+fn default_commit_threshold_percent() -> f64 {
+    98.0
+}
 fn default_handle_leak_threshold() -> u32 {
     10_000
 }
@@ -1265,6 +1271,7 @@ impl Default for LoggingConfig {
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct Config {
     pub sampling: SamplingConfig,
     pub detection: DetectionConfig,
@@ -1276,19 +1283,6 @@ pub struct Config {
     pub resource_track: ResourceTrackConfig,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            sampling: SamplingConfig::default(),
-            detection: DetectionConfig::default(),
-            ui: UiConfig::default(),
-            storage: StorageConfig::default(),
-            notifications: NotificationConfig::default(),
-            logging: LoggingConfig::default(),
-            resource_track: ResourceTrackConfig::default(),
-        }
-    }
-}
 
 impl Config {
     pub fn load(path: &str) -> anyhow::Result<Self> {

@@ -1,5 +1,5 @@
 use find_stutter_core::desktop_probe_shm::{
-    DesktopControlFlags, DesktopIncidentKind, DesktopProbeShmHost, DesktopProbeSnapshot,
+    DesktopControlFlags, DesktopIncidentKind, DesktopHost, DesktopProbeSnapshot,
 };
 use find_stutter_core::detector::{ExternalFreezeInput, ExternalFreezeSignal};
 use find_stutter_core::power::{
@@ -93,26 +93,6 @@ impl ServiceProbeState {
         changed_en || changed_ac || changed_clean
     }
 }
-
-fn is_pid_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return false;
-    }
-    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
-    };
-    let mut code = 0u32;
-    let alive = unsafe { GetExitCodeProcess(h, &mut code).is_ok() } && code == STILL_ACTIVE.0 as u32;
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    alive
-}
-
 
 fn net_status_change(prev: bool, now: bool) -> Option<bool> {
     (prev != now).then_some(now)
@@ -489,8 +469,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         init_probe_prefs.ac_only
     ));
 
-    // C29, C30: 建立跨会话桌面卡顿探针共享内存，接收 Session 1 的真实窗口/鼠标冻结事件
-    let desktop_probe_shm = DesktopProbeShmHost::create(std::path::Path::new(&config.storage.db_path));
+    let desktop_host = {
+        let state = Arc::clone(&probe_state);
+        let gate = Arc::clone(&power_gate);
+        DesktopHost::create(std::path::Path::new(&config.storage.db_path), move |ctrl, alive| {
+            if state.apply_control(ctrl, alive) {
+                gate.notify();
+            }
+        })?
+    };
     let sched_watchdog_rx = start_scheduler_watchdog(
         config.detection.scheduler_freeze_threshold_ms as u64,
         Arc::clone(&power_gate),
@@ -516,7 +503,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     ));
 
 
-    let tick_ms = config.sampling.interval_ms.max(1) as u64;
+    let tick_ms = config.sampling.interval_ms.max(1);
 
 
     let net_instance_every = (60_000 / tick_ms).max(1);
@@ -536,11 +523,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let tick = Duration::from_millis(config.sampling.interval_ms);
     let mut count: u64 = 0;
     let track_enabled = config.resource_track.enabled;
-    if track_enabled {
-        if let Err(e) = logger.prepare_resource_track() {
+    if track_enabled
+        && let Err(e) = logger.prepare_resource_track() {
             warn!("prepare resource track failed: {}", e);
         }
-    }
     let mut resource_cache = InstanceWriteCache::default();
     let mut pending_anomalies: Vec<PersistSnapshot> = Vec::new();
     let mut pending_deep: Vec<DeepSnapshotWrite> = Vec::new();
@@ -587,37 +573,27 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
         let mut active_freeze: Option<ExternalFreezeSignal> = None;
         let mut completed_freezes: Vec<ExternalFreezeSignal> = Vec::new();
-        if let Some(ref shm) = desktop_probe_shm {
-            if let Some(snap) = shm.read() {
-                let probe_alive = !snap.control.clean_paused || is_pid_alive(snap.probe_pid);
-                if probe_state.apply_control(snap.control, probe_alive) {
-                    power_gate.notify();
-                    let p = probe_state.policy();
-                    diag_log(&format!(
-                        "run_foreground: synced probe policy enabled={} ac_only={} clean_paused={}",
-                        p.enabled, p.ac_only, p.clean_paused
-                    ));
-                }
-                let (act, done) = extract_desktop_signals(
-                    &snap,
-                    now_unix_ms,
-                    &mut last_desktop_probe_pid,
-                    &mut last_desktop_seq,
-                );
-                active_freeze = act;
-                completed_freezes.extend(done);
-            }
+        if let Some(snap) = desktop_host.read() {
+            let (act, done) = extract_desktop_signals(
+                &snap,
+                now_unix_ms,
+                &mut last_desktop_probe_pid,
+                &mut last_desktop_seq,
+            );
+            active_freeze = act;
+            completed_freezes.extend(done);
         }
         let clean_paused = probe_state.policy().clean_paused;
         if clean_paused {
             // C33: 纯净暂停模式下跳过全量采集、卡顿检测、网络聚合与写库，仅保活心跳与控制位同步，恢复时零延迟
             while sched_watchdog_rx.try_recv().is_ok() {}
-            last_win_poll_secs = now_unix_ms / 1000;
-            prev_unbiased_ms = query_unbiased_interrupt_time_ms();
-            match power_gate.wait_or_block(tick, || power_gate.in_standby()) {
-                WaitOutcome::Stopped => break,
-                WaitOutcome::ResumedFromBlock | WaitOutcome::Elapsed => {}
+            if power_gate.wait_or_block(tick, || {
+                power_gate.in_standby() || probe_state.policy().clean_paused
+            }) == WaitOutcome::Stopped {
+                break;
             }
+            last_win_poll_secs = chrono::Utc::now().timestamp();
+            prev_unbiased_ms = query_unbiased_interrupt_time_ms();
             continue;
         }
 
@@ -632,7 +608,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 proc_name: None,
             });
         }
-        if count % WIN_EVENT_POLL_INTERVAL_TICKS == 0 {
+        if count.is_multiple_of(WIN_EVENT_POLL_INTERVAL_TICKS) {
             let now_secs = now_unix_ms / 1000;
             // C30: 回看窗口封顶 30 秒且仅扫 System 通道，避免休眠数小时唤醒后重扫整段休眠日志
             let poll_since = last_win_poll_secs
@@ -650,7 +626,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         let need_proc_now = detector.needs_process_snapshot()
             || active_freeze.is_some()
             || !completed_freezes.is_empty();
-        let refresh_net_instances = count % net_instance_every == 0;
+        let refresh_net_instances = count.is_multiple_of(net_instance_every);
         let sample = if track_enabled {
             collector.collect_tracking(need_proc_now, refresh_net_instances)
         } else {
@@ -675,11 +651,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                     if deep_job.is_none() {
                         deep_job = start_deep_worker(deep_done_tx.clone());
                     }
-                    if let Some((job_tx, _)) = &deep_job {
-                        if job_tx.try_send(req).is_ok() {
+                    if let Some((job_tx, _)) = &deep_job
+                        && job_tx.try_send(req).is_ok() {
                             deep_gate.mark(snap, now_ms);
                         }
-                    }
                 }
             }
             if !batch.is_empty() {
@@ -704,19 +679,17 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             }
             // C2: 只在整分钟封口时写库。进行中的这一分钟留在内存里，退出时再补写。
             if let Some(closed) = resource_tracker.feed_history(&mut minute_history) {
-                if let Some(prev) = &held_minute {
-                    if prev.complete && prev.start_ms != closed.start_ms {
+                if let Some(prev) = &held_minute
+                    && prev.complete && prev.start_ms != closed.start_ms {
                         warn!("minute {} was not written before the next minute closed", prev.start_ms);
                     }
-                }
                 held_minute = Some(closed);
             }
-            if let Some(minute) = held_minute.take() {
-                if let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
+            if let Some(minute) = held_minute.take()
+                && let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
                     warn!("minute history write failed: {err}");
                     held_minute = Some(minute);
                 }
-            }
         }
 
 
@@ -779,13 +752,12 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                                 line.push_str(&format!(" reason={}", reason));
                             }
                             diag_log(&line);
-                            if !samples.is_empty() {
-                                if let Err(e) =
+                            if !samples.is_empty()
+                                && let Err(e) =
                                     Logger::write_stack_samples(&db_for_etw, event_id, &samples)
                                 {
                                     warn!("ETW worker: write_stack_samples failed: {}", e);
                                 }
-                            }
                         });
                     if let Err(e) = logger.write_software_root_cause_data(
                         event_id,
@@ -891,11 +863,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 net_last_written.retain(|(pid, start), _| alive.get(pid) == Some(start));
                 net_pid_names.retain(|pid, _| alive.contains_key(pid));
             }
-            if count % net_status_every == 0 {
-                if let Err(e) = logger.write_net_tracer_status(net_enabled) {
+            if count.is_multiple_of(net_status_every)
+                && let Err(e) = logger.write_net_tracer_status(net_enabled) {
                     warn!("write_net_tracer_status failed: {}", e);
                 }
-            }
         } else if refresh_net_instances {
 
             let alive = collector.process_instances();
@@ -928,10 +899,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             );
         }
 
-        if count == 150 || count % 600 == 0 {
+        if count == 150 || count.is_multiple_of(600) {
             find_stutter_core::win32::trim_process_memory();
         }
-        if count % 3600 == 0 {
+        if count.is_multiple_of(3600) {
             if let Err(e) = logger.cleanup() {
                 warn!("cleanup failed: {}", e);
             }
@@ -952,7 +923,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             find_stutter_core::win32::trim_process_memory();
         }
 
-        match power_gate.wait_or_block(tick, || power_gate.in_standby()) {
+        match power_gate.wait_or_block(tick, || power_gate.in_standby() || probe_state.policy().clean_paused) {
             WaitOutcome::Stopped => break,
             WaitOutcome::ResumedFromBlock => {
                 // C31: 退出 S0 现代待机或休眠后重置去休眠计时基线与系统事件回看游标，防止唤醒误报卡顿
@@ -977,11 +948,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some((job_tx, _)) = &deep_job {
             for snap in &final_snaps {
-                if let Some(req) = deep_gate.decide(snap, now_ms) {
-                    if job_tx.try_send(req).is_ok() {
+                if let Some(req) = deep_gate.decide(snap, now_ms)
+                    && job_tx.try_send(req).is_ok() {
                         deep_gate.mark(snap, now_ms);
                     }
-                }
             }
         }
         if let Some((job_tx, handle)) = deep_job {
@@ -1006,18 +976,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         // C2: 退出时先送出还没写进去的整分钟，再补写当前未封口的半分钟。
         let held = held_minute.take();
         let held_start = held.as_ref().map(|minute| minute.start_ms);
-        if let Some(minute) = held {
-            if let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
+        if let Some(minute) = held
+            && let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
                 warn!("final held minute write failed: {err}");
             }
-        }
-        if let Some(minute) = minute_history.preview() {
-            if minute.ticks > 0 && Some(minute.start_ms) != held_start {
-                if let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
+        if let Some(minute) = minute_history.preview()
+            && minute.ticks > 0 && Some(minute.start_ms) != held_start
+                && let Err(err) = write_minute_with_cache(logger.conn(), &minute, &mut resource_cache) {
                     warn!("final preview minute write failed: {err}");
                 }
-            }
-        }
         if let Err(err) = resource_cache.flush_dirty(logger.conn()) {
             warn!("resource instance flush failed: {err}");
         }
@@ -1035,11 +1002,10 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
 pub fn request_stop() {
     RUNNING.store(false, Ordering::SeqCst);
-    if let Ok(guard) = active_power_gate_slot().lock() {
-        if let Some(gate) = guard.as_ref() {
+    if let Ok(guard) = active_power_gate_slot().lock()
+        && let Some(gate) = guard.as_ref() {
             gate.stop();
         }
-    }
 }
 
 
@@ -1110,7 +1076,7 @@ fn scm_loop(db_override: Option<&str>) -> anyhow::Result<()> {
     })?;
 
 
-    *handle_slot.lock().unwrap() = Some(handler.clone());
+    *handle_slot.lock().unwrap() = Some(handler);
 
     handler.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -1223,6 +1189,13 @@ pub(crate) fn resolve_scm_config(
         )
         .to_string_lossy()
         .into_owned();
+    }
+    if let Some(dir) = std::path::Path::new(&config.storage.db_path).parent()
+        && let Some(path) = dir.join("config.toml").to_str()
+        && let Ok(local) = Config::load(path)
+    {
+        config.detection.commit_threshold_percent = local.detection.commit_threshold_percent;
+        config.detection.handle_leak_threshold = local.detection.handle_leak_threshold;
     }
     config
 }

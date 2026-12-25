@@ -1,13 +1,13 @@
 // C29, C30, C31, C32, C33: Session 1 桌面交互卡顿探针（现代待机零唤醒、电池自动暂停、手动开关与纯净暂停模式受控）。
 
+use find_stutter_core::DetectionConfig;
 use find_stutter_core::desktop_probe_shm::{
-    DesktopActiveState, DesktopControlFlags, DesktopIncident, DesktopIncidentKind,
-    DesktopProbeShmClient, DESKTOP_INCIDENT_RING,
+    DESKTOP_INCIDENT_RING, DesktopActiveState, DesktopClient, DesktopControlFlags, DesktopIncident,
+    DesktopIncidentKind,
 };
 use find_stutter_core::power::{PowerGate, ProbePolicy, ProbePrefs, WaitOutcome};
-use find_stutter_core::DetectionConfig;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct DesktopProbeController {
     power_gate: Arc<PowerGate>,
@@ -145,11 +145,7 @@ impl DesktopProbeController {
     }
 }
 
-pub fn start(
-    db_path: String,
-    detection: DetectionConfig,
-    controller: Arc<DesktopProbeController>,
-) {
+pub fn start(db_path: String, detection: DetectionConfig, controller: Arc<DesktopProbeController>) {
     let spawned = std::thread::Builder::new()
         .name("desktop-freeze-probe".into())
         .stack_size(128 * 1024)
@@ -166,23 +162,24 @@ mod win {
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HINSTANCE,
         HWND, LPARAM, LRESULT, SetLastError, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetForegroundWindow,
-        GetGUIThreadInfo, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE,
-        IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, RegisterClassW, SendMessageTimeoutW,
-        TranslateMessage, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, MSG, SMTO_ABORTIFHUNG,
-        SMTO_BLOCK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GUI_INMENUMODE, GUI_INMOVESIZE,
+        GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+        GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, IsHungAppWindow, IsIconic,
+        IsWindow, IsWindowVisible, MSG, PostMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+        SendMessageTimeoutW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL, WM_QUIT,
+        WNDCLASSW,
     };
+    use windows::core::PCWSTR;
 
     const LOOP_INTERVAL_MS: u64 = 200;
     const FG_PROBE_MAX_STEP_MS: u32 = 400;
@@ -363,6 +360,10 @@ mod win {
             if pid == 0 || pid == self_pid || tid == 0 {
                 return FgProbeOutcome::Ignore;
             }
+            let name = proc_name_for_pid(pid);
+            if IGNORED_PROCS.iter().any(|p| name.eq_ignore_ascii_case(p)) {
+                return FgProbeOutcome::Ignore;
+            }
             let cls = window_class(hwnd);
             if IGNORED_CLASSES.iter().any(|c| cls.eq_ignore_ascii_case(c)) {
                 return FgProbeOutcome::Ignore;
@@ -420,7 +421,8 @@ mod win {
     // C30: 必须以去休眠中断时间确认真实阻塞，避免休眠打断 SendMessageTimeoutW 触发 ERROR_TIMEOUT 造成假冻结
     fn msg_pump_stalled(timed_out: bool, elapsed_unbiased_ms: u64, timeout_ms: u32) -> bool {
         let min_unbiased = (timeout_ms as u64).saturating_sub(30);
-        elapsed_unbiased_ms >= timeout_ms as u64 || (timed_out && elapsed_unbiased_ms >= min_unbiased)
+        elapsed_unbiased_ms >= timeout_ms as u64
+            || (timed_out && elapsed_unbiased_ms >= min_unbiased)
     }
 
     fn probe_msg_pump(target_hwnd: isize, timeout_ms: u32) -> (bool, u64) {
@@ -472,9 +474,14 @@ mod win {
         let Some(prev) = track.filter(|t| t.confirmed) else {
             return false;
         };
-        let dur = end_unbiased_ms
-            .saturating_sub(prev.start_unbiased_ms)
-            .max(if prev.via_hung_api { 5_000 } else { ui_confirm_ms });
+        let dur =
+            end_unbiased_ms
+                .saturating_sub(prev.start_unbiased_ms)
+                .max(if prev.via_hung_api {
+                    5_000
+                } else {
+                    ui_confirm_ms
+                });
         push_incident(
             incidents,
             next_seq,
@@ -505,9 +512,7 @@ mod win {
             .ui_freeze_timeout_ms
             .clamp(250, FG_PROBE_MAX_STEP_MS);
 
-        let mut client: Option<DesktopProbeShmClient> =
-            DesktopProbeShmClient::open(Path::new(&db_path));
-        let mut last_open_try = Instant::now();
+        let client = DesktopClient::open(Path::new(&db_path), controller.power_gate().clone());
         let mut last_publish = Instant::now() - Duration::from_secs(10);
 
         let mut next_seq: u64 = 0;
@@ -515,17 +520,9 @@ mod win {
         let mut desktop_track: Option<DesktopFreezeTrack> = None;
         let mut fg_track: Option<HangTrack> = None;
         let mut prev_loop_end = query_unbiased_interrupt_time_ms();
-        let mut last_published_ctrl: Option<DesktopControlFlags> = None;
-
-        // C32, C33: 启动即尝试同步当前开关配置到服务共享内存（即使初始处于电池自动暂停态）
         let init_ctrl = controller.control_flags();
-        if let Some(c) = client.as_mut() {
-            c.publish(init_ctrl, &DesktopActiveState::default(), &incidents);
-            last_published_ctrl = Some(init_ctrl);
-            last_publish = Instant::now();
-        }
-        let mut last_attempted_ctrl = Some(init_ctrl);
-
+        client.publish(init_ctrl, &DesktopActiveState::default(), &incidents);
+        let mut last_published_ctrl = Some(init_ctrl);
         let gate = Arc::clone(controller.power_gate());
 
         loop {
@@ -535,17 +532,9 @@ mod win {
             if !should_run {
                 desktop_track = None;
                 fg_track = None;
-                if last_attempted_ctrl != Some(cur_ctrl) {
-                    if client.is_none() {
-                        client = DesktopProbeShmClient::open(Path::new(&db_path));
-                    }
-                    if let Some(c) = client.as_mut() {
-                        c.publish(cur_ctrl, &DesktopActiveState::default(), &incidents);
-                        last_published_ctrl = Some(cur_ctrl);
-                        last_publish = Instant::now();
-                    }
-                    // C31, C32, C33: 即使后台服务未启动导致 SHM 暂不可用，也只尝试同步一次即进入零唤醒阻塞，避免 200ms 空转
-                    last_attempted_ctrl = Some(cur_ctrl);
+                if last_published_ctrl != Some(cur_ctrl) {
+                    client.publish(cur_ctrl, &DesktopActiveState::default(), &incidents);
+                    last_published_ctrl = Some(cur_ctrl);
                 }
             }
 
@@ -554,16 +543,21 @@ mod win {
             } else {
                 LOOP_INTERVAL_MS
             };
-            let attempted_ctrl = last_attempted_ctrl;
+            let attempted_ctrl = last_published_ctrl;
             match gate.wait_or_block(Duration::from_millis(sleep_ms), || {
                 !gate.should_run_probe(controller.policy())
                     && Some(controller.control_flags()) == attempted_ctrl
             }) {
                 WaitOutcome::Stopped => {
-                    if let Some(c) = client.as_mut() {
-                        let mut final_ctrl = controller.control_flags();
-                        final_ctrl.clean_paused = false;
-                        c.publish(final_ctrl, &DesktopActiveState::default(), &incidents);
+                    if let Some(target) = msg_target {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(target as *mut _)),
+                                WM_QUIT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                     break;
                 }
@@ -611,7 +605,14 @@ mod win {
 
             if let Some(target) = msg_target {
                 let (stalled, pump_ms) = probe_msg_pump(target, desktop_threshold_ms as u32);
-                let after_pump = query_unbiased_interrupt_time_ms().unwrap_or(now_unbiased + pump_ms);
+                if !gate.should_run_probe(controller.policy()) {
+                    desktop_track = None;
+                    fg_track = None;
+                    prev_loop_end = query_unbiased_interrupt_time_ms();
+                    continue;
+                }
+                let after_pump =
+                    query_unbiased_interrupt_time_ms().unwrap_or(now_unbiased + pump_ms);
                 if stalled {
                     if desktop_track.is_none() {
                         desktop_track = Some(DesktopFreezeTrack {
@@ -644,7 +645,14 @@ mod win {
 
             if desktop_track.is_none() {
                 let t_before_fg = query_unbiased_interrupt_time_ms().unwrap_or(now_unbiased);
-                match probe_foreground(self_pid, fg_step_ms) {
+                let outcome = probe_foreground(self_pid, fg_step_ms);
+                if !gate.should_run_probe(controller.policy()) {
+                    desktop_track = None;
+                    fg_track = None;
+                    prev_loop_end = query_unbiased_interrupt_time_ms();
+                    continue;
+                }
+                match outcome {
                     FgProbeOutcome::TimedOut {
                         hwnd,
                         pid,
@@ -716,45 +724,40 @@ mod win {
 
             prev_loop_end = query_unbiased_interrupt_time_ms();
 
-            if client.is_none() && last_open_try.elapsed() >= Duration::from_secs(2) {
-                client = DesktopProbeShmClient::open(Path::new(&db_path));
-                last_open_try = Instant::now();
-            }
             let cur_ctrl = controller.control_flags();
-            let ctrl_dirty = last_published_ctrl != Some(cur_ctrl);
-            if dirty || ctrl_dirty || last_publish.elapsed() >= Duration::from_secs(1) {
-                if let Some(c) = client.as_mut() {
-                    let cur_unbiased = prev_loop_end.unwrap_or(now_unbiased);
-                    let active = if let Some(dt) = &desktop_track {
-                        DesktopActiveState {
-                            kind: Some(DesktopIncidentKind::DesktopFreeze),
-                            onset_unix_ms: dt.onset_unix_ms,
-                            duration_ms: cur_unbiased
-                                .saturating_sub(dt.start_unbiased_ms)
-                                .max(desktop_threshold_ms),
-                            pid: 0,
-                            proc_name: String::new(),
-                            window_title: String::new(),
-                        }
-                    } else if let Some(ft) = fg_track.as_ref().filter(|t| t.confirmed) {
-                        DesktopActiveState {
-                            kind: Some(DesktopIncidentKind::UiFrozen),
-                            onset_unix_ms: ft.onset_unix_ms,
-                            duration_ms: cur_unbiased
-                                .saturating_sub(ft.start_unbiased_ms)
-                                .max(ui_confirm_ms),
-                            pid: ft.pid,
-                            proc_name: ft.proc_name.clone(),
-                            window_title: ft.window_title.clone(),
-                        }
-                    } else {
-                        DesktopActiveState::default()
-                    };
-                    c.publish(cur_ctrl, &active, &incidents);
-                    last_published_ctrl = Some(cur_ctrl);
-                    last_attempted_ctrl = Some(cur_ctrl);
-                    last_publish = Instant::now();
-                }
+            if dirty
+                || last_published_ctrl != Some(cur_ctrl)
+                || last_publish.elapsed() >= Duration::from_secs(1)
+            {
+                let cur_unbiased = prev_loop_end.unwrap_or(now_unbiased);
+                let active = if let Some(dt) = &desktop_track {
+                    DesktopActiveState {
+                        kind: Some(DesktopIncidentKind::DesktopFreeze),
+                        onset_unix_ms: dt.onset_unix_ms,
+                        duration_ms: cur_unbiased
+                            .saturating_sub(dt.start_unbiased_ms)
+                            .max(desktop_threshold_ms),
+                        pid: 0,
+                        proc_name: String::new(),
+                        window_title: String::new(),
+                    }
+                } else if let Some(ft) = fg_track.as_ref().filter(|t| t.confirmed) {
+                    DesktopActiveState {
+                        kind: Some(DesktopIncidentKind::UiFrozen),
+                        onset_unix_ms: ft.onset_unix_ms,
+                        duration_ms: cur_unbiased
+                            .saturating_sub(ft.start_unbiased_ms)
+                            .max(ui_confirm_ms),
+                        pid: ft.pid,
+                        proc_name: ft.proc_name.clone(),
+                        window_title: ft.window_title.clone(),
+                    }
+                } else {
+                    DesktopActiveState::default()
+                };
+                client.publish(cur_ctrl, &active, &incidents);
+                last_published_ctrl = Some(cur_ctrl);
+                last_publish = Instant::now();
             }
         }
     }

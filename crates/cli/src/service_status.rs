@@ -109,8 +109,8 @@ pub struct HeartbeatInfo {
 
 
 pub fn query_heartbeat(db_path: &Path) -> HeartbeatInfo {
-    if let Some(snap) = find_stutter_core::live_shm::read_live_snapshot(db_path) {
-        if let Some(parsed) = snap.heartbeat_utc() {
+    if let Some(snap) = find_stutter_core::live_shm::read_live_snapshot(db_path)
+        && let Some(parsed) = snap.heartbeat_utc() {
             let age = Utc::now()
                 .signed_duration_since(parsed)
                 .num_milliseconds()
@@ -124,7 +124,6 @@ pub fn query_heartbeat(db_path: &Path) -> HeartbeatInfo {
                 };
             }
         }
-    }
     if !db_path.exists() {
         return HeartbeatInfo {
             health: HeartbeatHealth::NoDatabase,
@@ -193,7 +192,16 @@ pub fn status_json() -> Value {
         .map(|s| json!({"state": s.as_str(), "exit_code": s.exit_code()}))
         .unwrap_or_else(|e| json!({"state": "error", "error": e.to_string()}));
     let hb = query_heartbeat(Path::new(&db_path));
+    let prefs=find_stutter_core::power::read_persisted_probe_prefs(Path::new(&db_path));
+    let on_battery=find_stutter_core::power::query_on_battery();
     json!({
+        "probe":{
+            "enabled":prefs.enabled,
+            "ac_only":prefs.ac_only,
+            "on_battery":on_battery,
+            "battery_paused":prefs.enabled && prefs.ac_only && on_battery,
+            "clean_paused":find_stutter_core::desktop_probe_shm::clean_paused(Path::new(&db_path)),
+        },
         "scm": scm,
         "heartbeat": {
             "health": hb.health.as_str(),

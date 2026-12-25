@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const THERMAL_LOAD_MIN_USAGE: f32 = 50.0;
 const CTX_CONFIRM_WINDOW: usize = 10;
 const CTX_CONFIRM_MIN: usize = 6;
-const COMMIT_CRITICAL_RATIO: f64 = 0.98;
+
 
 fn is_hysteresis_hold(cause: &str) -> bool {
     cause.contains("滞回保持")
@@ -175,7 +175,7 @@ impl Detector {
             let cutoff =
                 Duration::from_secs((self.config.freeze_event_cooldown_secs as u64).max(60));
             self.last_direct_events
-                .retain(|_, (at, _)| at.elapsed().map_or(false, |d| d < cutoff));
+                .retain(|_, (at, _)| at.elapsed().is_ok_and(|d| d < cutoff));
         }
     }
 
@@ -342,13 +342,12 @@ impl Detector {
 
             // C29, C30: 持续冻结刚结束时合并同一冻结的 completed 精确信息，避免重复生成两条事件
             let mut matched_completed: Option<&ExternalFreezeSignal> = None;
-            if let Some(sess) = &self.direct_session {
-                if let Some(pos) = remaining_completed.iter().position(|sig| {
+            if let Some(sess) = &self.direct_session
+                && let Some(pos) = remaining_completed.iter().position(|sig| {
                     sig.kind == sess.kind && (sig.onset_unix_ms - sess.onset_unix_ms).abs() <= 3_000
                 }) {
                     matched_completed = Some(remaining_completed.remove(pos));
                 }
-            }
 
             let qualified = self.direct_session.is_some()
                 || self.session_confirmed_ms >= self.config.sustained_seconds as u64 * 1000;
@@ -374,11 +373,10 @@ impl Detector {
                             self.current_causes.push(sig.detail.clone());
                         }
                         sess.duration_ms = sess.duration_ms.max(sig.duration_ms);
-                        if let (Some(pid), Some(name)) = (sig.pid, sig.proc_name.as_ref()) {
-                            if pid > 0 && !name.is_empty() {
+                        if let (Some(pid), Some(name)) = (sig.pid, sig.proc_name.as_ref())
+                            && pid > 0 && !name.is_empty() {
                                 sess.pinned_culprit = Some((pid, name.clone()));
                             }
-                        }
                     }
 
                     let cause_first_touch: HashMap<CauseKind, i64> = self
@@ -395,11 +393,10 @@ impl Detector {
 
                     let mut cause_kinds: Vec<CauseKind> = Vec::new();
                     for c in &self.current_causes {
-                        if let Some(k) = CauseKind::from_cause(c) {
-                            if !cause_kinds.contains(&k) {
+                        if let Some(k) = CauseKind::from_cause(c)
+                            && !cause_kinds.contains(&k) {
                                 cause_kinds.push(k);
                             }
-                        }
                     }
                     // C29: 直接冻结信号优先排在主因首位，其余按首次触发时间排序
                     cause_kinds.sort_by_key(|k| {
@@ -662,9 +659,10 @@ impl Detector {
         // C29: 仅在真正会导致分配/换页阻塞（可用物理内存枯竭或提交上限逼近 98%）时触发内存硬阈值，避免静态高占用但流畅操作时误报
         let avail_under_entry = sample.mem_total_mb > 0
             && (sample.mem_available_mb as f32) < self.config.mem_threshold_mb as f32;
+        let threshold = self.config.commit_threshold_percent.clamp(98.0, 100.0);
         let commit_over_entry = sample.commit_limit_bytes > 0
             && (sample.commit_bytes as f64 / sample.commit_limit_bytes as f64)
-                >= COMMIT_CRITICAL_RATIO;
+                >= threshold / 100.0;
         let any_entry = avail_under_entry || commit_over_entry;
 
         let all_exit = (sample.mem_total_mb == 0
@@ -688,7 +686,7 @@ impl Detector {
             let chronic = self
                 .mem_active_since
                 .and_then(|t| t.elapsed().ok())
-                .map_or(false, |d| {
+                .is_some_and(|d| {
                     d >= Duration::from_secs(self.config.mem_chronic_seconds as u64)
                 });
             if chronic {
@@ -726,7 +724,7 @@ impl Detector {
 
             if commit_over_entry {
                 let pct = (sample.commit_bytes as f64 / sample.commit_limit_bytes as f64) * 100.0;
-                causes.push(format!("Commit charge {:.1}% >= 98%", pct));
+                causes.push(format!("Commit charge {:.1}% >= {threshold}%", pct));
             }
         }
 
@@ -881,11 +879,10 @@ impl Detector {
             let hot = t > self.config.thermal_threshold_celsius;
             let dropped = self
                 .freq_peak
-                .map_or(false, |peak| peak > 0.0 && f < peak * self.config.thermal_freq_drop_ratio);
+                .is_some_and(|peak| peak > 0.0 && f < peak * self.config.thermal_freq_drop_ratio);
             self.thermal_active = hot && dropped && load;
         }
-        if self.thermal_active && sample.cpu_temp_celsius.is_some() {
-            let t = sample.cpu_temp_celsius.unwrap();
+        if self.thermal_active && let Some(t)=sample.cpu_temp_celsius {
             let f = sample.cpu_freq_mhz.unwrap_or(0.0);
             let peak = self.freq_peak.unwrap_or(f);
             let drop = if peak > 0.0 {
@@ -969,6 +966,7 @@ impl Detector {
         causes
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn spike_check(
         causes: &mut Vec<String>,
         name: &str,
@@ -1156,9 +1154,11 @@ mod peaks_tests {
     // C2: 事件必须带上窗口内峰值而不是结束瞬间的采样，Agent 才能据此判断真实根因
     #[test]
     fn c2_event_peaks_cover_window_not_exit_sample() {
-        let mut config = DetectionConfig::default();
-        config.sustained_seconds = 0;
-        config.event_cooldown_secs = 0;
+        let config = DetectionConfig {
+            sustained_seconds: 0,
+            event_cooldown_secs: 0,
+            ..Default::default()
+        };
         let mut detector = Detector::new(&config);
 
         let first = Sample {
@@ -1213,9 +1213,11 @@ mod peaks_tests {
     // C2: 被冷却丢弃的事件不能把上一轮的峰值漏进下一次事件
     #[test]
     fn c2_discarded_cooldown_event_resets_peaks() {
-        let mut config = DetectionConfig::default();
-        config.sustained_seconds = 0;
-        config.event_cooldown_secs = 90;
+        let config = DetectionConfig {
+            sustained_seconds: 0,
+            event_cooldown_secs: 90,
+            ..Default::default()
+        };
         let mut detector = Detector::new(&config);
 
         let hot = Sample {
@@ -1301,8 +1303,10 @@ mod peaks_tests {
     // C29: 正常高负载（CPU 突增、纯 CPU 满载无冻结、无缺页的静态高内存）不得误报卡顿
     #[test]
     fn c29_normal_high_load_never_emits_stutter_event() {
-        let mut config = DetectionConfig::default();
-        config.sustained_seconds = 0;
+        let config = DetectionConfig {
+            sustained_seconds: 0,
+            ..Default::default()
+        };
         let mut detector = Detector::new(&config);
 
         let idle = Sample {
@@ -1338,9 +1342,11 @@ mod peaks_tests {
     // C29: 静态内存慢性高占用后，一旦出现硬缺页风暴仍必须捕获卡顿
     #[test]
     fn c29_chronic_high_mem_does_not_suppress_hard_paging_storm() {
-        let mut config = DetectionConfig::default();
-        config.sustained_seconds = 0;
-        config.event_cooldown_secs = 0;
+        let config = DetectionConfig {
+            sustained_seconds: 0,
+            event_cooldown_secs: 0,
+            ..Default::default()
+        };
         let mut detector = Detector::new(&config);
         detector.mem_level_suppressed = true;
 
@@ -1463,9 +1469,11 @@ mod peaks_tests {
     // C30: 电脑休眠唤醒（墙钟跳变但去休眠中断时间很小）必须静默重置并丢弃唤醒同 tick 的残留信号，不得误报
     #[test]
     fn c30_sleep_wakeup_resets_and_discards_same_tick_signals() {
-        let mut config = DetectionConfig::default();
-        config.sustained_seconds = 0;
-        config.max_tick_gap_secs = 10;
+        let config = DetectionConfig {
+            sustained_seconds: 0,
+            max_tick_gap_secs: 10,
+            ..Default::default()
+        };
         let mut detector = Detector::new(&config);
 
         let hot = Sample {

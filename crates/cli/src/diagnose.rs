@@ -67,7 +67,7 @@ pub fn report_json(report: &SystemDiagReport) -> Value {
 pub fn live_report() -> SystemDiagReport {
     let summary = snapshot_pool();
     let rows = snapshot_processes();
-    let base_threshold = find_stutter_core::types::DetectionConfig::default().handle_leak_threshold;
+    let base_threshold = find_stutter_core::Config::load_or_default("config.toml").detection.handle_leak_threshold;
     let sys_handles = rows
         .iter()
         .find(|r| is_system_kernel_process(r.pid, &r.name))
