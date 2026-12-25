@@ -1,19 +1,22 @@
+use crate::desktop_probe::DesktopProbeController;
+use find_stutter_core::power::WaitOutcome;
 use find_stutter_core::resource_store::{self, insert_usage_context};
 use find_stutter_core::win32::{sample_usage_context, usage_context_should_record};
 use rusqlite::Connection;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub fn start(db_path: String) {
+pub fn start(db_path: String, controller: Arc<DesktopProbeController>) {
     let spawned = std::thread::Builder::new()
         .name("usage-context".into())
-        .spawn(move || collect_loop(&db_path));
+        .spawn(move || collect_loop(&db_path, controller));
     if let Err(err) = spawned {
         log::warn!("使用场景采集线程没有启动: {err}");
     }
 }
 
-fn collect_loop(db_path: &str) {
+fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
     let Ok(conn) = Connection::open(db_path) else {
         log::warn!("使用场景采集打不开数据库");
         return;
@@ -72,6 +75,13 @@ fn collect_loop(db_path: &str) {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        let gate = controller.power_gate();
+        // C31, C33: 现代待机或纯净暂停模式期间阻塞挂起，零定时唤醒
+        match gate.wait_or_block(Duration::from_secs(2), || {
+            gate.in_standby() || controller.is_clean_paused()
+        }) {
+            WaitOutcome::Stopped => break,
+            WaitOutcome::ResumedFromBlock | WaitOutcome::Elapsed => {}
+        }
     }
 }

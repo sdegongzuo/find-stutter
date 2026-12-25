@@ -1,8 +1,19 @@
-use find_stutter_core::software_root_cause::{
-    enrich_software_causes, is_whitelisted_win_event, merge_software_causes,
+use find_stutter_core::desktop_probe_shm::{
+    DesktopControlFlags, DesktopIncidentKind, DesktopProbeShmHost, DesktopProbeSnapshot,
 };
-use find_stutter_core::win32::{read_windows_events, snapshot_process_modules};
-use find_stutter_core::types::{ProcessModule, WindowsEventRecord};
+use find_stutter_core::detector::{ExternalFreezeInput, ExternalFreezeSignal};
+use find_stutter_core::power::{
+    read_persisted_probe_prefs, PowerGate, ProbePolicy, ProbePrefs, WaitOutcome,
+};
+use find_stutter_core::software_root_cause::{
+    enrich_software_causes, is_whitelisted_win_event, map_win_event, merge_software_causes,
+    software_cause_text,
+};
+use find_stutter_core::win32::{
+    query_unbiased_interrupt_time_ms, read_system_windows_events, read_windows_events,
+    snapshot_process_modules,
+};
+use find_stutter_core::types::{CauseKind, ProcessModule, WindowsEventRecord};
 use find_stutter_core::resource_history::{ClosedMinute, MinuteHistory};
 use find_stutter_core::resource_store::{
     cleanup_db_file, write_deep_batch, write_minute_with_cache, write_snapshots_with_cache,
@@ -13,6 +24,7 @@ use find_stutter_core::{Collector, Config, Detector, Logger, StackSampler};
 use log::{error, info, warn};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
@@ -40,6 +52,66 @@ pub const SERVICE_NAME: &str = "FindStutter";
 pub const SERVICE_DISPLAY_NAME: &str = "Find Stutter Monitor";
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static ACTIVE_POWER_GATE: OnceLock<Mutex<Option<Arc<PowerGate>>>> = OnceLock::new();
+
+fn active_power_gate_slot() -> &'static Mutex<Option<Arc<PowerGate>>> {
+    ACTIVE_POWER_GATE.get_or_init(|| Mutex::new(None))
+}
+
+// C32, C33: 服务侧运行期高频探针策略（从持久化偏好初始化，并实时同步 GUI 共享内存控制位）
+struct ServiceProbeState {
+    enabled: AtomicBool,
+    ac_only: AtomicBool,
+    clean_paused: AtomicBool,
+}
+
+impl ServiceProbeState {
+    fn new(prefs: ProbePrefs) -> Self {
+        Self {
+            enabled: AtomicBool::new(prefs.enabled),
+            ac_only: AtomicBool::new(prefs.ac_only),
+            clean_paused: AtomicBool::new(false),
+        }
+    }
+
+    fn policy(&self) -> ProbePolicy {
+        ProbePolicy {
+            enabled: self.enabled.load(Ordering::Acquire),
+            ac_only: self.ac_only.load(Ordering::Acquire),
+            clean_paused: self.clean_paused.load(Ordering::Acquire),
+        }
+    }
+
+    fn apply_control(&self, ctrl: DesktopControlFlags, probe_alive: bool) -> bool {
+        if !ctrl.has_prefs {
+            return false;
+        }
+        let target_clean = ctrl.clean_paused && probe_alive;
+        let changed_en = self.enabled.swap(ctrl.probe_enabled, Ordering::AcqRel) != ctrl.probe_enabled;
+        let changed_ac = self.ac_only.swap(ctrl.probe_ac_only, Ordering::AcqRel) != ctrl.probe_ac_only;
+        let changed_clean = self.clean_paused.swap(target_clean, Ordering::AcqRel) != target_clean;
+        changed_en || changed_ac || changed_clean
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut code = 0u32;
+    let alive = unsafe { GetExitCodeProcess(h, &mut code).is_ok() } && code == STILL_ACTIVE.0 as u32;
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    alive
+}
 
 
 fn net_status_change(prev: bool, now: bool) -> Option<bool> {
@@ -105,6 +177,207 @@ pub fn diag_log(msg: &str) {
     }
 }
 
+
+const DESKTOP_PROBE_STALE_MS: i64 = 5_000;
+const DESKTOP_INCIDENT_MAX_AGE_MS: i64 = 30_000;
+const WIN_EVENT_POLL_INTERVAL_TICKS: u64 = 5;
+const WIN_EVENT_POLL_MAX_LOOKBACK_SECS: i64 = 30;
+
+fn format_ui_frozen_detail(proc_name: &str, window_title: &str, duration_ms: u64) -> String {
+    let name = if proc_name.is_empty() {
+        "前台窗口"
+    } else {
+        proc_name
+    };
+    let secs = duration_ms as f64 / 1000.0;
+    let title = window_title.trim();
+    if title.is_empty() {
+        format!("UI frozen: {name} 无响应 {secs:.1}s")
+    } else {
+        let short: String = title.chars().take(36).collect();
+        format!("UI frozen: {name} 无响应 {secs:.1}s（{short}）")
+    }
+}
+
+fn format_desktop_freeze_detail(duration_ms: u64) -> String {
+    let secs = duration_ms as f64 / 1000.0;
+    format!("System freeze: 桌面交互冻结 {secs:.1}s（鼠标/窗口消息阻塞）")
+}
+
+fn build_desktop_signal(
+    kind: DesktopIncidentKind,
+    onset_unix_ms: i64,
+    duration_ms: u64,
+    pid: u32,
+    proc_name: &str,
+    window_title: &str,
+) -> ExternalFreezeSignal {
+    match kind {
+        DesktopIncidentKind::UiFrozen => ExternalFreezeSignal {
+            kind: CauseKind::UiFrozen,
+            onset_unix_ms,
+            duration_ms,
+            detail: format_ui_frozen_detail(proc_name, window_title, duration_ms),
+            pid: (pid > 0).then_some(pid),
+            proc_name: (!proc_name.is_empty()).then(|| proc_name.to_string()),
+        },
+        DesktopIncidentKind::DesktopFreeze => ExternalFreezeSignal {
+            kind: CauseKind::SystemFreeze,
+            onset_unix_ms,
+            duration_ms,
+            detail: format_desktop_freeze_detail(duration_ms),
+            pid: None,
+            proc_name: None,
+        },
+    }
+}
+
+// C29, C30: 将 Session 1 共享内存里的桌面冻结与前台无响应信号转为检测器统一输入
+fn extract_desktop_signals(
+    snap: &DesktopProbeSnapshot,
+    now_unix_ms: i64,
+    last_probe_pid: &mut u32,
+    last_seq: &mut u64,
+) -> (Option<ExternalFreezeSignal>, Vec<ExternalFreezeSignal>) {
+    if snap.probe_pid != 0 && snap.probe_pid != *last_probe_pid {
+        *last_probe_pid = snap.probe_pid;
+        *last_seq = 0;
+    }
+
+    let fresh = now_unix_ms.saturating_sub(snap.heartbeat_ms) <= DESKTOP_PROBE_STALE_MS;
+    let active = if fresh {
+        snap.active.kind.map(|kind| {
+            build_desktop_signal(
+                kind,
+                snap.active.onset_unix_ms,
+                snap.active.duration_ms,
+                snap.active.pid,
+                &snap.active.proc_name,
+                &snap.active.window_title,
+            )
+        })
+    } else {
+        None
+    };
+
+    let mut completed = Vec::new();
+    for inc in &snap.incidents {
+        if inc.seq <= *last_seq {
+            continue;
+        }
+        *last_seq = inc.seq;
+        if now_unix_ms.saturating_sub(inc.onset_unix_ms) > DESKTOP_INCIDENT_MAX_AGE_MS {
+            continue;
+        }
+        completed.push(build_desktop_signal(
+            inc.kind,
+            inc.onset_unix_ms,
+            inc.duration_ms,
+            inc.pid,
+            &inc.proc_name,
+            &inc.window_title,
+        ));
+    }
+    (active, completed)
+}
+
+// C29, C30, C31, C32, C33: 后台服务侧独立调度看门狗（现代待机、电池自动停、手动关闭或纯净模式时零唤醒阻塞）
+fn start_scheduler_watchdog(
+    threshold_ms: u64,
+    power_gate: Arc<PowerGate>,
+    probe_state: Arc<ServiceProbeState>,
+) -> std::sync::mpsc::Receiver<(i64, u64)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, u64)>(8);
+    let threshold = threshold_ms.max(400);
+    let _ = std::thread::Builder::new()
+        .name("service-sched-watchdog".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            const STEP_MS: u64 = 200;
+            let mut prev = query_unbiased_interrupt_time_ms();
+            while RUNNING.load(Ordering::SeqCst) {
+                match power_gate.wait_or_block(Duration::from_millis(STEP_MS), || {
+                    !power_gate.should_run_probe(probe_state.policy())
+                }) {
+                    WaitOutcome::Stopped => break,
+                    WaitOutcome::ResumedFromBlock => {
+                        prev = query_unbiased_interrupt_time_ms();
+                        continue;
+                    }
+                    WaitOutcome::Elapsed => {}
+                }
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
+                let cur = query_unbiased_interrupt_time_ms();
+                if let (Some(p), Some(c)) = (prev, cur) {
+                    let actual = c.saturating_sub(p);
+                    let stall = actual.saturating_sub(STEP_MS);
+                    if stall >= threshold {
+                        let onset_ms = chrono::Utc::now()
+                            .timestamp_millis()
+                            .saturating_sub(stall as i64);
+                        let _ = tx.try_send((onset_ms, stall));
+                    }
+                }
+                prev = cur;
+            }
+        });
+    rx
+}
+
+// C29, C30: 将主动轮询到的严重 Windows 系统事件（显卡驱动 TDR / 磁盘 IO 超时 / WHEA）转为直接卡顿信号
+fn critical_win_events_to_signals(
+    events: &[WindowsEventRecord],
+    service_start_secs: i64,
+    seen: &mut std::collections::HashSet<(String, u32, i64)>,
+) -> Vec<ExternalFreezeSignal> {
+    let mut out = Vec::new();
+    for ev in events {
+        let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ev.ts) else {
+            continue;
+        };
+        let ts_secs = dt.timestamp();
+        if ts_secs < service_start_secs {
+            continue;
+        }
+        let Some(kind) = map_win_event(ev) else {
+            continue;
+        };
+        if !matches!(
+            kind,
+            CauseKind::DriverTimeout | CauseKind::DiskIoError | CauseKind::HardwareError
+        ) {
+            continue;
+        }
+        // C29: 排除开机崩溃补记的 Kernel-Power 41，避免把上次异常断电算作本次卡顿
+        if ev.provider.contains("Kernel-Power") && ev.win_event_id == 41 {
+            continue;
+        }
+        let key = (ev.provider.clone(), ev.win_event_id, ts_secs);
+        if !seen.insert(key) {
+            continue;
+        }
+        let duration_ms = match kind {
+            CauseKind::DriverTimeout => 2_000,
+            CauseKind::DiskIoError => 3_000,
+            _ => 1_500,
+        };
+        out.push(ExternalFreezeSignal {
+            kind,
+            onset_unix_ms: dt.timestamp_millis(),
+            duration_ms,
+            detail: software_cause_text(kind, &[]),
+            pid: None,
+            proc_name: None,
+        });
+    }
+    if seen.len() > 128 {
+        let cutoff = chrono::Utc::now().timestamp() - 3600;
+        seen.retain(|(_, _, ts)| *ts >= cutoff);
+    }
+    out
+}
 
 fn start_deep_worker(
     done_tx: std::sync::mpsc::SyncSender<DeepSnapshotWrite>,
@@ -204,6 +477,32 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let mut latest_net_ts: i64 = 0;
     let mut live_shm =
         find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(&config.storage.db_path));
+    // C31, C32: 注册现代待机（S0）与插电/电池状态监听，确保待机零唤醒且电池模式自动停高频探针
+    let (power_gate, _power_guard) = PowerGate::start_monitor();
+    *active_power_gate_slot().lock().unwrap() = Some(Arc::clone(&power_gate));
+    let init_probe_prefs = read_persisted_probe_prefs(std::path::Path::new(&config.storage.db_path));
+    let probe_state = Arc::new(ServiceProbeState::new(init_probe_prefs));
+    diag_log(&format!(
+        "run_foreground: PowerGate active (on_battery={}, probe_enabled={}, probe_ac_only={})",
+        power_gate.on_battery(),
+        init_probe_prefs.enabled,
+        init_probe_prefs.ac_only
+    ));
+
+    // C29, C30: 建立跨会话桌面卡顿探针共享内存，接收 Session 1 的真实窗口/鼠标冻结事件
+    let desktop_probe_shm = DesktopProbeShmHost::create(std::path::Path::new(&config.storage.db_path));
+    let sched_watchdog_rx = start_scheduler_watchdog(
+        config.detection.scheduler_freeze_threshold_ms as u64,
+        Arc::clone(&power_gate),
+        Arc::clone(&probe_state),
+    );
+    let mut last_desktop_probe_pid: u32 = 0;
+    let mut last_desktop_seq: u64 = 0;
+    let mut prev_unbiased_ms = query_unbiased_interrupt_time_ms();
+    let service_start_secs = chrono::Utc::now().timestamp();
+    let mut last_win_poll_secs = service_start_secs;
+    let mut seen_critical_win_events: std::collections::HashSet<(String, u32, i64)> =
+        std::collections::HashSet::new();
 
 
     let mut net_enabled = net_tracer.enabled();
@@ -277,14 +576,85 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         }
 
 
+        // C29, C30: 先汇总本 tick 的桌面冻结、调度看门狗与关键系统事件信号，若刚发生短冻结则立刻触发进程快照采集
+        let now_unix_ms = chrono::Utc::now().timestamp_millis();
+        let cur_unbiased_ms = query_unbiased_interrupt_time_ms();
+        let unbiased_dt_ms = match (prev_unbiased_ms, cur_unbiased_ms) {
+            (Some(p), Some(c)) => Some(c.saturating_sub(p)),
+            _ => None,
+        };
+        prev_unbiased_ms = cur_unbiased_ms;
+
+        let mut active_freeze: Option<ExternalFreezeSignal> = None;
+        let mut completed_freezes: Vec<ExternalFreezeSignal> = Vec::new();
+        if let Some(ref shm) = desktop_probe_shm {
+            if let Some(snap) = shm.read() {
+                let probe_alive = !snap.control.clean_paused || is_pid_alive(snap.probe_pid);
+                if probe_state.apply_control(snap.control, probe_alive) {
+                    power_gate.notify();
+                    let p = probe_state.policy();
+                    diag_log(&format!(
+                        "run_foreground: synced probe policy enabled={} ac_only={} clean_paused={}",
+                        p.enabled, p.ac_only, p.clean_paused
+                    ));
+                }
+                let (act, done) = extract_desktop_signals(
+                    &snap,
+                    now_unix_ms,
+                    &mut last_desktop_probe_pid,
+                    &mut last_desktop_seq,
+                );
+                active_freeze = act;
+                completed_freezes.extend(done);
+            }
+        }
+        let clean_paused = probe_state.policy().clean_paused;
+        if clean_paused {
+            // C33: 纯净暂停模式下跳过全量采集、卡顿检测、网络聚合与写库，仅保活心跳与控制位同步，恢复时零延迟
+            while sched_watchdog_rx.try_recv().is_ok() {}
+            last_win_poll_secs = now_unix_ms / 1000;
+            prev_unbiased_ms = query_unbiased_interrupt_time_ms();
+            match power_gate.wait_or_block(tick, || power_gate.in_standby()) {
+                WaitOutcome::Stopped => break,
+                WaitOutcome::ResumedFromBlock | WaitOutcome::Elapsed => {}
+            }
+            continue;
+        }
+
+        while let Ok((onset_ms, stall_ms)) = sched_watchdog_rx.try_recv() {
+            let secs = stall_ms as f64 / 1000.0;
+            completed_freezes.push(ExternalFreezeSignal {
+                kind: CauseKind::SystemFreeze,
+                onset_unix_ms: onset_ms,
+                duration_ms: stall_ms,
+                detail: format!("System freeze: 系统调度冻结 {secs:.1}s（整机无响应）"),
+                pid: None,
+                proc_name: None,
+            });
+        }
+        if count % WIN_EVENT_POLL_INTERVAL_TICKS == 0 {
+            let now_secs = now_unix_ms / 1000;
+            // C30: 回看窗口封顶 30 秒且仅扫 System 通道，避免休眠数小时唤醒后重扫整段休眠日志
+            let poll_since = last_win_poll_secs
+                .saturating_sub(2)
+                .max(now_secs.saturating_sub(WIN_EVENT_POLL_MAX_LOOKBACK_SECS));
+            let polled = read_system_windows_events(poll_since, now_secs);
+            last_win_poll_secs = now_secs;
+            completed_freezes.extend(critical_win_events_to_signals(
+                &polled,
+                service_start_secs,
+                &mut seen_critical_win_events,
+            ));
+        }
+
+        let need_proc_now = detector.needs_process_snapshot()
+            || active_freeze.is_some()
+            || !completed_freezes.is_empty();
         let refresh_net_instances = count % net_instance_every == 0;
         let sample = if track_enabled {
-            collector.collect_tracking(detector.needs_process_snapshot(), refresh_net_instances)
+            collector.collect_tracking(need_proc_now, refresh_net_instances)
         } else {
-            collector.collect_with_process_refresh(
-                detector.needs_process_snapshot(),
-                refresh_net_instances,
-            )
+            collector.collect_with_process_refresh(need_proc_now, refresh_net_instances)
         };
         if track_enabled {
             resource_tracker.ingest(IngestInput {
@@ -354,12 +724,16 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             handle_history.entry(p.pid).or_default().push(p.handle_count.unwrap_or(0));
         }
 
-        if let Some(event) = detector.analyze(&sample) {
+        let freeze_input = ExternalFreezeInput {
+            active: active_freeze,
+            completed: completed_freezes,
+            unbiased_dt_ms,
+        };
+        for event in detector.analyze_with_signals(&sample, &freeze_input) {
             let culprits = event.culprits.clone();
             let onset_secs = event.onset_ts.map(|ms| ms / 1000).unwrap_or_else(|| {
                 event.timestamp.timestamp()
             });
-
 
             let now_secs = chrono::Utc::now().timestamp();
             let since = onset_secs - config.detection.win_event_backtrack_secs as i64;
@@ -424,7 +798,6 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 }
                 Err(e) => warn!("write_event failed: {}", e),
             }
-
         }
         if !detector.needs_process_snapshot() {
             handle_history.clear();
@@ -579,10 +952,22 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             find_stutter_core::win32::trim_process_memory();
         }
 
-        std::thread::sleep(tick);
+        match power_gate.wait_or_block(tick, || power_gate.in_standby()) {
+            WaitOutcome::Stopped => break,
+            WaitOutcome::ResumedFromBlock => {
+                // C31: 退出 S0 现代待机或休眠后重置去休眠计时基线与系统事件回看游标，防止唤醒误报卡顿
+                prev_unbiased_ms = query_unbiased_interrupt_time_ms();
+                last_win_poll_secs = chrono::Utc::now().timestamp();
+                while sched_watchdog_rx.try_recv().is_ok() {}
+                diag_log("run_foreground: resumed from S0 standby/suspend, baselines reset");
+            }
+            WaitOutcome::Elapsed => {}
+        }
     }
 
     diag_log(&format!("run_foreground: exiting main loop, count={}", count));
+    power_gate.stop();
+    *active_power_gate_slot().lock().unwrap() = None;
     ctrl_stop.store(true, Ordering::SeqCst);
 
 
@@ -650,6 +1035,11 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
 pub fn request_stop() {
     RUNNING.store(false, Ordering::SeqCst);
+    if let Ok(guard) = active_power_gate_slot().lock() {
+        if let Some(gate) = guard.as_ref() {
+            gate.stop();
+        }
+    }
 }
 
 
@@ -908,5 +1298,150 @@ mod tests {
             Some(&svc_dir),
         );
         assert_eq!(std::path::PathBuf::from(&abs_arg.storage.db_path), abs_target);
+    }
+
+    // C29, C30: 主动轮询 Windows 系统日志时，只将服务启动后新出现的显卡驱动 TDR / 磁盘 IO 超时转为卡顿信号，不重放历史日志且去重
+    #[test]
+    fn c29_c30_critical_win_events_filter_and_dedup() {
+        let start_secs = 1_700_000_000i64;
+        let fmt = |s: i64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let records = vec![
+            WindowsEventRecord {
+                channel: "System".into(),
+                provider: "Display".into(),
+                win_event_id: 4101,
+                level: "Warning".into(),
+                message: "old tdr".into(),
+                ts: fmt(start_secs - 10),
+            },
+            WindowsEventRecord {
+                channel: "System".into(),
+                provider: "Display".into(),
+                win_event_id: 4101,
+                level: "Warning".into(),
+                message: "new tdr".into(),
+                ts: fmt(start_secs + 5),
+            },
+            WindowsEventRecord {
+                channel: "System".into(),
+                provider: "Microsoft-Windows-Kernel-Power".into(),
+                win_event_id: 41,
+                level: "Critical".into(),
+                message: "reboot".into(),
+                ts: fmt(start_secs + 6),
+            },
+            WindowsEventRecord {
+                channel: "System".into(),
+                provider: "disk".into(),
+                win_event_id: 153,
+                level: "Warning".into(),
+                message: "io retry".into(),
+                ts: fmt(start_secs + 8),
+            },
+        ];
+        let mut seen = std::collections::HashSet::new();
+        let first = critical_win_events_to_signals(&records, start_secs, &mut seen);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].kind, CauseKind::DriverTimeout);
+        assert_eq!(first[1].kind, CauseKind::DiskIoError);
+
+        let second = critical_win_events_to_signals(&records, start_secs, &mut seen);
+        assert!(second.is_empty(), "相同系统事件不得重复产出");
+    }
+
+    // C29, C30: Session 1 共享内存里过期心跳不产生残留 active，旧环事件不重放，新完成事件按 seq 消费一次
+    #[test]
+    fn c29_c30_extract_desktop_signals_handles_fresh_stale_and_dedup() {
+        let now = 1_700_000_100_000i64;
+        let snap = DesktopProbeSnapshot {
+            heartbeat_ms: now - 500,
+            probe_pid: 1234,
+            control: DesktopControlFlags::default(),
+            active: find_stutter_core::desktop_probe_shm::DesktopActiveState {
+                kind: Some(DesktopIncidentKind::UiFrozen),
+                onset_unix_ms: now - 1_200,
+                duration_ms: 1_200,
+                pid: 5555,
+                proc_name: "code.exe".into(),
+                window_title: "main.rs".into(),
+            },
+            incidents: vec![
+                find_stutter_core::desktop_probe_shm::DesktopIncident {
+                    seq: 1,
+                    kind: DesktopIncidentKind::DesktopFreeze,
+                    onset_unix_ms: now - 60_000,
+                    duration_ms: 900,
+                    pid: 0,
+                    proc_name: String::new(),
+                    window_title: String::new(),
+                },
+                find_stutter_core::desktop_probe_shm::DesktopIncident {
+                    seq: 2,
+                    kind: DesktopIncidentKind::DesktopFreeze,
+                    onset_unix_ms: now - 2_000,
+                    duration_ms: 850,
+                    pid: 0,
+                    proc_name: String::new(),
+                    window_title: String::new(),
+                },
+            ],
+        };
+        let mut last_pid = 0;
+        let mut last_seq = 0;
+        let (act, done) = extract_desktop_signals(&snap, now, &mut last_pid, &mut last_seq);
+        assert!(act.is_some());
+        assert_eq!(act.unwrap().kind, CauseKind::UiFrozen);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].kind, CauseKind::SystemFreeze);
+        assert_eq!(last_seq, 2);
+
+        let (_, done2) = extract_desktop_signals(&snap, now + 1000, &mut last_pid, &mut last_seq);
+        assert!(done2.is_empty());
+
+        let (act_stale, _) =
+            extract_desktop_signals(&snap, now + 20_000, &mut last_pid, &mut last_seq);
+        assert!(act_stale.is_none());
+    }
+
+    // C32, C33: 服务同步 GUI 探针偏好与纯净模式开关；GUI 异常退出时自动解除纯净暂停避免服务长期失明
+    #[test]
+    fn c32_c33_service_probe_state_syncs_control_and_recovers_on_gui_exit() {
+        let state = ServiceProbeState::new(ProbePrefs::default());
+        assert_eq!(state.policy(), ProbePolicy::default());
+
+        assert!(!state.apply_control(DesktopControlFlags::default(), true));
+        assert!(state.apply_control(
+            DesktopControlFlags {
+                has_prefs: true,
+                probe_enabled: false,
+                probe_ac_only: false,
+                clean_paused: true,
+            },
+            true
+        ));
+        assert_eq!(
+            state.policy(),
+            ProbePolicy {
+                enabled: false,
+                ac_only: false,
+                clean_paused: true,
+            }
+        );
+
+        assert!(state.apply_control(
+            DesktopControlFlags {
+                has_prefs: true,
+                probe_enabled: false,
+                probe_ac_only: false,
+                clean_paused: true,
+            },
+            false
+        ));
+        assert!(!state.policy().clean_paused);
+        assert!(!state.policy().enabled);
     }
 }

@@ -306,6 +306,8 @@ pub enum CauseKind {
     ContextSwitchStorm,
     NetSpike,
     UiFrozen,
+    // C29, C30: 桌面消息泵或内核调度冻结（鼠标动不了/整机无法操作）
+    SystemFreeze,
 
 
     ProcessHandleLeak,
@@ -329,6 +331,7 @@ const PREFIX_TO_KIND: &[(&str, CauseKind)] = &[
     ("Context switches", CauseKind::ContextSwitchStorm),
     ("Thermal throttle", CauseKind::ThermalThrottle),
     ("UI frozen", CauseKind::UiFrozen),
+    ("System freeze", CauseKind::SystemFreeze),
     ("Network", CauseKind::NetSpike),
     ("Memory usage", CauseKind::MemLow),
     ("Memory available", CauseKind::MemLow),
@@ -337,6 +340,11 @@ const PREFIX_TO_KIND: &[(&str, CauseKind)] = &[
     ("Memory paging", CauseKind::MemLow),
     ("句柄泄漏", CauseKind::ProcessHandleLeak),
     ("句柄数偏高", CauseKind::HandleHigh),
+    ("GDI 对象泄漏", CauseKind::GdiObjectLeak),
+    ("显卡驱动 TDR 超时", CauseKind::DriverTimeout),
+    ("服务崩溃", CauseKind::ServiceCrash),
+    ("磁盘 IO 错误", CauseKind::DiskIoError),
+    ("硬件错误", CauseKind::HardwareError),
 ];
 
 impl CauseKind {
@@ -382,12 +390,29 @@ impl CauseKind {
 
 
     pub fn is_pressure(self) -> bool {
+        // C29: 未影响操作的纯资源偏高（CPU 突增/高负载、上下文切换、降频等）仅作归因上下文，不得单独误报卡顿
         !matches!(
             self,
-            CauseKind::NetSpike
+            CauseKind::CpuHigh
+                | CauseKind::CpuSpike
+                | CauseKind::ContextSwitchStorm
+                | CauseKind::ThermalThrottle
+                | CauseKind::NetSpike
                 | CauseKind::DiskSpike
                 | CauseKind::GpuHigh
                 | CauseKind::HandleHigh
+        )
+    }
+
+    // C29, C30: 直接代表“操作不了电脑”的冻结/阻塞信号，无需等待多秒资源持续门槛
+    pub fn is_direct_freeze(self) -> bool {
+        matches!(
+            self,
+            CauseKind::UiFrozen
+                | CauseKind::SystemFreeze
+                | CauseKind::DriverTimeout
+                | CauseKind::DiskIoError
+                | CauseKind::HardwareError
         )
     }
 }
@@ -726,6 +751,22 @@ pub struct DetectionConfig {
     #[serde(default = "default_ui_freeze_timeout_ms")]
     pub ui_freeze_timeout_ms: u32,
 
+    // C29: 前台软件持续无响应达到该时长才确认「点击不了」，过滤打开弹窗等极短停顿
+    #[serde(default = "default_ui_freeze_confirm_ms")]
+    pub ui_freeze_confirm_ms: u32,
+
+    // C29, C30: 桌面消息泵/交互冻结确认阈值（毫秒，按去休眠中断时间计量）
+    #[serde(default = "default_desktop_freeze_threshold_ms")]
+    pub desktop_freeze_threshold_ms: u32,
+
+    // C29, C30: 后台服务调度冻结确认阈值（毫秒，按去休眠中断时间计量，远程/无 GUI 时仍能捕获整机卡死）
+    #[serde(default = "default_scheduler_freeze_threshold_ms")]
+    pub scheduler_freeze_threshold_ms: u32,
+
+    // C29, C30: 真实冻结事件的短去重冷却（秒），避免连续两次真卡死被 60~90 秒长冷却吞掉
+    #[serde(default = "default_freeze_event_cooldown_secs")]
+    pub freeze_event_cooldown_secs: u32,
+
 
     #[serde(default = "default_thermal_threshold_celsius")]
     pub thermal_threshold_celsius: f32,
@@ -754,10 +795,10 @@ pub struct DetectionConfig {
 impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
-            cpu_threshold: 90.0,
+            cpu_threshold: 95.0,
             cpu_hysteresis: 10.0,
-            mem_threshold_percent: 90.0,
-            mem_threshold_mb: 500,
+            mem_threshold_percent: 96.0,
+            mem_threshold_mb: 300,
             paging_min_available_mb: default_paging_min_available_mb(),
             paging_mem_critical_percent: default_paging_mem_critical_percent(),
             event_cooldown_secs: default_event_cooldown_secs(),
@@ -766,7 +807,7 @@ impl Default for DetectionConfig {
             spike_ratio: 3.0,
             spike_min_bps: 2_000_000,
             spike_min_cpu_percent: default_spike_min_cpu_percent(),
-            sustained_seconds: 3,
+            sustained_seconds: 4,
             mem_hysteresis_percent: default_mem_hysteresis_percent(),
             mem_available_exit_ratio: default_mem_available_exit_ratio(),
             mem_chronic_seconds: default_mem_chronic_seconds(),
@@ -774,14 +815,18 @@ impl Default for DetectionConfig {
             max_tick_gap_secs: default_max_tick_gap_secs(),
             win_event_backtrack_secs: default_win_event_backtrack_secs(),
             disk_busy_threshold_percent: 95.0,
-            disk_io_threshold_ms: 50.0,
+            disk_io_threshold_ms: 100.0,
             disk_busy_confirm_io_ms: default_disk_busy_confirm_io_ms(),
-            dpc_threshold_percent: 10.0,
-            interrupt_threshold_percent: 10.0,
+            dpc_threshold_percent: 15.0,
+            interrupt_threshold_percent: 15.0,
             context_switch_threshold_per_core: 10_000.0,
-            context_switch_min_cpu_percent: 80.0,
+            context_switch_min_cpu_percent: 85.0,
             sys_signal_hysteresis_ratio: 0.5,
-            ui_freeze_timeout_ms: 200,
+            ui_freeze_timeout_ms: default_ui_freeze_timeout_ms(),
+            ui_freeze_confirm_ms: default_ui_freeze_confirm_ms(),
+            desktop_freeze_threshold_ms: default_desktop_freeze_threshold_ms(),
+            scheduler_freeze_threshold_ms: default_scheduler_freeze_threshold_ms(),
+            freeze_event_cooldown_secs: default_freeze_event_cooldown_secs(),
             thermal_threshold_celsius: 85.0,
             thermal_freq_drop_ratio: 0.85,
             thermal_freq_peak_decay: default_thermal_freq_peak_decay(),
@@ -863,13 +908,13 @@ fn default_thermal_freq_peak_decay() -> f32 {
 }
 
 fn default_paging_min_available_mb() -> u64 {
-    1024
+    2048
 }
 fn default_paging_mem_critical_percent() -> f32 {
-    95.0
+    92.0
 }
 fn default_event_cooldown_secs() -> u32 {
-    90
+    60
 }
 
 
@@ -877,28 +922,40 @@ fn default_disk_busy_threshold_percent() -> f32 {
     95.0
 }
 fn default_disk_io_threshold_ms() -> f32 {
-    50.0
+    100.0
 }
 fn default_disk_busy_confirm_io_ms() -> f32 {
-    10.0
+    40.0
 }
 fn default_dpc_threshold_percent() -> f32 {
-    10.0
+    15.0
 }
 fn default_interrupt_threshold_percent() -> f32 {
-    10.0
+    15.0
 }
 fn default_context_switch_threshold_per_core() -> f32 {
     10_000.0
 }
 fn default_context_switch_min_cpu_percent() -> f32 {
-    80.0
+    85.0
 }
 fn default_sys_signal_hysteresis_ratio() -> f32 {
     0.5
 }
 fn default_ui_freeze_timeout_ms() -> u32 {
-    200
+    500
+}
+fn default_ui_freeze_confirm_ms() -> u32 {
+    800
+}
+fn default_desktop_freeze_threshold_ms() -> u32 {
+    500
+}
+fn default_scheduler_freeze_threshold_ms() -> u32 {
+    800
+}
+fn default_freeze_event_cooldown_secs() -> u32 {
+    8
 }
 
 

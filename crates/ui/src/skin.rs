@@ -382,10 +382,19 @@ struct Preferences {
     skin: String,
     #[serde(default = "default_show_event_badge")]
     show_event_badge: bool,
+    // C32: 卡顿高频探针总开关与「仅插电启用」开关，默认均开启并持久化
+    #[serde(default = "default_true")]
+    stutter_probe_enabled: bool,
+    #[serde(default = "default_true")]
+    stutter_probe_ac_only: bool,
 }
 
 fn default_show_event_badge() -> bool {
     false
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Preferences {
@@ -393,6 +402,8 @@ impl Default for Preferences {
         Self {
             skin: String::new(),
             show_event_badge: false,
+            stutter_probe_enabled: true,
+            stutter_probe_ac_only: true,
         }
     }
 }
@@ -456,6 +467,22 @@ pub fn save_show_event_badge(show: bool) -> bool {
     write_preferences(&prefs)
 }
 
+// C32: 读取和持久化卡顿高频探针的总开关与「仅插电启用」设置
+pub fn saved_stutter_probe_prefs() -> find_stutter_core::power::ProbePrefs {
+    let prefs = read_preferences();
+    find_stutter_core::power::ProbePrefs {
+        enabled: prefs.stutter_probe_enabled,
+        ac_only: prefs.stutter_probe_ac_only,
+    }
+}
+
+pub fn save_stutter_probe_prefs(probe: find_stutter_core::power::ProbePrefs) -> bool {
+    let mut prefs = read_preferences();
+    prefs.stutter_probe_enabled = probe.enabled;
+    prefs.stutter_probe_ac_only = probe.ac_only;
+    write_preferences(&prefs)
+}
+
 // C28: 同时支持磁盘路径与内嵌字节加载 SVG 和位图装饰素材
 pub fn load_skin_image(asset: &SkinAsset) -> Option<slint::Image> {
     match asset {
@@ -510,6 +537,21 @@ mod tests {
         let shown: Preferences =
             serde_json::from_str(r#"{"skin":"sakura","show_event_badge":true}"#).unwrap();
         assert!(shown.show_event_badge);
+    }
+
+    // C32: 偏好文件缺省时探针默认「开启 + 仅插电启用」，关闭后可持久化读回
+    #[test]
+    fn c32_preferences_default_and_roundtrip_probe_settings() {
+        let legacy: Preferences = serde_json::from_str(r#"{"skin":"frost"}"#).unwrap();
+        assert!(legacy.stutter_probe_enabled);
+        assert!(legacy.stutter_probe_ac_only);
+
+        let custom: Preferences = serde_json::from_str(
+            r#"{"skin":"frost","stutter_probe_enabled":false,"stutter_probe_ac_only":false}"#,
+        )
+        .unwrap();
+        assert!(!custom.stutter_probe_enabled);
+        assert!(!custom.stutter_probe_ac_only);
     }
 
     // C28: 无任何磁盘 skins/ 目录时仍列出全部 12 套内嵌皮肤，装饰素材均可加载为非空图像，且 saved_skin 能识别内嵌皮肤

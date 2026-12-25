@@ -1352,6 +1352,7 @@ fn cause_strength(event: &StutterEvent, kind: CauseKind) -> f64 {
             p.map(|p| p.max_dpc_percent.max(p.max_interrupt_percent) as f64 / 100.0)
                 .unwrap_or((s.dpc_percent.max(s.interrupt_percent) / 100.0) as f64)
         }
+        CauseKind::UiFrozen | CauseKind::SystemFreeze | CauseKind::DriverTimeout => 1.0,
         CauseKind::ThermalThrottle => s.cpu_temp_celsius.map_or(0.5, |t| (t / 100.0) as f64),
 
         _ => 0.5,
@@ -1941,6 +1942,7 @@ pub fn cause_kind_label(kind: CauseKind) -> &'static str {
         CauseKind::ContextSwitchStorm => "上下文切换风暴",
         CauseKind::NetSpike => "网络突增",
         CauseKind::UiFrozen => "界面冻结",
+        CauseKind::SystemFreeze => "系统冻结",
         CauseKind::ProcessHandleLeak => "句柄泄漏",
         CauseKind::HandleHigh => "句柄数偏高",
         CauseKind::GdiObjectLeak => "GDI 对象泄漏",
@@ -1966,6 +1968,7 @@ pub fn cause_kind_from_key(key: &str) -> Option<CauseKind> {
         "ContextSwitchStorm" => Some(CauseKind::ContextSwitchStorm),
         "NetSpike" => Some(CauseKind::NetSpike),
         "UiFrozen" => Some(CauseKind::UiFrozen),
+        "SystemFreeze" => Some(CauseKind::SystemFreeze),
         "ProcessHandleLeak" => Some(CauseKind::ProcessHandleLeak),
         "HandleHigh" => Some(CauseKind::HandleHigh),
         "GdiObjectLeak" => Some(CauseKind::GdiObjectLeak),

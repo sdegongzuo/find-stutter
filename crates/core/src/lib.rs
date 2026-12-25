@@ -1,7 +1,9 @@
 pub mod collector;
+pub mod desktop_probe_shm;
 pub mod detector;
 pub mod live_shm;
 pub mod logger;
+pub mod power;
 pub mod resource_history;
 pub mod resource_store;
 pub mod resource_track;

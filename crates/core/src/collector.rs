@@ -2,22 +2,17 @@ use crate::types::{ProcessBrief, Sample};
 use crate::win32::{
     current_cpu_freq_mhz, interface_octets, processor_core_ticks, raw_disk_counters,
     system_memory_stats, system_perf_counters, system_pressure, CoreTick, CpuUsageTable,
-    RawDiskCounters, TableProcess,
+    DriveDiskCounters, TableProcess,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HANDLE, LPARAM, SetLastError, WPARAM,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
     GetGuiResources, GetProcessHandleCount, GetProcessIoCounters, OpenProcess,
     QueryFullProcessImageNameW, GR_GDIOBJECTS, GR_USEROBJECTS, IO_COUNTERS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
 };
 
 const SLOW_FREQ_TEMP_TICKS: u32 = 5;
@@ -196,8 +191,59 @@ impl CpuBaseline {
 
 #[derive(Default)]
 struct DiskBaseline {
-    prev: Option<RawDiskCounters>,
+    prev: Option<Vec<DriveDiskCounters>>,
     at: Option<Instant>,
+}
+
+// C29: 按单盘 idle_time 计算真实磁盘繁忙率（避免 NVMe 并发队列把 read+write 累加虚高为 100%），并取最忙单盘的繁忙率与延迟
+fn compute_disk_metrics(
+    prev: &[DriveDiskCounters],
+    cur: &[DriveDiskCounters],
+    dt_secs: f64,
+) -> (u64, u64, f32, f32) {
+    if dt_secs <= 0.0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    let mut total_dr = 0u64;
+    let mut total_dw = 0u64;
+    let mut max_busy_pct = 0.0f32;
+    let mut max_avg_io_ms = 0.0f32;
+    let wall_100ns = dt_secs * 1e7;
+
+    for c in cur {
+        let Some(p) = prev.iter().find(|p| p.drive_index == c.drive_index) else {
+            continue;
+        };
+        let dr = c.read_bytes.saturating_sub(p.read_bytes);
+        let dw = c.write_bytes.saturating_sub(p.write_bytes);
+        total_dr = total_dr.saturating_add(dr);
+        total_dw = total_dw.saturating_add(dw);
+
+        let d_rw = c.active_time_100ns.saturating_sub(p.active_time_100ns);
+        let d_ops = c.transfer_count.saturating_sub(p.transfer_count);
+        let d_query = c.query_time_100ns.saturating_sub(p.query_time_100ns);
+        let d_idle = c.idle_time_100ns.saturating_sub(p.idle_time_100ns);
+
+        let busy_pct = if d_query > 0 && (d_idle > 0 || d_ops > 0) {
+            let idle_ratio = (d_idle as f64 / d_query as f64).clamp(0.0, 1.0);
+            ((1.0 - idle_ratio) * 100.0) as f32
+        } else if wall_100ns > 0.0 {
+            ((d_rw as f64 / wall_100ns) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let avg_io_ms = if d_ops > 0 {
+            (d_rw as f64 / 10_000.0 / d_ops as f64).max(0.0) as f32
+        } else {
+            0.0
+        };
+        max_busy_pct = max_busy_pct.max(busy_pct);
+        max_avg_io_ms = max_avg_io_ms.max(avg_io_ms);
+    }
+
+    let r_bps = (total_dr as f64 / dt_secs) as u64;
+    let w_bps = (total_dw as f64 / dt_secs) as u64;
+    (r_bps, w_bps, max_busy_pct, max_avg_io_ms)
 }
 
 impl DiskBaseline {
@@ -213,31 +259,10 @@ impl DiskBaseline {
         let Some(cur) = raw_disk_counters() else {
             return (0, 0, 0.0, 0.0);
         };
-        let out = match (self.prev, self.at) {
+        let out = match (&self.prev, self.at) {
             (Some(prev), Some(at)) => {
                 let dt = now.saturating_duration_since(at).as_secs_f64();
-                if dt <= 0.0 {
-                    (0, 0, 0.0, 0.0)
-                } else {
-                    let dr = cur.read_bytes.saturating_sub(prev.read_bytes);
-                    let dw = cur.write_bytes.saturating_sub(prev.write_bytes);
-                    let d_active_100ns = cur.active_time_100ns.saturating_sub(prev.active_time_100ns);
-                    let d_ops = cur.transfer_count.saturating_sub(prev.transfer_count);
-                    let r_bps = (dr as f64 / dt) as u64;
-                    let w_bps = (dw as f64 / dt) as u64;
-                    let wall_100ns = dt * 1e7 * (cur.drive_count.max(1) as f64);
-                    let busy_pct = if wall_100ns > 0.0 {
-                        ((d_active_100ns as f64 / wall_100ns) * 100.0).clamp(0.0, 100.0) as f32
-                    } else {
-                        0.0
-                    };
-                    let avg_io_ms = if d_ops > 0 {
-                        (d_active_100ns as f64 / 10_000.0 / d_ops as f64).max(0.0) as f32
-                    } else {
-                        0.0
-                    };
-                    (r_bps, w_bps, busy_pct, avg_io_ms)
-                }
+                compute_disk_metrics(prev, &cur, dt)
             }
             _ => (0, 0, 0.0, 0.0),
         };
@@ -282,30 +307,6 @@ impl PerfBaseline {
         self.prev = Some(cur);
         self.at = Some(now);
         out
-    }
-}
-
-pub(crate) fn probe_foreground_window_frozen(timeout_ms: u32) -> bool {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return false;
-        }
-        SetLastError(ERROR_SUCCESS);
-        let mut presult: usize = 0;
-        let ret = SendMessageTimeoutW(
-            hwnd,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            timeout_ms,
-            Some(&mut presult),
-        );
-        if ret.0 == 0 {
-            return GetLastError() == ERROR_TIMEOUT;
-        }
-        false
     }
 }
 
@@ -728,5 +729,54 @@ mod fingerprint_baseline_tests {
 
         collector.refresh_idle_fingerprints();
         assert!(collector.fingerprint.io_prev.contains_key(&pid));
+    }
+
+    // C29: NVMe 高并发队列下 read_time+write_time 可能超过墙钟时间，但 idle_time 表明盘只忙了 20%，不得虚高为 100%
+    #[test]
+    fn c29_disk_busy_uses_idle_time_not_inflated_queue_sum() {
+        let prev = vec![
+            DriveDiskCounters {
+                drive_index: 0,
+                read_bytes: 0,
+                write_bytes: 0,
+                active_time_100ns: 0,
+                idle_time_100ns: 0,
+                query_time_100ns: 0,
+                transfer_count: 0,
+            },
+            DriveDiskCounters {
+                drive_index: 1,
+                read_bytes: 0,
+                write_bytes: 0,
+                active_time_100ns: 0,
+                idle_time_100ns: 0,
+                query_time_100ns: 0,
+                transfer_count: 0,
+            },
+        ];
+        let cur = vec![
+            DriveDiskCounters {
+                drive_index: 0,
+                read_bytes: 50_000_000,
+                write_bytes: 0,
+                active_time_100ns: 25_000_000,
+                idle_time_100ns: 8_000_000,
+                query_time_100ns: 10_000_000,
+                transfer_count: 1000,
+            },
+            DriveDiskCounters {
+                drive_index: 1,
+                read_bytes: 0,
+                write_bytes: 0,
+                active_time_100ns: 0,
+                idle_time_100ns: 10_000_000,
+                query_time_100ns: 10_000_000,
+                transfer_count: 0,
+            },
+        ];
+        let (r_bps, _, busy_pct, avg_io_ms) = compute_disk_metrics(&prev, &cur, 1.0);
+        assert_eq!(r_bps, 50_000_000);
+        assert!((busy_pct - 20.0).abs() < 0.5, "got busy_pct={busy_pct}");
+        assert!((avg_io_ms - 2.5).abs() < 0.1, "got avg_io_ms={avg_io_ms}");
     }
 }

@@ -347,6 +347,114 @@ fn run_service_cmd(exe: &Path, args: &[&str]) -> std::io::Result<i32> {
     Ok(output.status.code().unwrap_or(-1))
 }
 
+// C33: 直接查询 Windows SCM 真实状态（无需管理员权限），精确区分 Stopped / StopPending / StartPending / Running / NotFound
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScmLiveState {
+    Stopped,
+    Running,
+    StartPending,
+    StopPending,
+    NotFound,
+    Other,
+}
+
+fn query_scm_live_state() -> Result<ScmLiveState, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    };
+
+    let svc_name: Vec<u16> = "FindStutter\0".encode_utf16().collect();
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            .map_err(|e| format!("无法连接 Windows 服务管理器：{e}"))?;
+        let svc = match OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_QUERY_STATUS) {
+            Ok(h) => h,
+            Err(e) => {
+                let err = GetLastError();
+                let _ = CloseServiceHandle(scm);
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    return Ok(ScmLiveState::NotFound);
+                }
+                return Err(format!("无法查询 FindStutter 服务状态：{e}"));
+            }
+        };
+        let mut status = SERVICE_STATUS::default();
+        let q = QueryServiceStatus(svc, &mut status);
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        q.map_err(|e| format!("读取 FindStutter 服务状态失败：{e}"))?;
+        Ok(match status.dwCurrentState {
+            SERVICE_STOPPED => ScmLiveState::Stopped,
+            SERVICE_RUNNING => ScmLiveState::Running,
+            SERVICE_START_PENDING => ScmLiveState::StartPending,
+            SERVICE_STOP_PENDING => ScmLiveState::StopPending,
+            _ => ScmLiveState::Other,
+        })
+    }
+}
+
+fn wait_until_scm_stopped(max_wait: Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        match query_scm_live_state()? {
+            ScmLiveState::Stopped | ScmLiveState::NotFound => return Ok(()),
+            ScmLiveState::StopPending | ScmLiveState::Running | ScmLiveState::StartPending | ScmLiveState::Other => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("后台服务仍在停止中或未能退出，界面保持运行以避免误判。".into());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+// C33: 考试彻底退出模式调用：检测 SCM 真实状态，若非 Stopped/NotFound 则经 UAC 提权停止并校验确实进入 Stopped
+pub fn stop_service_via_elevation() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("无法定位主程序路径：{e}"))?;
+    stop_service_via_elevation_with_exe(&exe)
+}
+
+fn stop_service_via_elevation_with_exe(exe: &Path) -> Result<(), String> {
+    match query_scm_live_state()? {
+        ScmLiveState::Stopped | ScmLiveState::NotFound => {
+            log::info!("彻底退出：后台服务未运行或未注册，无需停服");
+            return Ok(());
+        }
+        ScmLiveState::StopPending => {
+            log::info!("彻底退出：后台服务正在停止，等待其彻底退出");
+            return wait_until_scm_stopped(Duration::from_secs(15));
+        }
+        ScmLiveState::Running | ScmLiveState::StartPending | ScmLiveState::Other => {}
+    }
+
+    log::info!("彻底退出：请求 UAC 提权以停止 FindStutter 后台服务");
+    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-stop"], ELEVATE_TIMEOUT);
+    log::info!("service-stop 提权结果: {}", outcome.message());
+
+    match outcome {
+        ElevateOutcome::Ok(0) => wait_until_scm_stopped(Duration::from_secs(15)),
+        ElevateOutcome::UacDenied => {
+            Err("已取消管理员授权，后台服务仍在运行；未执行彻底退出。".into())
+        }
+        ElevateOutcome::Ok(code) => {
+            Err(format!("停止后台服务失败（退出码 {code}），后台服务可能仍在运行。"))
+        }
+        ElevateOutcome::Timeout => {
+            Err("停止后台服务超过 30 秒未完成，请稍后重试或手动停止服务。".into())
+        }
+        ElevateOutcome::ShellFailed(c) => {
+            Err(format!("无法拉起管理员授权窗口（错误码 {c}），后台服务仍在运行。"))
+        }
+        ElevateOutcome::Unsupported => Err("当前系统不支持提权停服。".into()),
+        ElevateOutcome::Os(e) => Err(format!("停止后台服务发生系统错误：{e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

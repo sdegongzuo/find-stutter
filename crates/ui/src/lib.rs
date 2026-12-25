@@ -21,6 +21,7 @@ pub mod traffic;
 pub mod tray;
 #[cfg(windows)]
 mod tooltip;
+mod desktop_probe;
 mod usage_context;
 pub mod window;
 
@@ -29,15 +30,58 @@ pub(crate) use chart::render_trend_chart;
 
 pub(crate) use chart::render_resource_chart;
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use find_stutter_core::power::{PowerGate, WaitOutcome};
 use parking_lot::Mutex;
 use slint::{ComponentHandle, Timer};
 
 use crate::overlay::OverlayState;
 use crate::reader::{DbReader, PollResult};
+
+thread_local! {
+    static UI_TRAY_DISPATCH: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+    static UI_POWER_SYNC: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+    static UI_FULL_EXIT_DONE: RefCell<Option<Rc<dyn Fn(Result<(), String>)>>> = RefCell::new(None);
+}
+
+fn dispatch_tray_on_ui_thread() {
+    let cb = UI_TRAY_DISPATCH.with(|slot| slot.borrow().clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn sync_power_on_ui_thread() {
+    let cb = UI_POWER_SYNC.with(|slot| slot.borrow().clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn finish_full_exit_on_ui_thread(res: Result<(), String>) {
+    let cb = UI_FULL_EXIT_DONE.with(|slot| slot.borrow().clone());
+    if let Some(cb) = cb {
+        cb(res);
+    }
+}
+
+fn build_monitor_settings_state(
+    probe_ctrl: &desktop_probe::DesktopProbeController,
+    full_exit_busy: &AtomicBool,
+) -> settings::MonitorSettingsState {
+    settings::MonitorSettingsState {
+        probe_enabled: probe_ctrl.probe_enabled(),
+        probe_ac_only: probe_ctrl.probe_ac_only(),
+        probe_status_text: probe_ctrl.status_summary(),
+        clean_mode_active: probe_ctrl.is_clean_paused(),
+        full_exit_busy: full_exit_busy.load(Ordering::Acquire),
+    }
+}
 
 slint::include_modules!();
 
@@ -141,8 +185,22 @@ pub fn run() -> anyhow::Result<()> {
     let state = Arc::new(Mutex::new(initial_state));
 
 
+    // C31, C32: 启动 Windows 现代待机与插电/电池状态监听，并加载持久化的高频探针偏好
+    let (power_gate, _power_guard) = PowerGate::start_monitor();
+    let saved_probe_prefs = skin::saved_stutter_probe_prefs();
+    let probe_ctrl = desktop_probe::DesktopProbeController::new(
+        Arc::clone(&power_gate),
+        saved_probe_prefs,
+    );
+    let full_exit_busy = Arc::new(AtomicBool::new(false));
+
     let reader = Arc::new(DbReader::new(config.storage.db_path.clone()));
-    usage_context::start(config.storage.db_path.clone());
+    usage_context::start(config.storage.db_path.clone(), Arc::clone(&probe_ctrl));
+    desktop_probe::start(
+        config.storage.db_path.clone(),
+        config.detection.clone(),
+        Arc::clone(&probe_ctrl),
+    );
 
 
     let ui = Overlay::new()?;
@@ -342,22 +400,173 @@ pub fn run() -> anyhow::Result<()> {
     let settings_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::settings::SettingsWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let traffic_win: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+
+    let tray_slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::tray::Tray>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let taskbar_slot: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::taskbar::TaskbarWindow>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let timer = Rc::new(Timer::default());
+
+    let sync_settings_monitor = {
+        let slot_holder = settings_win.clone();
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let full_exit_busy = Arc::clone(&full_exit_busy);
+        Rc::new(move || {
+            if let Some(window) = slot_holder.lock().unwrap().as_ref() {
+                let monitor = build_monitor_settings_state(&probe_ctrl, &full_exit_busy);
+                window.sync_monitor(&monitor);
+            }
+        })
+    };
+
+    // C33: 考试/纯净暂停模式（隐藏悬浮窗、关闭二级/对比浮窗并暂停全部监控与提醒、安静驻留托盘；再次触发一键恢复）
+    let set_clean_mode = {
+        let weak_ui = ui.as_weak();
+        let state_holder = state.clone();
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let tray_slot = tray_slot.clone();
+        let taskbar_slot = taskbar_slot.clone();
+        let settings_slot = settings_win.clone();
+        let process_slot = process_win.clone();
+        let analysis_slot = analysis_win.clone();
+        let traffic_slot = traffic_win.clone();
+        let timer = Rc::clone(&timer);
+        let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        Rc::new(move |active: bool| {
+            probe_ctrl.set_clean_paused(active);
+            {
+                let mut s = state_holder.lock();
+                s.paused = active;
+                s.clear_stutter_flash();
+            }
+            if let Some(tray) = tray_slot.lock().unwrap().as_ref() {
+                tray.set_clean_mode(active);
+            }
+            if active {
+                log::info!("纯净暂停模式：已开启（隐藏悬浮窗、关闭二级窗口并暂停全部监控）");
+                timer.stop();
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.invoke_tooltip_hover(false);
+                    let _ = ui.hide();
+                }
+                if let Some(tb) = taskbar_slot.lock().unwrap().as_ref() {
+                    let _ = tb.window().hide();
+                }
+                if let Some(sw) = settings_slot.lock().unwrap().as_ref() {
+                    sw.hide();
+                }
+                crate::process_list::close_compare_float_if_open();
+                if let Some(pw) = process_slot.lock().unwrap().take() {
+                    let _ = pw.window().hide();
+                    drop(pw);
+                    crate::process_list::release_closed_process_list_memory();
+                }
+                if let Some(aw) = analysis_slot.lock().unwrap().take() {
+                    let _ = aw.window().hide();
+                }
+                if let Some(tw) = traffic_slot.lock().unwrap().take() {
+                    let _ = tw.window().hide();
+                }
+                find_stutter_core::win32::trim_process_memory();
+            } else {
+                log::info!("纯净暂停模式：已恢复监控与悬浮窗");
+                if let Some(ui) = weak_ui.upgrade() {
+                    let mut s = state_holder.lock();
+                    overlay::apply_metrics(&ui, &mut s);
+                    drop(s);
+                    let _ = ui.show();
+                }
+                if let Some(tb) = taskbar_slot.lock().unwrap().as_ref() {
+                    let _ = tb.window().show();
+                }
+                if !probe_ctrl.in_standby() {
+                    timer.restart();
+                }
+            }
+            sync_settings_monitor();
+        })
+    };
+
+    let toggle_clean_mode = {
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let set_clean_mode = Rc::clone(&set_clean_mode);
+        Rc::new(move || {
+            let next = !probe_ctrl.is_clean_paused();
+            set_clean_mode(next);
+        })
+    };
+
+    // C33: 彻底退出模式（经 UAC 提权停止 FindStutter 后台服务并关闭 GUI，不留任何残留进程）
+    let quit_with_service = {
+        let full_exit_busy = Arc::clone(&full_exit_busy);
+        let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        Rc::new(move || {
+            if full_exit_busy.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            sync_settings_monitor();
+            let _ = std::thread::Builder::new()
+                .name("full-exit-stop-service".into())
+                .spawn(move || {
+                    let res = crate::auto_start::stop_service_via_elevation();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        finish_full_exit_on_ui_thread(res);
+                    });
+                });
+        })
+    };
+
+    {
+        let full_exit_busy = Arc::clone(&full_exit_busy);
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let on_done: Rc<dyn Fn(Result<(), String>)> = Rc::new(move |res| match res {
+            Ok(()) => {
+                log::info!("彻底退出：后台服务已停止，准备退出界面进程");
+                probe_ctrl.stop();
+                let _ = slint::quit_event_loop();
+            }
+            Err(msg) => {
+                log::warn!("彻底退出未完成: {}", msg);
+                full_exit_busy.store(false, Ordering::Release);
+                sync_settings_monitor();
+                let _ = std::thread::Builder::new()
+                    .name("full-exit-error-dialog".into())
+                    .spawn(move || {
+                        crate::window::show_error_dialog("无法彻底退出", &msg);
+                    });
+            }
+        });
+        UI_FULL_EXIT_DONE.with(|slot| *slot.borrow_mut() = Some(on_done));
+    }
+
     // 主题清单在窗口打开时从 skins 目录现读，新增皮肤不用改这里
     let open_settings = {
         let slot_holder = settings_win.clone();
         let state_holder = state.clone();
         let anchor = ui.as_weak();
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let full_exit_busy = Arc::clone(&full_exit_busy);
+        let toggle_clean_mode = Rc::clone(&toggle_clean_mode);
+        let quit_with_service = Rc::clone(&quit_with_service);
+        let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
         // 当前主题由调用方带进来，避免在这里抢 OverlayState 的锁与调用方互相等待
         Rc::new(move |active: String| {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
             let mut slot = slot_holder.lock().unwrap();
+            let monitor = build_monitor_settings_state(&probe_ctrl, &full_exit_busy);
             if let Some(window) = slot.as_ref() {
                 window.set_current(&active);
+                window.sync_monitor(&monitor);
                 window.focus_with_anchor(anchor_win);
                 return;
             }
-            match crate::settings::SettingsWindow::show(anchor_win, &active) {
+            match crate::settings::SettingsWindow::show(anchor_win, &active, &monitor) {
                 Ok(window) => {
                     let state_for_pick = state_holder.clone();
                     let weak_ui = anchor.clone();
@@ -378,6 +587,44 @@ pub fn run() -> anyhow::Result<()> {
                             }
                         }
                     });
+                    {
+                        let ctrl = Arc::clone(&probe_ctrl);
+                        let sync = Rc::clone(&sync_settings_monitor);
+                        window.on_probe_enabled_toggled(move |enabled| {
+                            ctrl.set_probe_enabled(enabled);
+                            if !skin::save_stutter_probe_prefs(ctrl.prefs()) {
+                                log::warn!("保存卡顿高频探针总开关失败");
+                            }
+                            log::info!(
+                                "设置页：卡顿高频探针 {}",
+                                if enabled { "开启" } else { "关闭" }
+                            );
+                            sync();
+                        });
+                    }
+                    {
+                        let ctrl = Arc::clone(&probe_ctrl);
+                        let sync = Rc::clone(&sync_settings_monitor);
+                        window.on_probe_ac_only_toggled(move |ac_only| {
+                            ctrl.set_probe_ac_only(ac_only);
+                            if !skin::save_stutter_probe_prefs(ctrl.prefs()) {
+                                log::warn!("保存卡顿高频探针仅插电开关失败");
+                            }
+                            log::info!(
+                                "设置页：卡顿高频探针仅插电启用 {}",
+                                if ac_only { "开启" } else { "关闭" }
+                            );
+                            sync();
+                        });
+                    }
+                    {
+                        let toggle = Rc::clone(&toggle_clean_mode);
+                        window.on_clean_mode_toggled(move || toggle());
+                    }
+                    {
+                        let quit_all = Rc::clone(&quit_with_service);
+                        window.on_quit_with_service_requested(move || quit_all());
+                    }
                     log::info!("设置窗口已打开");
                     let window_arc = std::sync::Arc::new(window);
                     let weak_closed = Arc::downgrade(&window_arc);
@@ -405,9 +652,6 @@ pub fn run() -> anyhow::Result<()> {
         })
     };
 
-    let traffic_win: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
     let traffic_win_for_event = traffic_win.clone();
     let traffic_history = Arc::new(traffic::TrafficHistory::new(std::path::PathBuf::from(
         &config.storage.db_path,
@@ -519,6 +763,8 @@ pub fn run() -> anyhow::Result<()> {
     let open_analysis_for_menu = open_analysis.clone();
     let open_process_for_menu = open_process.clone();
     let open_settings_for_menu = open_settings.clone();
+    let toggle_clean_for_menu = Rc::clone(&toggle_clean_mode);
+    let quit_service_for_menu = Rc::clone(&quit_with_service);
     ui.on_menu_requested(move |x: f32, y: f32| {
         let (paused, show_event_badge) = {
             let s = state_for_menu.lock();
@@ -535,6 +781,9 @@ pub fn run() -> anyhow::Result<()> {
                 show_event_badge,
             );
             match cmd {
+                Some(crate::window::NativeMenuCmd::ToggleCleanMode) => {
+                    toggle_clean_for_menu();
+                }
                 Some(crate::window::NativeMenuCmd::TogglePause) => {
                     let mut s = state_for_menu.lock();
                     s.paused = !s.paused;
@@ -574,8 +823,11 @@ pub fn run() -> anyhow::Result<()> {
                     open_process_for_menu(None, None);
                 }
                 Some(crate::window::NativeMenuCmd::Quit) => {
-                    log::info!("右键菜单退出");
+                    log::info!("右键菜单：仅退出界面");
                     let _ = slint::quit_event_loop();
+                }
+                Some(crate::window::NativeMenuCmd::QuitWithService) => {
+                    quit_service_for_menu();
                 }
                 Some(crate::window::NativeMenuCmd::Analysis) => {
                     open_analysis_for_menu();
@@ -599,7 +851,9 @@ pub fn run() -> anyhow::Result<()> {
 
 
     let tray: Option<std::sync::Arc<crate::tray::Tray>> =
-        match crate::tray::Tray::spawn() {
+        match crate::tray::Tray::spawn(|| {
+            let _ = slint::invoke_from_event_loop(dispatch_tray_on_ui_thread);
+        }) {
             Ok(t) => {
                 log::info!("托盘图标已创建");
                 Some(std::sync::Arc::new(t))
@@ -610,7 +864,8 @@ pub fn run() -> anyhow::Result<()> {
             }
         };
 
-    if tray.is_some() {
+    if let Some(t) = &tray {
+        *tray_slot.lock().unwrap() = Some(Arc::clone(t));
         tray_ok.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -638,7 +893,9 @@ pub fn run() -> anyhow::Result<()> {
             match crate::taskbar::TaskbarWindow::show() {
                 Ok(t) => {
                     log::info!("任务栏嵌入窗口已显示");
-                    Some(std::sync::Arc::new(t))
+                    let arc = std::sync::Arc::new(t);
+                    *taskbar_slot.lock().unwrap() = Some(Arc::clone(&arc));
+                    Some(arc)
                 }
                 Err(e) => {
                     log::warn!("任务栏嵌入窗口启动失败 ({}), 继续运行", e);
@@ -654,26 +911,42 @@ pub fn run() -> anyhow::Result<()> {
     {
         let poll_slot = Arc::downgrade(&pending_poll);
         let reader_for_thread = reader.clone();
+        let probe_ctrl_for_poll = Arc::clone(&probe_ctrl);
         let prof_thread = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
         let spawned = std::thread::Builder::new()
             .name("db-poller".into())
             .stack_size(128 * 1024)
-            .spawn(move || loop {
-                let Some(pending) = poll_slot.upgrade() else { break };
-                let t0 = std::time::Instant::now();
-                let poll = reader_for_thread.poll_light();
-                if prof_thread {
-                    let ms = t0.elapsed().as_millis();
-                    if ms >= 20 {
-                        log::info!("[PROF] 后台 poll_light {}ms", ms);
+            .spawn(move || {
+                let gate = probe_ctrl_for_poll.power_gate();
+                loop {
+                    // C31, C33: 现代待机或纯净暂停模式期间阻塞挂起，零定时唤醒
+                    if gate.in_standby() || probe_ctrl_for_poll.is_clean_paused() {
+                        match gate.wait_or_block(POLL_INTERVAL, || {
+                            gate.in_standby() || probe_ctrl_for_poll.is_clean_paused()
+                        }) {
+                            WaitOutcome::Stopped => break,
+                            WaitOutcome::ResumedFromBlock | WaitOutcome::Elapsed => {}
+                        }
                     }
-                }
+                    let Some(pending) = poll_slot.upgrade() else { break };
+                    let t0 = std::time::Instant::now();
+                    let poll = reader_for_thread.poll_light();
+                    if prof_thread {
+                        let ms = t0.elapsed().as_millis();
+                        if ms >= 20 {
+                            log::info!("[PROF] 后台 poll_light {}ms", ms);
+                        }
+                    }
 
-                *pending.lock() = Some(poll);
-                drop(pending);
-                let spent = t0.elapsed();
-                if spent < POLL_INTERVAL {
-                    std::thread::sleep(POLL_INTERVAL - spent);
+                    *pending.lock() = Some(poll);
+                    drop(pending);
+                    let wait = POLL_INTERVAL.saturating_sub(t0.elapsed());
+                    match gate.wait_or_block(wait, || {
+                        gate.in_standby() || probe_ctrl_for_poll.is_clean_paused()
+                    }) {
+                        WaitOutcome::Stopped => break,
+                        WaitOutcome::ResumedFromBlock | WaitOutcome::Elapsed => {}
+                    }
                 }
             });
 
@@ -682,7 +955,6 @@ pub fn run() -> anyhow::Result<()> {
             log::error!("db-poller 线程创建失败: {}（界面将收不到任何 DB 数据）", e);
         }
     }
-    let timer = Timer::default();
     let weak_ui = ui.as_weak();
     let state_for_tick = state.clone();
     let tray_for_tick = tray.clone();
@@ -693,6 +965,58 @@ pub fn run() -> anyhow::Result<()> {
     let open_settings_for_tray = open_settings.clone();
     let traffic_win_for_tick = traffic_win.clone();
     let open_process_for_tray = open_process.clone();
+
+    let drain_tray: Rc<dyn Fn()> = {
+        let tray_for_drain = tray_for_tick.clone();
+        let weak_ui = weak_ui.clone();
+        let state_for_drain = state_for_tick.clone();
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let toggle_clean_mode = Rc::clone(&toggle_clean_mode);
+        let open_process_for_tray = open_process_for_tray.clone();
+        let open_analysis_for_tray = open_analysis.clone();
+        let open_settings_for_tray = open_settings_for_tray.clone();
+        let quit_with_service = Rc::clone(&quit_with_service);
+        Rc::new(move || {
+            if let Some(tray) = &tray_for_drain {
+                while let Some(cmd) = tray.try_recv() {
+                    if let Some(ui) = weak_ui.upgrade() {
+                        let is_clean = probe_ctrl.is_clean_paused();
+                        crate::tray::apply_command(
+                            &ui,
+                            &state_for_drain,
+                            cmd,
+                            is_clean,
+                            || toggle_clean_mode(),
+                            || open_process_for_tray(None, None),
+                            || open_analysis_for_tray(),
+                            |id| open_settings_for_tray(id),
+                            || quit_with_service(),
+                        );
+                    }
+                }
+            }
+        })
+    };
+    UI_TRAY_DISPATCH.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&drain_tray)));
+
+    // C31, C32: 电源与现代待机变化时立即更新 UI 定时器（待机停定时器、唤醒立刻恢复）并刷新设置页探针状态
+    {
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let timer = Rc::clone(&timer);
+        let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let on_power: Rc<dyn Fn()> = Rc::new(move || {
+            if probe_ctrl.in_standby() {
+                timer.stop();
+            } else if !probe_ctrl.is_clean_paused() {
+                timer.restart();
+            }
+            sync_settings_monitor();
+        });
+        UI_POWER_SYNC.with(|slot| *slot.borrow_mut() = Some(on_power));
+        power_gate.set_on_change(|| {
+            let _ = slint::invoke_from_event_loop(sync_power_on_ui_thread);
+        });
+    }
 
     if std::env::var("FIND_STUTTER_TEST_OPEN_PROCESS").as_deref() == Ok("1") {
         let open_process_for_test = open_process.clone();
@@ -771,21 +1095,7 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
 
-            if let Some(tray) = &tray_for_tick {
-                while let Some(cmd) = tray.try_recv() {
-                    if let Some(ui) = weak_ui.upgrade() {
-                        let mut s = state_for_tick.lock();
-                        crate::tray::apply_command(
-                            &ui,
-                            &mut s,
-                            cmd,
-                            || open_process_for_tray(None, None),
-                            || open_analysis(),
-                            |id| open_settings_for_tray(id),
-                        );
-                    }
-                }
-            }
+            drain_tray();
 
 
             if let Some(ev) = watcher.try_recv() {
@@ -878,6 +1188,10 @@ pub fn run() -> anyhow::Result<()> {
     find_stutter_core::win32::trim_process_memory();
     slint::run_event_loop_until_quit()?;
 
+    probe_ctrl.stop();
+    UI_TRAY_DISPATCH.with(|slot| *slot.borrow_mut() = None);
+    UI_POWER_SYNC.with(|slot| *slot.borrow_mut() = None);
+    UI_FULL_EXIT_DONE.with(|slot| *slot.borrow_mut() = None);
 
     log::info!("事件循环已退出，GUI 进程正常结束");
     Ok(())

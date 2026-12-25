@@ -625,16 +625,19 @@ pub fn current_cpu_freq_mhz() -> Option<f32> {
     (sum > 0).then_some((sum as f32) / (count as f32))
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct RawDiskCounters {
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DriveDiskCounters {
+    pub drive_index: u32,
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub active_time_100ns: u64,
+    pub idle_time_100ns: u64,
+    pub query_time_100ns: u64,
     pub transfer_count: u64,
-    pub drive_count: u32,
 }
 
-pub fn raw_disk_counters() -> Option<RawDiskCounters> {
+// C29: 按单盘保留 idle_time/query_time，避免把多队列并发 IO 耗时累加当成 100% 磁盘繁忙，也避免空闲副盘稀释系统盘拥堵
+pub fn raw_disk_counters() -> Option<Vec<DriveDiskCounters>> {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
@@ -658,7 +661,7 @@ pub fn raw_disk_counters() -> Option<RawDiskCounters> {
         storage_manager_name: [u16; 8],
     }
 
-    let mut acc = RawDiskCounters::default();
+    let mut drives = Vec::new();
     for idx in 0..16u32 {
         let mut path = [0u16; 32];
         let s = format!("\\\\.\\PhysicalDrive{idx}");
@@ -678,7 +681,7 @@ pub fn raw_disk_counters() -> Option<RawDiskCounters> {
                 None,
             )
         }) else {
-            if idx >= 4 && acc.drive_count > 0 {
+            if idx >= 4 && !drives.is_empty() {
                 break;
             }
             continue;
@@ -701,16 +704,31 @@ pub fn raw_disk_counters() -> Option<RawDiskCounters> {
             let _ = CloseHandle(h);
         }
         if ok.is_ok() {
-            acc.drive_count += 1;
-            acc.read_bytes = acc.read_bytes.saturating_add(dp.bytes_read.max(0) as u64);
-            acc.write_bytes = acc.write_bytes.saturating_add(dp.bytes_written.max(0) as u64);
             let rw_time = (dp.read_time.max(0) as u64).saturating_add(dp.write_time.max(0) as u64);
-            acc.active_time_100ns = acc.active_time_100ns.saturating_add(rw_time);
             let ops = (dp.read_count as u64).saturating_add(dp.write_count as u64);
-            acc.transfer_count = acc.transfer_count.saturating_add(ops);
+            drives.push(DriveDiskCounters {
+                drive_index: idx,
+                read_bytes: dp.bytes_read.max(0) as u64,
+                write_bytes: dp.bytes_written.max(0) as u64,
+                active_time_100ns: rw_time,
+                idle_time_100ns: dp.idle_time.max(0) as u64,
+                query_time_100ns: dp.query_time.max(0) as u64,
+                transfer_count: ops,
+            });
         }
     }
-    (acc.drive_count > 0).then_some(acc)
+    (!drives.is_empty()).then_some(drives)
+}
+
+// C30: 去休眠单调中断时间（毫秒），休眠/待机期间暂停计数，用于区分系统真卡死与休眠唤醒
+pub fn query_unbiased_interrupt_time_ms() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
+    }
+    let mut ticks_100ns = 0u64;
+    let ok = unsafe { QueryUnbiasedInterruptTime(&mut ticks_100ns) };
+    (ok != 0).then_some(ticks_100ns / 10_000)
 }
 
 pub fn trim_process_memory() {
@@ -892,8 +910,24 @@ fn decode_utf16(arr: &[u16]) -> String {
 
 
 pub fn read_windows_events(since_unix_secs: i64, until_unix_secs: i64) -> Vec<WindowsEventRecord> {
+    read_windows_events_channels(&["System", "Application"], since_unix_secs, until_unix_secs)
+}
+
+// C29, C30: 常驻轮询关键系统事件（TDR/磁盘超时/WHEA）仅扫描 System 通道，避免每 5 秒白读 Application 日志浪费内存与 IO
+pub fn read_system_windows_events(
+    since_unix_secs: i64,
+    until_unix_secs: i64,
+) -> Vec<WindowsEventRecord> {
+    read_windows_events_channels(&["System"], since_unix_secs, until_unix_secs)
+}
+
+fn read_windows_events_channels(
+    channels: &[&str],
+    since_unix_secs: i64,
+    until_unix_secs: i64,
+) -> Vec<WindowsEventRecord> {
     let mut out = Vec::new();
-    for channel in ["System", "Application"] {
+    for &channel in channels {
         let log_name: Vec<u16> = channel.encode_utf16().chain(std::iter::once(0)).collect();
         let Ok(h) = (unsafe { OpenEventLogW(PCWSTR::null(), PCWSTR(log_name.as_ptr())) }) else {
             continue;

@@ -1,6 +1,6 @@
 [package]
 name = "find-stutter-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "find-stutter 的 agent 查询界面（ADR-0001 界面轴·agent）：JSON 输出的只读查询子命令"
 

@@ -163,8 +163,6 @@ pub fn merge_software_causes(mut ev: StutterEvent, sw: Vec<CauseKind>) -> Stutte
 
     let mut fresh: Vec<CauseKind> = Vec::new();
     for k in sw {
-
-
         if k == CauseKind::HandleHigh {
             continue;
         }
@@ -178,7 +176,18 @@ pub fn merge_software_causes(mut ev: StutterEvent, sw: Vec<CauseKind>) -> Stutte
     for k in &fresh {
         ev.causes.push(software_cause_text(*k, &ev.culprits));
     }
-    let mut software = fresh;
+    // C29, C2: 合并时必须保留原事件中已有的软件/驱动主因（如 DriverTimeout/DiskIoError），不得被其他并发软件告警抹除
+    let mut software: Vec<CauseKind> = ev
+        .cause_kinds
+        .iter()
+        .copied()
+        .filter(|k| k.is_software() && *k != CauseKind::HandleHigh)
+        .collect();
+    for k in fresh {
+        if !software.contains(&k) {
+            software.push(k);
+        }
+    }
     software.sort_by_key(|k| k.software_priority().unwrap_or(99));
     let mut resource: Vec<CauseKind> = ev
         .cause_kinds
@@ -189,9 +198,32 @@ pub fn merge_software_causes(mut ev: StutterEvent, sw: Vec<CauseKind>) -> Stutte
     resource.retain(|k| !software.contains(k));
     ev.cause_kinds = software.into_iter().chain(resource).collect();
 
-
     if let Some(top) = ev.cause_kinds.iter().find(|k| **k != CauseKind::HandleHigh) {
         ev.primary_cause = Some(*top);
     }
     ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // C29, C2: 直接捕获的显卡驱动 TDR 与其他软件告警并发时，合并逻辑不得抹除原 DriverTimeout 主因
+    #[test]
+    fn c29_c2_merge_software_causes_preserves_existing_driver_timeout() {
+        let ev = StutterEvent {
+            causes: vec!["显卡驱动 TDR 超时 (Display 4101)".into()],
+            cause_kinds: vec![CauseKind::DriverTimeout],
+            primary_cause: Some(CauseKind::DriverTimeout),
+            ..Default::default()
+        };
+        let merged = merge_software_causes(ev, vec![CauseKind::ServiceCrash]);
+        assert_eq!(merged.primary_cause, Some(CauseKind::DriverTimeout));
+        assert!(merged.cause_kinds.contains(&CauseKind::DriverTimeout));
+        assert!(merged.cause_kinds.contains(&CauseKind::ServiceCrash));
+        assert_eq!(
+            CauseKind::from_cause("显卡驱动 TDR 超时 (Display 4101)"),
+            Some(CauseKind::DriverTimeout)
+        );
+    }
 }

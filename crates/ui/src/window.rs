@@ -1116,6 +1116,26 @@ pub enum NativeMenuCmd {
     Settings = 7,
 
     ToggleEventBadge = 8,
+
+    ToggleCleanMode = 9,
+
+    QuitWithService = 10,
+}
+
+// C33: 彻底退出停服失败或 UAC 被拒时用原生弹窗明确告知，不得假装已停服退出
+pub fn show_error_dialog(title: &str, text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_TOPMOST};
+    let w_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(w_text.as_ptr()),
+            PCWSTR(w_title.as_ptr()),
+            MB_OK | MB_ICONWARNING | MB_TOPMOST,
+        );
+    }
 }
 
 
@@ -1144,7 +1164,15 @@ pub fn show_context_menu(
             }
         };
 
-        let toggle_text = if paused { "恢复监控" } else { "暂停监控" };
+        if allow_hide {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                NativeMenuCmd::ToggleCleanMode as usize,
+                wide("纯净模式（隐藏并暂停）"),
+            );
+        }
+        let toggle_text = if paused { "恢复刷新" } else { "暂停刷新" };
         let _ = AppendMenuW(hmenu, MF_STRING, NativeMenuCmd::TogglePause as usize, wide(toggle_text));
         let _ = AppendMenuW(
             hmenu,
@@ -1191,7 +1219,18 @@ pub fn show_context_menu(
                 wide("隐藏悬浮窗"),
             );
         }
-        let _ = AppendMenuW(hmenu, MF_STRING, NativeMenuCmd::Quit as usize, wide("退出"));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            NativeMenuCmd::Quit as usize,
+            wide("退出（仅关闭界面）"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            NativeMenuCmd::QuitWithService as usize,
+            wide("彻底退出（停后台服务）"),
+        );
 
 
         let pos = window.window().position();
@@ -1221,6 +1260,8 @@ pub fn show_context_menu(
             6 => Some(NativeMenuCmd::HideOverlay),
             7 => Some(NativeMenuCmd::Settings),
             8 => Some(NativeMenuCmd::ToggleEventBadge),
+            9 => Some(NativeMenuCmd::ToggleCleanMode),
+            10 => Some(NativeMenuCmd::QuitWithService),
             _ => None,
         }
     }

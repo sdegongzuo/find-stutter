@@ -4,7 +4,16 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 // 与 overlay.slint 里 Settings 的 preferred-width / preferred-height 保持一致
 const SETTINGS_LOGICAL_W: f32 = 520.0;
-const SETTINGS_LOGICAL_H: f32 = 300.0;
+const SETTINGS_LOGICAL_H: f32 = 360.0;
+
+#[derive(Debug, Clone)]
+pub struct MonitorSettingsState {
+    pub probe_enabled: bool,
+    pub probe_ac_only: bool,
+    pub probe_status_text: String,
+    pub clean_mode_active: bool,
+    pub full_exit_busy: bool,
+}
 
 pub struct SettingsWindow {
     ui: crate::Settings,
@@ -13,12 +22,17 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     // 打开设置页：由皮肤目录现读主题清单，并把当前主题标出来
-    pub fn show(anchor: Option<&slint::Window>, current_skin_id: &str) -> anyhow::Result<Self> {
+    pub fn show(
+        anchor: Option<&slint::Window>,
+        current_skin_id: &str,
+        monitor: &MonitorSettingsState,
+    ) -> anyhow::Result<Self> {
         let ui = crate::Settings::new()?;
         ui.set_version_text(SharedString::from(format!(
             "find-stutter v{}",
             env!("CARGO_PKG_VERSION")
         )));
+        sync_monitor_state(&ui, monitor);
 
         let themes: Vec<crate::ThemeOption> = crate::skin::SkinConfig::catalog()
             .iter()
@@ -118,6 +132,30 @@ impl SettingsWindow {
         self.ui.on_theme_picked(move |id: SharedString| cb(id.to_string()));
     }
 
+    pub fn on_probe_enabled_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_probe_enabled_toggled(cb);
+    }
+
+    pub fn on_probe_ac_only_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_probe_ac_only_toggled(cb);
+    }
+
+    pub fn on_clean_mode_toggled(&self, cb: impl Fn() + 'static) {
+        self.ui.on_clean_mode_toggled(cb);
+    }
+
+    pub fn on_quit_with_service_requested(&self, cb: impl Fn() + 'static) {
+        self.ui.on_quit_with_service_requested(cb);
+    }
+
+    pub fn sync_monitor(&self, monitor: &MonitorSettingsState) {
+        sync_monitor_state(&self.ui, monitor);
+    }
+
+    pub fn hide(&self) {
+        let _ = self.ui.hide();
+    }
+
     pub fn set_on_closed(&self, f: impl Fn() + 'static) {
         *self.on_closed.borrow_mut() = Some(Box::new(f));
     }
@@ -149,6 +187,14 @@ pub fn highlight(ui: &crate::Settings, id: &str) {
     if let Some(idx) = index_of(ui, id) {
         ui.set_current(idx);
     }
+}
+
+pub fn sync_monitor_state(ui: &crate::Settings, monitor: &MonitorSettingsState) {
+    ui.set_probe_enabled(monitor.probe_enabled);
+    ui.set_probe_ac_only(monitor.probe_ac_only);
+    ui.set_probe_status_text(SharedString::from(monitor.probe_status_text.as_str()));
+    ui.set_clean_mode_active(monitor.clean_mode_active);
+    ui.set_full_exit_busy(monitor.full_exit_busy);
 }
 
 fn index_of(ui: &crate::Settings, id: &str) -> Option<i32> {
@@ -234,6 +280,24 @@ mod tests {
         let ui = crate::Settings::new().expect("Settings 实例化失败");
         ui.set_version_text(slint::SharedString::from("find-stutter v0.3.0"));
         ui.set_themes(slint::ModelRc::new(slint::VecModel::from(Vec::<crate::ThemeOption>::new())));
+        // C32, C33: 同步校验监控/纯净模式页（page=2）属性注入与渲染无异常
+        let monitor = super::MonitorSettingsState {
+            probe_enabled: true,
+            probe_ac_only: true,
+            probe_status_text: "运行中（已插电）".into(),
+            clean_mode_active: false,
+            full_exit_busy: false,
+        };
+        super::sync_monitor_state(&ui, &monitor);
+        assert!(ui.get_probe_enabled());
+        assert!(ui.get_probe_ac_only());
+        ui.set_page(2);
+        let _ = ui.show();
+        sw_window.draw_if_needed(|renderer| {
+            let mut buf = vec![slint::Rgb8Pixel::default(); 520 * 300];
+            renderer.render(&mut buf, 520);
+            assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "监控页渲染为空");
+        });
         ui.set_page(1); // 切到关于页，验证 AboutSlint 署名真的渲染出来
         let _ = ui.show(); // 无头平台下 show 允许失败，set_page 已触发重绘标记
         sw_window.draw_if_needed(|renderer| {

@@ -7153,6 +7153,13 @@ fn compare_float_alive() -> bool {
     COMPARE_FLOAT.with(|slot| slot.borrow().as_ref().is_some_and(|w| w.is_alive()))
 }
 
+// C33: 进入纯净暂停模式时关闭可能置顶的对比浮窗，释放其定时采样且不在屏幕保留浮窗
+pub fn close_compare_float_if_open() {
+    COMPARE_FLOAT.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 #[derive(Clone)]
 pub struct ResourceLaunch {
     pub name: String,
