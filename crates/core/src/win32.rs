@@ -415,7 +415,7 @@ fn parse_process_table(buffer: &[u8]) -> Vec<TableProcess> {
             let end = start + buffer.len();
             let name_len = (entry.ImageName.Length / 2) as usize;
             // C4: 进程名只在系统实际返回的进程表范围内读取。
-            let name = if name_len > 0 && (start..end).contains(&address) && address % 2 == 0 {
+            let name = if name_len > 0 && (start..end).contains(&address) && address.is_multiple_of(2) {
                 let length = name_len.min((end - address) / 2);
                 String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name_ptr, length) })
             } else {
@@ -665,10 +665,8 @@ pub fn raw_disk_counters() -> Option<Vec<DriveDiskCounters>> {
     for idx in 0..16u32 {
         let mut path = [0u16; 32];
         let s = format!("\\\\.\\PhysicalDrive{idx}");
-        let mut len = 0usize;
-        for u in s.encode_utf16() {
-            path[len] = u;
-            len += 1;
+        for (len,u) in s.encode_utf16().enumerate(){
+            path[len]=u;
         }
         let Ok(h) = (unsafe {
             CreateFileW(
@@ -873,8 +871,7 @@ mod process_cpu_tests {
 
 fn for_each_module(pid: u32, mut f: impl FnMut(&MODULEENTRY32W)) -> Option<()> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) }.ok()?;
-    let mut me: MODULEENTRY32W = MODULEENTRY32W::default();
-    me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    let mut me = MODULEENTRY32W { dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32, ..Default::default() };
     let mut first = unsafe { Module32FirstW(snapshot, &mut me).is_ok() };
     while first {
         f(&me);
@@ -992,11 +989,10 @@ fn read_channel(
 
                         return out;
                     }
-                    if ts <= until_unix_secs {
-                        if let Some(ev) = parse_record(&buf[off..off + length], channel, ts, rec) {
+                    if ts <= until_unix_secs
+                        && let Some(ev) = parse_record(&buf[off..off + length], channel, ts, rec) {
                             out.push(ev);
                         }
-                    }
                     off += length;
                 }
 
@@ -1082,7 +1078,7 @@ fn read_utf16_z_at(buf: &[u8], start: usize) -> Option<(String, usize)> {
         let u = u16::from_le_bytes([buf[end], buf[end + 1]]);
         if u == 0 {
             let s = String::from_utf16_lossy(&buf[start..end]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect::<Vec<u16>>());
             return Some((s, end + 2));
@@ -1190,15 +1186,14 @@ pub fn parse_process_role(exe_path: Option<&str>, cmdline: Option<&str>) -> (Str
     if args.iter().any(|arg| arg == "--crashpad-handler") || file.to_ascii_lowercase().contains("crashpad") {
         return ("crashpad-handler".into(), Some("chromium".into()));
     }
-    if file.eq_ignore_ascii_case("svchost.exe") {
-        if let Some(group) = service_group(&args) {
+    if file.eq_ignore_ascii_case("svchost.exe")
+        && let Some(group) = service_group(&args) {
             let role = match safe_token(group) {
                 Some(name) => format!("service-host:{name}"),
                 None => "service-host".to_string(),
             };
             return (role, Some("windows-service".into()));
         }
-    }
     if exe_path.is_none() && cmdline.is_none() {
         return ("unknown".into(), None);
     }
@@ -1261,12 +1256,12 @@ fn query_command_line(handle: HANDLE) -> Option<String> {
     unsafe {
         let mut scratch = [0u8; 32];
         let mut ret = 0u32;
-        let raw = handle.0 as *mut core::ffi::c_void;
+        let raw = handle.0;
         let first = NtQueryInformationProcess(raw, CLASS, scratch.as_mut_ptr() as *mut _, scratch.len() as u32, &mut ret);
         if first >= 0 {
             return cmdline_from_buf(&scratch[..ret as usize]);
         }
-        if ret < 8 || ret > 32 * 1024 {
+        if !(8..=32 * 1024).contains(&ret) {
             return None;
         }
         let mut buf = vec![0u8; ret as usize];
@@ -1298,21 +1293,20 @@ fn cmdline_from_buf(buf: &[u8]) -> Option<String> {
     let start = buf.as_ptr() as usize;
     let end = start + buf.len();
     let addr = uni.buffer as usize;
-    if addr >= start && addr.saturating_add(chars.saturating_mul(2)) <= end && (addr - start) % 2 == 0 {
+    if addr >= start && addr.saturating_add(chars.saturating_mul(2)) <= end && (addr - start).is_multiple_of(2) {
         let slice = unsafe { std::slice::from_raw_parts(uni.buffer, chars) };
         return Some(String::from_utf16_lossy(slice));
     }
-    if addr > 0 && addr < buf.len() {
-        if let Some(text) = utf16_bytes(buf, addr, chars) {
+    if addr > 0 && addr < buf.len()
+        && let Some(text) = utf16_bytes(buf, addr, chars) {
             return Some(text);
         }
-    }
     utf16_bytes(buf, std::mem::size_of::<UnicodeString>(), chars)
 }
 
 fn utf16_bytes(buf: &[u8], offset: usize, chars: usize) -> Option<String> {
     let bytes = buf.get(offset..offset.checked_add(chars.saturating_mul(2))?)?;
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     if units.len() != chars {
         return None;
     }
@@ -1543,16 +1537,13 @@ pub fn sample_usage_context(prev_visible: &HashSet<u32>) -> UsageContextSnapshot
         let title = blank_to_none(window_title(fg));
         let minimized = unsafe { IsIconic(fg) }.as_bool();
         let pid = (pid != 0).then_some(pid);
-        if let Some(pid) = pid {
-            if let Some(title) = title.clone() {
-                if let Some((minimized_all, kept)) = by_pid.get_mut(&pid) {
-                    if !minimized {
+        if let Some(pid) = pid
+            && let Some(title) = title.clone()
+                && let Some((minimized_all, kept)) = by_pid.get_mut(&pid)
+                    && !minimized {
                         *kept = title;
                         *minimized_all = false;
                     }
-                }
-            }
-        }
         (pid, title, minimized)
     };
     let fg_exe = fg_pid.and_then(foreground_exe_name);
@@ -1872,10 +1863,7 @@ fn hot_threads_from_buffer(buffer: &[u8], pid: u32, prev: Option<&HashMap<u32, u
     }
     let mut offset = 0usize;
     let mut found = Vec::new();
-    loop {
-        let Some(data) = buffer.get(offset..offset.saturating_add(header)) else {
-            break;
-        };
+    while let Some(data)=buffer.get(offset..offset.saturating_add(header)){
         let entry = unsafe { data.as_ptr().cast::<SYSTEM_PROCESS_INFORMATION>().read_unaligned() };
         let next = entry.NextEntryOffset as usize;
         let end = if next == 0 {

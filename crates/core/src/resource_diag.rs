@@ -97,13 +97,12 @@ impl SystemHandleTrend {
     const MIN_HALF_DIFF: f64 = 1_500.0;
 
     pub fn record(&mut self, at: Instant, handles: u32) {
-        if let Some((last_at, last_val)) = self.samples.last_mut() {
-            if at.saturating_duration_since(*last_at) < Duration::from_secs(5) {
+        if let Some((last_at, last_val)) = self.samples.last_mut()
+            && at.saturating_duration_since(*last_at) < Duration::from_secs(5) {
                 *last_at = at;
                 *last_val = handles;
                 return;
             }
-        }
         self.samples.push((at, handles));
         if let Some(cutoff) = at.checked_sub(Self::WINDOW) {
             self.samples.retain(|(t, _)| *t >= cutoff);
@@ -122,15 +121,14 @@ impl SystemHandleTrend {
         base_threshold: u32,
     ) -> SystemHandleStatus {
         let ceiling = system_handle_ceiling(process_count, base_threshold);
-        if current > base_threshold {
-            if let Some((delta, per_min)) = self.detect_growth(current) {
+        if current > base_threshold
+            && let Some((delta, per_min)) = self.detect_growth(current) {
                 return SystemHandleStatus::Growing {
                     count: current,
                     delta,
                     per_min,
                 };
             }
-        }
         if current >= ceiling {
             SystemHandleStatus::HighSteady {
                 count: current,
@@ -788,12 +786,12 @@ pub fn build_diagnosis_report_with_owners(
         }
         let mut locate = find_live_process_name(rows, cls.locate_candidates);
         // C7: 已知驱动服务名时，尝试在运行中的进程里找到对应软件（如服务名与进程名一致）
-        if locate.is_none() {
-            if let Some(o) = owner {
+        if locate.is_none()
+            && let Some(o) = owner {
                 let cands = [o.service.as_str()];
                 locate = find_live_process_name(rows, &cands);
-                if locate.is_none() {
-                    if let Some(display) = o.display.as_deref() {
+                if locate.is_none()
+                    && let Some(display) = o.display.as_deref() {
                         // 显示名可能是「火绒安全软件」这类中文名，按首段/空格切分后尝试匹配
                         let token = display
                             .split([' ', '（', '('])
@@ -804,9 +802,7 @@ pub fn build_diagnosis_report_with_owners(
                             locate = find_live_process_name(rows, &[token]);
                         }
                     }
-                }
             }
-        }
         // C7: 「可关软件释放」必须真的找得到可关的运行中软件；找不到时不能继续承诺可在线释放，
         // 否则界面上只剩一句让用户去关某个不存在的后台的空建议。
         if cls.category == ActionCategory::CloseApp && locate.is_none() {
@@ -814,8 +810,8 @@ pub fn build_diagnosis_report_with_owners(
             cls.action_text = "未发现运行中的相关软件，当前没有可关闭的入口，无法在弹窗内在线释放；若占用持续偏高或开始卡顿，可重启电脑释放。".into();
         }
         let metric_str = mparts.join(" · ");
-        if let Some(loc) = locate.as_deref() {
-            if let Some(existing) = findings
+        if let Some(loc) = locate.as_deref()
+            && let Some(existing) = findings
                 .iter_mut()
                 .find(|f| f.locate_filter.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(loc)))
             {
@@ -823,7 +819,6 @@ pub fn build_diagnosis_report_with_owners(
                 existing.priority = existing.priority.max(920);
                 continue;
             }
-        }
         let base_prio = match cls.category {
             ActionCategory::CloseApp => 860,
             ActionCategory::RestartService => 840,
@@ -1149,11 +1144,10 @@ fn query_service_keys_by_pid() -> HashMap<u32, Vec<String>> {
                     if pid == 0 {
                         continue;
                     }
-                    if let Ok(key) = item.lpServiceName.to_string() {
-                        if !key.is_empty() {
+                    if let Ok(key) = item.lpServiceName.to_string()
+                        && !key.is_empty() {
                             out.entry(pid).or_default().push(key);
                         }
-                    }
                 }
             }
         }
@@ -1669,11 +1663,10 @@ fn query_active_driver_services() -> Option<HashSet<String>> {
                 let item_size = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
                 for i in 0..returned2 as usize {
                     let item = &*((base + i * item_size) as *const ENUM_SERVICE_STATUS_PROCESSW);
-                    if let Ok(key) = item.lpServiceName.to_string() {
-                        if !key.is_empty() {
+                    if let Ok(key) = item.lpServiceName.to_string()
+                        && !key.is_empty() {
                             out.insert(key.to_ascii_lowercase());
                         }
-                    }
                 }
             }
         }
@@ -1685,7 +1678,7 @@ fn query_active_driver_services() -> Option<HashSet<String>> {
 #[cfg(windows)]
 fn utf16_from_bytes(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&c| c != 0)
         .collect();

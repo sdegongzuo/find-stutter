@@ -27,11 +27,10 @@ fn log_candidates() -> Vec<PathBuf> {
     if let Some(dir) = config_dir() {
         push(dir.join(LOG_FILE));
     }
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
+    if let Ok(me) = std::env::current_exe()
+        && let Some(dir) = me.parent() {
             push(dir.join(LOG_FILE));
         }
-    }
     push(PathBuf::from(LOG_FILE));
     out
 }

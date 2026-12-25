@@ -74,6 +74,7 @@ pub struct ProcessSampler {
 
     port_cache: HashMap<u32, Vec<u16>>,
 
+    #[expect(clippy::type_complexity)]
     name_cache: HashMap<u32, (String, Option<u64>, String, Option<String>, bool)>,
 
     role_cache: HashMap<(u32, u64), Option<ChromiumRole>>,
@@ -151,11 +152,10 @@ impl ProcessNetReader {
 
 
     fn read(&mut self) -> (HashMap<u32, ProcessNetStat>, bool) {
-        if self.shm.is_none() {
-            if let Some(path) = self.db_path.as_deref() {
+        if self.shm.is_none()
+            && let Some(path) = self.db_path.as_deref() {
                 self.shm = find_stutter_core::live_shm::LiveShmReader::open(path);
             }
-        }
         if let Some(snap) = self.shm.as_ref().and_then(|r| r.read()) {
             let now = chrono::Utc::now();
             let fresh = snap.heartbeat_utc().is_some_and(|hb| {
@@ -231,6 +231,7 @@ impl ProcessNetReader {
             let Ok(rows) = rows else {
                 return (HashMap::new(), false);
             };
+            #[expect(clippy::type_complexity)]
             let mut all_rows: Vec<(u32, u64, u64, u64, u64, i64, u64, u64)> = Vec::new();
             let mut max_session: u64 = 0;
             for row in rows.flatten() {
@@ -664,11 +665,9 @@ impl ProcessSampler {
     ) -> (String, Option<String>, bool) {
         if let Some((cached_exe, cached_created, cached_display, cached_path, cached_verified)) =
             self.name_cache.get(&pid)
-        {
-            if cached_exe == exe_name && *cached_created == created_at {
+            && cached_exe == exe_name && *cached_created == created_at {
                 return (cached_display.clone(), cached_path.clone(), *cached_verified);
             }
-        }
         let verified_path = cached_process_exe_path(pid, created_at);
         let verified = verified_path.is_some();
         let exe_path = verified_path.or_else(|| system32_fallback_path(exe_name));
@@ -771,11 +770,11 @@ fn process_row_key(r: &ProcessRow) -> String {
 }
 
 /// 旧标识没有创建时间时不匹配任何真实实例（真实进程都有创建时间），避免 PID 复用串用。
-fn find_pid_row<'a>(
-    rows: &'a [ProcessRow],
+fn find_pid_row(
+    rows: &[ProcessRow],
     pid: u32,
     created: Option<u64>,
-) -> Option<&'a ProcessRow> {
+) -> Option<&ProcessRow> {
     rows.iter().find(|r| r.pid == pid && r.created_at == created)
 }
 
@@ -919,6 +918,7 @@ fn system32_fallback_path(exe_name: &str) -> Option<String> {
 
 /// 真实 exe 路径缓存：按 (PID, 创建时间) 定位实例，PID 复用不会命中旧路径。
 fn exe_path_cache() -> &'static Mutex<HashMap<(u32, u64), Option<String>>> {
+    #[expect(clippy::type_complexity)]
     static CACHE: OnceLock<Mutex<HashMap<(u32, u64), Option<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1359,7 +1359,7 @@ pub fn collect_process_tree(root: u32, rows: &[ProcessRow]) -> Vec<u32> {
         }
     }
 
-    order.sort_by(|a, b| b.1.cmp(&a.1));
+    order.sort_by_key(|a| std::cmp::Reverse(a.1));
     order.into_iter().map(|(pid, _)| pid).collect()
 }
 
@@ -2969,14 +2969,13 @@ fn variant_start_index(parts: &[String], path: &str) -> Option<usize> {
     }
     if let Some(root) = crate::app_split::install_root_of(path) {
         let lower = root.to_ascii_lowercase();
-        if let Some(label) = lower.rsplit('\\').next() {
-            if let Some(index) = parts
+        if let Some(label) = lower.rsplit('\\').next()
+            && let Some(index) = parts
                 .iter()
                 .rposition(|part| part.to_ascii_lowercase() == label)
             {
                 return Some(index);
             }
-        }
     }
     const SKIP: &[&str] = &[
         "bin",
@@ -3083,6 +3082,7 @@ fn compute_group_variants(groups: &[GroupedProcess]) -> HashMap<String, String> 
     out
 }
 
+#[expect(clippy::too_many_arguments)]
 fn group_display(
     g: &GroupedProcess,
     agg: &ProcessRow,
@@ -3504,6 +3504,7 @@ enum WorkerAction {
 }
 
 impl SharedProcessSampler {
+    #[cfg(test)]
     fn new(
         db_path: Option<PathBuf>,
         factory: SnapshotSourceFactory,
@@ -3570,6 +3571,7 @@ impl SharedProcessSampler {
         self.register(refresh_ms, false, notify)
     }
 
+    #[cfg(test)]
     fn subscribe_compare(self: &Arc<Self>, refresh_ms: u64) -> std::io::Result<SamplerSubscription> {
         let subscription = self.register(refresh_ms, true, Arc::new(|| {}));
         subscription.set_active(true)?;
@@ -3838,11 +3840,10 @@ fn run_worker(hub: Arc<SharedProcessSampler>) {
 
 
                 let mut next_wake = full_deadline.min(cpu_deadline);
-                if st.sample_now {
-                    if let Some(last) = last_sample_at {
+                if st.sample_now
+                    && let Some(last) = last_sample_at {
                         next_wake = next_wake.min(last + hub.timing.manual_gap);
                     }
-                }
                 let wait_dur = next_wake.saturating_duration_since(now);
                 if wait_dur.is_zero() {
                     continue;
@@ -4715,12 +4716,11 @@ fn trigger_smart_kill(
                         let weak_clear = ui.as_weak();
                         let gen_clear = gen_done.clone();
                         slint::Timer::single_shot(Duration::from_secs(5), move || {
-                            if gen_clear.load(Ordering::SeqCst) == seq {
-                                if let Some(ui) = weak_clear.upgrade() {
+                            if gen_clear.load(Ordering::SeqCst) == seq
+                                && let Some(ui) = weak_clear.upgrade() {
                                     ui.set_feedback_text(SharedString::new());
                                     ui.set_feedback_kind(0);
                                 }
-                            }
                         });
                     }
                 }
@@ -4741,12 +4741,11 @@ fn show_transient_feedback(
     let weak = ui.as_weak();
     let gen_ref = feedback_gen.clone();
     slint::Timer::single_shot(Duration::from_secs(4), move || {
-        if gen_ref.load(Ordering::SeqCst) == seq {
-            if let Some(ui) = weak.upgrade() {
+        if gen_ref.load(Ordering::SeqCst) == seq
+            && let Some(ui) = weak.upgrade() {
                 ui.set_feedback_text(SharedString::new());
                 ui.set_feedback_kind(0);
             }
-        }
     });
 }
 
@@ -4763,11 +4762,11 @@ pub struct ProcessListWindow {
     pinned: Arc<AtomicBool>,
     show_dev_columns: Arc<AtomicBool>,
     refresh_ms: Arc<std::sync::atomic::AtomicU64>,
-    saved_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>>,
+    saved_rect: crate::SavedWindowRect,
     subscription: SamplerSubscription,
     _timer: slint::Timer,
     id: usize,
-    on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+    on_closed: crate::CloseCallback,
 }
 
 impl ProcessListWindow {
@@ -4828,7 +4827,7 @@ impl ProcessListWindow {
         let pinned = Arc::new(AtomicBool::new(false));
         let show_dev_columns = Arc::new(AtomicBool::new(initial_dev));
         let refresh_ms_atomic = Arc::new(std::sync::atomic::AtomicU64::new(initial_refresh_ms));
-        let saved_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>> =
+        let saved_rect: crate::SavedWindowRect =
             Arc::new(Mutex::new(initial_rect));
         let feedback_gen = Arc::new(AtomicUsize::new(0));
 
@@ -4855,7 +4854,7 @@ impl ProcessListWindow {
 
         let detail_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let diag_plain_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+        let on_closed: crate::CloseCallback =
             std::rc::Rc::new(std::cell::RefCell::new(None));
 
         let weak_render = ui.as_weak();
@@ -4890,7 +4889,7 @@ impl ProcessListWindow {
         let subscription = hub.register_inactive(initial_refresh_ms, notify);
         let sub_handle = subscription.handle();
 
-        let pre_maximize_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>> =
+        let pre_maximize_rect: crate::SavedWindowRect =
             Arc::new(Mutex::new(None));
 
         let toggle_maximize = {
@@ -4995,11 +4994,10 @@ impl ProcessListWindow {
                         sort_col: sc,
                         sort_asc: sa,
                     };
-                    if st.w >= 400 && st.h >= 240 {
-                        if let Ok(json) = serde_json::to_string_pretty(&st) {
+                    if st.w >= 400 && st.h >= 240
+                        && let Ok(json) = serde_json::to_string_pretty(&st) {
                             let _ = std::fs::write(state_file_path(), json);
                         }
-                    }
                 }
             })
         };
@@ -6128,6 +6126,7 @@ impl ProcessListWindow {
         });
 
         // C7: 系统资源诊断弹窗回调（实时内核归因、复制报告、定位进程、弹窗内一键重启服务）
+        #[expect(clippy::type_complexity)]
         let run_kernel_diag: Arc<dyn Fn(&crate::ProcessList, bool) + Send + Sync> = {
             let cache_diag = cache_tick.clone();
             let shared_diag = shared.clone();
@@ -6544,21 +6543,19 @@ impl ProcessListWindow {
         let need_reveal = !self.ui.window().is_visible() || !sub.is_active();
         if need_reveal {
             reveal_process_list_window(&self.ui, &sub, &self.saved_rect, &self.pinned, avoid_overlay);
-        } else if !self.ui.get_is_maximized() {
-            if let Some(ov) = avoid_overlay {
-                if let Some(moved) =
+        } else if !self.ui.get_is_maximized()
+            && let Some(ov) = avoid_overlay
+                && let Some(moved) =
                     crate::window::ensure_window_avoids_overlay(self.ui.window(), ov)
                 {
                     *self.saved_rect.lock().unwrap() = Some(moved);
                 }
-            }
-        }
 
         crate::window::bring_to_front_ex(self.ui.window(), keep_topmost);
         self.shared.render_pending.store(false, Ordering::Release);
         render(
             &self.ui,
-            &*self.cache,
+            &self.cache,
             &self.sort,
             &self.search,
             &self.expanded,
@@ -6637,13 +6634,11 @@ fn reveal_process_list_window(
     }
     let _ = ui.show();
     crate::window::ensure_app_window_for(ui.window());
-    if !is_maximized {
-        if let Some(ov) = avoid_overlay {
-            if let Some(moved) = crate::window::ensure_window_avoids_overlay(ui.window(), ov) {
+    if !is_maximized
+        && let Some(ov) = avoid_overlay
+            && let Some(moved) = crate::window::ensure_window_avoids_overlay(ui.window(), ov) {
                 *saved_rect.lock().unwrap() = Some(moved);
             }
-        }
-    }
     let weak_refresh = ui.as_weak();
     let pin_flag = pinned.clone();
     slint::Timer::single_shot(Duration::from_millis(50), move || {
@@ -7172,6 +7167,7 @@ pub struct ResourceLaunch {
 thread_local! {
     static REVEAL_PROCESS_LIST: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    #[expect(clippy::type_complexity)]
     static OPEN_RESOURCE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(ResourceLaunch)>>> =
         const { std::cell::RefCell::new(None) };
 }

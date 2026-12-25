@@ -295,13 +295,13 @@ fn extract_native_argb_icon(
             return None;
         }
 
-        let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+        let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
         if !has_alpha {
             return None;
         }
 
         let mut rgba = vec![0u8; bgra.len()];
-        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];

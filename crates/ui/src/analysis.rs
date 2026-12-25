@@ -18,7 +18,7 @@ pub struct AnalysisWindow {
     ui: crate::Analysis,
     refresh: Arc<AnalysisRefresh>,
     current_range: Arc<Mutex<TimeRange>>,
-    on_closed: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+    on_closed: crate::CloseCallback,
     resource: Rc<RefCell<crate::resource_page::ResourcePage>>,
 }
 
@@ -49,9 +49,9 @@ impl AnalysisWindow {
         let custom_range: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let current_range: Arc<Mutex<TimeRange>> = Arc::new(Mutex::new(TimeRange::Today));
         let refresh = Arc::new(AnalysisRefresh::new(db_path.clone()));
-        let on_closed: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let on_closed: crate::CloseCallback = Rc::new(RefCell::new(None));
 
-        let pre_maximize_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>> =
+        let pre_maximize_rect: crate::SavedWindowRect =
             Arc::new(Mutex::new(None));
 
         let toggle_maximize = {
@@ -195,7 +195,8 @@ impl AnalysisWindow {
                     Some(dt) => Some(dt),
                     None => {
                         if let Some(ui) = weak_apply.upgrade() {
-                            ui.set_export_status(SharedString::from(
+                            ui.set_export_is_error(true);
+                        ui.set_export_status(SharedString::from(
                                 "开始时间格式无效，示例：2026-12-01 00:00:00",
                             ));
                         }
@@ -210,7 +211,8 @@ impl AnalysisWindow {
                     Some(dt) => Some(dt),
                     None => {
                         if let Some(ui) = weak_apply.upgrade() {
-                            ui.set_export_status(SharedString::from(
+                            ui.set_export_is_error(true);
+                        ui.set_export_status(SharedString::from(
                                 "结束时间格式无效，示例：2026-12-03 23:59:59",
                             ));
                         }
@@ -218,14 +220,14 @@ impl AnalysisWindow {
                     }
                 }
             };
-            if let (Some(s), Some(e)) = (parsed_from, parsed_to) {
-                if s > e {
+            if let (Some(s), Some(e)) = (parsed_from, parsed_to)
+                && s >= e {
                     if let Some(ui) = weak_apply.upgrade() {
+                        ui.set_export_is_error(true);
                         ui.set_export_status(SharedString::from("开始时间不能晚于结束时间"));
                     }
                     return;
                 }
-            }
             let range = TimeRange::Custom(from_s.clone(), to_s.clone());
             *custom_for_apply.lock().unwrap() = Some((from_s, to_s));
             *current_for_apply.lock().unwrap() = range.clone();
@@ -263,27 +265,37 @@ impl AnalysisWindow {
         let custom_for_export = custom_range.clone();
         let range_index_for_export = range_index.clone();
         let weak_export = ui.as_weak();
+        let exporting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         ui.on_export_csv_requested(move || {
+            if exporting.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let busy = exporting.clone();
+            let db_for_export = db_for_export.clone();
+            let weak_export = weak_export.clone();
+            if let Some(ui) = weak_export.upgrade() {
+                ui.set_export_is_error(false);
+                ui.set_export_status("正在导出…".into());
+            }
             let base = TimeRange::from_index(*range_index_for_export.lock().unwrap());
             let range = resolve_range(base, &custom_for_export.lock().unwrap());
             *current_for_export.lock().unwrap() = range.clone();
-            match export_current_range(&db_for_export, &range) {
-                Ok((path, count)) => {
-                    log::info!("卡顿分析：已导出 {} 条真实卡顿 CSV → {}", count, path);
+            std::thread::spawn(move || {
+                let result = export_current_range(&db_for_export, &range);
+                let _ = slint::invoke_from_event_loop(move || {
+                    busy.store(false, std::sync::atomic::Ordering::Release);
                     if let Some(ui) = weak_export.upgrade() {
-                        ui.set_export_status(SharedString::from(format!(
-                            "已导出 {} 条 → 桌面",
-                            count
-                        )));
+                        ui.set_export_is_error(result.is_err());
+                        ui.set_export_status(
+                            match result {
+                                Ok((_, count)) => format!("已导出 {count} 条 → 桌面"),
+                                Err(e) => format!("导出失败：{e}"),
+                            }
+                            .into(),
+                        );
                     }
-                }
-                Err(e) => {
-                    log::warn!("卡顿分析：导出 CSV 失败 ({})", e);
-                    if let Some(ui) = weak_export.upgrade() {
-                        ui.set_export_status(SharedString::from(format!("导出失败：{e}")));
-                    }
-                }
-            }
+                });
+            });
         });
 
         let weak_refresh = ui.as_weak();
@@ -376,11 +388,10 @@ impl AnalysisWindow {
             crate::window::ensure_app_window_for(self.ui.window());
             crate::window::install_native_resize(self.ui.window());
         }
-        if !self.ui.get_is_maximized() {
-            if let Some(ov) = avoid_overlay {
+        if !self.ui.get_is_maximized()
+            && let Some(ov) = avoid_overlay {
                 crate::window::ensure_window_avoids_overlay(self.ui.window(), ov);
             }
-        }
         crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());
         self.refresh
             .reload_list(&self.ui, self.current_range.lock().unwrap().clone());
@@ -484,11 +495,10 @@ impl RefreshToken {
     ) {
         let token = self.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if token.is_current() {
-                if let Some(ui) = weak.upgrade() {
+            if token.is_current()
+                && let Some(ui) = weak.upgrade() {
                     apply(&ui);
                 }
-            }
         });
     }
 }
@@ -525,6 +535,7 @@ impl AnalysisRefresh {
     }
 
     fn reload_list(self: &Arc<Self>, ui: &crate::Analysis, range: TimeRange) {
+        self.detail_queue.invalidate();
         ui.set_is_loading(true);
         let weak = ui.as_weak();
         let db = self.db.clone();
@@ -1119,7 +1130,7 @@ fn resolve_range(base: TimeRange, custom: &Option<(String, String)>) -> TimeRang
     }
 }
 
-fn export_current_range(db_path: &PathBuf, range: &TimeRange) -> anyhow::Result<(String, usize)> {
+fn export_current_range(db_path: &std::path::Path, range: &TimeRange) -> anyhow::Result<(String, usize)> {
     let dir = std::env::var("USERPROFILE")
         .map(|p| Path::new(&p).join("Desktop"))
         .ok()

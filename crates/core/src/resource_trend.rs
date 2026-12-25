@@ -343,7 +343,7 @@ fn segment_count(n: usize, precision: &str, duration_ms: i64) -> usize {
         (n / 2).clamp(4, 12).min(n)
     } else {
         let by_time = (duration_ms / 60_000).clamp(1, 12) as usize;
-        if n >= 6 { by_time.max(6).min(12).min(n) } else { n }
+        if n >= 6 { by_time.clamp(6, 12).min(n) } else { n }
     }
 }
 

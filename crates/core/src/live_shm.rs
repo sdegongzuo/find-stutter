@@ -198,6 +198,7 @@ mod platform {
             Some(Self { handle, view, db_hash })
         }
 
+        #[expect(clippy::too_many_arguments)]
         pub fn publish(
             &mut self,
             sample: &Sample,

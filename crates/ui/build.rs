@@ -97,10 +97,9 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
                 }
             }
             collect_files(root, &path, out);
-        } else if path.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
-        }
     }
 }

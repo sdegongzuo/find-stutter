@@ -105,7 +105,6 @@ struct ActorFact {
     instance_id: i64,
     subject: bool,
     exited: bool,
-    recovered: bool,
     commit: MetricNums,
     handles: MetricNums,
     threads: MetricNums,
@@ -120,7 +119,6 @@ struct EventFact {
     started_ms: i64,
     triggered_ms: i64,
     ended_ms: Option<i64>,
-    status: String,
     unattributed_handles: Option<i64>,
 }
 
@@ -243,9 +241,9 @@ pub fn investigate_json(conn: &rusqlite::Connection, q: &InvestigateQuery) -> an
         "none"
     };
 
-    if let Some(inst) = focus {
-        if let Some(eid) = q.event_id {
-            if !early_ids.is_empty() && !early_ids.contains(&inst.id) && !member_ids.iter().any(|id| early_ids.contains(id)) {
+    if let Some(inst) = focus
+        && let Some(eid) = q.event_id
+            && !early_ids.is_empty() && !early_ids.contains(&inst.id) && !member_ids.iter().any(|id| early_ids.contains(id)) {
                 conclusions.push(conclude(
                     Level::ConfirmedFact,
                     format!("实例 {} 不在异常 {eid} 的参与者里", inst.id),
@@ -257,8 +255,6 @@ pub fn investigate_json(conn: &rusqlite::Connection, q: &InvestigateQuery) -> an
                     &["resource_anomaly_actors", "process_instances"],
                 ));
             }
-        }
-    }
 
     let identity_json = process_identity(q, focus, &instances, &parents, &by_id, &selection, &member_ids);
     if let Some(note) = identity_json.get("pid_reuse_claim").and_then(|v| v.as_str()) {
@@ -352,6 +348,7 @@ pub fn investigate_json(conn: &rusqlite::Connection, q: &InvestigateQuery) -> an
     }))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn conclude(
     level: Level,
     claim: String,
@@ -487,16 +484,14 @@ fn select_focus(
 }
 
 fn filters_match(inst: &Instance, q: &InvestigateQuery) -> bool {
-    if let Some(id) = q.instance_id {
-        if inst.id != id {
+    if let Some(id) = q.instance_id
+        && inst.id != id {
             return false;
         }
-    }
-    if let Some(pid) = q.pid {
-        if inst.pid != i64::from(pid) {
+    if let Some(pid) = q.pid
+        && inst.pid != i64::from(pid) {
             return false;
         }
-    }
     if let Some(needle) = name_needle(q) {
         let name_ok = contains_ignore(&inst.name, needle);
         let exe_ok = inst.exe_path.as_deref().is_some_and(|path| {
@@ -601,10 +596,7 @@ fn build_cycles(identity: &[i64], instances: &[Instance], parents: &HashMap<i64,
     let mut roots: Vec<&Instance> = instances
         .iter()
         .filter(|inst| idset.contains(&inst.id))
-        .filter(|inst| match parents.get(&inst.id).copied() {
-            Some(ParentLink::Resolved(parent)) if idset.contains(&parent) => false,
-            _ => true,
-        })
+        .filter(|inst| !matches!(parents.get(&inst.id).copied(), Some(ParentLink::Resolved(parent)) if idset.contains(&parent)))
         .collect();
     roots.sort_by_key(|inst| (inst.first_seen, inst.created_at, inst.generation, inst.id));
     roots
@@ -700,13 +692,12 @@ fn process_identity(
             .collect();
         reuse.push(json!({"pid": pid, "instances": rows}));
     }
-    if let Some(first) = reuse.first() {
-        if let Some(pid) = first.get("pid").and_then(|v| v.as_i64()) {
+    if let Some(first) = reuse.first()
+        && let Some(pid) = first.get("pid").and_then(|v| v.as_i64()) {
             reuse_claim = Some(format!(
                 "pid {pid} 对应多个 (created_at, generation)，这些启动已按实例分开"
             ));
         }
-    }
     let focus_json = focus.map(|inst| instance_json(inst, parents.get(&inst.id).copied().unwrap_or(ParentLink::Unknown))).unwrap_or(Value::Null);
     json!({
         "match_rule": "name 按进程名或可执行文件名大小写不敏感包含。pid、instance_id 按给定值精确匹配。实例之间用 (pid, created_at, generation) 区分，同一个 pid 不会并成一条。",
@@ -776,9 +767,10 @@ fn runtime_ms(inst: &Instance) -> Option<i64> {
     (inst.last_seen >= inst.first_seen).then_some(inst.last_seen - inst.first_seen)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn launch_cycles(
     cycles: &[Cycle],
-    instances: &[Instance],
+    _instances: &[Instance],
     by_id: &HashMap<i64, &Instance>,
     parents: &HashMap<i64, ParentLink>,
     actors: &[ActorFact],
@@ -954,16 +946,14 @@ fn cycle_metric(members: &[&Instance], actors: &[ActorFact], metric: &str, metri
         let nums: Vec<MetricNums> = rows.iter().map(|actor| actor.metric(metric)).collect();
         let peak = best_peak(inst.id, nums.iter().map(|n| (n.peak, n.peak_ms)));
         let tree_peak = best_peak(inst.id, nums.iter().map(|n| (n.tree_peak, n.tree_peak_ms)));
-        if let Some(peak) = &peak {
-            if highest.as_ref().is_none_or(|cur| peak.value > cur.value) {
+        if let Some(peak) = &peak
+            && highest.as_ref().is_none_or(|cur| peak.value > cur.value) {
                 highest = Some(PeakAt { value: peak.value, at: peak.at, instance_id: inst.id });
             }
-        }
-        if let Some(tree_peak) = &tree_peak {
-            if tree.as_ref().is_none_or(|cur| tree_peak.value > cur.value) {
+        if let Some(tree_peak) = &tree_peak
+            && tree.as_ref().is_none_or(|cur| tree_peak.value > cur.value) {
                 tree = Some(PeakAt { value: tree_peak.value, at: tree_peak.at, instance_id: inst.id });
             }
-        }
         let exit_release = nums.iter().filter_map(|n| n.released_on_exit).max();
         if exit_release.is_some() {
             exit_parts.push(exit_release);
@@ -1111,6 +1101,7 @@ fn median_i64(values: &[i64]) -> Option<f64> {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn lifecycle_and_trend(
     conn: &Connection,
     q: &InvestigateQuery,
@@ -1612,16 +1603,14 @@ fn usage_context(
         if row_targets(row, &cols, members, &pids) {
             target_rows += 1;
         }
-        if let Some(col) = title_col {
-            if let Some(title) = row.get(col).and_then(|v| v.as_str()) {
-                if !title.is_empty() {
+        if let Some(col) = title_col
+            && let Some(title) = row.get(col).and_then(|v| v.as_str())
+                && !title.is_empty() {
                     titles.insert(title.to_string());
                 }
-            }
-        }
         let mut hit = false;
-        if let Some(col) = state_col {
-            if let Some(raw) = row.get(col).and_then(|v| v.as_str()) {
+        if let Some(col) = state_col
+            && let Some(raw) = row.get(col).and_then(|v| v.as_str()) {
                 if let Some(bucket) = state_bucket(raw) {
                     *counts.get_mut(bucket).expect("bucket") += 1;
                     mapped += 1;
@@ -1630,7 +1619,6 @@ fn usage_context(
                     unmapped.insert(raw.to_string());
                 }
             }
-        }
         if !hit {
             for (column, bucket) in [
                 ("foreground", "foreground"),
@@ -1715,13 +1703,11 @@ fn tally_stored_usage(row: &Record, pids: &HashSet<i64>, counts: &mut BTreeMap<&
     let target_fg = fg_pid.is_some_and(|pid| pids.contains(&pid));
     let target_windows: Vec<_> = visible.iter().filter(|item| pids.contains(&item.0)).collect();
     let mentioned = target_closed || target_fg || !target_windows.is_empty();
-    if target_fg {
-        if let Some(title) = row.get("fg_title").and_then(|v| v.as_str()) {
-            if !title.is_empty() {
+    if target_fg
+        && let Some(title) = row.get("fg_title").and_then(|v| v.as_str())
+            && !title.is_empty() {
                 titles.insert(title.to_string());
             }
-        }
-    }
     for (_, _, title) in &target_windows {
         if !title.is_empty() {
             titles.insert(title.clone());
@@ -1733,9 +1719,7 @@ fn tally_stored_usage(row: &Record, pids: &HashSet<i64>, counts: &mut BTreeMap<&
     }
     let window = if target_closed {
         "just_closed"
-    } else if target_fg && fg_minimized {
-        "minimized"
-    } else if !target_fg && !target_windows.is_empty() && target_windows.iter().all(|item| item.1) {
+    } else if (target_fg && fg_minimized) || (!target_fg && !target_windows.is_empty() && target_windows.iter().all(|item| item.1)) {
         "minimized"
     } else if target_fg {
         "foreground"
@@ -1791,6 +1775,7 @@ fn state_bucket(raw: &str) -> Option<&'static str> {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn system_and_stutter(
     conn: &Connection,
     anomaly: Option<(i64, i64)>,
@@ -2047,8 +2032,8 @@ fn other_actors(
         let nums = actor.metric(metric);
         let inst = by_id.get(&actor.instance_id);
         let same_moment = target_peak_ms.is_some() && nums.peak_ms == target_peak_ms && nums.peak.is_some();
-        if same_moment {
-            if let (Some(target), Some(other)) = (
+        if same_moment
+            && let (Some(target), Some(other)) = (
                 focus.and_then(|inst| {
                     actors.iter().filter(|row| row.instance_id == inst.id && row.event_id == actor.event_id).filter_map(|row| row.metric(metric).peak).max()
                 }),
@@ -2064,7 +2049,6 @@ fn other_actors(
                     "basis": "sum_at_shared_peak_ms",
                 }));
             }
-        }
         rows.push(json!({
             "event_id": actor.event_id,
             "instance_id": actor.instance_id,
@@ -2335,11 +2319,11 @@ fn overall_relation(relations: &[&str], no_events: bool) -> Option<&'static str>
     if no_events {
         return Some("no_stutter_observed");
     }
-    if relations.iter().any(|rel| *rel == "primary_contributor") {
+    if relations.contains(&"primary_contributor") {
         Some("primary_contributor")
-    } else if relations.iter().any(|rel| *rel == "secondary_contributor") {
+    } else if relations.contains(&"secondary_contributor") {
         Some("secondary_contributor")
-    } else if relations.iter().any(|rel| *rel == "time_correlated") {
+    } else if relations.contains(&"time_correlated") {
         Some("time_correlated")
     } else {
         None
@@ -2348,7 +2332,6 @@ fn overall_relation(relations: &[&str], no_events: bool) -> Option<&'static str>
 
 struct Culprit {
     pid: u32,
-    name: String,
     cpu: Option<f64>,
     mem: Option<f64>,
 }
@@ -2363,10 +2346,10 @@ fn parse_culprit_list(value: &Value) -> Option<Vec<Culprit>> {
     let mut out = Vec::new();
     for item in arr {
         let pid = item.get("pid").and_then(num_i64).filter(|pid| *pid >= 0 && *pid <= u32::MAX as i64)? as u32;
-        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
         let cpu = item.get("cpu_usage").and_then(num_f64).or_else(|| item.get("cpu_usage_percent").and_then(num_f64));
         let mem = item.get("mem_used_mb").and_then(num_f64);
-        out.push(Culprit { pid, name, cpu, mem });
+        out.push(Culprit { pid, cpu, mem });
     }
     Some(out)
 }
@@ -2809,13 +2792,11 @@ fn snapshot_matches(row: &Record, cols: &HashSet<String>, members: &[i64], insta
     if same_pid.is_empty() {
         return false;
     }
-    if let Some(created_col) = first_present(cols, &["created_at", "pid_start"]) {
-        if let Some(value) = row.get(created_col).and_then(num_i64) {
-            if value != 0 {
+    if let Some(created_col) = first_present(cols, &["created_at", "pid_start"])
+        && let Some(value) = row.get(created_col).and_then(num_i64)
+            && value != 0 {
                 return same_pid.iter().any(|inst| inst.created_at == value);
             }
-        }
-    }
     true
 }
 
@@ -2962,7 +2943,6 @@ fn load_actors(conn: &Connection) -> anyhow::Result<Vec<ActorFact>> {
             instance_id,
             subject: row.get("subject").and_then(num_i64).unwrap_or(0) != 0,
             exited: row.get("exited").and_then(num_i64).unwrap_or(0) != 0,
-            recovered: row.get("recovered").and_then(num_i64).unwrap_or(0) != 0,
             commit: metric_from_row(&row, "commit"),
             handles: metric_from_row(&row, "handles"),
             threads: metric_from_row(&row, "threads"),
@@ -3016,7 +2996,6 @@ fn load_events(conn: &Connection) -> anyhow::Result<Vec<EventFact>> {
             started_ms,
             triggered_ms: row.get("triggered_ms").and_then(num_i64).unwrap_or(started_ms),
             ended_ms: row.get("ended_ms").and_then(num_i64),
-            status: row.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             unattributed_handles: row.get("unattributed_handles").and_then(num_i64),
         });
     }
@@ -3214,6 +3193,7 @@ mod tests {
         conn
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn insert_instance(
         conn: &Connection,
         pid: i64,

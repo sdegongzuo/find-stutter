@@ -169,7 +169,7 @@ fn expand_targets(roots: &[u32], tree: bool) -> Vec<u32> {
             }
         }
     }
-    ordered.sort_by(|a, b| b.1.cmp(&a.1));
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
     ordered.into_iter().map(|(pid, _)| pid).collect()
 }
 

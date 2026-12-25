@@ -3406,6 +3406,7 @@ export component Analysis inherits Window {
     // C32, C33: 实时探针状态（0=运行中绿，1=电池暂停琥珀，2=关闭/暂停灰）
     in property <string> probe-status-text: "探针运行中";
     in property <int> probe-status-level: 0;
+    in-out property <bool> export-is-error: false;
     in property <string> export-status: "";
 
     in property <bool> is-loading: true;
@@ -3931,7 +3932,7 @@ export component Analysis inherits Window {
 
                             if root.export-status != "": Text {
                                 text: root.export-status;
-                                color: #067647;
+                                color: root.export-is-error ? #b42318 : #067647;
                                 font-size: 11px;
                                 font-weight: 600;
                                 vertical-alignment: center;

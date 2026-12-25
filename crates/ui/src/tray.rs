@@ -211,6 +211,7 @@ fn build_icon() -> anyhow::Result<tray_icon::Icon> {
     )?)
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn apply_command(
     ui: &Overlay,
     state: &parking_lot::Mutex<crate::overlay::OverlayState>,

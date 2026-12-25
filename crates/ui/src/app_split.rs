@@ -589,6 +589,7 @@ impl ProbeContext {
 }
 
 fn job_cache() -> std::sync::MutexGuard<'static, HashMap<(u32, Option<u64>), bool>> {
+    #[expect(clippy::type_complexity)]
     static CACHE: OnceLock<Mutex<HashMap<(u32, Option<u64>), bool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -789,10 +790,7 @@ pub fn resolve_ownership_with(
         let mut root = r.pid;
         let mut visited: HashSet<u32> = HashSet::new();
         visited.insert(cur);
-        loop {
-            let Some(cur_row) = by_pid.get(&cur) else {
-                break;
-            };
+        while let Some(cur_row)=by_pid.get(&cur){
             let p = cur_row.parent_pid;
             if p == 0 || p == cur {
                 break;
@@ -1557,12 +1555,16 @@ mod tests {
             assigned.unwrap();
             child
         };
-        let parent = spawn_job_member();
-        let child = spawn_job_member();
+        let mut parent = spawn_job_member();
+        let mut child = spawn_job_member();
         let snapshot = OnceLock::new();
         assert!(!probe_job_binding(&snapshot, child.id(), 0));
         assert!(snapshot.get().is_none());
         assert!(probe_job_binding(&snapshot, child.id(), parent.id()));
+        let _=child.kill();
+        let _=parent.kill();
+        let _=child.wait();
+        let _=parent.wait();
     }
 
     #[test]

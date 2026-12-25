@@ -19,8 +19,8 @@ impl TaskbarWindow {
                 let window = ui.window();
                 let scale = window.scale_factor();
                 let pos = window.position();
-                let new_x = pos.x + (dx as f32 * scale) as i32;
-                let new_y = pos.y + (dy as f32 * scale) as i32;
+                let new_x = pos.x + (dx * scale) as i32;
+                let new_y = pos.y + (dy * scale) as i32;
                 window.set_position(PhysicalPosition::new(new_x, new_y));
             }
         });
@@ -118,7 +118,7 @@ pub fn apply_taskbar_metrics(ui: &crate::Taskbar, state: &OverlayState) {
         crate::overlay::parse_color(&skin.label_color)
             .unwrap_or(slint::Color::from_rgb_u8(0x54, 0x6e, 0x7a)),
     );
-    ui.set_text_size(skin.font_size as f32);
+    ui.set_text_size(skin.font_size);
 
 
     if let Some(s) = &state.last_summary {

@@ -84,7 +84,7 @@ struct OpenResourcePage {
 }
 
 thread_local! {
-    static OPEN_RESOURCE_PAGE: RefCell<Option<OpenResourcePage>> = RefCell::new(None);
+    static OPEN_RESOURCE_PAGE: RefCell<Option<OpenResourcePage>> = const { RefCell::new(None) };
 }
 
 fn remember_resource_page(page: &Rc<RefCell<ResourcePage>>) -> u64 {
@@ -427,6 +427,7 @@ fn apply(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn load(db: &Path, epoch: u64, range: i32, filter: i32, lens: i32, sort: i32, search: &str, focus: Focus) -> Loaded {
     let (from_ms, to_ms) = bounds(range);
     let conn = match open_read(db) {
@@ -452,6 +453,7 @@ fn load(db: &Path, epoch: u64, range: i32, filter: i32, lens: i32, sort: i32, se
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn load_overview(
     conn: &Connection,
     epoch: u64,
@@ -548,6 +550,7 @@ fn load_overview(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn load_alert(
     conn: &Connection,
     epoch: u64,
@@ -874,6 +877,7 @@ fn load_minute_index(conn: &Connection, epoch: u64, from_ms: i64, to_ms: i64, se
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn load_app(
     conn: &Connection,
     epoch: u64,
@@ -914,11 +918,10 @@ fn load_app(
     if series.get("available") != Some(&Value::Bool(false)) {
         for point in series.get("points").and_then(|v| v.as_array()).into_iter().flatten() {
             let minute = point.get("minute_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            if let Some(prev) = prev_minute {
-                if minute - prev > 60_000 {
+            if let Some(prev) = prev_minute
+                && minute - prev > 60_000 {
                     values.push(None);
                 }
-            }
             prev_minute = Some(minute);
             let last = point.pointer("/metric/last").and_then(|v| v.as_i64());
             values.push(last.map(|v| v as f64));
@@ -971,11 +974,10 @@ fn system_chart(conn: &Connection, from_ms: i64, to_ms: i64) -> Option<slint::Sh
     let mut prev: Option<i64> = None;
     let _ = resource_store::for_each_minute(conn, from_ms, to_ms, |decoded| {
         let minute = decoded.start_ms;
-        if let Some(prev) = prev {
-            if minute - prev > 60_000 {
+        if let Some(prev) = prev
+            && minute - prev > 60_000 {
                 values.push(None);
             }
-        }
         prev = Some(minute);
         values.push(decoded.sys.handles.last.map(|v| v as f64));
     });
@@ -1629,34 +1631,29 @@ fn diag_trend_text(chain: &Value, trend: &Value, key: &str) -> String {
         || trend.get("evidence_level").and_then(|item| item.as_str()) == Some("insufficient_evidence")
         || trend.get("ok") != Some(&Value::Bool(true));
     let samples = trend.get("sample_count").and_then(|item| item.as_u64()).unwrap_or(0);
-    if samples > 0 {
-        if let Some(net) = trend.get("net_growth").and_then(|item| item.as_f64()) {
+    if samples > 0
+        && let Some(net) = trend.get("net_growth").and_then(|item| item.as_f64()) {
             parts.push(format!("净增 {}", fmt_metric_signed(key, net)));
         }
-    }
     parts.push(trend_pattern_zh(pattern));
     if insufficient {
         if let Some(summary) = trend.get("summary").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) {
             parts.push(summary.to_string());
         }
     } else {
-        if let Some(rate) = trend.get("growth_rate_per_min").and_then(|item| item.as_f64()) {
-            if rate.is_finite() && rate.abs() > f64::EPSILON {
+        if let Some(rate) = trend.get("growth_rate_per_min").and_then(|item| item.as_f64())
+            && rate.is_finite() && rate.abs() > f64::EPSILON {
                 parts.push(format!("约每分钟 {}", fmt_metric_signed(key, rate)));
             }
-        }
-        if let Some(ratio) = trend.get("reclaim_ratio").and_then(|item| item.as_f64()) {
-            if ratio >= 0.01 {
+        if let Some(ratio) = trend.get("reclaim_ratio").and_then(|item| item.as_f64())
+            && ratio >= 0.01 {
                 parts.push(format!("回收 {:.0}%", ratio * 100.0));
             }
-        }
-        if key == "cpu" {
-            if let Some(ms) = trend.get("high_duration_ms").and_then(|item| item.as_i64()) {
-                if ms > 0 {
+        if key == "cpu"
+            && let Some(ms) = trend.get("high_duration_ms").and_then(|item| item.as_i64())
+                && ms > 0 {
                     parts.push(format!("高占用 {}", fmt_span(ms)));
                 }
-            }
-        }
     }
     if parts.is_empty() { "数据不足".into() } else { parts.join(" · ") }
 }
@@ -1696,9 +1693,9 @@ fn diag_context_text(value: &Value) -> String {
             line.push_str(&format!(" · 前台窗口「{title}」"));
         }
     }
-    if let Some(samples) = value.get("samples").and_then(|item| item.as_i64()) {
-        if samples > 1 {
-            if let Some(counts) = value.get("counts") {
+    if let Some(samples) = value.get("samples").and_then(|item| item.as_i64())
+        && samples > 1
+            && let Some(counts) = value.get("counts") {
                 let mut bits = Vec::new();
                 for (key, label) in [("foreground", "前台"), ("background", "后台"), ("idle_short", "短时空闲"), ("idle_away", "离开")] {
                     let count = counts.get(key).and_then(|item| item.as_i64()).unwrap_or(0);
@@ -1711,8 +1708,6 @@ fn diag_context_text(value: &Value) -> String {
                     line.push_str(&bits.join(" / "));
                 }
             }
-        }
-    }
     line
 }
 
@@ -1742,8 +1737,8 @@ fn collect_snapshots(conn: &Connection, event_id: i64, chain: &Value, pid: Optio
     for id in ids {
         push_snapshots(conn, Some(id), None, &mut snaps);
     }
-    if snaps.is_empty() {
-        if let Some(pid) = pid {
+    if snaps.is_empty()
+        && let Some(pid) = pid {
             let mut matched = Vec::new();
             push_snapshots(conn, None, Some(pid), &mut matched);
             for snap in matched {
@@ -1753,7 +1748,6 @@ fn collect_snapshots(conn: &Connection, event_id: i64, chain: &Value, pid: Optio
                 }
             }
         }
-    }
     if let Some(pid) = pid {
         let owned: Vec<Value> = snaps
             .iter()
@@ -2081,6 +2075,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn insert_instance(conn: &Connection, id: i64, pid: i64, created: i64, name: &str, version: Option<&str>, role: Option<&str>, framework: Option<&str>) {
         conn.execute(
             "INSERT INTO process_instances (
@@ -2093,6 +2088,7 @@ mod tests {
         .unwrap();
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn insert_event(
         conn: &Connection,
         id: i64,

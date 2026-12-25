@@ -61,11 +61,10 @@ enum ParsedSpec {
 impl ParsedSpec {
     fn parse(raw: &str) -> Self {
         let s = raw.trim();
-        if let Some(rest) = s.strip_prefix("pid:").or_else(|| s.strip_prefix("PID:")) {
-            if let Ok(pid) = rest.trim().parse::<u32>() {
+        if let Some(rest) = s.strip_prefix("pid:").or_else(|| s.strip_prefix("PID:"))
+            && let Ok(pid) = rest.trim().parse::<u32>() {
                 return Self::Pid(pid);
             }
-        }
         if let Some(rest) = s.strip_prefix("proc:").or_else(|| s.strip_prefix("PROC:")) {
             return Self::Proc(rest.trim().to_string());
         }
@@ -583,6 +582,7 @@ fn build_cli_target(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn sample_targets_from_table(
     engine: &CompareEngine,
     target_specs: &HashMap<String, ParsedSpec>,

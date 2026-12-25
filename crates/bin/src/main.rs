@@ -35,11 +35,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(first) = raw_args.first() {
-        if first != "run" {
+    if let Some(first) = raw_args.first()
+        && first != "run" {
             find_stutter_ui::window::attach_parent_console_for_cli();
         }
-    }
 
 
     let cli = find_stutter::parse_args();

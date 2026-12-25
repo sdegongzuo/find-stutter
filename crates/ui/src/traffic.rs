@@ -153,8 +153,8 @@ pub struct TrafficStatsWindow {
     ui: crate::TrafficStats,
     history: Arc<TrafficHistory>,
 
-    refresh_timer: Arc<Mutex<Timer>>,
-    on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+    refresh_timer: Rc<Mutex<Timer>>,
+    on_closed: crate::CloseCallback,
 }
 
 
@@ -192,15 +192,15 @@ impl TrafficStatsWindow {
         let stats_mode: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
         let scale_mode = Arc::new(Mutex::new(ui.get_scale_mode()));
         let month: Arc<Mutex<(i32, u32)>> = Arc::new(Mutex::new(current_month()));
-        let refresh_timer: Arc<Mutex<Timer>> = Arc::new(Mutex::new(Timer::default()));
-        let on_closed: Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+        let refresh_timer: Rc<Mutex<Timer>> = Rc::new(Mutex::new(Timer::default()));
+        let on_closed: crate::CloseCallback =
             Rc::new(std::cell::RefCell::new(None));
 
 
         recompute_from_cache(&ui, &history.daily, &stats_mode, &scale_mode, &month);
         history.connect_detail(&ui);
 
-        let pre_maximize_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>> =
+        let pre_maximize_rect: crate::SavedWindowRect =
             Arc::new(Mutex::new(None));
 
         let toggle_maximize = {
@@ -508,11 +508,10 @@ impl TrafficStatsWindow {
 
             self.start_auto_refresh();
         }
-        if !self.ui.get_is_maximized() {
-            if let Some(ov) = avoid_overlay {
+        if !self.ui.get_is_maximized()
+            && let Some(ov) = avoid_overlay {
                 crate::window::ensure_window_avoids_overlay(self.ui.window(), ov);
             }
-        }
 
         crate::window::bring_to_front_ex(self.ui.window(), self.ui.get_pinned());
 
@@ -617,8 +616,8 @@ impl TrafficHistory {
 
     fn render_view(&self) {
         let view = self.view.lock().unwrap().clone();
-        if let Some(view) = view {
-            if let Some(ui) = view.ui.upgrade() {
+        if let Some(view) = view
+            && let Some(ui) = view.ui.upgrade() {
                 recompute_from_cache(
                     &ui,
                     &self.daily,
@@ -628,7 +627,6 @@ impl TrafficHistory {
                 );
                 self.render_detail(&ui);
             }
-        }
     }
 }
 

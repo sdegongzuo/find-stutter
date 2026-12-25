@@ -814,8 +814,8 @@ impl CompareEngine {
                             // 部分重叠且提供了按 PID 细粒度指标：只累加未覆盖的 PID
                             let owner = covered_by.unwrap_or_default();
                             for pm in &s.pid_metrics {
-                                if !counted_pids.contains_key(&pm.pid) {
-                                    counted_pids.insert(pm.pid, target.key.clone());
+                                if let std::collections::hash_map::Entry::Vacant(e) = counted_pids.entry(pm.pid) {
+                                    e.insert(target.key.clone());
                                     agg.cpu_pct += f64::from(pm.cpu_pct);
                                     agg.private_working_set =
                                         agg.private_working_set.saturating_add(pm.private_working_set);
@@ -1490,6 +1490,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn sample_with_pids(
         key: &str,
         alive: bool,

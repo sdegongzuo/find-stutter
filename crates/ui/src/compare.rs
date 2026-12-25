@@ -87,7 +87,7 @@ fn fmt_total(v: u64) -> String {
 }
 
 fn window_label(secs: u64) -> String {
-    if secs % 60 == 0 {
+    if secs.is_multiple_of(60) {
         format!("近 {} 分钟", secs / 60)
     } else {
         format!("近 {secs} 秒")
@@ -456,14 +456,13 @@ fn sync_compare_window_height(ui: &crate::CompareWindow) {
     if let Some((_, wt, _, wb)) = crate::window::monitor_work_area_for_window(ui.window()) {
         target_h = target_h.min((wb - wt - 16).max(400));
     }
-    if let Some((x, y, cur_w, cur_h)) = crate::window::native_rect(ui.window()) {
-        if (cur_h - target_h).abs() >= 2 || (cur_w - target_w).abs() >= 2 {
+    if let Some((x, y, cur_w, cur_h)) = crate::window::native_rect(ui.window())
+        && ((cur_h - target_h).abs() >= 2 || (cur_w - target_w).abs() >= 2) {
             let clamped = crate::window::clamp_rect_to_nearest_monitor(x, y, target_w, target_h);
             crate::window::set_window_rect(ui.window(), clamped.0, clamped.1, clamped.2, clamped.3);
             ui.window()
                 .set_size(slint::PhysicalSize::new(clamped.2 as u32, clamped.3 as u32));
         }
-    }
 }
 
 #[derive(Default)]
@@ -946,16 +945,13 @@ impl CompareFloatWindow {
                                 let shared_apply = shared_worker.clone();
                                 if slint::invoke_from_event_loop(move || {
                                     let frame = shared_apply.pending_frame.lock().take();
-                                    if let Some(frame) = frame {
-                                        if !shared_apply.closed.load(Ordering::Relaxed)
+                                    if let Some(frame) = frame
+                                        && !shared_apply.closed.load(Ordering::Relaxed)
                                             && shared_apply.epoch.load(Ordering::Acquire)
                                                 == frame.epoch
-                                        {
-                                            if let Some(ui) = weak_apply.upgrade() {
+                                            && let Some(ui) = weak_apply.upgrade() {
                                                 apply_frame(&ui, frame);
                                             }
-                                        }
-                                    }
                                 })
                                 .is_err()
                                 {
@@ -1115,6 +1111,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn sample(
         key: &str,
         alive: bool,
@@ -1391,10 +1388,10 @@ mod tests {
                 t,
                 &[
                     sample("g:chrome", true, a_cpu * 0.7, 2100 * mib, 2600 * mib, 8 * mib, (100 + i * 8) * mib, vec![100, 101]),
-                    sample("p:101", true, 5.0, 300 * mib, 350 * mib, 1 * mib, 20 * mib, vec![101]),
+                    sample("p:101", true, 5.0, 300 * mib, 350 * mib, mib, 20 * mib, vec![101]),
                     sample("g:edge", true, a_cpu * 0.3, 1200 * mib, 1500 * mib, 4 * mib, (60 + i * 4) * mib, vec![102]),
                     sample("g:code", true, b_cpu * 0.8, 1600 * mib, 2100 * mib, 2 * mib, (40 + i * 2) * mib, vec![200]),
-                    sample("p:201", node_alive, if node_alive { b_cpu * 0.2 } else { 0.0 }, 400 * mib, 520 * mib, 1 * mib, (10 + i) * mib, if node_alive { vec![201] } else { vec![] }),
+                    sample("p:201", node_alive, if node_alive { b_cpu * 0.2 } else { 0.0 }, 400 * mib, 520 * mib, mib, (10 + i) * mib, if node_alive { vec![201] } else { vec![] }),
                 ],
             );
         }
@@ -1436,7 +1433,7 @@ mod tests {
                 &[
                     sample("g:chrome", true, 24.0 + (i % 5) as f32 * 3.0, 2200 * mib, 2800 * mib, 6 * mib, 800 * mib, vec![100]),
                     sample("g:edge", true, 8.0, 900 * mib, 1100 * mib, 2 * mib, 200 * mib, vec![102]),
-                    sample("g:code", true, 18.0 + ((14 - i) % 4) as f32 * 4.0, 1800 * mib, 2300 * mib, 1 * mib, 320 * mib, vec![200]),
+                    sample("g:code", true, 18.0 + ((14 - i) % 4) as f32 * 4.0, 1800 * mib, 2300 * mib, mib, 320 * mib, vec![200]),
                     sample("g:docker", true, 12.0, 1100 * mib, 1400 * mib, 512 * 1024, 90 * mib, vec![300]),
                     sample("p:301", true, 6.0, 600 * mib, 800 * mib, 256 * 1024, 40 * mib, vec![301]),
                 ],

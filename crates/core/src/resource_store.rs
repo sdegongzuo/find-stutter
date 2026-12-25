@@ -738,11 +738,10 @@ impl InstanceWriteCache {
         }
         tx.commit()?;
         for (key, last_seen) in applied {
-            if let Some(row) = self.known.get_mut(&key) {
-                if last_seen > row.last_seen_ms {
+            if let Some(row) = self.known.get_mut(&key)
+                && last_seen > row.last_seen_ms {
                     row.last_seen_ms = last_seen;
                 }
-            }
             if self.dirty.get(&key).is_some_and(|seen| *seen <= last_seen) {
                 self.dirty.remove(&key);
             }
@@ -1128,11 +1127,10 @@ fn write_pending(
         );
     }
     *pending = failed;
-    if !written.is_empty() {
-        if let Some(tx) = ack {
+    if !written.is_empty()
+        && let Some(tx) = ack {
             let _ = tx.send(written);
         }
-    }
 }
 
 fn keep_failed_snapshots(failed: Vec<PersistSnapshot>) -> Vec<PersistSnapshot> {
@@ -1454,13 +1452,11 @@ pub fn compact_cold_minutes(conn: &Connection, now_ms: i64, max_hours: usize) ->
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .optional()?
-        {
-            if let Some(existing) = decode_hour_bundle(codec, &blob) {
+            && let Some(existing) = decode_hour_bundle(codec, &blob) {
                 for e in existing {
                     by_minute.insert(e.minute_ms, e);
                 }
             }
-        }
         {
             let mut stmt = conn.prepare(
                 "SELECT minute_ms, flags, process_count, codec, blob
@@ -1521,8 +1517,8 @@ pub fn compact_cold_minutes(conn: &Connection, now_ms: i64, max_hours: usize) ->
 }
 
 pub fn load_minute(conn: &Connection, minute_ms: i64) -> anyhow::Result<Option<DecodedMinute>> {
-    if minutes_ready(conn) {
-        if let Some((codec, blob)) = conn
+    if minutes_ready(conn)
+        && let Some((codec, blob)) = conn
             .query_row(
                 "SELECT codec, blob FROM resource_minute_blocks WHERE minute_ms = ?1",
                 [minute_ms],
@@ -1532,7 +1528,6 @@ pub fn load_minute(conn: &Connection, minute_ms: i64) -> anyhow::Result<Option<D
         {
             return Ok(decode_stored_minute(codec, &blob));
         }
-    }
     if hour_blocks_ready(conn) {
         let hour_ms = minute_ms.div_euclid(HOUR_MS) * HOUR_MS;
         if let Some((codec, blob)) = conn
@@ -1542,13 +1537,10 @@ pub fn load_minute(conn: &Connection, minute_ms: i64) -> anyhow::Result<Option<D
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .optional()?
-        {
-            if let Some(entries) = decode_hour_bundle(codec, &blob) {
-                if let Some(found) = entries.into_iter().find(|e| e.minute_ms == minute_ms) {
+            && let Some(entries) = decode_hour_bundle(codec, &blob)
+                && let Some(found) = entries.into_iter().find(|e| e.minute_ms == minute_ms) {
                     return Ok(decode_minute(&found.raw_h1));
                 }
-            }
-        }
     }
     Ok(None)
 }
@@ -1708,7 +1700,7 @@ fn upsert_proc(
 /// C2: 查询 `14:44:01`–`14:44:59` 时，这一分钟的块记在 `14:44:00`，起点早于查询起点也不能整分钟丢掉。
 /// 起点不足一分钟时不能钳成 0，否则第 0 分钟会被比较条件整段丢掉。
 pub fn minute_query_bounds(from_ms: i64, to_ms: i64) -> (i64, i64) {
-    (from_ms.checked_sub(60_000).unwrap_or(i64::MIN), to_ms)
+    (from_ms.saturating_sub(60_000), to_ms)
 }
 
 fn minute_overlaps(start_ms: i64, from_ms: i64, to_ms: i64) -> bool {
@@ -1750,31 +1742,28 @@ fn each_minute(conn: &Connection, from_ms: i64, to_ms: i64, mut visit: impl FnMu
                 while hot_idx < hot_rows.len() && hot_rows[hot_idx].0 < e.minute_ms {
                     let (_, hc, ref hb) = hot_rows[hot_idx];
                     hot_idx += 1;
-                    if let Some(minute) = decode_stored_minute(hc, hb) {
-                        if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+                    if let Some(minute) = decode_stored_minute(hc, hb)
+                        && minute_overlaps(minute.start_ms, from_ms, to_ms) {
                             n += 1;
                             visit(minute);
                         }
-                    }
                 }
-                if let Some(minute) = decode_minute(&e.raw_h1) {
-                    if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+                if let Some(minute) = decode_minute(&e.raw_h1)
+                    && minute_overlaps(minute.start_ms, from_ms, to_ms) {
                         n += 1;
                         visit(minute);
                     }
-                }
             }
         }
     }
     while hot_idx < hot_rows.len() {
         let (_, hc, ref hb) = hot_rows[hot_idx];
         hot_idx += 1;
-        if let Some(minute) = decode_stored_minute(hc, hb) {
-            if minute_overlaps(minute.start_ms, from_ms, to_ms) {
+        if let Some(minute) = decode_stored_minute(hc, hb)
+            && minute_overlaps(minute.start_ms, from_ms, to_ms) {
                 n += 1;
                 visit(minute);
             }
-        }
     }
     Ok(n)
 }
@@ -2020,29 +2009,26 @@ pub fn history_rank_json(
         }
         for tree in &minute.trees {
             let Some(entry) = merged.get_mut(&tree.root_instance) else { continue };
-            if let Some(peak) = tree.handles {
-                if entry.tree_handles.is_none_or(|v| peak >= v) {
+            if let Some(peak) = tree.handles
+                && entry.tree_handles.is_none_or(|v| peak >= v) {
                     entry.tree_handles = Some(peak);
                     entry.tree_handles_ms = tree.handles_ms;
                 }
-            }
-            if let Some(peak) = tree.commit {
-                if entry.tree_commit.is_none_or(|v| peak >= v) {
+            if let Some(peak) = tree.commit
+                && entry.tree_commit.is_none_or(|v| peak >= v) {
                     entry.tree_commit = Some(peak);
                     entry.tree_commit_ms = tree.commit_ms;
                 }
-            }
             entry.tree_skipped = entry.tree_skipped.saturating_add(tree.skipped);
         }
     })?;
     let mut rows: Vec<Value> = Vec::new();
     for (id, acc) in &merged {
         let Some(info) = meta.get(&(*id as i64)) else { continue };
-        if let Some(filter) = name {
-            if !info.name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) && info.pid.to_string() != filter {
+        if let Some(filter) = name
+            && !info.name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) && info.pid.to_string() != filter {
                 continue;
             }
-        }
         if acc.level.samples == 0 {
             continue;
         }
@@ -2119,11 +2105,10 @@ pub fn history_at_json(
     let mut children: std::collections::HashMap<(u32, i64), u32> = std::collections::HashMap::new();
     for proc in &minute.procs {
         let Some(info) = meta.get(&(proc.instance_id as i64)) else { continue };
-        if info.parent_known {
-            if let (Some(pid), Some(created)) = (info.parent_pid, info.parent_created) {
+        if info.parent_known
+            && let (Some(pid), Some(created)) = (info.parent_pid, info.parent_created) {
                 *children.entry((pid as u32, created)).or_default() += 1;
             }
-        }
     }
     let mut rows = Vec::new();
     for proc in &minute.procs {
@@ -2362,7 +2347,7 @@ fn units() -> Value {
 }
 
 fn ms_text(ms: Option<i64>) -> Value {
-    match ms.and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms)) {
+    match ms.and_then(DateTime::<Utc>::from_timestamp_millis) {
         Some(dt) => json!(dt.to_rfc3339()),
         None => Value::Null,
     }
@@ -2450,6 +2435,7 @@ pub fn events_json(conn: &Connection, filter: &EventFilter) -> anyhow::Result<Va
     for event in &mut events {
         let id = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
         // C2: 列表上的名字必须是触发主体。没有记下主体时留空，不能改用实例号最小或句柄最高的进程。
+        #[expect(clippy::type_complexity)]
         let subject: Option<(String, i64, Option<String>, Option<String>, Option<String>, Option<String>)> = if subject_known {
             let sql = format!(
                 "SELECT i.name, i.pid, {} FROM resource_anomaly_actors a
@@ -2689,14 +2675,13 @@ pub fn series_json_inner(
         "points": points.iter().map(series_point_json).collect::<Vec<_>>(),
         "system_points": system.as_ref().map(|rows| rows.iter().map(sys_point_json).collect::<Vec<_>>()),
     });
-    if chain {
-        if let Some(obj) = body.as_object_mut() {
+    if chain
+        && let Some(obj) = body.as_object_mut() {
             obj.insert("chain".into(), json!(true));
             obj.insert("chain_root_id".into(), json!(segments.first().copied().unwrap_or(id)));
             obj.insert("segment_ids".into(), json!(segments));
             obj.insert("segment_count".into(), json!(segments.len()));
         }
-    }
     Ok(body)
 }
 
@@ -2982,11 +2967,10 @@ fn chain_nodes(conn: &Connection, start_id: i64) -> anyhow::Result<Vec<ChainSeg>
         let children: Vec<i64> = stmt.query_map([key], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         for child in children {
-            if seen.insert(child) {
-                if let Some(node) = load_chain_node(conn, child)? {
+            if seen.insert(child)
+                && let Some(node) = load_chain_node(conn, child)? {
                     nodes.push(node);
                 }
-            }
         }
         index += 1;
     }
@@ -3013,12 +2997,11 @@ fn merge_metric(rows: &[(i64, Value)], prefix: &str, with_exit: bool) -> Value {
     let mut peak = None;
     let mut peak_ms = None;
     for (_, actor) in rows {
-        if let Some(value) = json_i64(actor, &format!("{prefix}/peak")) {
-            if peak.is_none_or(|current| value > current) {
+        if let Some(value) = json_i64(actor, &format!("{prefix}/peak"))
+            && peak.is_none_or(|current| value > current) {
                 peak = Some(value);
                 peak_ms = json_i64(actor, &format!("{prefix}/peak_ms"));
             }
-        }
     }
     let stored_growth = rows.iter().filter_map(|(_, actor)| json_i64(actor, &format!("{prefix}/growth"))).max();
     let growth = stored_growth.or(start.zip(peak).map(|(from, top)| top - from));
@@ -3048,13 +3031,12 @@ fn merge_tree(rows: &[(i64, Value)], path: &str) -> Value {
     let mut peak_ms = None;
     let mut growth = None;
     for (_, actor) in rows {
-        if let Some(value) = json_i64(actor, &format!("{path}/peak")) {
-            if peak.is_none_or(|current| value > current) {
+        if let Some(value) = json_i64(actor, &format!("{path}/peak"))
+            && peak.is_none_or(|current| value > current) {
                 peak = Some(value);
                 peak_ms = json_i64(actor, &format!("{path}/peak_ms"));
                 growth = json_i64(actor, &format!("{path}/growth"));
             }
-        }
     }
     json!({
         "peak": peak,
@@ -3425,14 +3407,12 @@ fn build_forest(actors: &[Value]) -> Vec<Value> {
     for (i, actor) in actors.iter().enumerate() {
         let parent_id = actor.pointer("/parent/instance_id").and_then(|v| v.as_i64());
         let self_id = actor.pointer("/identity/instance_id").and_then(|v| v.as_i64());
-        if let Some(pid) = parent_id {
-            if let Some(pidx) = actors.iter().position(|a| a.pointer("/identity/instance_id").and_then(|v| v.as_i64()) == Some(pid)) {
-                if pidx != i && self_id != Some(pid) {
+        if let Some(pid) = parent_id
+            && let Some(pidx) = actors.iter().position(|a| a.pointer("/identity/instance_id").and_then(|v| v.as_i64()) == Some(pid))
+                && pidx != i && self_id != Some(pid) {
                     child_ids[pidx].push(i);
                     continue;
                 }
-            }
-        }
         roots.push(i);
     }
     roots.into_iter().map(|i| node_json(actors, &child_ids, i)).collect()
@@ -3548,6 +3528,7 @@ fn name_hit(name: &str, pid: i64, filter: &str) -> bool {
     name.to_ascii_lowercase().contains(&needle) || pid.to_string() == needle
 }
 
+#[expect(clippy::too_many_arguments)]
 fn trend_json(
     mode: &str,
     metric: TrendMetric,
@@ -3611,23 +3592,21 @@ fn trend_for_event(conn: &Connection, event_id: i64, req: &TrendRequest<'_>, met
         if let Some(want) = req.instance_id {
             return id == Some(want);
         }
-        if let Some(want) = req.pid {
-            if pid != want as i64 {
+        if let Some(want) = req.pid
+            && pid != want as i64 {
                 return false;
             }
-        }
-        if let Some(filter) = req.name.filter(|s| !s.is_empty()) {
-            if !name_hit(name, pid, filter) {
+        if let Some(filter) = req.name.filter(|s| !s.is_empty())
+            && !name_hit(name, pid, filter) {
                 return false;
             }
-        }
         true
     }).collect();
     if !explicit {
         if let Some(subject) = actors.iter().find(|actor| actor.get("subject").and_then(|v| v.as_bool()) == Some(true)) {
             hits = vec![subject];
         } else {
-            hits.sort_by(|a, b| actor_growth(b, metric).cmp(&actor_growth(a, metric)));
+            hits.sort_by_key(|a| std::cmp::Reverse(actor_growth(a, metric)));
             hits.truncate(1);
         }
     }
@@ -3735,16 +3714,14 @@ fn trend_for_range(conn: &Connection, from_ms: i64, to_ms: i64, req: &TrendReque
         if let Some(want) = req.instance_id {
             return *id == want;
         }
-        if let Some(want) = req.pid {
-            if info.pid != want {
+        if let Some(want) = req.pid
+            && info.pid != want {
                 return false;
             }
-        }
-        if let Some(filter) = req.name.filter(|s| !s.is_empty()) {
-            if !name_hit(&info.name, info.pid as i64, filter) {
+        if let Some(filter) = req.name.filter(|s| !s.is_empty())
+            && !name_hit(&info.name, info.pid as i64, filter) {
                 return false;
             }
-        }
         true
     }).collect();
     if !explicit {
@@ -4411,8 +4388,10 @@ mod tests {
             )
             .unwrap();
         }
-        let mut storage = StorageConfig::default();
-        storage.db_path = path.display().to_string();
+        let storage = StorageConfig {
+            db_path: path.display().to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&storage).unwrap();
         let conn = Connection::open(&path).unwrap();
         let samples: i64 = conn.query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0)).unwrap();
@@ -5036,7 +5015,7 @@ mod tests {
         assert_eq!(&raw_s1[..2], b"S1");
         let live = series_json(&conn, id, None, None, None).unwrap();
         assert!(live["points"].as_array().unwrap().len() >= 3);
-        assert!(live["system_points"].as_array().unwrap().len() >= 1);
+        assert!(!live["system_points"].as_array().unwrap().is_empty());
         conn.execute(
             "UPDATE resource_anomaly_series SET codec=1, blob=?1 WHERE event_id=?2 AND instance_id=?3",
             params![raw_p1, id, process.0],
@@ -5049,7 +5028,7 @@ mod tests {
         .unwrap();
         let old = series_json(&conn, id, None, None, None).unwrap();
         assert!(old["points"].as_array().unwrap().len() >= 3);
-        assert!(old["system_points"].as_array().unwrap().len() >= 1);
+        assert!(!old["system_points"].as_array().unwrap().is_empty());
         assert!(old.get("chain").is_none());
     }
 

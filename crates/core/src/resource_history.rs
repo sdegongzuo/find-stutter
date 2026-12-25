@@ -1362,7 +1362,7 @@ mod tests {
         let ids: HashMap<_, _> = minute.procs.iter().enumerate().map(|(i, p)| (p.key, (i + 1) as u32)).collect();
         let blob = encode_minute(&minute, &ids);
         let back = decode_minute(&blob).unwrap();
-        assert!(back.complete == false);
+        assert!(!back.complete);
         assert_eq!(back.procs.len(), 2);
         assert_eq!(back.procs[0].handles.first, Some(40));
         assert_eq!(back.procs[0].handles.mean().unwrap() as i64, 40);

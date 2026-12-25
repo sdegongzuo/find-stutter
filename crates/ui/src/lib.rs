@@ -41,10 +41,14 @@ use slint::{ComponentHandle, Timer};
 use crate::overlay::OverlayState;
 use crate::reader::{DbReader, PollResult};
 
+type CloseCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+type SavedWindowRect = Arc<std::sync::Mutex<Option<(i32,i32,i32,i32)>>>;
+type ExitCallback = Rc<dyn Fn(Result<(),String>)>;
+
 thread_local! {
     static UI_TRAY_DISPATCH: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
     static UI_POWER_SYNC: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
-    static UI_FULL_EXIT_DONE: RefCell<Option<Rc<dyn Fn(Result<(), String>)>>> = RefCell::new(None);
+    static UI_FULL_EXIT_DONE: RefCell<Option<ExitCallback>> = RefCell::new(None);
 }
 
 fn dispatch_tray_on_ui_thread() {
@@ -175,11 +179,10 @@ pub fn run() -> anyhow::Result<()> {
 
 
     // 设置页选定的主题优先于 config.toml 里的默认值，换主题后重启仍沿用
-    if let Some(saved) = skin::saved_skin() {
-        if saved != config.ui.skin {
+    if let Some(saved) = skin::saved_skin()
+        && saved != config.ui.skin {
             config.ui.skin = saved;
         }
-    }
     let skin_cfg = skin::SkinConfig::load(&config.ui.skin);
     let mut initial_state = OverlayState::new(skin_cfg);
     initial_state.show_event_badge = skin::saved_show_event_badge();
@@ -211,7 +214,7 @@ pub fn run() -> anyhow::Result<()> {
     let weak_ui_for_layout = ui.as_weak();
     ui.on_layout_resized(move |logical_w, logical_h| {
         if let Some(ui) = weak_ui_for_layout.upgrade() {
-            crate::window::shift_overlay_for_size(&ui.window(), logical_w, logical_h);
+            crate::window::shift_overlay_for_size(ui.window(), logical_w, logical_h);
         }
     });
 
@@ -229,8 +232,8 @@ pub fn run() -> anyhow::Result<()> {
             let scale = window.scale_factor();
             let pos = window.position();
 
-            let new_x = pos.x + (dx as f32 * scale) as i32;
-            let new_y = pos.y + (dy as f32 * scale) as i32;
+            let new_x = pos.x + (dx * scale) as i32;
+            let new_y = pos.y + (dy * scale) as i32;
             window.set_position(PhysicalPosition::new(new_x, new_y));
         }
     });
@@ -246,11 +249,10 @@ pub fn run() -> anyhow::Result<()> {
         if !snap_enabled {
             return;
         }
-        if let Some(ui) = weak_ui_for_drag_end.upgrade() {
-            if crate::window::snap_to_work_area(&ui.window(), snap_threshold) {
+        if let Some(ui) = weak_ui_for_drag_end.upgrade()
+            && crate::window::snap_to_work_area(ui.window(), snap_threshold) {
                 log::info!("贴边吸附：已吸附到工作区边缘");
             }
-        }
     });
     #[cfg(windows)]
     tooltip::attach(&ui);
@@ -277,9 +279,9 @@ pub fn run() -> anyhow::Result<()> {
 
     let proc_db_path = std::path::PathBuf::from(&config.storage.db_path);
 
-    let process_win: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::process_list::ProcessListWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let process_win: std::rc::Rc<
+        std::sync::Mutex<Option<std::rc::Rc<crate::process_list::ProcessListWindow>>>,
+    > = std::rc::Rc::new(std::sync::Mutex::new(None));
     // C5: 统一复用单一「进程详情」主窗口，任何入口唤起都直接找回并带到最前，避免生成多个被压住的重复窗口
     let open_process = {
         let slot_holder = process_win.clone();
@@ -310,7 +312,7 @@ pub fn run() -> anyhow::Result<()> {
                     if let Some(name) = current_name {
                         window.navigate_current_process(name, anchor_win);
                     }
-                    let window_arc = Arc::new(window);
+                    let window_arc = Rc::new(window);
                     let closed_id = window_arc.id();
                     let slot_for_close = slot_holder.clone();
                     window_arc.set_on_closed(move || {
@@ -339,22 +341,22 @@ pub fn run() -> anyhow::Result<()> {
         Rc::new(move || open_process(None, None))
     });
 
-    let analysis_win: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let analysis_win: std::rc::Rc<
+        std::sync::Mutex<Option<std::rc::Rc<crate::analysis::AnalysisWindow>>>,
+    > = std::rc::Rc::new(std::sync::Mutex::new(None));
 
-    let settings_win: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::settings::SettingsWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let traffic_win: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::traffic::TrafficStatsWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let settings_win: std::rc::Rc<
+        std::sync::Mutex<Option<std::rc::Rc<crate::settings::SettingsWindow>>>,
+    > = std::rc::Rc::new(std::sync::Mutex::new(None));
+    let traffic_win: std::rc::Rc<
+        std::sync::Mutex<Option<std::rc::Rc<crate::traffic::TrafficStatsWindow>>>,
+    > = std::rc::Rc::new(std::sync::Mutex::new(None));
 
-    let tray_slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::tray::Tray>>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let taskbar_slot: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<crate::taskbar::TaskbarWindow>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let tray_slot: std::rc::Rc<std::sync::Mutex<Option<std::rc::Rc<crate::tray::Tray>>>> =
+        std::rc::Rc::new(std::sync::Mutex::new(None));
+    let taskbar_slot: std::rc::Rc<
+        std::sync::Mutex<Option<std::rc::Rc<crate::taskbar::TaskbarWindow>>>,
+    > = std::rc::Rc::new(std::sync::Mutex::new(None));
     let timer = Rc::new(Timer::default());
 
     let sync_settings_monitor = {
@@ -369,11 +371,10 @@ pub fn run() -> anyhow::Result<()> {
                 let mut s = state_holder.lock();
                 s.probe_pause_hint = probe_ctrl.paused_hint();
                 let show = s.show_event_badge;
-                if !probe_ctrl.is_clean_paused() {
-                    if let Some(ui) = weak_ui.upgrade() {
+                if !probe_ctrl.is_clean_paused()
+                    && let Some(ui) = weak_ui.upgrade() {
                         overlay::apply_metrics(&ui, &mut s);
                     }
-                }
                 show
             };
             let monitor =
@@ -401,7 +402,13 @@ pub fn run() -> anyhow::Result<()> {
         let traffic_slot = traffic_win.clone();
         let timer = Rc::clone(&timer);
         let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let previous=std::cell::Cell::new((false,false));
         Rc::new(move |active: bool| {
+            if active==probe_ctrl.is_clean_paused(){return;}
+            if active{
+                previous.set((weak_ui.upgrade().is_some_and(|ui|ui.window().is_visible()),
+                    taskbar_slot.lock().unwrap().as_ref().is_some_and(|tb|tb.window().is_visible())));
+            }
             probe_ctrl.set_clean_paused(active);
             {
                 let mut s = state_holder.lock();
@@ -439,13 +446,13 @@ pub fn run() -> anyhow::Result<()> {
                 find_stutter_core::win32::trim_process_memory();
             } else {
                 log::info!("纯净暂停模式：已恢复监控与悬浮窗");
-                if let Some(ui) = weak_ui.upgrade() {
+                if previous.get().0 && let Some(ui) = weak_ui.upgrade() {
                     let mut s = state_holder.lock();
                     overlay::apply_metrics(&ui, &mut s);
                     drop(s);
                     let _ = ui.show();
                 }
-                if let Some(tb) = taskbar_slot.lock().unwrap().as_ref() {
+                if previous.get().1 && let Some(tb) = taskbar_slot.lock().unwrap().as_ref() {
                     let _ = tb.window().show();
                 }
                 if !probe_ctrl.in_standby() {
@@ -611,8 +618,8 @@ pub fn run() -> anyhow::Result<()> {
                         window.on_quit_with_service_requested(move || quit_all());
                     }
                     log::info!("设置窗口已打开");
-                    let window_arc = std::sync::Arc::new(window);
-                    let weak_closed = Arc::downgrade(&window_arc);
+                    let window_arc = std::rc::Rc::new(window);
+                    let weak_closed = Rc::downgrade(&window_arc);
                     let slot_for_close = slot_holder.clone();
                     window_arc.set_on_closed(move || {
                         let slot_drop = slot_for_close.clone();
@@ -620,14 +627,12 @@ pub fn run() -> anyhow::Result<()> {
                         slint::Timer::single_shot(Duration::from_millis(10), move || {
                             let mut guard = slot_drop.lock().unwrap();
                             if let (Some(cur), Some(target)) = (guard.as_ref(), weak_ref.upgrade())
-                            {
-                                if Arc::ptr_eq(cur, &target) {
+                                && Rc::ptr_eq(cur, &target) {
                                     *guard = None;
                                     drop(target);
                                     drop(guard);
                                     find_stutter_core::win32::trim_process_memory();
                                 }
-                            }
                         });
                     });
                     *slot = Some(window_arc);
@@ -673,8 +678,8 @@ pub fn run() -> anyhow::Result<()> {
                             sw.select_page(crate::settings::SettingsWindow::PAGE_MONITOR);
                         }
                     });
-                    let window_arc = Arc::new(window);
-                    let weak_closed = Arc::downgrade(&window_arc);
+                    let window_arc = Rc::new(window);
+                    let weak_closed = Rc::downgrade(&window_arc);
                     let slot_for_close = slot_holder.clone();
                     window_arc.set_on_closed(move || {
                         let slot_drop = slot_for_close.clone();
@@ -682,14 +687,12 @@ pub fn run() -> anyhow::Result<()> {
                         slint::Timer::single_shot(Duration::from_millis(10), move || {
                             let mut guard = slot_drop.lock().unwrap();
                             if let (Some(cur), Some(target)) = (guard.as_ref(), weak_ref.upgrade())
-                            {
-                                if Arc::ptr_eq(cur, &target) {
+                                && Rc::ptr_eq(cur, &target) {
                                     *guard = None;
                                     drop(target);
                                     drop(guard);
                                     find_stutter_core::win32::trim_process_memory();
                                 }
-                            }
                         });
                     });
                     log::info!("卡顿分析窗口已打开");
@@ -778,8 +781,8 @@ pub fn run() -> anyhow::Result<()> {
                     anchor_win,
                 ) {
                     Ok(w) => {
-                        let window_arc = std::sync::Arc::new(w);
-                        let weak_closed = Arc::downgrade(&window_arc);
+                        let window_arc = std::rc::Rc::new(w);
+                        let weak_closed = Rc::downgrade(&window_arc);
                         let slot_for_close = traffic_win_for_event.clone();
                         let history_for_close = history.clone();
                         window_arc.set_on_closed(move || {
@@ -790,15 +793,13 @@ pub fn run() -> anyhow::Result<()> {
                                 let mut guard = slot_drop.lock().unwrap();
                                 if let (Some(cur), Some(target)) =
                                     (guard.as_ref(), weak_ref.upgrade())
-                                {
-                                    if Arc::ptr_eq(cur, &target) {
+                                    && Rc::ptr_eq(cur, &target) {
                                         *guard = None;
                                         drop(target);
                                         drop(guard);
                                         hist.release_memory();
                                         find_stutter_core::win32::trim_process_memory();
                                     }
-                                }
                             });
                         });
                         *guard = Some(window_arc);
@@ -902,13 +903,13 @@ pub fn run() -> anyhow::Result<()> {
     });
 
 
-    let tray: Option<std::sync::Arc<crate::tray::Tray>> =
+    let tray: Option<std::rc::Rc<crate::tray::Tray>> =
         match crate::tray::Tray::spawn(|| {
             let _ = slint::invoke_from_event_loop(dispatch_tray_on_ui_thread);
         }) {
             Ok(t) => {
                 log::info!("托盘图标已创建");
-                Some(std::sync::Arc::new(t))
+                Some(std::rc::Rc::new(t))
             }
             Err(e) => {
                 log::warn!("托盘图标启动失败 ({}), 继续运行", e);
@@ -917,7 +918,7 @@ pub fn run() -> anyhow::Result<()> {
         };
 
     if let Some(t) = &tray {
-        *tray_slot.lock().unwrap() = Some(Arc::clone(t));
+        *tray_slot.lock().unwrap() = Some(Rc::clone(t));
         tray_ok.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -940,13 +941,13 @@ pub fn run() -> anyhow::Result<()> {
     });
 
 
-    let taskbar: Option<std::sync::Arc<crate::taskbar::TaskbarWindow>> =
+    let taskbar: Option<std::rc::Rc<crate::taskbar::TaskbarWindow>> =
         if config.ui.taskbar {
             match crate::taskbar::TaskbarWindow::show() {
                 Ok(t) => {
                     log::info!("任务栏嵌入窗口已显示");
-                    let arc = std::sync::Arc::new(t);
-                    *taskbar_slot.lock().unwrap() = Some(Arc::clone(&arc));
+                    let arc = std::rc::Rc::new(t);
+                    *taskbar_slot.lock().unwrap() = Some(Rc::clone(&arc));
                     Some(arc)
                 }
                 Err(e) => {
@@ -1121,9 +1122,9 @@ pub fn run() -> anyhow::Result<()> {
                 return;
             }
             let prof_t0 = std::time::Instant::now();
-            let prof_poll;
-            let prof_state;
-            let prof_push;
+
+
+
 
 
             if let Some(ui) = weak_ui.upgrade() {
@@ -1185,15 +1186,15 @@ pub fn run() -> anyhow::Result<()> {
 
             let prof_a = std::time::Instant::now();
             let latest = pending_poll.lock().take();
-            prof_poll = prof_a.elapsed().as_millis();
+            let prof_poll = prof_a.elapsed().as_millis();
 
             let prof_b = std::time::Instant::now();
-            if let Some(poll) = &latest {
-                if !paused {
+            if let Some(poll) = &latest
+                && !paused {
                     let mut s = state_for_tick.lock();
                     s.update_from_poll(poll);
-                    if let Some(ev) = &poll.event {
-                        if crate::notify::should_notify(
+                    if let Some(ev) = &poll.event
+                        && crate::notify::should_notify(
                             s.last_notified_at,
                             ev,
                             &config.notifications,
@@ -1201,10 +1202,8 @@ pub fn run() -> anyhow::Result<()> {
                             s.last_notified_at = Some(ev.timestamp);
                             crate::notify::show_stutter_notification(ev);
                         }
-                    }
                 }
-            }
-            prof_state = prof_b.elapsed().as_millis();
+            let prof_state = prof_b.elapsed().as_millis();
 
             let prof_c = std::time::Instant::now();
             if !paused {
@@ -1220,7 +1219,7 @@ pub fn run() -> anyhow::Result<()> {
                 let mut s = state_for_tick.lock();
                 overlay::apply_metrics(&ui, &mut s);
             }
-            prof_push = prof_c.elapsed().as_millis();
+            let prof_push = prof_c.elapsed().as_millis();
             if prof_tick {
                 let total = prof_t0.elapsed().as_millis();
                 if total >= 5 {

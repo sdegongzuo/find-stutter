@@ -106,7 +106,7 @@ impl ConfigWatcher {
             return None;
         }
         st.tick = st.tick.wrapping_add(1);
-        if st.tick % 2 != 0 {
+        if !st.tick.is_multiple_of(2) {
             return None;
         }
         let cur_cfg = file_mtime(&st.config_path);

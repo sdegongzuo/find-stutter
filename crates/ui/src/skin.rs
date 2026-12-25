@@ -249,7 +249,7 @@ fn skin_roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from("skins"));
     if let Ok(me) = std::env::current_exe() {
         let mut dir = me.parent().map(|p| p.to_path_buf());
-        // 从 exe 所在目录逐级向上找，双击启动（cwd 在 targetelease）时也能找到仓库里的皮肤
+        // 从 exe 所在目录逐级向上找，双击启动（cwd 在 target\release）时也能找到仓库里的皮肤
         for _ in 0..5 {
             let Some(d) = dir else { break };
             roots.push(d.join("skins"));
@@ -333,9 +333,7 @@ impl SkinConfig {
             skin.corner_right_file = resolve_embedded_asset(emb, &skin.corner_right);
             return skin;
         }
-        let mut skin = Self::default();
-        skin.id = name.to_string();
-        skin
+        Self { id: name.to_string(), ..Default::default() }
     }
 
     // C28: 合并磁盘皮肤与内嵌皮肤并去重排序，无外部 skins/ 目录时仍列出全部内置皮肤
@@ -434,7 +432,7 @@ fn write_preferences(prefs: &Preferences) -> bool {
     if std::fs::write(&tmp, json).is_err() {
         return false;
     }
-    std::fs::rename(&tmp, &path).is_ok()
+    std::fs::rename(&tmp, &path).inspect_err(|_|{let _=std::fs::remove_file(&tmp);}).is_ok()
 }
 
 // C28: 已保存主题需同时识别磁盘皮肤与内嵌皮肤，无外部 skins/ 目录时不丢失用户选择

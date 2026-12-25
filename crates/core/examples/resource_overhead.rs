@@ -103,8 +103,7 @@ fn filetime(value: FILETIME) -> u64 {
 }
 
 fn mem() -> (usize, usize, u32) {
-    let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
-    info.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut info = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     unsafe {
         let _ = GetProcessMemoryInfo(
             GetCurrentProcess(),

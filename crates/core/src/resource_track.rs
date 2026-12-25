@@ -637,7 +637,7 @@ impl ResourceTracker {
     }
 
     pub fn feed_history(&self, hist: &mut MinuteHistory) -> Option<crate::resource_history::ClosedMinute> {
-        let Some(ts) = self.last_ts else { return None };
+        let ts = self.last_ts?;
         let mut gone = Vec::new();
         for slot in &self.slots {
             if slot.free {
@@ -684,7 +684,7 @@ impl ResourceTracker {
             ts_ms: ts,
             gap: self.last_gap,
             procs,
-            sys_handles: sys.and_then(|s| s.handles).map(|v| u64::from(v)),
+            sys_handles: sys.and_then(|s| s.handles).map(u64::from),
             sys_avail: sys.and_then(|s| s.avail),
             sys_commit: sys.and_then(|s| s.commit),
         })
@@ -792,11 +792,10 @@ impl ResourceTracker {
             if !known {
                 continue;
             }
-            if let Some(created) = parent_created_at {
-                if (InstKey { pid, created_at: created, generation: 0 }) == key {
+            if let Some(created) = parent_created_at
+                && (InstKey { pid, created_at: created, generation: 0 }) == key {
                     continue;
                 }
-            }
             self.slots[idx].parent_pid = parent_pid;
             self.slots[idx].parent_created_at = parent_created_at;
             self.slots[idx].parent_known = true;
@@ -926,8 +925,8 @@ impl ResourceTracker {
         slot.exited = false;
         slot.max_handles = slot.max_handles.max(row.handle_count);
         slot.max_commit = slot.max_commit.max(row.commit_bytes);
-        if let Some(back) = slot.points.back_mut() {
-            if back.ts_ms == ts {
+        if let Some(back) = slot.points.back_mut()
+            && back.ts_ms == ts {
                 let gap_before = gap || back.gap_before();
                 *back = Pt::new(
                     ts,
@@ -943,7 +942,6 @@ impl ResourceTracker {
                 );
                 return;
             }
-        }
         let pt = Pt::new(
             ts,
             cpu,
@@ -974,8 +972,8 @@ impl ResourceTracker {
     }
 
     fn push_sys(&mut self, input: &IngestInput<'_>, gap: bool) {
-        if let Some(back) = self.sys.back_mut() {
-            if back.ts_ms == input.ts_ms {
+        if let Some(back) = self.sys.back_mut()
+            && back.ts_ms == input.ts_ms {
                 back.handles = input.sys_handles;
                 back.avail = input.sys_avail_bytes;
                 back.commit = input.sys_commit_bytes;
@@ -983,7 +981,6 @@ impl ResourceTracker {
                 back.gap_before = gap || back.gap_before;
                 return;
             }
-        }
         self.sys.push_back(SysKeep {
             ts_ms: input.ts_ms,
             handles: input.sys_handles,
@@ -1086,8 +1083,8 @@ impl ResourceTracker {
                 });
             }
         }
-        if let Some((delta, span)) = self.sys_delta(|s| s.avail.map(|v| v as i64), now, cfg.system_avail_window_ms) {
-            if span >= 1000 && -delta >= cfg.system_avail_drop_bytes as i64 {
+        if let Some((delta, span)) = self.sys_delta(|s| s.avail.map(|v| v as i64), now, cfg.system_avail_window_ms)
+            && span >= 1000 && -delta >= cfg.system_avail_drop_bytes as i64 {
                 let actors = self.top_commit_gainers(now, cfg.system_avail_window_ms);
                 triggers.push(Trigger {
                     pattern: Pattern::Spike,
@@ -1101,7 +1098,6 @@ impl ResourceTracker {
                     unattributed: None,
                 });
             }
-        }
         let keys: Vec<InstKey> = self.live.keys().copied().collect();
         let mut process_hit: HashSet<InstKey> = HashSet::new();
         let mut commit_hit: HashSet<InstKey> = HashSet::new();
@@ -1121,17 +1117,15 @@ impl ResourceTracker {
                     triggers.push(self.process_trigger(key, Pattern::Spike, "process_handles", cfg.process_handle_window_ms, delta));
                 }
             }
-            if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_commit_window_ms, |p| p.commit() as i64) {
-                if span >= 1000 && delta >= cfg.process_commit_growth_bytes as i64 {
+            if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_commit_window_ms, |p| p.commit() as i64)
+                && span >= 1000 && delta >= cfg.process_commit_growth_bytes as i64 {
                     commit_hit.insert(key);
                     triggers.push(self.process_trigger(key, Pattern::Spike, "process_commit", cfg.process_commit_window_ms, delta));
                 }
-            }
-            if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_thread_window_ms, |p| p.threads as i64) {
-                if span >= 1000 && delta >= cfg.process_thread_growth as i64 && !system {
+            if let Some((delta, span)) = self.slot_delta(idx, now, cfg.process_thread_window_ms, |p| p.threads as i64)
+                && span >= 1000 && delta >= cfg.process_thread_growth as i64 && !system {
                     triggers.push(self.process_trigger(key, Pattern::Spike, "process_threads", cfg.process_thread_window_ms, delta));
                 }
-            }
             let up_h = self.slots[idx].up_handles;
             let up_c = self.slots[idx].up_commit;
             let up_t = self.slots[idx].up_threads;
@@ -1155,9 +1149,9 @@ impl ResourceTracker {
         }
         let roots = self.group_roots();
         for (root, members) in roots {
-            if !members.iter().any(|k| process_hit.contains(k)) {
-                if let Some(delta) = self.tree_handle_delta(&members, now, cfg.process_handle_window_ms) {
-                    if delta >= cfg.app_handle_growth as i64 {
+            if !members.iter().any(|k| process_hit.contains(k))
+                && let Some(delta) = self.tree_handle_delta(&members, now, cfg.process_handle_window_ms)
+                    && delta >= cfg.app_handle_growth as i64 {
                         let actors = self.group_actors(root, &members);
                         triggers.push(Trigger {
                             pattern: Pattern::Spike,
@@ -1171,11 +1165,9 @@ impl ResourceTracker {
                             unattributed: None,
                         });
                     }
-                }
-            }
-            if !members.iter().any(|k| commit_hit.contains(k)) {
-                if let Some(delta) = self.tree_commit_delta(&members, now, cfg.process_commit_window_ms) {
-                    if delta >= cfg.app_commit_growth_bytes as i64 {
+            if !members.iter().any(|k| commit_hit.contains(k))
+                && let Some(delta) = self.tree_commit_delta(&members, now, cfg.process_commit_window_ms)
+                    && delta >= cfg.app_commit_growth_bytes as i64 {
                         let actors = self.group_actors(root, &members);
                         triggers.push(Trigger {
                             pattern: Pattern::Spike,
@@ -1189,8 +1181,6 @@ impl ResourceTracker {
                             unattributed: None,
                         });
                     }
-                }
-            }
         }
         triggers
     }
@@ -1529,16 +1519,14 @@ impl ResourceTracker {
         if trig.unattributed.is_some() {
             self.events[idx].unattributed_handles = trig.unattributed;
         }
-        if let Some(root) = trig.root {
-            if !self.events[idx].roots.contains(&root) {
+        if let Some(root) = trig.root
+            && !self.events[idx].roots.contains(&root) {
                 self.events[idx].roots.push(root);
             }
-        }
-        if let Some(subject) = trig.subject {
-            if !self.events[idx].subjects.contains(&subject) {
+        if let Some(subject) = trig.subject
+            && !self.events[idx].subjects.contains(&subject) {
                 self.events[idx].subjects.push(subject);
             }
-        }
         if new_started < old_started {
             self.events[idx].started_ms = new_started;
             let sys_points: Vec<SysSeriesPoint> = self
@@ -1572,13 +1560,12 @@ impl ResourceTracker {
                 .collect();
             self.events[idx].sys = sys_points;
             for (key, points) in older {
-                if let Some(actor) = self.events[idx].actors.iter_mut().find(|a| a.key == key) {
-                    if !points.is_empty() {
+                if let Some(actor) = self.events[idx].actors.iter_mut().find(|a| a.key == key)
+                    && !points.is_empty() {
                         let mut merged = points;
                         merged.append(&mut actor.series);
                         actor.series = merged;
                     }
-                }
             }
         }
         let keys = self.trigger_actor_order(trig);
@@ -1928,12 +1915,11 @@ impl ResourceTracker {
         // C2: 队列满时只淘汰仍在进行中的中间快照。已经结束的异常必须留下来，等写进数据库。
         let cap = (self.cfg.max_queue.max(1) as usize).max(1);
         let ongoing = self.outbound.iter().filter(|s| s.ended_ms.is_none()).count();
-        if snap.ended_ms.is_none() && ongoing >= cap {
-            if let Some(pos) = self.outbound.iter().position(|s| s.ended_ms.is_none()) {
+        if snap.ended_ms.is_none() && ongoing >= cap
+            && let Some(pos) = self.outbound.iter().position(|s| s.ended_ms.is_none()) {
                 self.outbound.remove(pos);
                 self.overflow += 1;
             }
-        }
         self.outbound.push(snap);
     }
 
@@ -2104,7 +2090,7 @@ impl ResourceTracker {
                 (i, value)
             })
             .collect();
-        order.sort_by(|a, b| b.1.cmp(&a.1));
+        order.sort_by_key(|a| std::cmp::Reverse(a.1));
         let mut rank = 1i64;
         for (idx, value) in order {
             if value >= 0 {
@@ -2137,7 +2123,7 @@ impl ResourceTracker {
         if self.sys.iter().any(|s| s.ts_ms > target && s.gap_before) {
             return None;
         }
-        let cur = self.sys.back().and_then(|s| pick(s))?;
+        let cur = self.sys.back().and_then(&pick)?;
         if let Some(past) = self.sys.iter().rev().find(|s| s.ts_ms <= target) {
             let span = now - past.ts_ms;
             if span > window_ms as i64 + self.cfg.max_sample_gap_ms as i64 {
@@ -2173,7 +2159,7 @@ impl ResourceTracker {
             let level = if slot.exited {
                 cur - pick(first)
             } else {
-                slot.points.iter().map(|p| pick(p)).max().unwrap_or(cur)
+                slot.points.iter().map(&pick).max().unwrap_or(cur)
             };
             if slot.points.len() == 1 {
                 return Some((level, 1000));
@@ -2209,11 +2195,10 @@ impl ResourceTracker {
         let keys: Vec<InstKey> = self.slots.iter().filter(|s| !s.free).map(|s| s.key).collect();
         for key in keys {
             let Some(slot) = self.slot_ref(key) else { continue };
-            if let Some((delta, span)) = self.slot_delta_ref(slot, now, window_ms, |p| p.handles as i64) {
-                if span >= 1000 {
+            if let Some((delta, span)) = self.slot_delta_ref(slot, now, window_ms, |p| p.handles as i64)
+                && span >= 1000 {
                     rows.push((key, delta));
                 }
-            }
         }
         let sys = self.sys_delta(|s| s.handles.map(|v| v as i64), now, window_ms);
         let explained: i64 = rows.iter().map(|(_, d)| *d).sum();
@@ -2250,11 +2235,10 @@ impl ResourceTracker {
         let keys: Vec<InstKey> = self.live.keys().copied().collect();
         for key in keys {
             let Some(idx) = self.live.get(&key).copied() else { continue };
-            if let Some((delta, span)) = self.slot_delta(idx, now, window_ms, |p| p.commit() as i64) {
-                if span >= 1000 && delta > 0 {
+            if let Some((delta, span)) = self.slot_delta(idx, now, window_ms, |p| p.commit() as i64)
+                && span >= 1000 && delta > 0 {
                     rows.push((key, delta));
                 }
-            }
         }
         rows.sort_by_key(|(_, d)| -*d);
         rows.into_iter().take(8).map(|(k, _)| k).collect()
@@ -2339,7 +2323,7 @@ fn push_actor(ev: &mut OpenEvent, actor: EvActor) -> bool {
 }
 
 fn filetime_unix_ms(filetime: u64) -> Option<i64> {
-    const UNIX_EPOCH_100NS: u64 = 11_644_473_600_000_0000;
+    const UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
     let ticks = filetime.checked_sub(UNIX_EPOCH_100NS)?;
     i64::try_from(ticks / 10_000).ok()
 }
@@ -2648,7 +2632,7 @@ fn available_recovered(ev: &OpenEvent, ratio: f32) -> Option<bool> {
     Some((end - low) as f32 >= ratio * (start - low) as f32)
 }
 
-fn subject_actors<'a>(ev: &'a OpenEvent) -> Vec<&'a EvActor> {
+fn subject_actors(ev: &OpenEvent) -> Vec<&EvActor> {
     let subject = ev.actors.iter().filter(|a| a.subject).collect::<Vec<_>>();
     if subject.is_empty() {
         ev.actors.iter().collect()
@@ -2696,9 +2680,7 @@ fn metric_recovered_event(ev: &OpenEvent, metric: &str, ratio: f32) -> Option<bo
             return available_recovered(ev, ratio);
         }
         let span = sys_span(ev, kind);
-        if span.growth.is_none() {
-            return None;
-        }
+        span.growth?;
         return Some(metric_recovered(&span, ratio, false));
     }
     let scope = scope_actors(ev, metric);
@@ -3033,11 +3015,10 @@ fn align_value(m: &AlignMember<'_>, ts: i64, max_gap_ms: i64, pick: &impl Fn(&Se
     if ts < m.first_ms {
         return Some(0);
     }
-    if let Some(p) = m.points.iter().rev().find(|p| p.ts_ms <= ts) {
-        if ts - p.ts_ms <= max_gap_ms && !p.gap_before {
+    if let Some(p) = m.points.iter().rev().find(|p| p.ts_ms <= ts)
+        && ts - p.ts_ms <= max_gap_ms && !p.gap_before {
             return pick(p);
         }
-    }
     None
 }
 
@@ -3330,7 +3311,7 @@ mod tests {
         let child_created = unix_ms_to_filetime(t0 + 1_200);
         let parent = row(1, parent_created, 0, "parent.exe", 10, 10, 1);
         let child = row(2, child_created, 1, "child.exe", 220, 10, 1);
-        feed(&mut tr, t0, &[parent.clone()], Some(100), Some(100));
+        feed(&mut tr, t0, std::slice::from_ref(&parent), Some(100), Some(100));
         feed(&mut tr, t0 + 1_000, &[parent], Some(100), Some(100));
         feed(&mut tr, t0 + 7_000, &[child], Some(320), Some(100));
         let snaps = tr.take_snapshots();
@@ -3348,7 +3329,7 @@ mod tests {
     }
 
     fn unix_ms_to_filetime(ms: i64) -> u64 {
-        (ms as u64).saturating_mul(10_000).saturating_add(11_644_473_600_000_0000)
+        (ms as u64).saturating_mul(10_000).saturating_add(116_444_736_000_000_000)
     }
 
     #[test]
@@ -3709,9 +3690,7 @@ mod tests {
         feed(&mut tr, t0 + 2000, &rows, Some(10_000), Some(1_000));
         let ev = tr
             .take_snapshots()
-            .into_iter()
-            .filter(|s| s.actors.iter().any(|a| a.pid == 1))
-            .next_back()
+            .into_iter().rfind(|s| s.actors.iter().any(|a| a.pid == 1))
             .expect("p1 event");
         let p1 = ev.actors.iter().find(|a| a.pid == 1).expect("p1 actor");
         assert!(p1.exited, "exit lost after force close: {p1:?}");
@@ -3732,9 +3711,7 @@ mod tests {
         feed(&mut tr, t0 + 7_000, &[row(1, 1, 0, "resident.exe", 10_000, 10, 1)], Some(1_000), Some(1_000));
         let end = tr
             .take_snapshots()
-            .into_iter()
-            .filter(|s| s.actors.iter().any(|a| a.name == "resident.exe"))
-            .next_back()
+            .into_iter().rfind(|s| s.actors.iter().any(|a| a.name == "resident.exe"))
             .expect("resident");
         let resident = actor(&end, "resident.exe");
         assert_eq!(resident.handles_growth, Some(5_000), "{resident:?}");
@@ -3758,9 +3735,7 @@ mod tests {
         feed(&mut tr, t0 + 6_000, &[row(1, 1, 0, "pool.exe", 20, 10, 4)], Some(1_000), Some(1_000));
         let end = tr
             .take_snapshots()
-            .into_iter()
-            .filter(|s| s.actors.iter().any(|a| a.name == "pool.exe"))
-            .next_back()
+            .into_iter().rfind(|s| s.actors.iter().any(|a| a.name == "pool.exe"))
             .expect("threads recovered");
         assert_eq!(end.status, "recovered", "{}", end.status);
         assert!(actor(&end, "pool.exe").recovered, "{:?}", actor(&end, "pool.exe"));
@@ -3875,9 +3850,7 @@ mod tests {
             feed(&mut tr, t0 + i as i64 * 1_000, &[row(11, 11, 0, "dip.exe", h, 10, 1)], Some(1_000), Some(8_000));
             end = tr
                 .take_snapshots()
-                .into_iter()
-                .filter(|s| s.actors.iter().any(|a| a.name == "dip.exe"))
-                .next_back()
+                .into_iter().rfind(|s| s.actors.iter().any(|a| a.name == "dip.exe"))
                 .or(end);
         }
         let snap = end.expect("dip event");
@@ -3899,9 +3872,7 @@ mod tests {
             feed(&mut tr, t0 + i as i64 * 1_000, &[row(12, 12, 0, "mem.exe", 10, 10, 1)], Some(1_000), Some(bytes));
             end = tr
                 .take_snapshots()
-                .into_iter()
-                .filter(|s| s.metrics_json.contains("system_available_memory"))
-                .next_back()
+                .into_iter().rfind(|s| s.metrics_json.contains("system_available_memory"))
                 .or(end);
         }
         let snap = end.expect("avail event");
@@ -4033,10 +4004,12 @@ mod tests {
     #[test]
     // C2: 启动后新出生的进程在活过采样窗口后已有真实基线，不能再把稳定存量当成每秒新增长反复触发异常。
     fn born_process_does_not_refire_after_window_elapses() {
-        let mut cfg = ResourceTrackConfig::default();
-        cfg.process_commit_growth_bytes = 500;
-        cfg.process_commit_window_ms = 5_000;
-        cfg.post_secs = 2;
+        let cfg = ResourceTrackConfig {
+            process_commit_growth_bytes: 500,
+            process_commit_window_ms: 5_000,
+            post_secs: 2,
+            ..Default::default()
+        };
         let mut tr = ResourceTracker::new(cfg);
         let t0 = 5_000_000_000_000;
         // 先预热一拍，让后续出现的进程被标记为 appeared=true

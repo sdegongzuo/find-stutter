@@ -15,7 +15,7 @@ impl Canvas {
         let h = h.max(1) as i32;
         let len = (w as usize) * (h as usize) * 4;
         let mut bgra = vec![0u8; len];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = bg[2];
             px[1] = bg[1];
             px[2] = bg[0];
@@ -149,7 +149,7 @@ impl Canvas {
         draw_labels_into_bgra(&mut bgra, self.w, self.h, labels);
         let mut out = SharedPixelBuffer::<Rgb8Pixel>::new(self.w as u32, self.h as u32);
         let dst = out.make_mut_bytes();
-        for (s, d) in bgra.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+        for (s, d) in bgra.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
             d[0] = s[2];
             d[1] = s[1];
             d[2] = s[0];
@@ -363,9 +363,7 @@ pub(crate) fn render_compare_series_chart(
         let secs = ((1.0 - frac) * span).round();
         let text = if secs <= 0.0 {
             "now".to_string()
-        } else if secs >= 60.0 && (secs as u64) % 60 == 0 {
-            format!("-{}m", (secs / 60.0).round() as u64)
-        } else if secs >= 90.0 {
+        } else if secs >= 90.0 || (secs >= 60.0 && (secs as u64).is_multiple_of(60)) {
             format!("-{}m", (secs / 60.0).round() as u64)
         } else {
             format!("-{secs:.0}s")

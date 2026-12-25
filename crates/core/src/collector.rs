@@ -487,7 +487,7 @@ impl Collector {
             } else {
                 self.process_table.last_count
             }
-        } else if tick % 5 == 0 {
+        } else if tick.is_multiple_of(5) {
             self.last_processes_ok = false;
             self.process_table.refresh_counts_and_cpu()
         } else {
@@ -535,7 +535,7 @@ impl Collector {
         };
         let (page_reads_per_sec, context_switches_per_sec) = self.perf.sample();
 
-        let cpu_freq = if tick % SLOW_FREQ_TEMP_TICKS == 0 {
+        let cpu_freq = if tick.is_multiple_of(SLOW_FREQ_TEMP_TICKS) {
             current_cpu_freq_mhz()
         } else {
             None
@@ -645,14 +645,19 @@ impl Collector {
         if self.last_top_pids.is_empty() {
             return;
         }
-        if let Some(at) = self.last_fingerprint_refresh {
-            if at.elapsed() < Duration::from_secs(1) {
+        if let Some(at) = self.last_fingerprint_refresh
+            && at.elapsed() < Duration::from_secs(1) {
                 return;
             }
-        }
         let pids = self.last_top_pids.clone();
         let _ = self.fingerprint.sample(&pids);
         self.last_fingerprint_refresh = Some(Instant::now());
+    }
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -664,7 +669,7 @@ fn select_top_pid_order(
 ) -> Vec<u32> {
     picks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut chosen: Vec<u32> = picks.iter().take(cpu_take).map(|p| p.0).collect();
-    picks.sort_by(|a, b| b.2.cmp(&a.2));
+    picks.sort_by_key(|a| std::cmp::Reverse(a.2));
     for p in picks.iter().take(mem_take) {
         if !chosen.contains(&p.0) {
             chosen.push(p.0);

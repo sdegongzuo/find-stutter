@@ -19,7 +19,7 @@ pub struct MonitorSettingsState {
 
 pub struct SettingsWindow {
     ui: crate::Settings,
-    on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+    on_closed: crate::CloseCallback,
 }
 
 impl SettingsWindow {
@@ -57,7 +57,7 @@ impl SettingsWindow {
             });
         }
 
-        let on_closed: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>> =
+        let on_closed: crate::CloseCallback =
             std::rc::Rc::new(std::cell::RefCell::new(None));
         {
             let weak_close = ui.as_weak();
@@ -179,10 +179,7 @@ impl SettingsWindow {
 
     // 由 id 定位并高亮当前主题；找不到时退回第一项
     pub fn set_current(&self, id: &str) {
-        let idx = match self.index_of(id) {
-            Some(i) => i,
-            None => 0,
-        };
+        let idx = self.index_of(id).unwrap_or_default();
         self.ui.set_current(idx);
     }
 
@@ -248,7 +245,7 @@ pub fn theme_option_from_skin(skin: &crate::skin::SkinConfig) -> crate::ThemeOpt
         border: theme_color(&skin.border_color, 0xb5, 0xdc, 0xb0),
         outer_border: crate::overlay::parse_color(&skin.outer_border_color)
             .unwrap_or_else(|| slint::Color::from_argb_u8(0, 0, 0, 0)),
-        outer_border_width: skin.outer_border_width.max(0.0).min(1.5),
+        outer_border_width: skin.outer_border_width.clamp(0.0,1.5),
         outer_halo: theme_color(&skin.outer_halo_color, 0xf7, 0xfb, 0xff),
         radius: preview_radius,
         text: theme_color(&skin.text_color, 0x26, 0x35, 0x24),

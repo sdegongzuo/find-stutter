@@ -506,6 +506,7 @@ mod backtrace_impl {
     }
 
 
+    #[expect(clippy::type_complexity)]
     pub(super) fn start(enabled: Arc<AtomicBool>) -> Result<
         (
             CONTROLTRACE_HANDLE,
