@@ -10,8 +10,6 @@ const ELEVATE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeStep {
 
-    StopService,
-
     BuildRelease,
 
     InstallStart,
@@ -23,9 +21,8 @@ impl UpgradeStep {
 
     pub fn describe(&self) -> &'static str {
         match self {
-            UpgradeStep::StopService => "停服（UAC 提权：find-stutter service-stop）",
             UpgradeStep::BuildRelease => "构建（rtk cargo build --release）",
-            UpgradeStep::InstallStart => "重装启动（UAC 提权：find-stutter service-install-start）",
+            UpgradeStep::InstallStart => "停服、替换副本并重启服务（单次 UAC 提权：find-stutter service-install-start）",
             UpgradeStep::VerifyStatus => "校验（find-stutter service-status 退出码 0 = Running）",
         }
     }
@@ -104,7 +101,7 @@ pub fn plan_upgrade(
         .ok_or_else(|| anyhow::anyhow!("无法定位主程序自身（current_exe 失败）"))?;
     let repo_root = repo_root_override.unwrap_or_else(find_repo_root);
 
-    let mut steps = vec![UpgradeStep::StopService];
+    let mut steps = Vec::new();
     if !no_build {
         steps.push(UpgradeStep::BuildRelease);
     }
@@ -126,25 +123,6 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
     }
     for step in &plan.steps {
         match step {
-            UpgradeStep::StopService => {
-                let out = elevate::spawn_elevated_and_wait(
-                    &plan.service_exe,
-                    &["service-stop"],
-                    ELEVATE_TIMEOUT,
-                );
-                eprintln!("[upgrade] stop 提权结果: {}", out.message());
-                match out {
-                    ElevateOutcome::Ok(_) => {}
-                    ElevateOutcome::UacDenied => {
-                        anyhow::bail!("UAC 被拒绝，升级中止（服务未停止）");
-                    }
-                    other => {
-
-
-                        eprintln!("[upgrade] 停服未确认成功（{}），继续尝试构建", other.message());
-                    }
-                }
-            }
             UpgradeStep::BuildRelease => {
 
 
@@ -171,8 +149,14 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
                     ELEVATE_TIMEOUT,
                 );
                 eprintln!("[upgrade] install-start 提权结果: {}", out.message());
-                if !out.is_ok() {
-                    anyhow::bail!("重装启动失败：{}", out.message());
+                match out {
+                    ElevateOutcome::Ok(0) => {}
+                    ElevateOutcome::UacDenied => {
+                        anyhow::bail!("UAC 被拒绝，升级中止");
+                    }
+                    other => {
+                        anyhow::bail!("重装启动失败：{}", other.message());
+                    }
                 }
             }
             UpgradeStep::VerifyStatus => {

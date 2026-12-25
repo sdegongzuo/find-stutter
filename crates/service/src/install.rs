@@ -138,13 +138,17 @@ pub fn install_with(
                         current_path.display(),
                         exe_path.display()
                     );
-                    // 先停服务:副本 exe 可能正是运行中的服务进程,不先停无法替换文件
                     let status_before = existing.query_status()?;
-                    if matches!(status_before.current_state, ServiceState::Running) {
-                        log::info!("service 在跑，先停再换 binary");
-                        let _ = existing.stop();
-                        for _ in 0..10 {
-                            std::thread::sleep(Duration::from_millis(500));
+                    if matches!(
+                        status_before.current_state,
+                        ServiceState::Running | ServiceState::StopPending
+                    ) {
+                        if matches!(status_before.current_state, ServiceState::Running) {
+                            log::info!("service 在跑，先停再换 binary");
+                            let _ = existing.stop();
+                        }
+                        for _ in 0..40 {
+                            std::thread::sleep(Duration::from_millis(250));
                             let s = existing.query_status()?;
                             if matches!(s.current_state, ServiceState::Stopped) {
                                 break;

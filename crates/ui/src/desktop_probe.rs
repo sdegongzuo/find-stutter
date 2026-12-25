@@ -490,7 +490,6 @@ mod win {
         let mut fg_track: Option<HangTrack> = None;
         let mut prev_loop_end = query_unbiased_interrupt_time_ms();
         let mut last_published_ctrl: Option<DesktopControlFlags> = None;
-        let mut last_attempted_ctrl: Option<DesktopControlFlags> = None;
 
         // C32, C33: 启动即尝试同步当前开关配置到服务共享内存（即使初始处于电池自动暂停态）
         let init_ctrl = controller.control_flags();
@@ -499,7 +498,7 @@ mod win {
             last_published_ctrl = Some(init_ctrl);
             last_publish = Instant::now();
         }
-        last_attempted_ctrl = Some(init_ctrl);
+        let mut last_attempted_ctrl = Some(init_ctrl);
 
         let gate = Arc::clone(controller.power_gate());
 
