@@ -553,8 +553,7 @@ pub fn snap_to_work_area(win: &slint::Window, threshold_logical: f32) -> bool {
         return false;
     }
 
-    let mut mi = MONITORINFO::default();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
 
     let work = unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -586,8 +585,7 @@ pub fn monitor_work_area_for_window(win: &slint::Window) -> Option<(i32, i32, i3
     };
 
     let hwnd = extract_hwnd_from(win)?;
-    let mut mi = MONITORINFO::default();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
 
     let ok = unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -611,8 +609,7 @@ pub fn monitor_work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
 
-    let mut mi = MONITORINFO::default();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
 
     let ok = unsafe {
         let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
@@ -775,6 +772,7 @@ pub fn avoid_overlay_rect(
             (wl, wt, wr, oy - pad),
             (wl, oy + oh + pad, wr, wb),
         ];
+        #[expect(clippy::type_complexity)]
         let mut best: Option<((i32, i32, i32, i32), i64, i64)> = None;
         for (rl, rt, rr, rb) in regions {
             let rw = rr - rl;
@@ -1157,19 +1155,19 @@ pub fn show_context_menu(
             hmenu,
             MF_STRING,
             NativeMenuCmd::ProcessList as usize,
-            wide("进程详情"),
+            &windows::core::HSTRING::from("进程详情"),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             NativeMenuCmd::Analysis as usize,
-            wide("卡顿分析"),
+            &windows::core::HSTRING::from("卡顿分析"),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             NativeMenuCmd::Settings as usize,
-            wide("设置…"),
+            &windows::core::HSTRING::from("设置…"),
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
@@ -1179,13 +1177,13 @@ pub fn show_context_menu(
                 hmenu,
                 MF_STRING,
                 NativeMenuCmd::ToggleCleanMode as usize,
-                wide("纯净模式（隐藏并暂停）"),
+                &windows::core::HSTRING::from("纯净模式（隐藏并暂停）"),
             );
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
                 NativeMenuCmd::HideOverlay as usize,
-                wide("隐藏悬浮窗"),
+                &windows::core::HSTRING::from("隐藏悬浮窗"),
             );
         }
         let badge_flags = if show_event_badge {
@@ -1197,7 +1195,7 @@ pub fn show_context_menu(
             hmenu,
             badge_flags,
             NativeMenuCmd::ToggleEventBadge as usize,
-            wide("显示卡顿数字"),
+            &windows::core::HSTRING::from("显示卡顿数字"),
         );
         let click_flags = if click_through {
             MF_STRING | MF_CHECKED
@@ -1208,7 +1206,7 @@ pub fn show_context_menu(
             hmenu,
             click_flags,
             NativeMenuCmd::ToggleClickThrough as usize,
-            wide("点击穿透"),
+            &windows::core::HSTRING::from("点击穿透"),
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
@@ -1217,13 +1215,13 @@ pub fn show_context_menu(
             hmenu,
             MF_STRING,
             NativeMenuCmd::Quit as usize,
-            wide("退出（仅关闭界面）"),
+            &windows::core::HSTRING::from("退出（仅关闭界面）"),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             NativeMenuCmd::QuitWithService as usize,
-            wide("彻底退出（停后台服务）"),
+            &windows::core::HSTRING::from("彻底退出（停后台服务）"),
         );
 
 
@@ -1366,7 +1364,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
         };
 
         let title = format!("{} (PID {})", opts.name, pid);
-        let _ = AppendMenuW(hmenu, MF_GRAYED | MF_STRING, 0, wide(&title));
+        let _ = AppendMenuW(hmenu, MF_GRAYED | MF_STRING, 0, &windows::core::HSTRING::from(&title));
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR(std::ptr::null()));
 
@@ -1378,7 +1376,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
                 hmenu,
                 MF_STRING,
                 RowMenuCmd::ToggleCompare as usize,
-                wide(if opts.in_compare { "移出对比" } else { "加入对比" }),
+                &windows::core::HSTRING::from(if opts.in_compare { "移出对比" } else { "加入对比" }),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR(std::ptr::null()));
         }
@@ -1387,20 +1385,20 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
             hmenu,
             item_flags,
             RowMenuCmd::Detail as usize,
-            wide("查看详情"),
+            &windows::core::HSTRING::from("查看详情"),
         );
 
         let _ = AppendMenuW(
             hmenu,
             item_flags,
             RowMenuCmd::OpenLocation as usize,
-            wide("打开文件所在的位置"),
+            &windows::core::HSTRING::from("打开文件所在的位置"),
         );
         let _ = AppendMenuW(
             hmenu,
             item_flags,
             RowMenuCmd::Kill as usize,
-            wide("结束任务"),
+            &windows::core::HSTRING::from("结束任务"),
         );
 
         if opts.kill_tree_enabled && pid > 0 {
@@ -1408,7 +1406,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
                 hmenu,
                 MF_STRING,
                 RowMenuCmd::KillTree as usize,
-                wide("结束进程树"),
+                &windows::core::HSTRING::from("结束进程树"),
             );
         }
 
@@ -1417,13 +1415,13 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
             hmenu,
             item_flags,
             RowMenuCmd::CopyPid as usize,
-            wide("复制 PID"),
+            &windows::core::HSTRING::from("复制 PID"),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             RowMenuCmd::CopyName as usize,
-            wide("复制名称"),
+            &windows::core::HSTRING::from("复制名称"),
         );
 
         if opts.launcher_state.is_some() || opts.relation != RelationChoice::None {
@@ -1435,7 +1433,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
                 hmenu,
                 MF_STRING,
                 RowMenuCmd::ToggleLauncher as usize,
-                wide(if is_launcher {
+                &windows::core::HSTRING::from(if is_launcher {
                     "取消「启动器」标记"
                 } else {
                     "设为启动器（不归并其启动的应用）"
@@ -1449,7 +1447,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
                     hmenu,
                     MF_STRING,
                     RowMenuCmd::RelationKeepMerged as usize,
-                    wide("保持归并到启动者"),
+                    &windows::core::HSTRING::from("保持归并到启动者"),
                 );
             }
             if opts.relation != RelationChoice::Independent {
@@ -1457,7 +1455,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
                     hmenu,
                     MF_STRING,
                     RowMenuCmd::RelationIndependent as usize,
-                    wide("独立显示"),
+                    &windows::core::HSTRING::from("独立显示"),
                 );
             }
             if opts.relation != RelationChoice::Auto {
@@ -1465,7 +1463,7 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
                     hmenu,
                     MF_STRING,
                     RowMenuCmd::RelationAuto as usize,
-                    wide("恢复自动判定"),
+                    &windows::core::HSTRING::from("恢复自动判定"),
                 );
             }
         }
@@ -1623,14 +1621,13 @@ unsafe extern "system" fn native_resize_proc(
     let result = unsafe { native_resize_handle(hwnd, msg, wparam, lparam) };
 
 
-    if let Some(t0) = t0 {
-        if msg != WM_NCLBUTTONDOWN && msg != WM_SYSCOMMAND {
+    if let Some(t0) = t0
+        && msg != WM_NCLBUTTONDOWN && msg != WM_SYSCOMMAND {
             let ms = t0.elapsed().as_millis();
             if ms >= 50 {
                 log::warn!("[PROF] 窗口线程 msg=0x{:04X} 处理 {}ms", msg, ms);
             }
         }
-    }
     result
 }
 
@@ -1692,10 +1689,12 @@ unsafe fn native_resize_handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_GETMINMAXINFO => {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let mmi = lparam.0 as *mut MINMAXINFO;
-            (*mmi).ptMinTrackSize = POINT {
+            if let Some(info) = mmi.as_mut() {
+                info.ptMinTrackSize = POINT {
                 x: 560 * dpi / 96,
                 y: 340 * dpi / 96,
-            };
+                };
+            }
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
@@ -1731,19 +1730,6 @@ pub fn install_native_resize(win: &slint::Window) {
 pub fn install_native_resize(_win: &slint::Window) {}
 
 #[cfg(windows)]
-fn wide(s: &str) -> windows::core::PCWSTR {
-
-
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<std::sync::Mutex<Vec<u16>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    let mut buf = cache.lock().unwrap();
-    buf.clear();
-    buf.extend(s.encode_utf16());
-    buf.push(0);
-    windows::core::PCWSTR(buf.as_ptr())
-}
-
 fn apply_click_through(hwnd: HWND, enable: bool) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);

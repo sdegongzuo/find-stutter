@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY,
-    POWERBROADCAST_SETTING, PowerRegisterSuspendResumeNotification,
-    PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
-    PowerUnregisterSuspendResumeNotification, SYSTEM_POWER_STATUS,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    PowerRegisterSuspendResumeNotification, PowerSettingRegisterNotification,
+    PowerSettingUnregisterNotification, PowerUnregisterSuspendResumeNotification,
+    SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::SystemServices::GUID_ACDC_POWER_SOURCE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -131,16 +131,16 @@ impl PowerGate {
 
     pub fn notify(&self) {
         let (lock, cvar) = &self.gate;
-        let mut epoch = lock.lock().unwrap();
+        let mut epoch = lock.lock().unwrap_or_else(|e| e.into_inner());
         *epoch = epoch.wrapping_add(1);
         cvar.notify_all();
     }
 
     fn fire_on_change(&self) {
-        if let Ok(guard) = self.on_change.lock() {
-            if let Some(cb) = guard.as_ref() {
-                cb();
-            }
+        if let Ok(guard) = self.on_change.lock()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb();
         }
     }
 
@@ -148,14 +148,6 @@ impl PowerGate {
     pub fn set_suspended(&self, suspended: bool) {
         let prev = self.suspended.swap(suspended, Ordering::AcqRel);
         if prev != suspended {
-            log::info!(
-                "电源状态变化：{}",
-                if suspended {
-                    "进入现代待机 / 系统挂起"
-                } else {
-                    "系统唤醒恢复"
-                }
-            );
             self.notify();
             self.fire_on_change();
         }
@@ -165,10 +157,6 @@ impl PowerGate {
     pub fn set_on_battery(&self, on_battery: bool) {
         let prev = self.on_battery.swap(on_battery, Ordering::AcqRel);
         if prev != on_battery {
-            log::info!(
-                "供电状态变化：{}",
-                if on_battery { "电池供电" } else { "外接电源（插电）" }
-            );
             self.notify();
             self.fire_on_change();
         }
@@ -191,7 +179,7 @@ impl PowerGate {
         F: FnMut() -> bool,
     {
         let (lock, cvar) = &self.gate;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_stopped() {
             return WaitOutcome::Stopped;
         }
@@ -240,16 +228,19 @@ unsafe extern "system" fn suspend_resume_cb(
     event_type: u32,
     _setting: *const c_void,
 ) -> u32 {
-    if context.is_null() {
-        return 0;
-    }
-    let gate = unsafe { &*(context as *const PowerGate) };
-    match event_type {
-        PBT_APMSUSPEND => gate.set_suspended(true),
-        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => gate.set_suspended(false),
-        _ => {}
-    }
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if context.is_null() {
+            return 0;
+        }
+        let gate = unsafe { &*(context as *const PowerGate) };
+        match event_type {
+            PBT_APMSUSPEND => gate.set_suspended(true),
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => gate.set_suspended(false),
+            _ => {}
+        }
+        0
+    }))
+    .unwrap_or(0)
 }
 
 unsafe extern "system" fn power_setting_cb(
@@ -257,19 +248,22 @@ unsafe extern "system" fn power_setting_cb(
     event_type: u32,
     setting: *const c_void,
 ) -> u32 {
-    if context.is_null() || setting.is_null() || event_type != PBT_POWERSETTINGCHANGE {
-        return 0;
-    }
-    let gate = unsafe { &*(context as *const PowerGate) };
-    let pbs = unsafe { &*(setting as *const POWERBROADCAST_SETTING) };
-    if pbs.DataLength < 4 {
-        return 0;
-    }
-    let val = unsafe { std::ptr::read_unaligned(pbs.Data.as_ptr() as *const u32) };
-    if pbs.PowerSetting == GUID_ACDC_POWER_SOURCE {
-        gate.set_on_battery(val != 0);
-    }
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if context.is_null() || setting.is_null() || event_type != PBT_POWERSETTINGCHANGE {
+            return 0;
+        }
+        let gate = unsafe { &*(context as *const PowerGate) };
+        let pbs = unsafe { &*(setting as *const POWERBROADCAST_SETTING) };
+        if pbs.DataLength < 4 {
+            return 0;
+        }
+        let val = unsafe { std::ptr::read_unaligned(pbs.Data.as_ptr() as *const u32) };
+        if pbs.PowerSetting == GUID_ACDC_POWER_SOURCE {
+            gate.set_on_battery(val != 0);
+        }
+        0
+    }))
+    .unwrap_or(0)
 }
 
 pub struct PowerMonitorGuard {
@@ -297,7 +291,9 @@ impl PowerMonitorGuard {
         let suspend_ok = unsafe {
             PowerRegisterSuspendResumeNotification(
                 DEVICE_NOTIFY_CALLBACK,
-                HANDLE((&suspend_params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut c_void),
+                HANDLE(
+                    (&suspend_params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut c_void,
+                ),
                 &mut suspend_raw,
             ) == ERROR_SUCCESS
         } && !suspend_raw.is_null();
@@ -308,7 +304,9 @@ impl PowerMonitorGuard {
             PowerSettingRegisterNotification(
                 &GUID_ACDC_POWER_SOURCE,
                 DEVICE_NOTIFY_CALLBACK,
-                HANDLE((&setting_params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut c_void),
+                HANDLE(
+                    (&setting_params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut c_void,
+                ),
                 &mut acdc_raw,
             ) == ERROR_SUCCESS
         } && !acdc_raw.is_null();
@@ -424,18 +422,22 @@ mod tests {
     // C32: 偏好文件缺失字段时默认「开启 + 仅插电」，显式写入后可正确读回
     #[test]
     fn c32_read_persisted_probe_prefs_defaults_and_reads_saved_values() {
-        let dir = std::env::temp_dir().join(format!(
-            "find_stutter_power_c32_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("find_stutter_power_c32_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let pref = dir.join("ui_preferences.json");
 
         let _ = std::fs::remove_file(&pref);
-        assert_eq!(read_persisted_probe_prefs_file(&pref), ProbePrefs::default());
+        assert_eq!(
+            read_persisted_probe_prefs_file(&pref),
+            ProbePrefs::default()
+        );
 
         std::fs::write(&pref, r#"{"skin":"frost"}"#).unwrap();
-        assert_eq!(read_persisted_probe_prefs_file(&pref), ProbePrefs::default());
+        assert_eq!(
+            read_persisted_probe_prefs_file(&pref),
+            ProbePrefs::default()
+        );
 
         std::fs::write(
             &pref,

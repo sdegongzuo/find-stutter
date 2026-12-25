@@ -1,6 +1,5 @@
 use crate::service::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
 
-
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
     #[error("SCM 操作失败: {0}")]
@@ -17,7 +16,6 @@ pub enum ScmError {
 }
 
 pub type ScmResult<T> = Result<T, ScmError>;
-
 
 fn ensure_failure_recovery() {
     use std::os::windows::process::CommandExt;
@@ -49,19 +47,10 @@ fn ensure_failure_recovery() {
     }
 }
 
-
-pub fn install() -> ScmResult<()> {
-    install_with(&std::env::current_exe()?, &[], None)
-}
-
-
-/// C?: 以指定 exe 注册服务。单 exe 发行：GUI 把自身副本安装为服务进程，
-/// 并用 launch_arguments 把 db 绝对路径带进 SCM 拉起的服务进程。
-pub fn install_with(
-    exe_path: &std::path::Path,
-    launch_args: &[&str],
-    refresh_copy: Option<&dyn Fn() -> anyhow::Result<()>>,
-) -> ScmResult<()> {
+pub(crate) fn install_with(launch_args: &[&str]) -> ScmResult<Option<std::path::PathBuf>> {
+    let exe_path = &crate::service_copy_path();
+    let refresh =
+        || crate::refresh_service_copy().map_err(|e| ScmError::Io(std::io::Error::other(e)));
     #[cfg(windows)]
     {
         use std::time::Duration;
@@ -88,8 +77,15 @@ pub fn install_with(
             account_password: None,
         };
 
+        let prepared = !exe_path.try_exists()?;
+        if prepared {
+            refresh()?;
+        }
         match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
             Ok(_s) => {
+                if !prepared {
+                    refresh()?;
+                }
                 log::info!(
                     "service 已首次注册: {} (path={})",
                     SERVICE_NAME,
@@ -98,11 +94,10 @@ pub fn install_with(
 
                 ensure_failure_recovery();
 
-                let start_handle =
-                    manager.open_service(SERVICE_NAME, ServiceAccess::START)?;
+                let start_handle = manager.open_service(SERVICE_NAME, ServiceAccess::START)?;
                 start_handle.start(&[] as &[&str])?;
                 log::info!("service 已启动");
-                Ok(())
+                Ok(None)
             }
             Err(e) => {
                 if !is_service_exists_error(&e) {
@@ -112,95 +107,62 @@ pub fn install_with(
                     ))));
                 }
 
-
-                let existing = manager.open_service(
-                    SERVICE_NAME,
-                    ServiceAccess::CHANGE_CONFIG
-                        | ServiceAccess::QUERY_CONFIG
-                        | ServiceAccess::QUERY_STATUS
-                        | ServiceAccess::START
-                        | ServiceAccess::STOP,
-                ).map_err(|e| {
-                    ScmError::Io(std::io::Error::other(format!(
-                        "open_service 失败: {e}"
-                    )))
-                })?;
+                let existing = manager
+                    .open_service(
+                        SERVICE_NAME,
+                        ServiceAccess::CHANGE_CONFIG
+                            | ServiceAccess::QUERY_CONFIG
+                            | ServiceAccess::QUERY_STATUS
+                            | ServiceAccess::START
+                            | ServiceAccess::STOP,
+                    )
+                    .map_err(|e| {
+                        ScmError::Io(std::io::Error::other(format!("open_service 失败: {e}")))
+                    })?;
 
                 let current_cfg = existing.query_config()?;
                 let current_path = current_cfg.executable_path.clone();
                 // 总是 change_config(幂等):crate 的 query_config 不回传启动参数,
                 // 只对比路径会漏掉参数变化(如首次加 service-scm 前缀)
-                let need_upgrade = true;
-
-                if need_upgrade {
-                    log::info!(
-                        "service binary 需升级: {} → {}",
-                        current_path.display(),
-                        exe_path.display()
-                    );
-                    let status_before = existing.query_status()?;
-                    if matches!(
-                        status_before.current_state,
-                        ServiceState::Running | ServiceState::StopPending
-                    ) {
-                        if matches!(status_before.current_state, ServiceState::Running) {
-                            log::info!("service 在跑，先停再换 binary");
-                            let _ = existing.stop();
-                        }
-                        for _ in 0..40 {
-                            std::thread::sleep(Duration::from_millis(250));
-                            let s = existing.query_status()?;
-                            if matches!(s.current_state, ServiceState::Stopped) {
-                                break;
-                            }
-                        }
-                    }
-                    // 服务已停,副本文件此刻不被锁定,调用方传入的刷新回调可安全替换
-                    if let Some(refresh) = refresh_copy {
-                        refresh().map_err(|e| {
-                            ScmError::Io(std::io::Error::other(format!(
-                                "服务副本替换失败: {e}"
-                            )))
-                        })?;
-                    }
-                    existing.change_config(&info).map_err(|e| {
-                        ScmError::Io(std::io::Error::other(format!(
-                            "change_config 失败(旧={} 新={}): {e}",
-                            current_path.display(),
-                            exe_path.display()
-                        )))
-                    })?;
-
-                    let status = existing.query_status()?;
-                    if matches!(status.current_state, ServiceState::Running) {
-                        log::info!("service 在跑，重启以应用新 binary");
+                log::info!(
+                    "service binary 需升级: {} → {}",
+                    current_path.display(),
+                    exe_path.display()
+                );
+                let status_before = existing.query_status()?;
+                if matches!(
+                    status_before.current_state,
+                    ServiceState::Running | ServiceState::StopPending
+                ) {
+                    if matches!(status_before.current_state, ServiceState::Running) {
+                        log::info!("service 在跑，先停再换 binary");
                         let _ = existing.stop();
-
-                        for _ in 0..10 {
-                            std::thread::sleep(Duration::from_millis(500));
-                            let s = existing.query_status()?;
-                            if matches!(s.current_state, ServiceState::Stopped) {
-                                break;
-                            }
-                        }
-                        existing.start(&[] as &[&str])?;
-                        log::info!("service 已用新 binary 重启");
-                    } else {
-                        existing.start(&[] as &[&str])?;
                     }
-                } else {
-                    log::info!(
-                        "service binary 已是最新: {} — 跳过升级",
-                        current_path.display()
-                    );
-
-                    let status = existing.query_status()?;
-                    if !matches!(status.current_state, ServiceState::Running) {
-                        log::info!("service 没在跑，start");
-                        existing.start(&[] as &[&str])?;
+                    for _ in 0..40 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let s = existing.query_status()?;
+                        if matches!(s.current_state, ServiceState::Stopped) {
+                            break;
+                        }
                     }
                 }
-                Ok(())
+                // 服务已停,副本文件此刻不被锁定,调用方传入的刷新回调可安全替换
+                if existing.query_status()?.current_state != ServiceState::Stopped {
+                    return Err(ScmError::Io(std::io::Error::other("服务未停止")));
+                }
+                if !prepared {
+                    refresh()?;
+                }
+                existing.change_config(&info).map_err(|e| {
+                    ScmError::Io(std::io::Error::other(format!(
+                        "change_config 失败(旧={} 新={}): {e}",
+                        current_path.display(),
+                        exe_path.display()
+                    )))
+                })?;
+
+                existing.start(&[] as &[&str])?;
+                Ok(Some(current_path))
             }
         }
     }
@@ -208,14 +170,6 @@ pub fn install_with(
     {
         Err(ScmError::NotWindows)
     }
-}
-
-
-#[cfg(windows)]
-fn paths_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let a_norm = a.to_string_lossy().to_lowercase().replace('/', "\\");
-    let b_norm = b.to_string_lossy().to_lowercase().replace('/', "\\");
-    a_norm == b_norm
 }
 
 #[cfg(windows)]
@@ -228,15 +182,13 @@ fn is_service_exists_error(e: &windows_service::Error) -> bool {
     }
 }
 
-
 pub fn uninstall() -> ScmResult<()> {
     #[cfg(windows)]
     {
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-        let manager =
-            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         let service = manager
             .open_service(SERVICE_NAME, ServiceAccess::DELETE)
             .map_err(|_| ScmError::NotFound)?;
@@ -249,15 +201,13 @@ pub fn uninstall() -> ScmResult<()> {
     }
 }
 
-
 pub fn start() -> ScmResult<()> {
     #[cfg(windows)]
     {
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-        let manager =
-            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         let service = manager
             .open_service(SERVICE_NAME, ServiceAccess::START)
             .map_err(|_| ScmError::NotFound)?;
@@ -270,15 +220,13 @@ pub fn start() -> ScmResult<()> {
     }
 }
 
-
 pub fn stop() -> ScmResult<()> {
     #[cfg(windows)]
     {
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-        let manager =
-            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         let service = manager
             .open_service(SERVICE_NAME, ServiceAccess::STOP)
             .map_err(|_| ScmError::NotFound)?;
@@ -290,7 +238,6 @@ pub fn stop() -> ScmResult<()> {
         Err(ScmError::NotWindows)
     }
 }
-
 
 pub fn restart() -> ScmResult<()> {
     const WAIT_STEP_MS: u64 = 100;
@@ -307,7 +254,6 @@ pub fn restart() -> ScmResult<()> {
     if state == ServiceStatusInfo::Running {
         stop()?;
     }
-
 
     let mut stopped = false;
     let mut asked_again = false;
@@ -335,7 +281,6 @@ pub fn restart() -> ScmResult<()> {
     start()
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceStatusInfo {
     Stopped,
@@ -348,15 +293,13 @@ pub enum ServiceStatusInfo {
     NotFound,
 }
 
-
 pub fn status() -> ScmResult<ServiceStatusInfo> {
     #[cfg(windows)]
     {
         use windows_service::service::{ServiceAccess, ServiceState};
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-        let manager =
-            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
             Ok(s) => s,
             Err(_) => return Ok(ServiceStatusInfo::NotFound),
@@ -377,7 +320,6 @@ pub fn status() -> ScmResult<ServiceStatusInfo> {
         Err(ScmError::NotWindows)
     }
 }
-
 
 pub fn status_to_string(s: &ServiceStatusInfo) -> String {
     match s {

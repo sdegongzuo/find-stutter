@@ -108,6 +108,10 @@ pub fn ensure_service_running_with_exe(
         Err(e) => return AutoStartResult::StartFailed(format!("status 调用失败: {}", e)),
     };
 
+    if matches!(initial_code,status_code::RUNNING|status_code::STOPPED)
+        && !find_stutter_core::elevate::service_copy_matches(&exe) {
+        return install_and_start_via_elevation(&exe,&db_path);
+    }
     match initial_code {
         status_code::RUNNING => {
 
@@ -337,13 +341,12 @@ fn run_service_cmd(exe: &Path, args: &[&str]) -> std::io::Result<i32> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()?;
-    if !output.status.success() && !output.stdout.is_empty() {
-        if let Ok(s) = std::str::from_utf8(&output.stdout) {
+    if !output.status.success() && !output.stdout.is_empty()
+        && let Ok(s) = std::str::from_utf8(&output.stdout) {
             for line in s.lines() {
                 log::info!("[service {}] {}", args.join(" "), line);
             }
         }
-    }
     Ok(output.status.code().unwrap_or(-1))
 }
 

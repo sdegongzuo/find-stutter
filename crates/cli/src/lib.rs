@@ -582,7 +582,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
         Some(Commands::Export { from, to, output }) => {
             // C2: export_csv 按 UTC RFC3339 字符串比较时间，这里先把本地时间/RFC3339 统一换算成与落库一致的 UTC 串
             let parse_export_bound = |flag: &str, raw: &str| -> String {
-                match timeparse::export_bound_utc_rfc3339(raw) {
+                match find_stutter_core::analytics::parse_custom_time_bound(raw,flag=="--to").map(|dt|dt.to_rfc3339()) {
                     Some(bound) => bound,
                     None => {
                         eprintln!("无法解析 {} \"{}\"（支持 YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS] 按本机本地时间，或带偏移的 RFC3339）", flag, raw);
@@ -617,12 +617,11 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
         }
 
         Some(Commands::Upgrade { no_build }) => {
-            let plan = upgrade::plan_upgrade(*no_build, None, None, None)?;
+            let plan = upgrade::plan_upgrade(*no_build, None, None)?;
             eprintln!(
                 "[upgrade] service exe: {}",
                 plan.service_exe.display()
             );
-            eprintln!("[upgrade] rtk: {}", plan.rtk.display());
             eprintln!("[upgrade] 仓库根: {}", plan.repo_root.display());
             let ok = upgrade::run_upgrade(&plan)?;
             if ok {
