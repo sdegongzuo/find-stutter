@@ -1153,7 +1153,7 @@ fn default_snap_threshold() -> f32 { 16.0 }
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            skin: "bubble".to_string(),
+            skin: "frost".to_string(),
             always_on_top: true,
             show_upload: true,
             show_download: true,
@@ -1234,61 +1234,157 @@ impl Default for Config {
 }
 
 impl Config {
-
-
     pub fn load(path: &str) -> anyhow::Result<Self> {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        Self::load_with(path, exe.as_deref(), cwd.as_deref())
+    }
 
-        if let Ok(content) = std::fs::read_to_string(path) {
-            let base = std::path::Path::new(path)
+    // C28: 缺少 config.toml 时默认数据库按主程序所在目录解析为绝对路径，避免 GUI、CLI 与服务漂移到不同目录或 System32
+    pub fn load_or_default(path: &str) -> Self {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        Self::load_or_default_with(path, exe.as_deref(), cwd.as_deref())
+    }
+
+    // C28: 无 config.toml 时构建以当前主程序目录为锚点的默认配置
+    pub fn default_for_current_exe() -> Self {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        Self::default_for_exe(exe.as_deref(), cwd.as_deref())
+    }
+
+    // C28: 把默认 stutter.db 解析到主程序所在目录（不可用时退回 cwd）
+    pub fn resolve_default_db_path_for_exe(
+        exe_path: Option<&std::path::Path>,
+        fallback_cwd: Option<&std::path::Path>,
+    ) -> std::path::PathBuf {
+        Self::resolve_db_path_for_exe(std::path::Path::new("stutter.db"), exe_path, fallback_cwd)
+    }
+
+    // C28: 将相对 db_path 锚定到主程序所在目录（仅当无法获取主程序路径时退回 cwd），绝对路径保持不变
+    pub fn resolve_db_path_for_exe(
+        db_path: &std::path::Path,
+        exe_path: Option<&std::path::Path>,
+        fallback_cwd: Option<&std::path::Path>,
+    ) -> std::path::PathBuf {
+        if db_path.is_absolute() {
+            return db_path.to_path_buf();
+        }
+        if let Some(dir) = exe_path
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if dir.is_absolute() {
+                return dir.join(db_path);
+            }
+            if let Some(cwd) = fallback_cwd {
+                return cwd.join(dir).join(db_path);
+            }
+            return dir.join(db_path);
+        }
+        match fallback_cwd {
+            Some(cwd) => cwd.join(db_path),
+            None => db_path.to_path_buf(),
+        }
+    }
+
+    // C28: 显式传入 exe/cwd 的加载与回退入口，供服务侧与单元测试复用
+    pub fn load_or_default_with(
+        path: &str,
+        exe_path: Option<&std::path::Path>,
+        cwd: Option<&std::path::Path>,
+    ) -> Self {
+        match Self::load_with(path, exe_path, cwd) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                log::warn!("config load failed ({}), using exe-anchored defaults", e);
+                Self::default_for_exe(exe_path, cwd)
+            }
+        }
+    }
+
+    fn default_for_exe(
+        exe_path: Option<&std::path::Path>,
+        cwd: Option<&std::path::Path>,
+    ) -> Self {
+        let mut cfg = Self::default();
+        let resolved = Self::resolve_db_path_for_exe(
+            std::path::Path::new(&cfg.storage.db_path),
+            exe_path,
+            cwd,
+        );
+        cfg.storage.db_path = resolved.to_string_lossy().to_string();
+        cfg
+    }
+
+    fn load_with(
+        path: &str,
+        exe_path: Option<&std::path::Path>,
+        cwd: Option<&std::path::Path>,
+    ) -> anyhow::Result<Self> {
+        let direct = {
+            let p = std::path::Path::new(path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(c) = cwd {
+                c.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        };
+        if let Ok(content) = std::fs::read_to_string(&direct) {
+            let base = direct
                 .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_default();
-            return Self::parse_with_base(&content, &base);
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            return Self::parse_with_base(&content, base, cwd);
         }
 
-        if let Ok(me) = std::env::current_exe() {
-            if let Some(dir) = me.parent() {
+        if let Some(dir) = exe_path.and_then(|p| p.parent()) {
+            let alt = dir.join(path);
+            if let Ok(content) = std::fs::read_to_string(&alt) {
+                log::info!("config 加载自 binary 同目录: {}", alt.display());
+                return Self::parse_with_base(&content, dir, cwd);
+            }
 
-                let alt = dir.join(path);
-                if let Ok(content) = std::fs::read_to_string(&alt) {
-                    log::info!("config 加载自 binary 同目录: {}", alt.display());
-                    return Self::parse_with_base(&content, dir);
-                }
-
-                for ancestor in dir.ancestors().skip(1) {
-                    let candidate = ancestor.join(path);
-                    if let Ok(content) = std::fs::read_to_string(&candidate) {
-                        log::info!(
-                            "config 加载自 binary 上级目录: {}",
-                            candidate.display()
-                        );
-                        return Self::parse_with_base(&content, ancestor);
-                    }
+            for ancestor in dir.ancestors().skip(1) {
+                let candidate = ancestor.join(path);
+                if let Ok(content) = std::fs::read_to_string(&candidate) {
+                    log::info!(
+                        "config 加载自 binary 上级目录: {}",
+                        candidate.display()
+                    );
+                    return Self::parse_with_base(&content, ancestor, cwd);
                 }
             }
         }
 
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(&direct)?;
         Self::parse_with_base(
             &content,
-            std::path::Path::new(path)
+            direct
                 .parent()
+                .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new(".")),
+            cwd,
         )
     }
 
-
-    fn parse_with_base(content: &str, base: &std::path::Path) -> anyhow::Result<Self> {
+    fn parse_with_base(
+        content: &str,
+        base: &std::path::Path,
+        cwd: Option<&std::path::Path>,
+    ) -> anyhow::Result<Self> {
         let mut config: Config = toml::from_str(content)?;
         let p = std::path::Path::new(&config.storage.db_path);
         if p.is_relative() {
-
-
             let base_abs = if base.is_absolute() {
                 base.to_path_buf()
             } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                cwd.map(|c| c.to_path_buf())
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
                     .join(base)
             };
             let abs = base_abs.join(p);
@@ -1302,6 +1398,71 @@ impl Config {
         let content = toml::to_string_pretty(self)?;
         std::fs::write(path, content)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod config_path_tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "find_stutter_c28_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // C28: 无 config.toml 时默认 db_path 必须解析为基于 exe 目录的绝对路径，不受当前工作目录影响
+    #[test]
+    fn c28_missing_config_anchors_default_db_to_exe_dir() {
+        let root = temp_test_dir("no_cfg");
+        let exe_dir = root.join("portable");
+        let other_cwd = root.join("system32_like");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+        let exe = exe_dir.join("find-stutter.exe");
+
+        let cfg = Config::load_or_default_with("config.toml", Some(&exe), Some(&other_cwd));
+        let expected = exe_dir.join("stutter.db");
+        assert_eq!(std::path::PathBuf::from(&cfg.storage.db_path), expected);
+        assert!(std::path::Path::new(&cfg.storage.db_path).is_absolute());
+
+        // 无法获取 exe 路径时才退回 cwd/stutter.db
+        let fallback = Config::resolve_default_db_path_for_exe(None, Some(&other_cwd));
+        assert_eq!(fallback, other_cwd.join("stutter.db"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // C28: 存在 config.toml 时保持按 config.toml 所在目录解析（含开发期从 exe 上级目录找到仓库 config.toml）
+    #[test]
+    fn c28_existing_config_resolves_db_relative_to_config_dir() {
+        let root = temp_test_dir("with_cfg");
+        let exe_dir = root.join("target").join("release");
+        let other_cwd = root.join("elsewhere");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        let mut cfg_file = Config::default();
+        cfg_file.storage.db_path = "data/custom.db".to_string();
+        cfg_file
+            .save(root.join("config.toml").to_str().unwrap())
+            .unwrap();
+
+        let exe = exe_dir.join("find-stutter.exe");
+        let loaded = Config::load_or_default_with("config.toml", Some(&exe), Some(&other_cwd));
+        assert_eq!(
+            std::path::PathBuf::from(&loaded.storage.db_path),
+            root.join("data/custom.db")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -42,10 +42,7 @@ impl AnalysisWindow {
     }
 
     pub fn show_with_anchor(anchor: Option<&slint::Window>) -> anyhow::Result<Self> {
-        let config = find_stutter_core::Config::load("config.toml").unwrap_or_else(|e| {
-            log::warn!("analysis: config load failed ({}), using defaults", e);
-            find_stutter_core::Config::default()
-        });
+        let config = find_stutter_core::Config::load_or_default("config.toml");
         let db_path = PathBuf::from(config.storage.db_path);
 
         let ui = crate::Analysis::new()?;

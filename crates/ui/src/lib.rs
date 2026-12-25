@@ -71,23 +71,24 @@ pub fn run() -> anyhow::Result<()> {
 
     select_renderer();
 
-    let mut config = find_stutter_core::Config::load("config.toml").unwrap_or_else(|e| {
-        log::warn!("config load failed ({}), using defaults", e);
-        find_stutter_core::Config::default()
-    });
+    let mut config = find_stutter_core::Config::load_or_default("config.toml");
     log::info!(
         "find-stutter overlay (P3 read-only) starting, db={}",
         config.storage.db_path
     );
 
 
-    if let Some(dir) = std::path::Path::new(&config.storage.db_path).parent() {
+    // C28: 无论是否存在 config.toml，db_path 都已是绝对路径；切工作目录到其所在目录以保证 ui_preferences.json 等状态文件留在主程序同级目录
+    if let Some(dir) = std::path::Path::new(&config.storage.db_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         let same = std::env::current_dir()
             .map(|c| c == dir)
             .unwrap_or(false);
         if !same {
             match std::env::set_current_dir(dir) {
-                Ok(()) => log::info!("工作目录已切到 config 所在目录: {}", dir.display()),
+                Ok(()) => log::info!("工作目录已切到数据目录: {}", dir.display()),
                 Err(e) => log::warn!("切换工作目录失败 ({}): {}", dir.display(), e),
             }
         }

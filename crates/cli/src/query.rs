@@ -34,10 +34,7 @@ pub fn open_db(db_path: &Path) -> anyhow::Result<Connection> {
 
 
 pub fn db_path_from_config() -> String {
-    match Config::load("config.toml") {
-        Ok(c) => c.storage.db_path,
-        Err(_) => Config::default().storage.db_path,
-    }
+    Config::load_or_default("config.toml").storage.db_path
 }
 
 
@@ -338,11 +335,11 @@ fn latest_root_cause(conn: &Connection, range: &TimeRange) -> anyhow::Result<Val
 
 pub fn config_json() -> Value {
     let loaded = Config::load("config.toml");
-    let (source, cfg, db_path) = match &loaded {
-        Ok(c) => ("config.toml", c.clone(), c.storage.db_path.clone()),
-
-        Err(_) => ("default", Config::default(), Config::default().storage.db_path),
+    let (source, cfg) = match loaded {
+        Ok(c) => ("config.toml", c),
+        Err(_) => ("default", Config::default_for_current_exe()),
     };
+    let db_path = cfg.storage.db_path.clone();
     json!({
         "source": source,
         "db_path": db_path,

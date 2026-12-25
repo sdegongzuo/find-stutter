@@ -87,6 +87,12 @@ pub fn ensure_service_running(db_path: &Path) -> AutoStartResult {
 }
 
 
+// C28: 防御性兜底——传给提权子进程/SCM 的 --db 必须是绝对路径，避免服务进程在 System32 工作目录下写偏数据库
+pub(crate) fn resolve_service_db_path(exe: &Path, db_path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    find_stutter_core::Config::resolve_db_path_for_exe(db_path, Some(exe), cwd.as_deref())
+}
+
 pub fn ensure_service_running_with_exe(
     exe: Option<PathBuf>,
     db_path: &Path,
@@ -94,6 +100,7 @@ pub fn ensure_service_running_with_exe(
     let Some(exe) = exe else {
         return AutoStartResult::ExeNotFound;
     };
+    let db_path = resolve_service_db_path(&exe, db_path);
 
 
     let initial_code = match run_service_cmd(&exe, &["service-status"]) {
@@ -105,14 +112,14 @@ pub fn ensure_service_running_with_exe(
         status_code::RUNNING => {
 
 
-            match read_heartbeat_status(db_path) {
+            match read_heartbeat_status(&db_path) {
                 HeartbeatStatus::Present => AutoStartResult::AlreadyRunning,
                 HeartbeatStatus::Missing => {
                     log::warn!(
                         "SCM 标记 Running 但 db {} 缺 service_heartbeat，疑似旧版本 service，主动 stop + start 升级",
                         db_path.display()
                     );
-                    restart_via_elevation(&exe, db_path)
+                    restart_via_elevation(&exe, &db_path)
                 }
                 HeartbeatStatus::NoDb | HeartbeatStatus::DbError => {
 
@@ -121,8 +128,8 @@ pub fn ensure_service_running_with_exe(
                 }
             }
         }
-        status_code::NOT_FOUND => install_and_start_via_elevation(&exe, db_path),
-        status_code::STOPPED => start_via_elevation(&exe, db_path),
+        status_code::NOT_FOUND => install_and_start_via_elevation(&exe, &db_path),
+        status_code::STOPPED => start_via_elevation(&exe, &db_path),
         _ => AutoStartResult::StartFailed(format!(
             "service status 退出码 {} (非预期状态)",
             initial_code
@@ -145,8 +152,9 @@ enum HeartbeatStatus {
 
 
 fn restart_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
-
-    let db_arg = db_path.to_string_lossy().into_owned();
+    let db_arg = resolve_service_db_path(exe, db_path)
+        .to_string_lossy()
+        .into_owned();
     let outcome =
         elevate::spawn_elevated_and_wait(exe, &["service-install", "--db", &db_arg], ELEVATE_TIMEOUT);
     log::info!("install (升级) 提权结果: {}", outcome.message());
@@ -228,7 +236,9 @@ fn read_heartbeat_status(db_path: &Path) -> HeartbeatStatus {
 
 fn install_and_start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 未注册，请求 UAC 提权以执行 install-start");
-    let db_arg = db_path.to_string_lossy().into_owned();
+    let db_arg = resolve_service_db_path(exe, db_path)
+        .to_string_lossy()
+        .into_owned();
     let outcome = elevate::spawn_elevated_and_wait(
         exe,
         &["service-install-start", "--db", &db_arg],
@@ -270,7 +280,9 @@ fn install_and_start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResul
 
 fn start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 已注册但未运行，请求 UAC 提权以执行 start");
-    let db_arg = db_path.to_string_lossy().into_owned();
+    let db_arg = resolve_service_db_path(exe, db_path)
+        .to_string_lossy()
+        .into_owned();
     let outcome =
         elevate::spawn_elevated_and_wait(exe, &["service-start", "--db", &db_arg], ELEVATE_TIMEOUT);
     log::info!("start 提权结果: {}", outcome.message());
@@ -333,4 +345,23 @@ fn run_service_cmd(exe: &Path, args: &[&str]) -> std::io::Result<i32> {
         }
     }
     Ok(output.status.code().unwrap_or(-1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // C28: auto_start 传给服务安装/启动命令的 --db 不会保留相对路径 "stutter.db"
+    #[test]
+    fn c28_resolve_service_db_path_absolutizes_relative_db_to_exe_dir() {
+        let exe = std::env::temp_dir()
+            .join("find_stutter_auto_start_dir")
+            .join("find-stutter.exe");
+        let resolved = resolve_service_db_path(&exe, Path::new("stutter.db"));
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, exe.parent().unwrap().join("stutter.db"));
+
+        let explicit = std::env::temp_dir().join("custom_dir").join("my.db");
+        assert_eq!(resolve_service_db_path(&exe, &explicit), explicit);
+    }
 }

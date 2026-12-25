@@ -1,6 +1,21 @@
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_skins.rs"));
+}
+
+// C28: 皮肤装饰素材支持磁盘文件（开发热重载/外部覆盖）与内嵌字节（单 exe 开箱即用）两种来源
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkinAsset {
+    File(PathBuf),
+    Embedded {
+        name: &'static str,
+        bytes: &'static [u8],
+    },
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkinConfig {
@@ -115,13 +130,13 @@ pub struct SkinConfig {
     pub mascot: String,
 
     #[serde(skip)]
-    pub mascot_file: Option<PathBuf>,
+    pub mascot_file: Option<SkinAsset>,
     #[serde(skip)]
-    pub top_cap_file: Option<PathBuf>,
+    pub top_cap_file: Option<SkinAsset>,
     #[serde(skip)]
-    pub corner_left_file: Option<PathBuf>,
+    pub corner_left_file: Option<SkinAsset>,
     #[serde(skip)]
-    pub corner_right_file: Option<PathBuf>,
+    pub corner_right_file: Option<SkinAsset>,
 }
 
 fn default_width() -> f32 { 246.0 }
@@ -246,49 +261,95 @@ fn skin_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn find_skin_dir(name: &str) -> Option<PathBuf> {
-    skin_roots()
-        .into_iter()
+fn find_skin_dir_in(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    roots
+        .iter()
         .map(|root| root.join(name))
-        .find(|p| p.exists())
+        .find(|p| p.join("skin.toml").is_file())
 }
 
-fn find_skin_path(name: &str) -> Option<PathBuf> {
-    find_skin_dir(name).map(|d| d.join("skin.toml"))
+fn find_embedded_skin(name: &str) -> Option<&'static embedded::EmbeddedSkin> {
+    embedded::EMBEDDED_SKINS.iter().find(|s| s.id == name)
+}
+
+fn resolve_embedded_asset(skin: &'static embedded::EmbeddedSkin, rel: &str) -> Option<SkinAsset> {
+    if rel.is_empty() {
+        return None;
+    }
+    let norm = rel.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    skin.assets
+        .iter()
+        .find(|a| a.rel_path.eq_ignore_ascii_case(norm))
+        .map(|a| SkinAsset::Embedded {
+            name: a.rel_path,
+            bytes: a.bytes,
+        })
+}
+
+fn skin_exists_in(name: &str, roots: &[PathBuf]) -> bool {
+    !name.is_empty() && (find_skin_dir_in(name, roots).is_some() || find_embedded_skin(name).is_some())
 }
 
 impl SkinConfig {
     pub fn load(name: &str) -> Self {
-        if let Some(path) = find_skin_path(name) {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+        Self::load_from_roots(name, &skin_roots())
+    }
+
+    // C28: 磁盘同名皮肤优先（保留热重载与用户自定义能力），缺失时无缝回退到内嵌皮肤与内嵌素材
+    pub(crate) fn load_from_roots(name: &str, roots: &[PathBuf]) -> Self {
+        if let Some(dir) = find_skin_dir_in(name, roots) {
+            let toml_path = dir.join("skin.toml");
+            if let Ok(content) = std::fs::read_to_string(&toml_path) {
                 let mut skin: SkinConfig = toml::from_str(&content).unwrap_or_default();
                 skin.id = name.to_string();
-                if let Some(dir) = find_skin_dir(name) {
-                    let resolve_asset = |rel: &str| -> Option<PathBuf> {
-                        if rel.is_empty() {
-                            return None;
-                        }
-                        let p = dir.join(rel);
-                        p.is_file().then_some(p)
-                    };
-                    skin.mascot_file = resolve_asset(&skin.mascot);
-                    skin.top_cap_file = resolve_asset(&skin.top_cap);
-                    skin.corner_left_file = resolve_asset(&skin.corner_left);
-                    skin.corner_right_file = resolve_asset(&skin.corner_right);
-                }
+                let embedded_fallback = find_embedded_skin(name);
+                let resolve_asset = |rel: &str| -> Option<SkinAsset> {
+                    if rel.is_empty() {
+                        return None;
+                    }
+                    let p = dir.join(rel);
+                    if p.is_file() {
+                        return Some(SkinAsset::File(p));
+                    }
+                    embedded_fallback.and_then(|emb| resolve_embedded_asset(emb, rel))
+                };
+                skin.mascot_file = resolve_asset(&skin.mascot);
+                skin.top_cap_file = resolve_asset(&skin.top_cap);
+                skin.corner_left_file = resolve_asset(&skin.corner_left);
+                skin.corner_right_file = resolve_asset(&skin.corner_right);
                 return skin;
             }
+        }
+        if let Some(emb) = find_embedded_skin(name) {
+            let mut skin: SkinConfig = toml::from_str(emb.toml).unwrap_or_default();
+            skin.id = emb.id.to_string();
+            skin.mascot_file = resolve_embedded_asset(emb, &skin.mascot);
+            skin.top_cap_file = resolve_embedded_asset(emb, &skin.top_cap);
+            skin.corner_left_file = resolve_embedded_asset(emb, &skin.corner_left);
+            skin.corner_right_file = resolve_embedded_asset(emb, &skin.corner_right);
+            return skin;
         }
         let mut skin = Self::default();
         skin.id = name.to_string();
         skin
     }
 
-    // 设置页列出磁盘上真实存在的皮肤目录，添加新皮肤后无需再改代码
+    // C28: 合并磁盘皮肤与内嵌皮肤并去重排序，无外部 skins/ 目录时仍列出全部内置皮肤
     pub fn catalog() -> Vec<SkinConfig> {
-        let mut names: Vec<String> = Vec::new();
-        for root in skin_roots() {
-            let Ok(entries) = std::fs::read_dir(&root) else {
+        Self::catalog_from_roots(&skin_roots())
+    }
+
+    pub(crate) fn catalog_from_roots(roots: &[PathBuf]) -> Vec<SkinConfig> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for emb in embedded::EMBEDDED_SKINS {
+            names.insert(emb.id.to_string());
+        }
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -299,17 +360,16 @@ impl SkinConfig {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !names.iter().any(|n| n == name) {
-                    names.push(name.to_string());
-                }
+                names.insert(name.to_string());
             }
         }
-        names.sort();
-        // 一个皮肤目录都找不到时，至少把内置默认主题列出来，设置页不会空着
         if names.is_empty() {
             return vec![Self::default()];
         }
-        names.iter().map(|n| Self::load(n)).collect()
+        names
+            .iter()
+            .map(|n| Self::load_from_roots(n, roots))
+            .collect()
     }
 }
 
@@ -325,14 +385,14 @@ struct Preferences {
 }
 
 fn default_show_event_badge() -> bool {
-    true
+    false
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             skin: String::new(),
-            show_event_badge: true,
+            show_event_badge: false,
         }
     }
 }
@@ -343,11 +403,15 @@ fn pref_path() -> PathBuf {
         .join(PREF_FILE)
 }
 
-fn read_preferences() -> Preferences {
-    std::fs::read_to_string(pref_path())
+fn read_preferences_from(path: &Path) -> Preferences {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+fn read_preferences() -> Preferences {
+    read_preferences_from(&pref_path())
 }
 
 fn write_preferences(prefs: &Preferences) -> bool {
@@ -362,10 +426,17 @@ fn write_preferences(prefs: &Preferences) -> bool {
     std::fs::rename(&tmp, &path).is_ok()
 }
 
+// C28: 已保存主题需同时识别磁盘皮肤与内嵌皮肤，无外部 skins/ 目录时不丢失用户选择
 pub fn saved_skin() -> Option<String> {
-    let prefs = read_preferences();
-    find_skin_dir(&prefs.skin)?;
-    (!prefs.skin.is_empty()).then_some(prefs.skin)
+    saved_skin_in(&pref_path(), &skin_roots())
+}
+
+fn saved_skin_in(pref_file: &Path, roots: &[PathBuf]) -> Option<String> {
+    let prefs = read_preferences_from(pref_file);
+    if !skin_exists_in(&prefs.skin, roots) {
+        return None;
+    }
+    Some(prefs.skin)
 }
 
 pub fn save_skin(name: &str) -> bool {
@@ -374,7 +445,7 @@ pub fn save_skin(name: &str) -> bool {
     write_preferences(&prefs)
 }
 
-// C27: 今日卡顿数字入口的显示/隐藏随主题偏好一起持久化，旧偏好文件缺少该字段时默认显示
+// C27: 今日卡顿数字入口默认隐藏，显示/隐藏开关随主题偏好一起持久化
 pub fn saved_show_event_badge() -> bool {
     read_preferences().show_event_badge
 }
@@ -385,16 +456,32 @@ pub fn save_show_event_badge(show: bool) -> bool {
     write_preferences(&prefs)
 }
 
-pub fn load_skin_image(path: &std::path::Path) -> Option<slint::Image> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-    {
-        let data = std::fs::read(path).ok()?;
-        slint::Image::load_from_svg_data(&data).ok()
-    } else {
-        slint::Image::load_from_path(path).ok()
+// C28: 同时支持磁盘路径与内嵌字节加载 SVG 和位图装饰素材
+pub fn load_skin_image(asset: &SkinAsset) -> Option<slint::Image> {
+    match asset {
+        SkinAsset::File(path) => {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            {
+                let data = std::fs::read(path).ok()?;
+                slint::Image::load_from_svg_data(&data).ok()
+            } else {
+                slint::Image::load_from_path(path).ok()
+            }
+        }
+        SkinAsset::Embedded { name, bytes } => {
+            let ext = Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            if ext.as_deref() == Some("svg") {
+                slint::Image::load_from_svg_data(bytes).ok()
+            } else {
+                slint::Image::load_from_data(bytes, ext.as_deref()).ok()
+            }
+        }
     }
 }
 
@@ -402,13 +489,144 @@ pub fn load_skin_image(path: &std::path::Path) -> Option<slint::Image> {
 mod tests {
     use super::*;
 
-    // C27: 旧偏好文件缺少显示开关时默认显示卡顿数字，显式关闭后可正确读回
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "find_stutter_skin_c28_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // C27: 偏好文件缺少显示开关时默认隐藏卡顿数字，显式开启后可正确读回
     #[test]
-    fn c27_preferences_default_to_showing_event_badge() {
+    fn c27_preferences_default_to_hiding_event_badge() {
         let legacy: Preferences = serde_json::from_str(r#"{"skin":"sakura"}"#).unwrap();
-        assert!(legacy.show_event_badge);
-        let hidden: Preferences =
-            serde_json::from_str(r#"{"skin":"sakura","show_event_badge":false}"#).unwrap();
-        assert!(!hidden.show_event_badge);
+        assert!(!legacy.show_event_badge);
+        let shown: Preferences =
+            serde_json::from_str(r#"{"skin":"sakura","show_event_badge":true}"#).unwrap();
+        assert!(shown.show_event_badge);
+    }
+
+    // C28: 无任何磁盘 skins/ 目录时仍列出全部 12 套内嵌皮肤，装饰素材均可加载为非空图像，且 saved_skin 能识别内嵌皮肤
+    #[test]
+    fn c28_embedded_skins_complete_and_renderable_without_disk_dir() {
+        let empty_roots: Vec<PathBuf> = Vec::new();
+        let catalog = SkinConfig::catalog_from_roots(&empty_roots);
+        assert_eq!(catalog.len(), 12, "内嵌皮肤清单应包含全部 12 套");
+
+        let ids: Vec<&str> = catalog.iter().map(|s| s.id.as_str()).collect();
+        for expected in [
+            "aurora",
+            "bubble",
+            "cyberpunk",
+            "emerald",
+            "frost",
+            "ginkgo",
+            "magma",
+            "ocean",
+            "prism",
+            "sakura",
+            "sunset",
+            "vermilion",
+        ] {
+            assert!(ids.contains(&expected), "缺少内嵌皮肤: {expected}");
+        }
+
+        for id in ["frost", "sakura", "vermilion"] {
+            let skin = SkinConfig::load_from_roots(id, &empty_roots);
+            assert_eq!(skin.id, id);
+            assert!(!skin.name.is_empty(), "{id} name 不应为空");
+            for (label, asset) in [
+                ("top_cap", skin.top_cap_file.as_ref()),
+                ("corner_left", skin.corner_left_file.as_ref()),
+                ("corner_right", skin.corner_right_file.as_ref()),
+            ] {
+                let asset = asset.unwrap_or_else(|| panic!("{id} 缺少内嵌素材 {label}"));
+                assert!(
+                    matches!(asset, SkinAsset::Embedded { .. }),
+                    "{id} {label} 应来自内嵌素材"
+                );
+                let img = load_skin_image(asset)
+                    .unwrap_or_else(|| panic!("{id} {label} 解码为 slint::Image 失败"));
+                let sz = img.size();
+                assert!(sz.width > 0 && sz.height > 0, "{id} {label} 图像尺寸为空: {sz:?}");
+            }
+            // 设置页预览卡片同样能从内嵌素材渲染出顶沿与四角装饰
+            let opt = crate::settings::theme_option_from_skin(&skin);
+            assert!(opt.top_cap_visible, "{id} 设置页预览缺少 top_cap");
+            assert!(opt.corner_visible, "{id} 设置页预览缺少 corner");
+            assert!(opt.top_cap_image.size().width > 0);
+            assert!(opt.corner_left_image.size().width > 0);
+            assert!(opt.corner_right_image.size().width > 0);
+        }
+
+        // 内嵌位图（PNG）同样可经 load_skin_image 直接解码为非空图像
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let png_img = load_skin_image(&SkinAsset::Embedded {
+            name: "mascot.png",
+            bytes: TINY_PNG,
+        })
+        .expect("内嵌 PNG 解码失败");
+        assert_eq!(png_img.size().width, 1);
+        assert_eq!(png_img.size().height, 1);
+
+        // saved_skin 在无磁盘皮肤目录时必须仍能识别已选内嵌皮肤，忽略不存在的 id
+        let tmp = temp_test_dir("saved");
+        let pref = tmp.join(PREF_FILE);
+        std::fs::write(&pref, r#"{"skin":"frost","show_event_badge":true}"#).unwrap();
+        assert_eq!(
+            saved_skin_in(&pref, &empty_roots).as_deref(),
+            Some("frost")
+        );
+        std::fs::write(&pref, r#"{"skin":"no_such_theme"}"#).unwrap();
+        assert_eq!(saved_skin_in(&pref, &empty_roots), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // C28: 磁盘存在同名皮肤时优先加载磁盘覆盖版本，新增磁盘皮肤一并合入清单
+    #[test]
+    fn c28_disk_skin_overrides_embedded_and_merges_into_catalog() {
+        let tmp = temp_test_dir("override");
+        let override_dir = tmp.join("sakura");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::write(
+            override_dir.join("skin.toml"),
+            "name = \"磁盘自定义樱花\"\ndescription = \"覆盖测试\"\ntop_cap = \"custom_cap.svg\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            override_dir.join("custom_cap.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"6\"><rect width=\"12\" height=\"6\" fill=\"#ff0088\"/></svg>",
+        )
+        .unwrap();
+
+        let custom_dir = tmp.join("zzz_custom");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("skin.toml"), "name = \"自定义新皮肤\"\n").unwrap();
+
+        let roots = vec![tmp.clone()];
+        let sakura = SkinConfig::load_from_roots("sakura", &roots);
+        assert_eq!(sakura.name, "磁盘自定义樱花");
+        assert!(matches!(sakura.top_cap_file, Some(SkinAsset::File(_))));
+        let img = load_skin_image(sakura.top_cap_file.as_ref().unwrap()).unwrap();
+        assert!(img.size().width > 0 && img.size().height > 0);
+
+        let catalog = SkinConfig::catalog_from_roots(&roots);
+        assert_eq!(catalog.len(), 13, "12 套内嵌 + 1 套磁盘新增皮肤应去重后共 13 套");
+        assert!(catalog.iter().any(|s| s.id == "sakura" && s.name == "磁盘自定义樱花"));
+        assert!(catalog.iter().any(|s| s.id == "zzz_custom" && s.name == "自定义新皮肤"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

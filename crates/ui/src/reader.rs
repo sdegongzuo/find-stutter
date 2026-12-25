@@ -186,7 +186,7 @@ const TRAFFIC_RECONCILE_EVERY: Duration = Duration::from_secs(30 * 60);
 impl DbReader {
 
     pub fn from_config() -> Self {
-        let config = Config::load("config.toml").unwrap_or_default();
+        let config = Config::load_or_default("config.toml");
         Self::new(config.storage.db_path)
     }
 

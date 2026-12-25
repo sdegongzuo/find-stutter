@@ -161,15 +161,15 @@ fn index_of(ui: &crate::Settings, id: &str) -> Option<i32> {
 pub fn theme_option_from_skin(skin: &crate::skin::SkinConfig) -> crate::ThemeOption {
     let top_cap = skin
         .top_cap_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     let corner_left = skin
         .corner_left_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     let corner_right = skin
         .corner_right_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     let corner_visible = corner_left.is_some() || corner_right.is_some();
     let preview_radius = if skin.outer_border_width > 0.0 {

@@ -116,7 +116,7 @@ export component Overlay inherits Window {
     in property <length> top-cap-height: 0px;
     in property <bool> show-alert-bar: false;
     // C27: 今日卡顿数字入口可由用户控制显示/隐藏；隐藏时同步收起徽标占位让窗口收窄
-    in-out property <bool> show-event-badge: true;
+    in-out property <bool> show-event-badge: false;
     // C26: 窗口宽度只取当前主题设定的固定宽度，数字、网速或卡顿数变化都不再改变窗口宽度和分栏位置
     in property <length> edge-pad: 6px;
     property <length> col-gap: 4px;
@@ -376,7 +376,7 @@ export component Overlay inherits Window {
         }
     }
 
-    // 顶沿装饰（例如 Antigravity 冰霜皮肤的积雪帽与飘雪）：位于卡片上沿外侧，随窗口动态宽度铺展
+    // 顶沿装饰（例如霜雪冰晶皮肤的积雪帽与飘雪）：位于卡片上沿外侧，随窗口动态宽度铺展
     if root.top-cap-visible : Image {
         x: max(6px, root.skin-border-radius - 4px);
         y: 0px;
@@ -386,7 +386,7 @@ export component Overlay inherits Window {
         image-fit: fill;
     }
 
-    // 双层外框（仅在皮肤配置 outer-border-width > 0 时显式包裹，兼容 Antigravity 同款双边胶囊）
+    // 双层外框（仅在皮肤配置 outer-border-width > 0 时显式包裹，用于双边胶囊装饰主题）
     Rectangle {
         x: 0px;
         y: root.top-cap-height;

@@ -732,18 +732,15 @@ fn scm_loop(db_override: Option<&str>) -> anyhow::Result<()> {
         process_id: None,
     })?;
 
-    let mut config = Config::load("config.toml").unwrap_or_else(|e| {
-        warn!("config load failed ({}), using defaults", e);
-        diag_log(&format!("scm_loop: config load failed: {}", e));
-        let mut c = Config::default();
-        if let Some(db) = db_override {
-            c.storage.db_path = db.to_string();
-        }
-        c
-    });
-    if let Some(db) = db_override {
-        config.storage.db_path = db.to_string();
-        log::info!("scm_loop: db overridden by launch argument: {}", db);
+    // C28: 服务在 SCM 下 cwd 为 C:\Windows\System32；无 config.toml 或 --db 为相对路径时必须锚定到服务 exe/副本目录
+    let exe = std::env::current_exe().ok();
+    let copy_dir = crate::service_copy_dir();
+    let config = resolve_scm_config(db_override, exe.as_deref(), Some(copy_dir.as_path()));
+    if db_override.is_some() {
+        log::info!(
+            "scm_loop: db resolved from launch argument: {}",
+            config.storage.db_path
+        );
     }
     diag_log(&format!(
         "scm_loop: config loaded, db={}, interval={}ms",
@@ -777,9 +774,8 @@ pub fn run_scm() -> anyhow::Result<()> {
     match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
         Ok(()) => Ok(()),
         Err(_) => {
-
             info!("Not in SCM context, falling back to foreground");
-            let config = Config::load("config.toml").unwrap_or_default();
+            let config = Config::load_or_default("config.toml");
             run_foreground(config)
         }
     }
@@ -791,15 +787,54 @@ pub fn run_scm_with_args(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<(
     match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
         Ok(()) => Ok(()),
         Err(_) => {
-            // 非 SCM 上下文(手动运行调试):按前台跑,尊重 --db
+            // 非 SCM 上下文(手动运行调试):按前台跑,尊重 --db 且把相对路径锚定到主程序目录
             let db_override = parse_scm_db_override(&arguments);
-            let mut config = Config::load("config.toml").unwrap_or_default();
-            if let Some(db) = db_override {
-                config.storage.db_path = db;
+            let exe = std::env::current_exe().ok();
+            let cwd = std::env::current_dir().ok();
+            let mut config = Config::load_or_default_with("config.toml", exe.as_deref(), cwd.as_deref());
+            if let Some(db) = db_override.filter(|s| !s.trim().is_empty()) {
+                config.storage.db_path = Config::resolve_db_path_for_exe(
+                    std::path::Path::new(&db),
+                    exe.as_deref(),
+                    cwd.as_deref(),
+                )
+                .to_string_lossy()
+                .into_owned();
             }
             run_foreground(config)
         }
     }
+}
+
+// C28: 解析 SCM 进程的配置与数据库路径，不依赖进程 cwd（System32），无 config.toml 或相对 --db 时锚定到 exe/服务副本目录
+pub(crate) fn resolve_scm_config(
+    db_override: Option<&str>,
+    exe_path: Option<&std::path::Path>,
+    fallback_dir: Option<&std::path::Path>,
+) -> Config {
+    let anchor_dir = exe_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .or(fallback_dir);
+    let mut config = Config::load_or_default_with("config.toml", exe_path, anchor_dir);
+    if let Some(db) = db_override.filter(|s| !s.trim().is_empty()) {
+        config.storage.db_path = Config::resolve_db_path_for_exe(
+            std::path::Path::new(db),
+            exe_path,
+            fallback_dir,
+        )
+        .to_string_lossy()
+        .into_owned();
+    } else if std::path::Path::new(&config.storage.db_path).is_relative() {
+        config.storage.db_path = Config::resolve_db_path_for_exe(
+            std::path::Path::new(&config.storage.db_path),
+            exe_path,
+            fallback_dir,
+        )
+        .to_string_lossy()
+        .into_owned();
+    }
+    config
 }
 
 #[cfg(not(windows))]
@@ -844,5 +879,34 @@ mod tests {
         assert_eq!(filter_net_rows(1120, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
         assert_eq!(filter_net_rows(1121, &[rate(1, 0, 0, 500)], &mut last).len(), 1);
         assert_eq!(filter_net_rows(1122, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
+    }
+
+    // C28: SCM 服务在无 config.toml 且未带 --db 或带相对 --db 时，绝不落到相对路径/System32
+    #[test]
+    fn c28_resolve_scm_config_anchors_missing_and_relative_db_to_service_dir() {
+        let svc_dir = std::env::temp_dir().join("find_stutter_scm_c28_copy");
+        let svc_exe = svc_dir.join("find-stutter-service.exe");
+
+        let no_arg = resolve_scm_config(None, Some(&svc_exe), Some(&svc_dir));
+        assert!(std::path::Path::new(&no_arg.storage.db_path).is_absolute());
+        assert_eq!(
+            std::path::PathBuf::from(&no_arg.storage.db_path),
+            svc_dir.join("stutter.db")
+        );
+
+        let rel_arg = resolve_scm_config(Some("stutter.db"), Some(&svc_exe), Some(&svc_dir));
+        assert!(std::path::Path::new(&rel_arg.storage.db_path).is_absolute());
+        assert_eq!(
+            std::path::PathBuf::from(&rel_arg.storage.db_path),
+            svc_dir.join("stutter.db")
+        );
+
+        let abs_target = std::env::temp_dir().join("find_stutter_user_dir").join("stutter.db");
+        let abs_arg = resolve_scm_config(
+            Some(abs_target.to_str().unwrap()),
+            Some(&svc_exe),
+            Some(&svc_dir),
+        );
+        assert_eq!(std::path::PathBuf::from(&abs_arg.storage.db_path), abs_target);
     }
 }

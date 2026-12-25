@@ -46,7 +46,7 @@ impl OverlayState {
             today_net_bytes: (0, 0),
             week_net_bytes: (0, 0),
             paused: false,
-            show_event_badge: true,
+            show_event_badge: false,
             click_through: false,
             skin_dirty: true,
             initialized: false,
@@ -569,13 +569,13 @@ fn apply_skin(
     ui.set_hb_color(label_color);
     let mascot = skin
         .mascot_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     ui.set_mascot_visible(mascot.is_some());
     ui.set_mascot_image(mascot.unwrap_or_default());
     let top_cap = skin
         .top_cap_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     let top_cap_h = if top_cap.is_some() {
         skin.top_cap_height.max(0.0)
@@ -587,11 +587,11 @@ fn apply_skin(
     ui.set_top_cap_image(top_cap.unwrap_or_default());
     let corner_left = skin
         .corner_left_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     let corner_right = skin
         .corner_right_file
-        .as_deref()
+        .as_ref()
         .and_then(crate::skin::load_skin_image);
     ui.set_corner_left_visible(corner_left.is_some());
     ui.set_corner_left_image(corner_left.unwrap_or_default());
@@ -838,6 +838,10 @@ mod tests {
         ui.set_edge_pad(7.0);
         ui.set_text_size(15.0);
         ui.set_outer_border_width(1.5);
+        // C27: 默认隐藏今日卡顿数字，宽度收起徽标与间距
+        assert!(!ui.get_show_event_badge());
+        assert_eq!(ui.get_card_width(), 233.0 - 24.0 - 4.0);
+        ui.set_show_event_badge(true);
         ui.set_cpu_value("2".into());
         ui.set_cpu_unit("%".into());
         ui.set_mem_label("内存".into());

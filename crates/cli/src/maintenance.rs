@@ -39,7 +39,7 @@ fn mb(pages: i64, page_size: i64) -> f64 {
 
 
 pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
-    let config = Config::load("config.toml").unwrap_or_default();
+    let config = Config::load_or_default("config.toml");
     let hot_days = config.storage.hot_retention_days as i64;
     let db_path = config.storage.db_path.clone();
 

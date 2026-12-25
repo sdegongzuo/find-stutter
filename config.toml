@@ -34,7 +34,7 @@ context_switch_threshold_per_core = 10000.0
 context_switch_min_cpu_percent = 80.0
 
 [ui]
-skin = "bubble"
+skin = "frost"
 always_on_top = true
 show_upload = true
 show_download = true

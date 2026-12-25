@@ -593,7 +593,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<DispatchOutcome> {
             let from_utc = parse_export_bound("--from", from);
             let to_utc = parse_export_bound("--to", to);
 
-            let config = find_stutter_core::Config::load("config.toml").unwrap_or_default();
+            let config = find_stutter_core::Config::load_or_default("config.toml");
             match find_stutter_core::Logger::new(&config.storage) {
                 Ok(logger) => {
                     if let Err(e) = logger.export_csv(&from_utc, &to_utc, output) {
