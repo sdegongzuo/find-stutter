@@ -232,7 +232,7 @@ mod tests {
         }));
 
         let ui = crate::Settings::new().expect("Settings 实例化失败");
-        ui.set_version_text(slint::SharedString::from("find-stutter v0.2.1"));
+        ui.set_version_text(slint::SharedString::from("find-stutter v0.3.0"));
         ui.set_themes(slint::ModelRc::new(slint::VecModel::from(Vec::<crate::ThemeOption>::new())));
         ui.set_page(1); // 切到关于页，验证 AboutSlint 署名真的渲染出来
         let _ = ui.show(); // 无头平台下 show 允许失败，set_page 已触发重绘标记
