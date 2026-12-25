@@ -2152,7 +2152,17 @@ mod context_and_deep_tests {
         assert_eq!(denied.error.as_deref(), Some("access_denied"));
         assert_eq!(denied.region_count, 0);
         let denied_gui = query_gui_objects(4);
-        assert_eq!(denied_gui.error.as_deref(), Some("access_denied"));
+        // C2: 普通权限对 System(4) 返回 access_denied；管理员权限允许 LIMITED 查询但内核进程无 GUI 对象
+        assert!(
+            denied_gui.error.as_deref() == Some("access_denied")
+                || (denied_gui.error.is_none()
+                    && denied_gui.gdi == 0
+                    && denied_gui.user == 0),
+            "unexpected gui result for PID 4: {:?}",
+            denied_gui
+        );
+        let idle_gui = query_gui_objects(0);
+        assert_eq!(idle_gui.error.as_deref(), Some("access_denied"));
         let _system_threads = query_hot_threads(4, None);
 
         let snap = collect_deep_snapshot(pid, false);
