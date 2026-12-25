@@ -1,6 +1,6 @@
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 
-use crate::analytics::{ResourceData, ResourcePoint, ResourceView, TrendPoint};
+use crate::analytics::{ResourceData, ResourcePoint, ResourceView};
 use crate::compare::ChartSeries;
 
 pub(crate) struct Canvas {
@@ -406,109 +406,6 @@ pub(crate) fn render_compare_series_chart(
     }
 
     Some(canvas.finish_with_labels(&labels))
-}
-
-pub(crate) fn render_trend_chart<F>(trend: &[TrendPoint], w: u32, h: u32, on_done: F)
-where
-    F: FnOnce(Option<SharedPixelBuffer<Rgb8Pixel>>) + Send + 'static,
-{
-    if trend.is_empty() {
-        on_done(None);
-        return;
-    }
-
-    let width = w.max(1);
-    let height = h.max(1);
-    let mut canvas = Canvas::new(width, height, [0xff, 0xff, 0xff]);
-
-    let left = 46i32;
-    let right = (width as i32 - 12).max(left + 10);
-    let top_y = 12i32;
-    let bot_y = (height as i32 - 30).max(top_y + 10);
-    let plot_w = (right - left) as f64;
-    let plot_h = (bot_y - top_y) as f64;
-
-    let n = trend.len();
-    let max_count = trend
-        .iter()
-        .map(|p| p.count as f64)
-        .fold(0.0, f64::max)
-        .max(1.0)
-        * 1.1;
-
-    let y_steps = (max_count.ceil() as usize).clamp(2, 5);
-    let mut labels = Vec::new();
-    for i in 0..=y_steps {
-        let frac = i as f64 / y_steps as f64;
-        let py = (bot_y as f64 - frac * plot_h).round() as i32;
-        if i > 0 {
-            canvas.hline(left, right, py, [0xee, 0xf1, 0xf5], 1.0);
-        }
-        labels.push(TextItem {
-            x: left - 6,
-            y: py,
-            font_px: 12,
-            color: [0x66, 0x70, 0x85],
-            align: TextAlign::Right,
-            text: format!("{:.0}", frac * max_count),
-        });
-    }
-
-    canvas.vline(left, top_y, bot_y, [0x98, 0xa2, 0xb3], 1.0);
-    canvas.hline(left, right, bot_y, [0x98, 0xa2, 0xb3], 1.0);
-
-    let x_step = (n / 7).max(1);
-    for (i, p) in trend.iter().enumerate() {
-        let x0 = left as f64 + (i as f64 / n as f64) * plot_w;
-        let x1 = left as f64 + ((i as f64 + 0.7) / n as f64) * plot_w;
-        let y_of = |v: f64| (bot_y as f64 - (v / max_count).clamp(0.0, 1.0) * plot_h).round() as i32;
-
-        let y0 = bot_y;
-        let ym = y_of(p.minor_count as f64);
-        let yj = y_of((p.minor_count + p.major_count) as f64);
-        let yc = y_of((p.minor_count + p.major_count + p.critical_count) as f64);
-
-        let ix0 = x0.round() as i32;
-        let ix1 = (x1.round() as i32).max(ix0 + 2);
-        if p.minor_count > 0 {
-            canvas.fill_rect(ix0, ym, ix1, y0, [0x9e, 0xc9, 0xe8], 1.0);
-        }
-        if p.major_count > 0 {
-            canvas.fill_rect(ix0, yj, ix1, ym, [0xf0, 0xa8, 0x30], 1.0);
-        }
-        if p.critical_count > 0 {
-            canvas.fill_rect(ix0, yc, ix1, yj, [0xc4, 0x4c, 0x4c], 1.0);
-        }
-
-        if i % x_step == 0 {
-            labels.push(TextItem {
-                x: (ix0 + ix1) / 2,
-                y: bot_y + 14,
-                font_px: 11,
-                color: [0x66, 0x70, 0x85],
-                align: TextAlign::Center,
-                text: short_label(&p.bucket),
-            });
-        }
-    }
-
-    on_done(Some(canvas.finish_with_labels(&labels)));
-}
-
-fn short_label(bucket: &str) -> String {
-    let parts: Vec<&str> = bucket.split(' ').collect();
-    match parts.as_slice() {
-        [date] => {
-            let d: Vec<&str> = date.split('-').collect();
-            if d.len() == 3 {
-                format!("{}-{}", d[1], d[2])
-            } else {
-                date.to_string()
-            }
-        }
-        [_, hm] => hm.to_string(),
-        _ => bucket.to_string(),
-    }
 }
 
 pub(crate) fn render_resource_chart<F>(

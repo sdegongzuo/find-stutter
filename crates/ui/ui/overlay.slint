@@ -3266,212 +3266,99 @@ component SegmentedPill inherits Rectangle {
     }
 }
 
-component MetricTogglePill inherits Rectangle {
+struct EventRow {
+    key: string,
+    id: int,
+    time-short: string,
+    time-full: string,
+    duration: string,
+    duration-ms: int,
+    severity: string,
+    type-label: string,
+    category: int,
+    summary: string,
+    culprit-top: string,
+    is-direct-freeze: bool,
+}
+
+component StutterTypeBadge inherits Rectangle {
     in property <string> label;
-    in property <color> dot-color: #1668dc;
-    in property <bool> show-dot: true;
-    in-out property <bool> active: true;
-    callback toggled(bool);
+    in property <int> category: 0;
 
-    accessible-role: checkbox;
-    accessible-label: root.label;
-    accessible-checked: root.active;
-    accessible-action-default => {
-        root.active = !root.active;
-        root.toggled(root.active);
-    }
-
-    height: 24px;
-    width: lbl.preferred-width + (root.show-dot ? 26px : 16px);
-    border-radius: 5px;
+    height: 20px;
+    width: lbl.preferred-width + 14px;
+    border-radius: 10px;
     border-width: 1px;
-    background: root.active ? (ta.has-hover ? #e2edff : #edf4ff)
-        : (ta.has-hover ? #eef2f6 : #ffffff);
-    border-color: root.active ? #a8c9ff : #d5dbe3;
+    background: root.category == 1 ? #fef3f2
+        : (root.category == 2 ? #fee4e2
+        : (root.category == 3 ? #fffaeb
+        : (root.category == 4 ? #eff8ff : #f2f4f7)));
+    border-color: root.category == 1 ? #fecdca
+        : (root.category == 2 ? #fda29b
+        : (root.category == 3 ? #fedf89
+        : (root.category == 4 ? #b2ddff : #d0d5dd)));
 
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.active = !root.active;
-            root.toggled(root.active);
-        }
-    }
-
-    HorizontalLayout {
-        padding-left: 7px;
-        padding-right: 7px;
-        spacing: 5px;
-
-        if root.show-dot: Rectangle {
-            y: (parent.height - 7px) / 2;
-            width: 7px;
-            height: 7px;
-            border-radius: 3.5px;
-            background: root.active ? root.dot-color : #c0c7d2;
-        }
-
-        lbl := Text {
-            text: root.label;
-            color: root.active ? #18202c : #667085;
-            font-size: 11px;
-            font-weight: root.active ? 600 : 400;
-            vertical-alignment: center;
-        }
+    lbl := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        color: root.category == 1 ? #b42318
+            : (root.category == 2 ? #912018
+            : (root.category == 3 ? #b54708
+            : (root.category == 4 ? #175cd3 : #475467)));
+        font-size: 10.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }
 
-component KpiCard inherits Rectangle {
+component StutterCategoryPill inherits Rectangle {
     in property <string> label;
-    in property <string> value;
-    in property <string> tip: "";
-    in property <color> accent-color: #1668dc;
+    in property <int> count: 0;
+    in property <bool> active: false;
+    callback clicked();
 
-    height: 64px;
-    horizontal-stretch: 1;
-    background: #ffffff;
-    border-radius: 8px;
+    height: 24px;
+    width: content.preferred-width + 18px;
+    border-radius: 12px;
     border-width: 1px;
-    border-color: #e5e9f0;
+    background: root.active ? #edf4ff : (ta.has-hover ? #f2f4f7 : #ffffff);
+    border-color: root.active ? #94bfff : #d5dbe3;
 
-    Rectangle {
-        x: 0px;
-        y: 12px;
-        width: 3px;
-        height: parent.height - 24px;
-        border-radius: 1.5px;
-        background: root.accent-color;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 
-    VerticalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        padding-top: 9px;
-        padding-bottom: 9px;
+    content := HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
         spacing: 4px;
 
         Text {
             text: root.label;
-            color: #667085;
+            color: root.active ? #1668dc : (root.count == 0 ? #98a2b3 : #344054);
             font-size: 11.5px;
-            font-weight: 500;
-            overflow: elide;
-        }
-
-        Text {
-            text: root.value;
-            color: #18202c;
-            font-size: 19px;
-            font-weight: 700;
-            overflow: elide;
-        }
-    }
-
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
-}
-
-struct CauseBarRow { label: string, count: string, fraction: float, }
-
-struct CulpritRow {
-    name: string,
-    count: string,
-    duration: string,
-    max-cpu: string,
-    max-mem: string,
-    bar-fraction: float,
-}
-
-struct EventRow {
-    key: string,
-    id: int,
-    time: string,
-    duration: string,
-    duration-ms: int,
-    severity: string,
-    causes: string,
-    culprits: string,
-    is-direct-freeze: bool,
-}
-
-component CulpritBar inherits Rectangle {
-    in property <CulpritRow> data;
-    in property <bool> active: false;
-    callback culprit-clicked(string);
-
-    height: 28px;
-    border-radius: 6px;
-    background: root.active ? #e6f2ff
-        : (ta.has-hover ? #f3f6fb : transparent);
-
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.culprit-clicked(data.name); }
-    }
-
-    HorizontalLayout {
-        height: 100%;
-        padding-left: 8px;
-        padding-right: 14px;
-        spacing: 6px;
-
-        Text {
-            width: 104px;
-            text: data.name;
-            color: root.active ? #1668dc : #18202c;
-            font-size: 12px;
             font-weight: root.active ? 600 : 500;
-            overflow: elide;
             vertical-alignment: center;
-            horizontal-alignment: left;
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
-            height: 100%;
-            Rectangle {
-                y: (parent.height - 8px) / 2;
-                width: 100%;
-                height: 8px;
-                background: #edf1f6;
-                border-radius: 4px;
-                Rectangle {
-                    x: 0;
-                    height: 100%;
-                    width: parent.width * clamp(data.bar-fraction, 0.0, 1.0);
-                    background: root.active ? #1668dc : #4f8fe6;
-                    border-radius: 4px;
-                }
-            }
         }
 
         Text {
-            width: 36px;
-            text: data.count;
-            color: #18202c;
-            font-size: 11.5px;
+            text: root.count;
+            color: root.active ? #1668dc : #98a2b3;
+            font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
-            horizontal-alignment: right;
-        }
-
-        Text {
-            width: 44px;
-            text: data.duration;
-            color: #667085;
-            font-size: 11px;
-            overflow: elide;
-            vertical-alignment: center;
-            horizontal-alignment: right;
         }
     }
-
-    Tooltip { text: @markdown("\{data.name}\n最高 CPU: \{data.max-cpu}\n最高内存: \{data.max-mem}\n点击筛选相关卡顿事件"); }
 }
 
 export component Analysis inherits Window {
     preferred-width: 1020px;
     preferred-height: 700px;
-    min-width: 720px;
-    min-height: 500px;
+    min-width: 780px;
+    min-height: 520px;
 
     always-on-top: false;
     title: root.resource-mode ? "find-stutter - 资源历史" : "find-stutter - 卡顿分析";
@@ -3515,72 +3402,53 @@ export component Analysis inherits Window {
 
     in-out property <bool> pinned: false;
     in-out property <bool> is-maximized: false;
-    in-out property <bool> advanced-mode: false;
     in-out property <int> time-range-index: 0;
-    in-out property <int> auto-refresh-index: 1;
-    in-out property <int> bucket-index: 0;
-
-    in property <string> kpi-today: "—";
-    in property <string> kpi-worst: "—";
-    in property <string> kpi-peak: "—";
-    in property <string> kpi-top: "—";
-
-    in property <image> trend-image;
-    in property <bool> has-chart: false;
-    in property <[CulpritRow]> culprit-model: [];
-    in property <bool> has-culprits: false;
-    in property <string> culprit-conclusion: "";
-
-    in property <[CauseBarRow]> cause-model;
-    in property <[string]> trend-buckets;
-    in property <string> period-filter: "";
-    in property <bool> has-cause: false;
-
-    in property <image> resource-image;
-    in property <bool> has-resource: false;
-
-    in property <[EventRow]> event-model: [];
-    in property <string> event-count-text: "";
-    in property <string> drill-name: "";
-    in-out property <bool> hide-legacy-noise: true;
-    in property <string> export-status: "";
-
     in-out property <bool> show-custom-editor: false;
     in-out property <string> custom-from: "";
     in-out property <string> custom-to: "";
 
-    in property <string> sort-column: "time";
-    in property <bool> sort-ascending: false;
+    // C32, C33: 实时探针状态（0=运行中绿，1=电池暂停琥珀，2=关闭/暂停灰）
+    in property <string> probe-status-text: "探针运行中";
+    in property <int> probe-status-level: 0;
+    in property <string> export-status: "";
 
-    in-out property <string> resource-hover-info: "";
-    in-out property <string> event-detail: "";
+    in property <bool> is-loading: true;
+    in property <int> total-real-count: 0;
+    in property <string> summary-count: "—";
+    in property <string> summary-worst: "—";
+    in property <string> summary-top-type: "—";
+    in property <string> summary-top-app: "—";
+
+    // C29, C30: 分类筛选（0=全部，1=界面冻结，2=系统冻结，3=驱动与磁盘，4=内存与内核）
+    in-out property <int> selected-category: 0;
+    in property <int> cat-count-ui: 0;
+    in property <int> cat-count-sys: 0;
+    in property <int> cat-count-driver-disk: 0;
+    in property <int> cat-count-mem-kernel: 0;
+
+    in property <[EventRow]> event-model: [];
+    in property <string> event-count-text: "";
     in property <string> selected-event-key: "";
+
+    in property <string> detail-type-label: "";
+    in property <int> detail-category: 0;
+    in property <string> detail-severity: "";
+    in property <string> detail-time: "";
+    in property <string> detail-duration: "";
+    in property <int> detail-duration-ms: 0;
+    in property <string> detail-boot-note: "";
+    in property <string> detail-advice: "";
     in property <[string]> event-process-names: [];
-    in property <string> history-sample: "";
-    in property <string> report-summary: "";
-    in property <float> resource-marker: -1;
-
-    in-out property <bool> root-cause-visible: false;
-    in property <string> rc-primary: "";
-    in property <float> rc-confidence: 0.0;
-    in property <string> rc-confidence-label: "";
-    in property <string> rc-advice: "";
-    in property <string> rc-chain: "";
-    in property <string> rc-deviation: "";
-    in property <string> rc-profile: "";
-    in property <string> rc-software-root: "";
-    in property <string> rc-win-events: "";
-    in property <string> rc-modules: "";
-    in property <string> rc-stack-hotspots: "";
-    in property <string> rc-saved-version: "";
-    in-out property <string> rc-saved-status: "";
-    in property <image> rc-leading-image;
-    in property <bool> rc-has-leading: false;
-
-    in-out property <string> wi-cpu: "90";
-    in-out property <string> wi-mem-pct: "90";
-    in-out property <string> wi-disk-busy: "95";
-    in property <string> wi-result: "";
+    in property <image> detail-chart-image;
+    in property <bool> detail-has-chart: false;
+    in property <string> detail-chart-status: "";
+    in property <string> detail-causes: "";
+    in property <string> detail-peaks: "";
+    in property <string> detail-snapshot: "";
+    in property <string> detail-culprits: "";
+    in property <string> detail-win-events: "";
+    in property <string> detail-modules: "";
+    in property <string> detail-stack-hotspots: "";
 
     callback close-requested();
     callback minimize-requested();
@@ -3588,40 +3456,23 @@ export component Analysis inherits Window {
     callback toggle-pin();
     callback drag-started();
     callback refresh-requested();
-    callback toggle-mode-changed(bool);
     callback range-changed(string);
-    callback auto-refresh-changed(string);
-    callback bucket-changed(string);
-    callback export-csv-requested();
-    callback culprit-clicked(string);
     callback custom-range-applied(string, string);
-    callback clear-drill-requested();
-    callback legacy-filter-changed(bool);
-    callback clear-selection();
-    callback sort-requested(string);
-    callback resource-hover(float);
-    callback open-current-process(string);
-    callback open-event-report();
-    callback period-clicked(string);
+    callback category-changed(int);
     callback row-clicked(int);
-    callback root-cause-closed();
-    callback rc-save-report();
-    callback rc-load-report();
-    callback what-if-requested();
-    callback metric-toggled(string, bool);
-    callback log-axis-changed(bool);
+    callback export-csv-requested();
+    callback open-current-process(string);
+    callback open-monitor-settings();
 
     FocusScope {
         width: 100%;
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.root-cause-visible) {
-                    root.root-cause-closed();
-                } else if (root.selected-event-key != "") {
-                    root.clear-selection();
-                } else if (root.drill-name != "" || root.period-filter != "") {
-                    root.clear-drill-requested();
+                if (root.show-custom-editor) {
+                    root.show-custom-editor = false;
+                } else if (root.selected-category != 0) {
+                    root.category-changed(0);
                 } else {
                     root.close-requested();
                 }
@@ -3668,7 +3519,7 @@ export component Analysis inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         horizontal-stretch: 1;
-                        min-width: 110px;
+                        min-width: 120px;
 
                         Rectangle {
                             horizontal-stretch: 0;
@@ -3692,28 +3543,53 @@ export component Analysis inherits Window {
                             }
                         }
 
-                        if !root.resource-mode && root.event-count-text != "": Rectangle {
-                            y: (parent.height - 20px) / 2;
-                            width: ev-badge.preferred-width + 14px;
-                            height: 20px;
-                            border-radius: 10px;
-                            background: #e7ecf3;
-                            TouchArea {
-                                pointer-event(event) => {
-                                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                                        root.drag-started();
+                        if !root.resource-mode: VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 22px;
+                                width: probe-pill-row.preferred-width + 16px;
+                                border-radius: 11px;
+                                border-width: 1px;
+                                background: root.probe-status-level == 0
+                                    ? (probe-ta.has-hover ? #e2f6ea : #eefbf3)
+                                    : (root.probe-status-level == 1
+                                        ? (probe-ta.has-hover ? #fdecc8 : #fffaeb)
+                                        : (probe-ta.has-hover ? #e6eaef : #f2f4f7));
+                                border-color: root.probe-status-level == 0 ? #a6e3be
+                                    : (root.probe-status-level == 1 ? #fedf89 : #d0d5dd);
+
+                                probe-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-monitor-settings(); }
+                                }
+
+                                probe-pill-row := HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 5px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: root.probe-status-level == 0 ? #12b76a
+                                                : (root.probe-status-level == 1 ? #f79009 : #98a2b3);
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.probe-status-text;
+                                        color: root.probe-status-level == 0 ? #067647
+                                            : (root.probe-status-level == 1 ? #b54708 : #475467);
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
                                     }
                                 }
-                            }
-                            ev-badge := Text {
-                                width: 100%;
-                                height: 100%;
-                                text: root.event-count-text;
-                                color: #475467;
-                                font-size: 11px;
-                                font-weight: 500;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+
+                                Tooltip { text: @markdown("点击前往「设置 → 监控」调整卡顿高频探针与电池策略"); }
                             }
                         }
 
@@ -3730,134 +3606,144 @@ export component Analysis inherits Window {
                         }
                     }
 
-                    Rectangle {
-                        y: (parent.height - 28px) / 2;
-                        height: 28px;
-                        background: #e8edf4;
-                        border-radius: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 28px;
+                            background: #e8edf4;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                SegmentedPill {
+                                    label: "卡顿";
+                                    active: !root.resource-mode;
+                                    clicked => {
+                                        root.resource-mode = false;
+                                        root.resource-mode-changed(false);
+                                    }
+                                }
+                                SegmentedPill {
+                                    label: "资源";
+                                    active: root.resource-mode;
+                                    clicked => {
+                                        root.resource-mode = true;
+                                        root.resource-mode-changed(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.resource-mode: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 28px;
+                            background: #e8edf4;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                SegmentedPill {
+                                    label: "今日";
+                                    active: root.time-range-index == 0;
+                                    clicked => {
+                                        root.time-range-index = 0;
+                                        root.show-custom-editor = false;
+                                        root.range-changed("今日");
+                                    }
+                                }
+                                SegmentedPill {
+                                    label: "近7天";
+                                    active: root.time-range-index == 1;
+                                    clicked => {
+                                        root.time-range-index = 1;
+                                        root.show-custom-editor = false;
+                                        root.range-changed("近7天");
+                                    }
+                                }
+                                SegmentedPill {
+                                    label: "近30天";
+                                    active: root.time-range-index == 2;
+                                    clicked => {
+                                        root.time-range-index = 2;
+                                        root.show-custom-editor = false;
+                                        root.range-changed("近30天");
+                                    }
+                                }
+                                SegmentedPill {
+                                    label: "自定义";
+                                    active: root.time-range-index == 3;
+                                    clicked => {
+                                        root.time-range-index = 3;
+                                        root.show-custom-editor = true;
+                                        root.range-changed("自定义");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.resource-mode: VerticalLayout {
+                        alignment: center;
+                        ToolbarChip {
+                            label: "导出 CSV";
+                            tip: "将当前时段的真实卡顿事件导出到桌面";
+                            clicked => { root.export-csv-requested(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ToolbarChip {
+                            label: "刷新";
+                            tip: "立即刷新 (F5)";
+                            clicked => { root.refresh-requested(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 1px;
+                            height: 18px;
+                            background: #d5dbe3;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ToolbarChip {
+                            label: root.pinned ? "已置顶" : "置顶";
+                            tip: root.pinned ? "取消置顶（切到其他应用时退到后面）" : "置顶窗口（保持浮在其他应用最上面）";
+                            active: root.pinned;
+                            primary-active: true;
+                            clicked => { root.toggle-pin(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
                         HorizontalLayout {
-                            padding: 2px;
                             spacing: 2px;
-                            SegmentedPill {
-                                label: "卡顿";
-                                active: !root.resource-mode;
-                                clicked => {
-                                    root.resource-mode = false;
-                                    root.resource-mode-changed(false);
-                                }
+                            WinCaptionButton {
+                                symbol: "—";
+                                tip: "最小化";
+                                clicked => { root.minimize-requested(); }
                             }
-                            SegmentedPill {
-                                label: "资源";
-                                active: root.resource-mode;
-                                clicked => {
-                                    root.resource-mode = true;
-                                    root.resource-mode-changed(true);
-                                }
+                            WinCaptionButton {
+                                symbol: "";
+                                is-max-box: !root.is-maximized;
+                                is-restore-box: root.is-maximized;
+                                tip: root.is-maximized ? "还原" : "最大化";
+                                clicked => { root.maximize-requested(); }
                             }
-                        }
-                    }
-
-                    if !root.resource-mode: Rectangle {
-                        y: (parent.height - 28px) / 2;
-                        height: 28px;
-                        background: #e8edf4;
-                        border-radius: 6px;
-                        HorizontalLayout {
-                            padding: 2px;
-                            spacing: 2px;
-                            SegmentedPill {
-                                label: "今日";
-                                active: root.time-range-index == 0;
-                                clicked => {
-                                    root.time-range-index = 0;
-                                    root.show-custom-editor = false;
-                                    root.range-changed("今日");
-                                }
+                            WinCaptionButton {
+                                symbol: "×";
+                                tip: "关闭 (Esc)";
+                                is-close: true;
+                                clicked => { root.close-requested(); }
                             }
-                            SegmentedPill {
-                                label: "近7天";
-                                active: root.time-range-index == 1;
-                                clicked => {
-                                    root.time-range-index = 1;
-                                    root.show-custom-editor = false;
-                                    root.range-changed("近7天");
-                                }
-                            }
-                            SegmentedPill {
-                                label: "近30天";
-                                active: root.time-range-index == 2;
-                                clicked => {
-                                    root.time-range-index = 2;
-                                    root.show-custom-editor = false;
-                                    root.range-changed("近30天");
-                                }
-                            }
-                            SegmentedPill {
-                                label: "自定义";
-                                active: root.time-range-index == 3;
-                                clicked => {
-                                    root.time-range-index = 3;
-                                    root.show-custom-editor = true;
-                                    root.range-changed("自定义");
-                                }
-                            }
-                        }
-                    }
-
-                    if !root.resource-mode: ToolbarChip {
-                        y: (parent.height - self.height) / 2;
-                        label: "资源曲线";
-                        tip: "展开或收起底部系统资源关联曲线";
-                        active: root.advanced-mode;
-                        clicked => {
-                            root.advanced-mode = !root.advanced-mode;
-                            root.toggle-mode-changed(root.advanced-mode);
-                        }
-                    }
-
-                    ToolbarChip {
-                        y: (parent.height - self.height) / 2;
-                        label: "刷新";
-                        tip: "立即刷新 (F5)";
-                        clicked => { root.refresh-requested(); }
-                    }
-
-                    Rectangle {
-                        y: (parent.height - 18px) / 2;
-                        width: 1px;
-                        height: 18px;
-                        background: #d5dbe3;
-                    }
-
-                    ToolbarChip {
-                        y: (parent.height - self.height) / 2;
-                        label: root.pinned ? "已置顶" : "置顶";
-                        tip: root.pinned ? "取消置顶（切到其他应用时退到后面）" : "置顶窗口（保持浮在其他应用最上面）";
-                        active: root.pinned;
-                        primary-active: true;
-                        clicked => { root.toggle-pin(); }
-                    }
-
-                    HorizontalLayout {
-                        y: (parent.height - 28px) / 2;
-                        spacing: 2px;
-                        WinCaptionButton {
-                            symbol: "—";
-                            tip: "最小化";
-                            clicked => { root.minimize-requested(); }
-                        }
-                        WinCaptionButton {
-                            symbol: "";
-                            is-max-box: !root.is-maximized;
-                            is-restore-box: root.is-maximized;
-                            tip: root.is-maximized ? "还原" : "最大化";
-                            clicked => { root.maximize-requested(); }
-                        }
-                        WinCaptionButton {
-                            symbol: "×";
-                            tip: "关闭 (Esc)";
-                            is-close: true;
-                            clicked => { root.close-requested(); }
                         }
                     }
                 }
@@ -3876,71 +3762,77 @@ export component Analysis inherits Window {
                     spacing: 8px;
 
                     Text { text: "开始时间"; color: #667085; font-size: 12px; vertical-alignment: center; }
-                    Rectangle {
-                        y: (parent.height - 26px) / 2;
-                        width: 175px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: #f8fafc;
-                        border-width: 1px;
-                        border-color: from-in.has-focus ? #1668dc : #d5dbe3;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                height: 100%;
-                                clip: true;
-                                if root.custom-from == "": Text {
-                                    width: 100%; height: 100%;
-                                    text: "2026-12-01 00:00:00";
-                                    color: #98a2b3; font-size: 11.5px; vertical-alignment: center;
-                                }
-                                from-in := TextInput {
-                                    width: 100%; height: 100%;
-                                    text <=> root.custom-from;
-                                    color: #18202c; font-size: 11.5px; single-line: true; vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 175px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: #f8fafc;
+                            border-width: 1px;
+                            border-color: from-in.has-focus ? #1668dc : #d5dbe3;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 100%;
+                                    clip: true;
+                                    if root.custom-from == "": Text {
+                                        width: 100%; height: 100%;
+                                        text: "2026-12-01 00:00:00";
+                                        color: #98a2b3; font-size: 11.5px; vertical-alignment: center;
+                                    }
+                                    from-in := TextInput {
+                                        width: 100%; height: 100%;
+                                        text <=> root.custom-from;
+                                        color: #18202c; font-size: 11.5px; single-line: true; vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
                     }
 
                     Text { text: "结束时间"; color: #667085; font-size: 12px; vertical-alignment: center; }
-                    Rectangle {
-                        y: (parent.height - 26px) / 2;
-                        width: 175px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: #f8fafc;
-                        border-width: 1px;
-                        border-color: to-in.has-focus ? #1668dc : #d5dbe3;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                height: 100%;
-                                clip: true;
-                                if root.custom-to == "": Text {
-                                    width: 100%; height: 100%;
-                                    text: "2026-12-03 23:59:59";
-                                    color: #98a2b3; font-size: 11.5px; vertical-alignment: center;
-                                }
-                                to-in := TextInput {
-                                    width: 100%; height: 100%;
-                                    text <=> root.custom-to;
-                                    color: #18202c; font-size: 11.5px; single-line: true; vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 175px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: #f8fafc;
+                            border-width: 1px;
+                            border-color: to-in.has-focus ? #1668dc : #d5dbe3;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 100%;
+                                    clip: true;
+                                    if root.custom-to == "": Text {
+                                        width: 100%; height: 100%;
+                                        text: "2026-12-03 23:59:59";
+                                        color: #98a2b3; font-size: 11.5px; vertical-alignment: center;
+                                    }
+                                    to-in := TextInput {
+                                        width: 100%; height: 100%;
+                                        text <=> root.custom-to;
+                                        color: #18202c; font-size: 11.5px; single-line: true; vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
                     }
 
-                    ToolbarChip {
-                        y: (parent.height - self.height) / 2;
-                        label: "应用范围";
-                        active: true;
-                        primary-active: true;
-                        clicked => { root.custom-range-applied(root.custom-from, root.custom-to); }
+                    VerticalLayout {
+                        alignment: center;
+                        ToolbarChip {
+                            label: "应用范围";
+                            active: true;
+                            primary-active: true;
+                            clicked => { root.custom-range-applied(root.custom-from, root.custom-to); }
+                        }
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
@@ -3984,151 +3876,231 @@ export component Analysis inherits Window {
                 spacing: 8px;
                 vertical-stretch: 1;
 
-            HorizontalLayout {
-                height: 64px;
-                spacing: 8px;
-                KpiCard {
-                    label: "卡顿次数";
-                    value: root.kpi-today;
-                    accent-color: #1668dc;
-                    tip: "所选时段内记录的卡顿总次数（已剔除编译构建波动）";
-                }
-                KpiCard {
-                    label: "最长单次卡顿";
-                    value: root.kpi-worst;
-                    accent-color: #d97706;
-                    tip: "剔除编译构建后的最长单次持续时长";
-                }
-                KpiCard {
-                    label: "高发时段";
-                    value: root.kpi-peak;
-                    accent-color: #0891b2;
-                    tip: "卡顿最集中的时间段";
-                }
-                KpiCard {
-                    label: "高频关联进程";
-                    value: root.kpi-top;
-                    accent-color: #dc2626;
-                    tip: "卡顿事件中关联次数最多的进程";
-                }
-            }
+                Rectangle {
+                    background: #ffffff;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #e5e9f0;
 
-            HorizontalLayout {
-                spacing: 8px;
-                vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 7px;
 
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 8px;
-
-                    Rectangle {
-                        height: root.advanced-mode ? 156px : 184px;
-                        vertical-stretch: 0;
-                        background: #ffffff;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #e5e9f0;
-                        clip: true;
-
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 18px;
 
                             HorizontalLayout {
-                                height: 24px;
-                                spacing: 10px;
-
-                                Text {
-                                    text: "卡顿时段";
-                                    color: #18202c;
-                                    font-size: 13px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                }
-
-                                HorizontalLayout {
-                                    horizontal-stretch: 0;
-                                    spacing: 12px;
-                                    HorizontalLayout {
-                                        horizontal-stretch: 0;
-                                        spacing: 4px;
-                                        Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 4px; background: #9ec9e8; }
-                                        Text { text: "轻微"; color: #667085; font-size: 11px; vertical-alignment: center; }
-                                    }
-                                    HorizontalLayout {
-                                        horizontal-stretch: 0;
-                                        spacing: 4px;
-                                        Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 4px; background: #f0a830; }
-                                        Text { text: "严重"; color: #667085; font-size: 11px; vertical-alignment: center; }
-                                    }
-                                    HorizontalLayout {
-                                        horizontal-stretch: 0;
-                                        spacing: 4px;
-                                        Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 4px; background: #c44c4c; }
-                                        Text { text: "危急"; color: #667085; font-size: 11px; vertical-alignment: center; }
-                                    }
-                                }
-
-                                Rectangle { horizontal-stretch: 1; }
-
-                                Rectangle {
-                                    height: 24px;
-                                    background: #edf1f6;
-                                    border-radius: 5px;
-                                    HorizontalLayout {
-                                        padding: 2px;
-                                        spacing: 2px;
-                                        SegmentedPill {
-                                            label: "15分";
-                                            pill-height: 20px;
-                                            pad-h: 7px;
-                                            active: root.bucket-index == 1;
-                                            clicked => { root.bucket-index = 1; root.bucket-changed("15 分钟"); }
-                                        }
-                                        SegmentedPill {
-                                            label: "小时";
-                                            pill-height: 20px;
-                                            pad-h: 7px;
-                                            active: root.bucket-index == 0;
-                                            clicked => { root.bucket-index = 0; root.bucket-changed("小时"); }
-                                        }
-                                        SegmentedPill {
-                                            label: "天";
-                                            pill-height: 20px;
-                                            pad-h: 7px;
-                                            active: root.bucket-index == 2;
-                                            clicked => { root.bucket-index = 2; root.bucket-changed("天"); }
-                                        }
-                                    }
-                                }
+                                spacing: 6px;
+                                Text { text: "真实卡顿"; color: #667085; font-size: 11.5px; vertical-alignment: center; }
+                                Text { text: root.summary-count; color: #18202c; font-size: 13px; font-weight: 700; vertical-alignment: center; }
                             }
 
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "最长冻结"; color: #667085; font-size: 11.5px; vertical-alignment: center; }
+                                Text { text: root.summary-worst; color: #b54708; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "主要类型"; color: #667085; font-size: 11.5px; vertical-alignment: center; }
+                                Text { text: root.summary-top-type; color: #18202c; font-size: 12.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+                                Text { text: "高频应用"; color: #667085; font-size: 11.5px; vertical-alignment: center; }
+                                Text { text: root.summary-top-app; color: #18202c; font-size: 12.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                            }
+
+                            if root.export-status != "": Text {
+                                text: root.export-status;
+                                color: #067647;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: #f0f3f7;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            StutterCategoryPill {
+                                label: "全部";
+                                count: root.total-real-count;
+                                active: root.selected-category == 0;
+                                clicked => { root.category-changed(0); }
+                            }
+                            StutterCategoryPill {
+                                label: "界面冻结";
+                                count: root.cat-count-ui;
+                                active: root.selected-category == 1;
+                                clicked => { root.category-changed(1); }
+                            }
+                            StutterCategoryPill {
+                                label: "系统冻结";
+                                count: root.cat-count-sys;
+                                active: root.selected-category == 2;
+                                clicked => { root.category-changed(2); }
+                            }
+                            StutterCategoryPill {
+                                label: "驱动与磁盘";
+                                count: root.cat-count-driver-disk;
+                                active: root.selected-category == 3;
+                                clicked => { root.category-changed(3); }
+                            }
+                            StutterCategoryPill {
+                                label: "内存与内核";
+                                count: root.cat-count-mem-kernel;
+                                active: root.selected-category == 4;
+                                clicked => { root.category-changed(4); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.event-count-text;
+                                color: #667085;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                if root.is-loading: Rectangle {
+                    vertical-stretch: 1;
+                    background: #ffffff;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #e5e9f0;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "正在读取真实卡顿记录…";
+                        color: #667085;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if !root.is-loading && root.total-real-count == 0: Rectangle {
+                    vertical-stretch: 1;
+                    background: #ffffff;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #e5e9f0;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        padding: 32px;
+
+                        HorizontalLayout {
+                            alignment: center;
                             Rectangle {
-                                vertical-stretch: 1;
-                                if root.has-chart: Image { source: root.trend-image; width: 100%; height: 100%; image-fit: fill; }
-                                if !root.has-chart: Text {
-                                    text: "当前时段暂无卡顿趋势记录";
+                                width: 44px;
+                                height: 44px;
+                                border-radius: 22px;
+                                background: #eefbf3;
+                                border-width: 1px;
+                                border-color: #a6e3be;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "✓";
+                                    color: #067647;
+                                    font-size: 20px;
+                                    font-weight: 700;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
-                                    color: #98a2b3;
-                                    font-size: 12px;
                                 }
-                                TouchArea {
-                                    enabled: root.has-chart && root.trend-buckets.length > 0;
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        if self.mouse-x >= self.width * 54 / 860 && self.mouse-x < self.width * 852 / 860 {
-                                            root.period-clicked(root.trend-buckets[floor((self.mouse-x / self.width * 860 - 54) / 798 * root.trend-buckets.length)]);
+                            }
+                        }
+
+                        Text {
+                            text: "所选时段内没有发生真实卡顿";
+                            color: #18202c;
+                            font-size: 16px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: "当前仅记录真正导致操作受阻的事件：前台软件无响应、桌面/系统冻结、显卡驱动超时、磁盘 I/O 与严重阻塞\n（常规高负载与编译构建波动已自动过滤）";
+                            color: #667085;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 34px;
+                                width: empty-probe-row.preferred-width + 24px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                background: root.probe-status-level == 0 ? #f8fafc
+                                    : (root.probe-status-level == 1 ? #fffaeb : #f2f4f7);
+                                border-color: root.probe-status-level == 0 ? #e5e9f0
+                                    : (root.probe-status-level == 1 ? #fedf89 : #d0d5dd);
+
+                                empty-probe-row := HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 8px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 7px;
+                                            height: 7px;
+                                            border-radius: 3.5px;
+                                            background: root.probe-status-level == 0 ? #12b76a
+                                                : (root.probe-status-level == 1 ? #f79009 : #98a2b3);
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "高频冻结探针：" + root.probe-status-text;
+                                        color: root.probe-status-level == 0 ? #344054
+                                            : (root.probe-status-level == 1 ? #b54708 : #475467);
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if root.probe-status-level != 0: VerticalLayout {
+                                        alignment: center;
+                                        ToolbarChip {
+                                            height: 22px;
+                                            label: "监控设置";
+                                            active: true;
+                                            clicked => { root.open-monitor-settings(); }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
+
+                if !root.is-loading && root.total-real-count > 0: HorizontalLayout {
+                    spacing: 8px;
+                    vertical-stretch: 1;
 
                     Rectangle {
-                        min-height: 180px;
-                        vertical-stretch: 1;
+                        width: 348px;
                         background: #ffffff;
                         border-radius: 8px;
                         border-width: 1px;
@@ -4140,140 +4112,26 @@ export component Analysis inherits Window {
                             spacing: 0px;
 
                             Rectangle {
-                                height: 38px;
-                                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #eef1f6; }
+                                height: 32px;
+                                background: #f8fafc;
+                                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #e8edf3; }
+
                                 HorizontalLayout {
                                     padding-left: 12px;
-                                    padding-right: 10px;
-                                    spacing: 8px;
-
+                                    padding-right: 12px;
                                     Text {
                                         text: "卡顿事件";
-                                        color: #18202c;
-                                        font-size: 13px;
+                                        color: #344054;
+                                        font-size: 12px;
                                         font-weight: 700;
                                         vertical-alignment: center;
                                     }
-
-                                    if root.drill-name != "" || root.period-filter != "": Rectangle {
-                                        y: (parent.height - 22px) / 2;
-                                        height: 22px;
-                                        width: flt-txt.preferred-width + 14px;
-                                        border-radius: 11px;
-                                        background: #e8f2ff;
-                                        border-width: 1px;
-                                        border-color: #b2d4ff;
-                                        flt-txt := Text {
-                                            width: 100%;
-                                            height: 100%;
-                                            text: "筛选: " + (root.period-filter != "" ? root.period-filter + (root.drill-name != "" ? " · " : "") : "") + root.drill-name;
-                                            color: #1668dc;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    if root.drill-name != "" || root.period-filter != "": ToolbarChip {
-                                        y: (parent.height - 24px) / 2;
-                                        height: 24px;
-                                        label: "清除筛选";
-                                        clicked => { root.clear-drill-requested(); }
-                                    }
-
                                     Rectangle { horizontal-stretch: 1; }
-
-                                    if root.export-status != "": Text {
-                                        text: root.export-status;
-                                        color: #067647;
+                                    Text {
+                                        text: "最新优先";
+                                        color: #98a2b3;
                                         font-size: 11px;
                                         vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-
-                                    ToolbarChip {
-                                        y: (parent.height - 24px) / 2;
-                                        height: 24px;
-                                        label: root.hide-legacy-noise ? "已隐藏旧版误报" : "含旧版 CPU 波动";
-                                        active: root.hide-legacy-noise;
-                                        tip: "隐藏改版前仅因 CPU 波动触发的历史误报记录，点击可切换查看全部";
-                                        clicked => {
-                                            root.hide-legacy-noise = !root.hide-legacy-noise;
-                                            root.legacy-filter-changed(root.hide-legacy-noise);
-                                        }
-                                    }
-
-                                    ToolbarChip {
-                                        y: (parent.height - 24px) / 2;
-                                        height: 24px;
-                                        label: "导出 CSV";
-                                        tip: "将当前时段的卡顿事件导出到桌面";
-                                        clicked => { root.export-csv-requested(); }
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                height: 28px;
-                                background: #f8fafc;
-                                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #e8edf3; }
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 16px;
-                                    spacing: 8px;
-
-                                    SortHeaderCell {
-                                        width: 130px;
-                                        pad-left: 2px;
-                                        label: "时间";
-                                        col-key: "time";
-                                        align-left: true;
-                                        sort-column: root.sort-column;
-                                        sort-ascending: root.sort-ascending;
-                                        sort-requested(c) => { root.sort-requested(c); }
-                                    }
-                                    SortHeaderCell {
-                                        width: 62px;
-                                        label: "时长";
-                                        col-key: "duration";
-                                        sort-column: root.sort-column;
-                                        sort-ascending: root.sort-ascending;
-                                        sort-requested(c) => { root.sort-requested(c); }
-                                    }
-                                    SortHeaderCell {
-                                        width: 54px;
-                                        pad-left: 8px;
-                                        label: "等级";
-                                        col-key: "severity";
-                                        align-left: true;
-                                        sort-column: root.sort-column;
-                                        sort-ascending: root.sort-ascending;
-                                        sort-requested(c) => { root.sort-requested(c); }
-                                    }
-                                    SortHeaderCell {
-                                        horizontal-stretch: 3;
-                                        preferred-width: 0px;
-                                        min-width: 60px;
-                                        pad-left: 2px;
-                                        label: "触发原因";
-                                        col-key: "causes";
-                                        align-left: true;
-                                        sort-column: root.sort-column;
-                                        sort-ascending: root.sort-ascending;
-                                        sort-requested(c) => { root.sort-requested(c); }
-                                    }
-                                    SortHeaderCell {
-                                        horizontal-stretch: 2;
-                                        preferred-width: 0px;
-                                        min-width: 60px;
-                                        pad-left: 2px;
-                                        label: "关联进程";
-                                        col-key: "culprits";
-                                        align-left: true;
-                                        sort-column: root.sort-column;
-                                        sort-ascending: root.sort-ascending;
-                                        sort-requested(c) => { root.sort-requested(c); }
                                     }
                                 }
                             }
@@ -4281,14 +4139,14 @@ export component Analysis inherits Window {
                             Rectangle {
                                 vertical-stretch: 1;
 
-                                ListView {
+                                if root.event-model.length > 0: ListView {
                                     width: 100%;
                                     height: 100%;
                                     for row[index] in root.event-model: Rectangle {
                                         property <bool> is-sel: row.key == root.selected-event-key;
-                                        height: 30px;
-                                        background: is-sel ? #e6f2ff
-                                            : (row-ta.has-hover ? #f3f6fb : #ffffff);
+                                        height: 62px;
+                                        background: is-sel ? #edf5ff
+                                            : (row-ta.has-hover ? #f6f8fb : #ffffff);
 
                                         Rectangle {
                                             y: parent.height - 1px;
@@ -4299,9 +4157,9 @@ export component Analysis inherits Window {
 
                                         if is-sel: Rectangle {
                                             x: 0px;
-                                            y: 2px;
+                                            y: 4px;
                                             width: 3px;
-                                            height: parent.height - 4px;
+                                            height: parent.height - 8px;
                                             border-radius: 1.5px;
                                             background: #1668dc;
                                         }
@@ -4309,642 +4167,400 @@ export component Analysis inherits Window {
                                         row-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.row-clicked(index); }
-                                            double-clicked => {
-                                                root.row-clicked(index);
-                                                root.open-event-report();
-                                            }
                                         }
 
-                                        HorizontalLayout {
+                                        VerticalLayout {
                                             padding-left: 12px;
-                                            padding-right: 16px;
-                                            spacing: 8px;
+                                            padding-right: 12px;
+                                            padding-top: 8px;
+                                            padding-bottom: 8px;
+                                            spacing: 5px;
 
-                                            Text {
-                                                width: 130px;
-                                                text: row.time;
-                                                color: #18202c;
-                                                font-size: 11.5px;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                height: 20px;
 
-                                            Text {
-                                                width: 62px;
-                                                text: row.duration;
-                                                color: row.duration-ms >= 5000 ? #b42318 : #18202c;
-                                                font-size: 11.5px;
-                                                font-weight: row.duration-ms >= 5000 ? 600 : 400;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
+                                                StutterTypeBadge {
+                                                    label: row.type-label;
+                                                    category: row.category;
+                                                }
 
-                                            Rectangle {
-                                                width: 54px;
-                                                height: 100%;
-                                                Rectangle {
-                                                    x: 4px;
-                                                    y: (parent.height - 19px) / 2;
-                                                    width: 42px;
-                                                    height: 19px;
-                                                    border-radius: 9.5px;
-                                                    border-width: 1px;
-                                                    background: row.severity == "危急" ? #fef3f2
-                                                        : (row.severity == "严重" ? #fffaeb : #eff8ff);
-                                                    border-color: row.severity == "危急" ? #fecdca
-                                                        : (row.severity == "严重" ? #fedf89 : #b2ddff);
-                                                    Text {
-                                                        width: 100%;
-                                                        height: 100%;
-                                                        text: row.severity;
-                                                        color: row.severity == "危急" ? #b42318
-                                                            : (row.severity == "严重" ? #b54708 : #175cd3);
-                                                        font-size: 10.5px;
-                                                        font-weight: 600;
-                                                        horizontal-alignment: center;
-                                                        vertical-alignment: center;
-                                                    }
+                                                Text {
+                                                    text: row.duration;
+                                                    color: row.duration-ms >= 5000 ? #b42318 : #18202c;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                Rectangle { horizontal-stretch: 1; }
+
+                                                Text {
+                                                    text: row.time-short;
+                                                    color: #667085;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
                                                 }
                                             }
 
-                                            Rectangle {
-                                                horizontal-stretch: 3;
-                                                preferred-width: 0px;
-                                                min-width: 60px;
-                                                height: 100%;
-                                                clip: true;
-                                                Text {
-                                                    width: 100%;
-                                                    height: 100%;
-                                                    text: row.causes;
-                                                    color: row.is-direct-freeze ? #18202c : #475467;
-                                                    font-size: 11.5px;
-                                                    font-weight: row.is-direct-freeze ? 500 : 400;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                height: 18px;
 
-                                            Rectangle {
-                                                horizontal-stretch: 2;
-                                                preferred-width: 0px;
-                                                min-width: 60px;
-                                                height: 100%;
-                                                clip: true;
                                                 Text {
-                                                    width: 100%;
-                                                    height: 100%;
-                                                    text: row.culprits;
-                                                    color: #526071;
+                                                    horizontal-stretch: 1;
+                                                    text: row.summary;
+                                                    color: #344054;
                                                     font-size: 11.5px;
-                                                    vertical-alignment: center;
                                                     overflow: elide;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if row.culprit-top != "": Text {
+                                                    text: row.culprit-top;
+                                                    color: #667085;
+                                                    font-size: 11px;
+                                                    font-weight: 500;
+                                                    max-width: 112px;
+                                                    overflow: elide;
+                                                    vertical-alignment: center;
                                                 }
                                             }
                                         }
                                     }
                                 }
 
-                                if root.event-model.length == 0: Text {
-                                    width: 100%;
-                                    height: 100%;
-                                    text: root.drill-name != "" || root.period-filter != ""
-                                        ? "当前筛选条件下暂无卡顿事件"
-                                        : "所选时段内暂无卡顿记录";
-                                    color: #98a2b3;
-                                    font-size: 12.5px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            if root.selected-event-key != "": Rectangle {
-                                height: 96px;
-                                background: #f5f9ff;
-                                Rectangle { x: 0px; y: 0px; width: 100%; height: 1px; background: #cfe4ff; }
-
-                                VerticalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 12px;
-                                    padding-top: 7px;
-                                    padding-bottom: 7px;
-                                    spacing: 5px;
-
+                                if root.event-model.length == 0: VerticalLayout {
+                                    alignment: center;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "当前分类下暂无卡顿事件";
+                                        color: #98a2b3;
+                                        font-size: 12.5px;
+                                        horizontal-alignment: center;
+                                    }
                                     HorizontalLayout {
-                                        height: 26px;
-                                        spacing: 6px;
-
-                                        Text {
-                                            text: "所选事件";
-                                            color: #1668dc;
-                                            font-size: 12px;
-                                            font-weight: 700;
-                                            vertical-alignment: center;
-                                        }
-
-                                        if root.event-process-names.length > 0: HorizontalLayout {
-                                            spacing: 4px;
-                                            for proc-name in root.event-process-names: ToolbarChip {
-                                                y: (parent.height - 22px) / 2;
-                                                height: 22px;
-                                                label: proc-name;
-                                                tip: "在「进程详情」中定位并查看 " + proc-name;
-                                                clicked => { root.open-current-process(proc-name); }
-                                            }
-                                        }
-
-                                        Rectangle { horizontal-stretch: 1; }
-
+                                        alignment: center;
                                         ToolbarChip {
-                                            y: (parent.height - 24px) / 2;
-                                            height: 24px;
-                                            label: "查看根因报告";
+                                            label: "查看全部分类";
                                             active: true;
-                                            primary-active: true;
-                                            clicked => { root.open-event-report(); }
-                                        }
-                                    }
-
-                                    Flickable {
-                                        vertical-stretch: 1;
-                                        content-height: ev-txt.preferred-height;
-                                        ev-txt := Text {
-                                            width: parent.width;
-                                            text: root.event-detail + "\n" + root.history-sample;
-                                            color: #344054;
-                                            font-size: 11px;
-                                            wrap: word-wrap;
+                                            clicked => { root.category-changed(0); }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-
-                VerticalLayout {
-                    width: 288px;
-                    spacing: 8px;
 
                     Rectangle {
-                        min-height: 120px;
-                        vertical-stretch: 1;
+                        horizontal-stretch: 1;
                         background: #ffffff;
                         border-radius: 8px;
                         border-width: 1px;
                         border-color: #e5e9f0;
                         clip: true;
 
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 6px;
-
-                            HorizontalLayout {
-                                height: 20px;
-                                Text { text: "触发原因分布"; font-size: 13px; font-weight: 700; color: #18202c; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
-                                Text { text: "可同时命中多项"; font-size: 10.5px; color: #98a2b3; vertical-alignment: center; }
-                            }
-
-                            if root.has-cause: ListView {
-                                vertical-stretch: 1;
-                                for row in root.cause-model: HorizontalLayout {
-                                    height: 26px;
-                                    spacing: 8px;
-                                    Text {
-                                        width: 78px;
-                                        text: row.label;
-                                        color: #344054;
-                                        font-size: 11.5px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    Rectangle {
-                                        horizontal-stretch: 1;
-                                        height: 100%;
-                                        Rectangle {
-                                            y: (parent.height - 8px) / 2;
-                                            width: 100%;
-                                            height: 8px;
-                                            background: #edf1f6;
-                                            border-radius: 4px;
-                                            Rectangle {
-                                                x: 0;
-                                                width: parent.width * clamp(row.fraction, 0.0, 1.0);
-                                                height: 100%;
-                                                background: #4f8fe6;
-                                                border-radius: 4px;
-                                            }
-                                        }
-                                    }
-                                    Text {
-                                        width: 38px;
-                                        text: row.count + " 次";
-                                        color: #18202c;
-                                        font-size: 11.5px;
-                                        font-weight: 600;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-
-                            if !root.has-cause: Text {
-                                vertical-stretch: 1;
-                                text: "暂无原因记录";
-                                color: #98a2b3;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        min-height: 140px;
-                        vertical-stretch: 1;
-                        background: #ffffff;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #e5e9f0;
-                        clip: true;
-
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 6px;
-
-                            HorizontalLayout {
-                                height: 20px;
-                                Text { text: "关联进程排行"; font-size: 13px; font-weight: 700; color: #18202c; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
-                                Text { text: "点击可筛选"; font-size: 10.5px; color: #98a2b3; vertical-alignment: center; }
-                            }
-
-                            if root.has-culprits: ListView {
-                                vertical-stretch: 1;
-                                for row in root.culprit-model: CulpritBar {
-                                    data: row;
-                                    active: root.drill-name == row.name;
-                                    culprit-clicked(name) => { root.culprit-clicked(name); }
-                                }
-                            }
-
-                            if !root.has-culprits: Text {
-                                vertical-stretch: 1;
-                                text: "暂无关联进程记录";
-                                color: #98a2b3;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if root.advanced-mode: Rectangle {
-                height: 186px;
-                vertical-stretch: 0;
-                background: #ffffff;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #e5e9f0;
-                clip: true;
-
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 6px;
-
-                    HorizontalLayout {
-                        height: 24px;
-                        spacing: 6px;
-
-                        Text {
-                            text: "系统资源关联图";
-                            color: #18202c;
-                            font-size: 13px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-
-                        MetricTogglePill { label: "CPU%"; dot-color: #c44c4c; active: true; toggled(on) => { root.metric-toggled("cpu", on); } }
-                        MetricTogglePill { label: "内存%"; dot-color: #4c9ac4; active: true; toggled(on) => { root.metric-toggled("mem", on); } }
-                        MetricTogglePill { label: "磁盘读"; dot-color: #6ab14c; active: true; toggled(on) => { root.metric-toggled("disk_read", on); } }
-                        MetricTogglePill { label: "磁盘写"; dot-color: #b07cc4; active: true; toggled(on) => { root.metric-toggled("disk_write", on); } }
-                        MetricTogglePill { label: "GPU%"; dot-color: #e0a830; active: true; toggled(on) => { root.metric-toggled("gpu", on); } }
-                        MetricTogglePill { label: "磁盘对数轴"; show-dot: false; active: false; toggled(on) => { root.log-axis-changed(on); } }
-
-                        Rectangle { horizontal-stretch: 1; }
-
-                        Text { text: "自动刷新"; color: #667085; font-size: 11px; vertical-alignment: center; }
-                        ComboBox {
-                            width: 82px;
-                            height: 24px;
-                            model: ["关闭", "30 秒", "60 秒", "5 分钟"];
-                            current-index: root.auto-refresh-index;
-                            selected(value) => { root.auto-refresh-changed(value); }
-                        }
-                    }
-
-                    Rectangle {
-                        vertical-stretch: 1;
-                        if root.has-resource: TouchArea {
+                        if root.selected-event-key == "": Text {
                             width: 100%;
                             height: 100%;
-                            Image {
-                                source: root.resource-image;
-                                width: 100%;
-                                height: 100%;
-                                image-fit: fill;
-                            }
-                            if root.resource-marker >= 0: Rectangle {
-                                x: parent.width * (52 + 736 * root.resource-marker) / 860;
-                                y: parent.height * 8 / 220;
-                                width: 2px;
-                                height: parent.height * 170 / 220;
-                                background: #1668dc;
-                            }
-                            pointer-event(ev) => {
-                                if (ev.kind == PointerEventKind.move) {
-                                    root.resource-hover(clamp((self.mouse-x / self.width * 860 - 52) / 736, 0, 1));
-                                } else if (ev.kind == PointerEventKind.cancel) {
-                                    root.resource-hover-info = "";
-                                }
-                            }
-                        }
-
-                        if !root.has-resource: Text {
-                            width: 100%;
-                            height: 100%;
-                            text: "所选时段暂无资源采样数据";
+                            text: "点击左侧事件查看排障详情";
                             color: #98a2b3;
-                            font-size: 12px;
+                            font-size: 13px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                    }
 
-                    if root.resource-hover-info != "": Text {
-                        text: root.resource-hover-info;
-                        color: #475467;
-                        font-size: 11px;
-                        overflow: elide;
-                    }
-                }
-            }
-            }
+                        if root.selected-event-key != "": Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-height: detail-body.preferred-height;
 
-        }
-
-        if root.root-cause-visible: Rectangle {
-            width: 100%;
-            height: 100%;
-            background: #0f172a55;
-            z: 20;
-
-            TouchArea {
-                clicked => { root.root-cause-closed(); }
-            }
-
-            Rectangle {
-                width: min(760px, parent.width - 48px);
-                height: min(600px, parent.height - 48px);
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                background: #f4f6f9;
-                border-radius: 10px;
-                border-width: 1px;
-                border-color: #cbd5e1;
-                clip: true;
-
-                TouchArea { }
-
-                VerticalLayout {
-                    padding: 0px;
-                    spacing: 0px;
-
-                    Rectangle {
-                        height: 44px;
-                        background: #ffffff;
-                        Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #e5e9f0; }
-
-                        HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 10px;
-                            spacing: 10px;
-
-                            Text {
-                                text: "事件根因报告";
-                                color: #18202c;
-                                font-size: 14px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.report-summary;
-                                color: #667085;
-                                font-size: 11.5px;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            WinCaptionButton {
-                                y: (parent.height - self.height) / 2;
-                                symbol: "×";
-                                tip: "关闭 (Esc)";
-                                is-close: true;
-                                clicked => { root.root-cause-closed(); }
-                            }
-                        }
-                    }
-
-                    Flickable {
-                        vertical-stretch: 1;
-                        content-height: rc-body.preferred-height;
-
-                        rc-body := VerticalLayout {
-                            width: parent.width;
-                            padding: 12px;
-                            spacing: 10px;
-
-                            Rectangle {
-                                background: #ffffff;
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: #e5e9f0;
+                            detail-body := VerticalLayout {
+                                width: parent.width;
+                                padding: 14px;
+                                spacing: 12px;
 
                                 VerticalLayout {
-                                    padding: 12px;
-                                    spacing: 6px;
+                                    spacing: 8px;
 
                                     HorizontalLayout {
-                                        spacing: 10px;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            StutterTypeBadge {
+                                                label: root.detail-type-label;
+                                                category: root.detail-category;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 20px;
+                                                width: sev-txt.preferred-width + 14px;
+                                                border-radius: 10px;
+                                                border-width: 1px;
+                                                background: root.detail-severity == "危急" ? #fef3f2
+                                                    : (root.detail-severity == "严重" ? #fffaeb : #f2f4f7);
+                                                border-color: root.detail-severity == "危急" ? #fecdca
+                                                    : (root.detail-severity == "严重" ? #fedf89 : #d0d5dd);
+                                                sev-txt := Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: root.detail-severity;
+                                                    color: root.detail-severity == "危急" ? #b42318
+                                                        : (root.detail-severity == "严重" ? #b54708 : #475467);
+                                                    font-size: 10.5px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
                                         Text {
-                                            text: "主因：" + root.rc-primary;
-                                            color: #18202c;
-                                            font-size: 14px;
+                                            text: "持续 " + root.detail-duration;
+                                            color: root.detail-duration-ms >= 5000 ? #b42318 : #18202c;
+                                            font-size: 13.5px;
                                             font-weight: 700;
                                             vertical-alignment: center;
                                         }
+
                                         Rectangle { horizontal-stretch: 1; }
+
                                         Text {
-                                            text: "置信度 " + root.rc-confidence-label;
-                                            color: #475467;
-                                            font-size: 12px;
-                                            font-weight: 600;
+                                            text: root.detail-time;
+                                            color: #667085;
+                                            font-size: 11.5px;
                                             vertical-alignment: center;
-                                        }
-                                        Rectangle {
-                                            y: (parent.height - 8px) / 2;
-                                            width: 120px;
-                                            height: 8px;
-                                            background: #edf1f6;
-                                            border-radius: 4px;
-                                            Rectangle {
-                                                x: 0px;
-                                                height: 100%;
-                                                width: parent.width * clamp(root.rc-confidence, 0.0, 1.0);
-                                                background: #1668dc;
-                                                border-radius: 4px;
-                                            }
                                         }
                                     }
 
-                                    if root.rc-advice != "": Rectangle {
-                                        border-radius: 6px;
+                                    if root.detail-boot-note != "": HorizontalLayout {
+                                        Rectangle {
+                                            height: 22px;
+                                            width: boot-txt.preferred-width + 16px;
+                                            border-radius: 6px;
+                                            background: #fffaeb;
+                                            border-width: 1px;
+                                            border-color: #fedf89;
+                                            boot-txt := Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: root.detail-boot-note;
+                                                color: #b54708;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    if root.detail-advice != "": Rectangle {
                                         background: #f5f9ff;
+                                        border-radius: 8px;
                                         border-width: 1px;
                                         border-color: #d6e6ff;
 
                                         VerticalLayout {
-                                            padding: 8px;
-                                            spacing: 2px;
+                                            padding: 10px;
+                                            spacing: 4px;
 
                                             Text {
                                                 text: "排查建议";
                                                 color: #175cd3;
-                                                font-size: 11px;
+                                                font-size: 11.5px;
                                                 font-weight: 700;
                                             }
 
                                             Text {
-                                                text: root.rc-advice;
+                                                text: root.detail-advice;
                                                 color: #18202c;
-                                                font-size: 11.5px;
+                                                font-size: 12px;
                                                 wrap: word-wrap;
                                             }
                                         }
                                     }
 
-                                    Text { text: "因果链：" + root.rc-chain; color: #344054; font-size: 12px; wrap: word-wrap; }
-                                    Text { text: "基线偏离：" + root.rc-deviation; color: #526071; font-size: 11.5px; wrap: word-wrap; }
-                                    Text { text: "画像对比：" + root.rc-profile; color: #526071; font-size: 11.5px; wrap: word-wrap; }
-                                }
-                            }
-
-                            Rectangle {
-                                height: 184px;
-                                background: #ffffff;
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: #e5e9f0;
-
-                                VerticalLayout {
-                                    padding: 10px;
-                                    spacing: 6px;
-                                    Text { text: "事件前后资源变化（±60 秒）"; color: #18202c; font-size: 12.5px; font-weight: 700; }
-                                    Rectangle {
-                                        vertical-stretch: 1;
-                                        if root.rc-has-leading: Image { source: root.rc-leading-image; width: 100%; height: 100%; image-fit: contain; }
-                                        if !root.rc-has-leading: Text {
-                                            width: 100%; height: 100%;
-                                            text: "暂无前后采样数据";
-                                            color: #98a2b3; font-size: 12px;
-                                            horizontal-alignment: center; vertical-alignment: center;
+                                    if root.event-process-names.length > 0: HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "定位进程";
+                                            color: #667085;
+                                            font-size: 11.5px;
+                                            vertical-alignment: center;
                                         }
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                background: #ffffff;
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: #e5e9f0;
-
-                                VerticalLayout {
-                                    padding: 12px;
-                                    spacing: 6px;
-                                    Text { text: "软件根因与诊断证据"; color: #18202c; font-size: 12.5px; font-weight: 700; }
-                                    Text { text: "关联软件：" + root.rc-software-root; color: #18202c; font-size: 12px; wrap: word-wrap; }
-                                    Text { text: "系统事件日志：" + root.rc-win-events; color: #526071; font-size: 11.5px; wrap: word-wrap; }
-                                    Text { text: "加载模块：" + root.rc-modules; color: #526071; font-size: 11.5px; wrap: word-wrap; }
-                                    Text { text: "调用栈热点：" + root.rc-stack-hotspots; color: #526071; font-size: 11.5px; wrap: word-wrap; }
-                                }
-                            }
-
-                            Rectangle {
-                                background: #ffffff;
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: #e5e9f0;
-
-                                VerticalLayout {
-                                    padding: 12px;
-                                    spacing: 8px;
-                                    Text { text: "阈值试算（仅模拟判断，不修改监控配置）"; color: #18202c; font-size: 12.5px; font-weight: 700; }
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: "CPU%"; color: #526071; font-size: 12px; vertical-alignment: center; }
-                                        ComboBox { width: 72px; height: 26px; model: ["90", "85", "80", "75", "70"]; selected(v) => { root.wi-cpu = v; } }
-                                        Text { text: "内存%"; color: #526071; font-size: 12px; vertical-alignment: center; }
-                                        ComboBox { width: 72px; height: 26px; model: ["90", "85", "80", "75", "70"]; selected(v) => { root.wi-mem-pct = v; } }
-                                        Text { text: "磁盘%"; color: #526071; font-size: 12px; vertical-alignment: center; }
-                                        ComboBox { width: 72px; height: 26px; model: ["95", "90", "85", "80", "70"]; selected(v) => { root.wi-disk-busy = v; } }
-                                        ToolbarChip {
-                                            y: (parent.height - 26px) / 2;
-                                            height: 26px;
-                                            label: "重新试算";
-                                            active: true;
-                                            primary-active: true;
-                                            clicked => { root.what-if-requested(); }
+                                        for proc-name in root.event-process-names: VerticalLayout {
+                                            alignment: center;
+                                            ToolbarChip {
+                                                height: 24px;
+                                                label: proc-name;
+                                                tip: "在「进程详情」中定位 " + proc-name;
+                                                clicked => { root.open-current-process(proc-name); }
+                                            }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
-                                    if root.wi-result != "": Text { text: root.wi-result; color: #067647; font-size: 11.5px; wrap: word-wrap; }
                                 }
-                            }
 
-                            Rectangle {
-                                background: #ffffff;
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: #e5e9f0;
+                                Rectangle {
+                                    height: 196px;
+                                    background: #f8fafc;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: #e5e9f0;
 
-                                HorizontalLayout {
-                                    padding: 12px;
-                                    spacing: 8px;
-                                    ToolbarChip {
-                                        y: (parent.height - 26px) / 2;
-                                        height: 26px;
-                                        label: "保存结论";
-                                        clicked => { root.rc-save-report(); }
-                                    }
-                                    ToolbarChip {
-                                        y: (parent.height - 26px) / 2;
-                                        height: 26px;
-                                        label: "读取已保存结论";
-                                        clicked => { root.rc-load-report(); }
-                                    }
                                     VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        spacing: 2px;
-                                        Text { text: root.rc-saved-version; color: #667085; font-size: 11px; overflow: elide; }
-                                        if root.rc-saved-status != "": Text { text: root.rc-saved-status; color: #067647; font-size: 11px; overflow: elide; }
+                                        padding: 10px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "事件前后 ±60 秒资源变化";
+                                                color: #18202c;
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                HorizontalLayout {
+                                                    spacing: 3px;
+                                                    VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #c44c4c; } }
+                                                    Text { text: "CPU"; color: #667085; font-size: 10.5px; vertical-alignment: center; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 3px;
+                                                    VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #4c9ac4; } }
+                                                    Text { text: "内存"; color: #667085; font-size: 10.5px; vertical-alignment: center; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 3px;
+                                                    VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #6ab14c; } }
+                                                    Text { text: "磁盘读"; color: #667085; font-size: 10.5px; vertical-alignment: center; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 3px;
+                                                    VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #b07cc4; } }
+                                                    Text { text: "磁盘写"; color: #667085; font-size: 10.5px; vertical-alignment: center; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 3px;
+                                                    VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #e0a830; } }
+                                                    Text { text: "GPU"; color: #667085; font-size: 10.5px; vertical-alignment: center; }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            vertical-stretch: 1;
+                                            background: #ffffff;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: #eef1f5;
+                                            clip: true;
+
+                                            if root.detail-has-chart: Image {
+                                                source: root.detail-chart-image;
+                                                width: 100%;
+                                                height: 100%;
+                                                image-fit: contain;
+                                            }
+                                            if !root.detail-has-chart: Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: root.detail-chart-status;
+                                                color: #98a2b3;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    background: #f8fafc;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: #e5e9f0;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "卡顿现场数据";
+                                            color: #18202c;
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "触发信号"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-causes; color: #18202c; font-size: 11.5px; wrap: word-wrap; }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "窗口内峰值"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-peaks; color: #344054; font-size: 11.5px; wrap: word-wrap; }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "结束时快照"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-snapshot; color: #344054; font-size: 11.5px; wrap: word-wrap; }
+                                        }
+
+                                        if root.detail-culprits != "": VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "关联进程现场"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-culprits; color: #344054; font-size: 11.5px; wrap: word-wrap; }
+                                        }
+                                    }
+                                }
+
+                                if root.detail-win-events != "" || root.detail-modules != "" || root.detail-stack-hotspots != "": Rectangle {
+                                    background: #f8fafc;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: #e5e9f0;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "底层诊断证据";
+                                            color: #18202c;
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                        }
+
+                                        if root.detail-win-events != "": VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "系统事件日志"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-win-events; color: #344054; font-size: 11.5px; wrap: word-wrap; }
+                                        }
+
+                                        if root.detail-modules != "": VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "加载模块（第三方优先）"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-modules; color: #344054; font-size: 11.5px; wrap: word-wrap; }
+                                        }
+
+                                        if root.detail-stack-hotspots != "": VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "调用栈热点"; color: #667085; font-size: 11px; font-weight: 600; }
+                                            Text { text: root.detail-stack-hotspots; color: #344054; font-size: 11.5px; wrap: word-wrap; }
+                                        }
                                     }
                                 }
                             }
@@ -4955,7 +4571,6 @@ export component Analysis inherits Window {
         }
     }
 }
-
 
 struct TrafficRow {
     label: string,

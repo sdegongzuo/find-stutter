@@ -26,8 +26,6 @@ mod usage_context;
 pub mod window;
 
 
-pub(crate) use chart::render_trend_chart;
-
 pub(crate) use chart::render_resource_chart;
 
 use std::cell::RefCell;
@@ -344,62 +342,6 @@ pub fn run() -> anyhow::Result<()> {
     let analysis_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::analysis::AnalysisWindow>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let open_analysis = {
-        let slot_holder = analysis_win.clone();
-        let open_process = open_process.clone();
-        let anchor = ui.as_weak();
-        Rc::new(move || {
-            let anchor_ui = anchor.upgrade();
-            let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
-            let mut slot = slot_holder.lock().unwrap();
-            if let Some(window) = slot.as_ref() {
-                window.refresh_with_anchor(anchor_win);
-                return;
-            }
-            match crate::analysis::AnalysisWindow::show_with_anchor(anchor_win) {
-                Ok(window) => {
-                    let open_process = open_process.clone();
-                    window.on_open_current_process(move |name| open_process(None, Some(&name)));
-                    let window_arc = Arc::new(window);
-                    let weak_closed = Arc::downgrade(&window_arc);
-                    let slot_for_close = slot_holder.clone();
-                    window_arc.set_on_closed(move || {
-                        let slot_drop = slot_for_close.clone();
-                        let weak_ref = weak_closed.clone();
-                        slint::Timer::single_shot(Duration::from_millis(10), move || {
-                            let mut guard = slot_drop.lock().unwrap();
-                            if let (Some(cur), Some(target)) = (guard.as_ref(), weak_ref.upgrade())
-                            {
-                                if Arc::ptr_eq(cur, &target) {
-                                    *guard = None;
-                                    drop(target);
-                                    drop(guard);
-                                    find_stutter_core::win32::trim_process_memory();
-                                }
-                            }
-                        });
-                    });
-                    log::info!("卡顿分析窗口已打开");
-                    *slot = Some(window_arc);
-                }
-                Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
-            }
-        })
-    };
-
-    crate::process_list::set_open_resource_hook({
-        let open_analysis = open_analysis.clone();
-        let slot_holder = analysis_win.clone();
-        Rc::new(move |launch| {
-            if slot_holder.lock().unwrap().is_none() {
-                open_analysis();
-            }
-            if let Some(window) = slot_holder.lock().unwrap().as_ref() {
-                window.show_resource(&launch.name, launch.pid, launch.created_at, launch.prefer_event);
-            }
-        })
-    });
-
 
     let settings_win: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::settings::SettingsWindow>>>,
@@ -417,6 +359,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let sync_settings_monitor = {
         let slot_holder = settings_win.clone();
+        let analysis_holder = analysis_win.clone();
         let state_holder = state.clone();
         let weak_ui = ui.as_weak();
         let probe_ctrl = Arc::clone(&probe_ctrl);
@@ -433,10 +376,14 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 show
             };
+            let monitor =
+                build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
             if let Some(window) = slot_holder.lock().unwrap().as_ref() {
-                let monitor =
-                    build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
                 window.sync_monitor(&monitor);
+            }
+            // C32, C33: 同步更新卡顿分析页上的实时探针状态徽章与空态说明
+            if let Some(window) = analysis_holder.lock().unwrap().as_ref() {
+                window.sync_probe_status(&monitor.probe_status_text, monitor.probe_status_level);
             }
         })
     };
@@ -689,6 +636,82 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
     };
+
+    let open_analysis = {
+        let slot_holder = analysis_win.clone();
+        let settings_holder = settings_win.clone();
+        let state_holder = state.clone();
+        let probe_ctrl = Arc::clone(&probe_ctrl);
+        let full_exit_busy = Arc::clone(&full_exit_busy);
+        let open_process = open_process.clone();
+        let open_settings = open_settings.clone();
+        let anchor = ui.as_weak();
+        Rc::new(move || {
+            let anchor_ui = anchor.upgrade();
+            let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
+            let show_event_badge = state_holder.lock().show_event_badge;
+            let monitor =
+                build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
+            let mut slot = slot_holder.lock().unwrap();
+            if let Some(window) = slot.as_ref() {
+                window.sync_probe_status(&monitor.probe_status_text, monitor.probe_status_level);
+                window.refresh_with_anchor(anchor_win);
+                return;
+            }
+            match crate::analysis::AnalysisWindow::show_with_anchor(anchor_win) {
+                Ok(window) => {
+                    window.sync_probe_status(&monitor.probe_status_text, monitor.probe_status_level);
+                    let open_process = open_process.clone();
+                    window.on_open_current_process(move |name| open_process(None, Some(&name)));
+                    let state_for_set = state_holder.clone();
+                    let open_settings_for_mon = open_settings.clone();
+                    let settings_slot = settings_holder.clone();
+                    window.on_open_monitor_settings(move || {
+                        let active = state_for_set.lock().skin().id.clone();
+                        open_settings_for_mon(active);
+                        if let Some(sw) = settings_slot.lock().unwrap().as_ref() {
+                            sw.select_page(2);
+                        }
+                    });
+                    let window_arc = Arc::new(window);
+                    let weak_closed = Arc::downgrade(&window_arc);
+                    let slot_for_close = slot_holder.clone();
+                    window_arc.set_on_closed(move || {
+                        let slot_drop = slot_for_close.clone();
+                        let weak_ref = weak_closed.clone();
+                        slint::Timer::single_shot(Duration::from_millis(10), move || {
+                            let mut guard = slot_drop.lock().unwrap();
+                            if let (Some(cur), Some(target)) = (guard.as_ref(), weak_ref.upgrade())
+                            {
+                                if Arc::ptr_eq(cur, &target) {
+                                    *guard = None;
+                                    drop(target);
+                                    drop(guard);
+                                    find_stutter_core::win32::trim_process_memory();
+                                }
+                            }
+                        });
+                    });
+                    log::info!("卡顿分析窗口已打开");
+                    *slot = Some(window_arc);
+                }
+                Err(e) => log::warn!("卡顿分析窗口打开失败: {}", e),
+            }
+        })
+    };
+
+    crate::process_list::set_open_resource_hook({
+        let open_analysis = open_analysis.clone();
+        let slot_holder = analysis_win.clone();
+        Rc::new(move |launch| {
+            if slot_holder.lock().unwrap().is_none() {
+                open_analysis();
+            }
+            if let Some(window) = slot_holder.lock().unwrap().as_ref() {
+                window.show_resource(&launch.name, launch.pid, launch.created_at, launch.prefer_event);
+            }
+        })
+    });
 
     let traffic_win_for_event = traffic_win.clone();
     let traffic_history = Arc::new(traffic::TrafficHistory::new(std::path::PathBuf::from(

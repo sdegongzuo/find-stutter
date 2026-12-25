@@ -1752,11 +1752,167 @@ pub struct EventRow {
     // C2: 事件距开机秒数，界面详情据此判断并显示启动风暴期
     pub since_boot_secs: Option<u64>,
 
-    // C29: 标识改版前仅因纯高负载/CPU 突增产生的旧版误报记录，供界面一键过滤
+    // C29: 标识改版前仅因纯高负载/CPU 突增产生的旧版误报记录
     pub is_legacy_noise: bool,
 
     // C29, C30: 标识直接反映操作受阻的冻结/驱动超时/磁盘错误事件
     pub is_direct_freeze: bool,
+
+    // C29: 标识由本地编译/链接触发的构建自伤事件，真实卡顿视图将其排除
+    pub build_induced: bool,
+
+    // C29, C30: 真实卡顿主因分类与中文标签，驱动列表筛选与徽章样式
+    pub primary_kind: Option<CauseKind>,
+    pub primary_label: String,
+    pub category: u8,
+    pub summary_text: String,
+}
+
+impl EventRow {
+    // C29: 仅保留非构建自伤且非旧版纯负载波动的真实卡顿记录
+    pub fn is_real_stutter(&self) -> bool {
+        !self.build_induced && !self.is_legacy_noise
+    }
+}
+
+// C29: 真实卡顿过滤口径——剔除构建自伤及旧版纯 CPU/非压力波动误报
+pub fn is_real_stutter_event(build_induced: bool, causes: &[String]) -> bool {
+    if build_induced || causes.iter().any(|c| c.starts_with(BUILD_INDUCED_CAUSE_PREFIX)) {
+        return false;
+    }
+    !is_legacy_load_noise(causes)
+}
+
+// C29, C30: 优先取直接冻结信号，其次取有效阻塞/压力主因，避免旧版附带的 CPU spike 抢占主因展示
+pub fn resolve_primary_cause(primary: Option<CauseKind>, causes: &[String]) -> Option<CauseKind> {
+    if let Some(pk) = primary.filter(|k| k.is_direct_freeze()) {
+        return Some(pk);
+    }
+    if let Some(direct) = causes
+        .iter()
+        .filter_map(|c| CauseKind::from_cause(c))
+        .find(|k| k.is_direct_freeze())
+    {
+        return Some(direct);
+    }
+    if let Some(pk) = primary.filter(|k| k.is_pressure()) {
+        return Some(pk);
+    }
+    if let Some(pressure) = causes
+        .iter()
+        .filter_map(|c| CauseKind::from_cause(c))
+        .find(|k| k.is_pressure())
+    {
+        return Some(pressure);
+    }
+    primary.or_else(|| causes.iter().find_map(|c| CauseKind::from_cause(c)))
+}
+
+// C29, C30: 真实卡顿分类编号：1=界面冻结，2=系统冻结，3=驱动与磁盘，4=内存与内核，0=其他
+pub fn stutter_category(kind: Option<CauseKind>) -> u8 {
+    match kind {
+        Some(CauseKind::UiFrozen) => 1,
+        Some(CauseKind::SystemFreeze) => 2,
+        Some(
+            CauseKind::DriverTimeout
+                | CauseKind::DiskIoError
+                | CauseKind::DiskBusy
+                | CauseKind::HardwareError,
+        ) => 3,
+        Some(
+            CauseKind::MemLow
+                | CauseKind::DpcInterrupt
+                | CauseKind::InterruptStorm
+                | CauseKind::ProcessHandleLeak
+                | CauseKind::GdiObjectLeak
+                | CauseKind::ServiceCrash,
+        ) => 4,
+        _ => 0,
+    }
+}
+
+// C29, C30: 将检测器原始英文原因转为界面易扫读的中文短句，保留关键数值与进程信息
+pub fn format_cause_item_cn(cause: &str) -> String {
+    let trimmed = cause.trim();
+    if let Some(rest) = trimmed.strip_prefix("UI frozen:") {
+        let r = rest.trim();
+        return if r.is_empty() { "前台窗口无响应".into() } else { r.to_string() };
+    }
+    if let Some(rest) = trimmed.strip_prefix("UI frozen") {
+        let r = rest.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        return if r.is_empty() { "前台窗口无响应".into() } else { r.to_string() };
+    }
+    if let Some(rest) = trimmed.strip_prefix("System freeze:") {
+        let r = rest.trim();
+        return if r.is_empty() { "桌面或系统调度冻结".into() } else { r.to_string() };
+    }
+    if let Some(rest) = trimmed.strip_prefix("System freeze") {
+        let r = rest.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        return if r.is_empty() { "桌面或系统调度冻结".into() } else { r.to_string() };
+    }
+    if let Some(rest) = trimmed.strip_prefix("Disk busy") {
+        let r = rest.trim().replace(" (IO ", "（IO ").replace(')', "）");
+        return format!("磁盘队列繁忙 {r}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("Memory paging") {
+        return format!("严重磁盘换页 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Available memory") {
+        return format!("可用内存不足 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Memory available") {
+        return format!("可用内存不足 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Memory usage") {
+        return format!("内存占用过高 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Commit charge") {
+        return format!("系统提交内存饱和 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("DPC time") {
+        return format!("驱动 DPC 耗时过高 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Interrupt time") {
+        return format!("硬件中断耗时过高 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("CPU spike:") {
+        return format!("伴随 CPU 突增 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("CPU spike") {
+        return format!("伴随 CPU 突增 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("CPU usage") {
+        return format!("伴随 CPU 占用 {}", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Context switches") {
+        return format!("伴随上下文切换 {}", rest.trim());
+    }
+    trimmed.to_string()
+}
+
+// C29, C30: 为列表行生成单行中文摘要，优先突出直接冻结或主阻塞原因，不再堆砌旧版 CPU 噪声
+pub fn format_cause_summary(causes: &[String], primary: Option<CauseKind>) -> String {
+    let prioritized = causes
+        .iter()
+        .find(|c| CauseKind::from_cause(c).is_some_and(|k| Some(k) == primary))
+        .or_else(|| {
+            causes
+                .iter()
+                .find(|c| CauseKind::from_cause(c).is_some_and(CauseKind::is_direct_freeze))
+        })
+        .or_else(|| {
+            causes
+                .iter()
+                .find(|c| CauseKind::from_cause(c).is_some_and(CauseKind::is_pressure))
+        })
+        .or_else(|| causes.first());
+
+    match prioritized {
+        Some(c) => format_cause_item_cn(c),
+        None => primary
+            .map(|k| cause_kind_label(k).to_string())
+            .unwrap_or_else(|| "未记录具体原因".to_string()),
+    }
 }
 
 // C29: 仅命中非压力类原因（如旧版 CPU spike）且无任何真实阻塞/冻结信号时，视为旧版误报记录
@@ -2083,8 +2239,10 @@ pub fn load_events_sorted(
     let (start, end) = range.bounds();
     let has_causes = has_column(conn, "stutter_events", "causes");
     let has_culprits = has_column(conn, "stutter_events", "culprits");
-    // C2: 旧库无 since_boot_secs 列时按未记录读取
+    // C2: 旧库无 since_boot_secs / build_induced / primary_cause 列时按默认值读取
     let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
+    let has_build = has_column(conn, "stutter_events", "build_induced");
+    let has_primary = has_column(conn, "stutter_events", "primary_cause");
 
     let causes_sql = if has_causes {
         "COALESCE(causes, '[]')"
@@ -2097,8 +2255,10 @@ pub fn load_events_sorted(
         "'[]'"
     };
     let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
+    let build_sql = if has_build { "COALESCE(build_induced, 0)" } else { "0" };
+    let primary_sql = if has_primary { "primary_cause" } else { "NULL" };
     let sql = format!(
-        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, {since_boot_sql} \
+        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, {since_boot_sql}, {build_sql}, {primary_sql} \
          FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
     );
 
@@ -2112,12 +2272,14 @@ pub fn load_events_sorted(
             row.get::<_, String>(4)?,
             row.get::<_, String>(5)?,
             row.get::<_, Option<i64>>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, Option<String>>(8)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for r in rows {
-        let (id, ts, dur, sev, causes_json, culprits_json, since_boot_raw) = r?;
+        let (id, ts, dur, sev, causes_json, culprits_json, since_boot_raw, build_raw, primary_json) = r?;
 
         let time_local = DateTime::parse_from_rfc3339(&ts)
             .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
@@ -2133,8 +2295,21 @@ pub fn load_events_sorted(
             .filter(|c| !c.is_empty())
             .collect::<Vec<_>>()
             .join("；");
+        let build_induced =
+            build_raw != 0 || causes.iter().any(|c| c.starts_with(BUILD_INDUCED_CAUSE_PREFIX));
         let is_legacy_noise = is_legacy_load_noise(&causes);
         let is_direct_freeze = has_direct_freeze(&causes);
+        let stored_primary: Option<CauseKind> = match primary_json {
+            Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
+            _ => None,
+        };
+        let primary_kind = resolve_primary_cause(stored_primary, &causes);
+        let primary_label = primary_kind
+            .map(cause_kind_label)
+            .unwrap_or("系统卡顿")
+            .to_string();
+        let category = stutter_category(primary_kind);
+        let summary_text = format_cause_summary(&causes, primary_kind);
         let (culprit_names, culprits_text) = parse_culprits(&culprits_json);
         out.push(EventRow {
             id,
@@ -2148,6 +2323,11 @@ pub fn load_events_sorted(
             since_boot_secs: since_boot_raw.and_then(|v| u64::try_from(v).ok()),
             is_legacy_noise,
             is_direct_freeze,
+            build_induced,
+            primary_kind,
+            primary_label,
+            category,
+            summary_text,
         });
     }
 
@@ -2175,6 +2355,161 @@ pub fn load_events_sorted(
         }
     });
     Ok(out)
+}
+
+// C29, C30: 卡顿分析界面专用查询——按时间倒序返回区间内真实卡顿（剔除构建自伤与旧版纯 CPU 波动）
+pub fn load_real_stutter_events(
+    conn: &Connection,
+    range: &TimeRange,
+) -> anyhow::Result<Vec<EventRow>> {
+    let mut rows = load_events_sorted(
+        conn,
+        range,
+        &EventSort {
+            column: EventSortColumn::Time,
+            asc: false,
+        },
+    )?;
+    rows.retain(EventRow::is_real_stutter);
+    Ok(rows)
+}
+
+// C2, C29: 按主键精准读取单条完整卡顿事件，避免点选列表时整段重扫 stutter_events
+pub fn load_event_by_id(conn: &Connection, event_id: i64) -> anyhow::Result<Option<StutterEvent>> {
+    let has_causes = has_column(conn, "stutter_events", "causes");
+    let has_culprits = has_column(conn, "stutter_events", "culprits");
+    let has_kinds = has_column(conn, "stutter_events", "cause_kinds");
+    let has_primary = has_column(conn, "stutter_events", "primary_cause");
+    let has_touch = has_column(conn, "stutter_events", "cause_first_touch");
+    let has_snapshot = has_column(conn, "stutter_events", "snapshot");
+    let has_onset = has_column(conn, "stutter_events", "onset_ts");
+    let has_build = has_column(conn, "stutter_events", "build_induced");
+    let has_peaks = has_column(conn, "stutter_events", "peaks");
+    let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
+
+    let causes_sql = if has_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
+    let culprits_sql = if has_culprits { "COALESCE(culprits, '[]')" } else { "'[]'" };
+    let kinds_sql = if has_kinds { "COALESCE(cause_kinds, '[]')" } else { "'[]'" };
+    let primary_sql = if has_primary { "primary_cause" } else { "NULL" };
+    let touch_sql = if has_touch { "COALESCE(cause_first_touch, '{}')" } else { "'{}'" };
+    let snapshot_sql = if has_snapshot { "COALESCE(snapshot, '{}')" } else { "'{}'" };
+    let onset_sql = if has_onset { "onset_ts" } else { "0" };
+    let build_sql = if has_build { "build_induced" } else { "0" };
+    let peaks_sql = if has_peaks { "peaks" } else { "NULL" };
+    let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
+
+    let sql = format!(
+        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, \
+         {kinds_sql}, {primary_sql}, {touch_sql}, {snapshot_sql}, {onset_sql}, {build_sql}, {peaks_sql}, {since_boot_sql} \
+         FROM stutter_events WHERE id = ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let row = stmt
+        .query_row(params![event_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? as u64,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<i64>>(13)?,
+            ))
+        })
+        .optional()?;
+
+    let Some((
+        id,
+        ts,
+        dur,
+        sev,
+        causes_json,
+        culprits_json,
+        kinds_json,
+        primary_json,
+        touch_json,
+        snapshot_json,
+        onset,
+        build_induced,
+        peaks_json,
+        since_boot_raw,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let timestamp = DateTime::parse_from_rfc3339(&ts)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
+    let cause_kinds: Vec<CauseKind> = serde_json::from_str(&kinds_json).unwrap_or_default();
+    let primary_cause: Option<CauseKind> = match primary_json {
+        Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
+        _ => None,
+    };
+    let cause_first_touch: HashMap<CauseKind, i64> =
+        serde_json::from_str(&touch_json).unwrap_or_default();
+    let snapshot: Sample = serde_json::from_str(&snapshot_json).unwrap_or_default();
+    let culprits: Vec<ProcessBrief> = serde_json::from_str(&culprits_json).unwrap_or_default();
+    let peaks: Option<crate::EventPeaks> = match peaks_json {
+        Some(s) if !s.trim().is_empty() && s != "null" => serde_json::from_str(&s).unwrap_or(None),
+        _ => None,
+    };
+    let since_boot_secs: Option<u64> = since_boot_raw.and_then(|v| u64::try_from(v).ok());
+    Ok(Some(StutterEvent {
+        id,
+        timestamp,
+        duration_ms: dur,
+        severity: parse_severity(&sev),
+        causes,
+        cause_kinds,
+        primary_cause,
+        cause_first_touch,
+        onset_ts: if onset <= 0 { None } else { Some(onset) },
+        snapshot,
+        culprits,
+        build_induced: build_induced != 0,
+        peaks,
+        since_boot_secs,
+    }))
+}
+
+// C29, C30: 导出区间内真实卡顿事件 CSV（与新界面统计口径完全一致）
+pub fn export_real_events_csv(
+    conn: &Connection,
+    range: &TimeRange,
+    path: &Path,
+) -> anyhow::Result<usize> {
+    let rows = load_real_stutter_events(conn, range)?;
+    let mut wtr = csv::Writer::from_path(path)?;
+    wtr.write_record([
+        "时间",
+        "持续毫秒",
+        "严重程度",
+        "卡顿类型",
+        "简要说明",
+        "触发信号",
+        "关联进程",
+    ])?;
+    for r in &rows {
+        wtr.write_record([
+            &r.time_local,
+            &r.duration_ms.to_string(),
+            &r.severity_cn,
+            &r.primary_label,
+            &r.summary_text,
+            &r.causes_text,
+            &r.culprits_text,
+        ])?;
+    }
+    wtr.flush()?;
+    Ok(rows.len())
 }
 
 
@@ -2626,5 +2961,55 @@ mod since_boot_reader_tests {
             ..Default::default()
         };
         assert!(cause_troubleshooting_advice(&legacy_ev).contains("旧版"));
+    }
+
+    // C2, C29, C30: 真实卡顿查询统一剔除旧版 CPU 波动与构建自伤，按时间倒序返回，并正确生成主因分类与中文摘要
+    #[test]
+    fn c29_c30_load_real_stutter_events_filters_noise_and_builds_summary() {
+        let conn = open_db(true, true);
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, primary_cause, build_induced)
+             VALUES (1, '2026-12-14T03:00:00+00:00', 1200, 'minor', '[\"CPU spike: 18.0% → 52.0%\"]', '{}', '\"CpuSpike\"', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, primary_cause, build_induced)
+             VALUES (2, '2026-12-14T03:05:00+00:00', 2200, 'major', '[\"Disk busy 100.0% (IO 30.0ms)\"]', '{}', '\"DiskBusy\"', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, primary_cause, build_induced)
+             VALUES (3, '2026-12-14T03:10:00+00:00', 3100, 'major', '[\"CPU spike: 20% → 60%\", \"Disk busy 100.0% (IO 42.9ms)\"]', '{}', '\"CpuSpike\"', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, primary_cause, build_induced)
+             VALUES (4, '2026-12-14T03:20:00+00:00', 2400, 'critical', '[\"UI frozen: Code.exe 无响应 2400ms\"]', '{}', '\"UiFrozen\"', 0)",
+            [],
+        )
+        .unwrap();
+
+        let rows = load_real_stutter_events(&conn, &range()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, 4);
+        assert_eq!(rows[0].primary_kind, Some(CauseKind::UiFrozen));
+        assert_eq!(rows[0].primary_label, "界面冻结");
+        assert_eq!(rows[0].category, 1);
+        assert_eq!(rows[0].summary_text, "Code.exe 无响应 2400ms");
+
+        assert_eq!(rows[1].id, 3);
+        assert_eq!(rows[1].primary_kind, Some(CauseKind::DiskBusy));
+        assert_eq!(rows[1].primary_label, "磁盘繁忙");
+        assert_eq!(rows[1].category, 3);
+        assert_eq!(rows[1].summary_text, "磁盘队列繁忙 100.0%（IO 42.9ms）");
+
+        // C2: 按主键精准读取单条完整事件
+        let single = load_event_by_id(&conn, 4).unwrap().expect("应读到 id=4");
+        assert_eq!(single.id, 4);
+        assert_eq!(single.primary_cause, Some(CauseKind::UiFrozen));
+        assert!(load_event_by_id(&conn, 999).unwrap().is_none());
     }
 }
