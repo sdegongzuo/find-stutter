@@ -3389,6 +3389,7 @@ struct EventRow {
     severity: string,
     causes: string,
     culprits: string,
+    is-direct-freeze: bool,
 }
 
 component CulpritBar inherits Rectangle {
@@ -3541,6 +3542,7 @@ export component Analysis inherits Window {
     in property <[EventRow]> event-model: [];
     in property <string> event-count-text: "";
     in property <string> drill-name: "";
+    in-out property <bool> hide-legacy-noise: true;
     in property <string> export-status: "";
 
     in-out property <bool> show-custom-editor: false;
@@ -3562,6 +3564,7 @@ export component Analysis inherits Window {
     in property <string> rc-primary: "";
     in property <float> rc-confidence: 0.0;
     in property <string> rc-confidence-label: "";
+    in property <string> rc-advice: "";
     in property <string> rc-chain: "";
     in property <string> rc-deviation: "";
     in property <string> rc-profile: "";
@@ -3593,6 +3596,7 @@ export component Analysis inherits Window {
     callback culprit-clicked(string);
     callback custom-range-applied(string, string);
     callback clear-drill-requested();
+    callback legacy-filter-changed(bool);
     callback clear-selection();
     callback sort-requested(string);
     callback resource-hover(float);
@@ -4191,6 +4195,18 @@ export component Analysis inherits Window {
                                     ToolbarChip {
                                         y: (parent.height - 24px) / 2;
                                         height: 24px;
+                                        label: root.hide-legacy-noise ? "已隐藏旧版误报" : "含旧版 CPU 波动";
+                                        active: root.hide-legacy-noise;
+                                        tip: "隐藏改版前仅因 CPU 波动触发的历史误报记录，点击可切换查看全部";
+                                        clicked => {
+                                            root.hide-legacy-noise = !root.hide-legacy-noise;
+                                            root.legacy-filter-changed(root.hide-legacy-noise);
+                                        }
+                                    }
+
+                                    ToolbarChip {
+                                        y: (parent.height - 24px) / 2;
+                                        height: 24px;
                                         label: "导出 CSV";
                                         tip: "将当前时段的卡顿事件导出到桌面";
                                         clicked => { root.export-csv-requested(); }
@@ -4362,8 +4378,9 @@ export component Analysis inherits Window {
                                                     width: 100%;
                                                     height: 100%;
                                                     text: row.causes;
-                                                    color: #344054;
+                                                    color: row.is-direct-freeze ? #18202c : #475467;
                                                     font-size: 11.5px;
+                                                    font-weight: row.is-direct-freeze ? 500 : 400;
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
@@ -4792,6 +4809,32 @@ export component Analysis inherits Window {
                                                 width: parent.width * clamp(root.rc-confidence, 0.0, 1.0);
                                                 background: #1668dc;
                                                 border-radius: 4px;
+                                            }
+                                        }
+                                    }
+
+                                    if root.rc-advice != "": Rectangle {
+                                        border-radius: 6px;
+                                        background: #f5f9ff;
+                                        border-width: 1px;
+                                        border-color: #d6e6ff;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: "排查建议";
+                                                color: #175cd3;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                            }
+
+                                            Text {
+                                                text: root.rc-advice;
+                                                color: #18202c;
+                                                font-size: 11.5px;
+                                                wrap: word-wrap;
                                             }
                                         }
                                     }
@@ -5894,7 +5937,7 @@ component SettingToggle inherits Rectangle {
 
 export component Settings inherits Window {
     preferred-width: 520px;
-    preferred-height: 360px;
+    preferred-height: 430px;
     min-width: 480px;
     min-height: 240px;
 
@@ -5912,12 +5955,16 @@ export component Settings inherits Window {
     in-out property <bool> probe-enabled: true;
     in-out property <bool> probe-ac-only: true;
     in property <string> probe-status-text: "运行中";
+    // C32, C33: 0=运行中（绿），1=电池自动暂停（琥珀），2=关闭或挂起（灰）
+    in property <int> probe-status-level: 0;
+    in-out property <bool> show-event-badge: false;
     in property <bool> clean-mode-active: false;
     in property <bool> full-exit-busy: false;
 
     callback theme-picked(string);
     callback probe-enabled-toggled(bool);
     callback probe-ac-only-toggled(bool);
+    callback show-event-badge-toggled(bool);
     callback clean-mode-toggled();
     callback quit-with-service-requested();
     callback close-requested();
@@ -6234,15 +6281,18 @@ export component Settings inherits Window {
                                     height: 22px;
                                     width: status-lbl.preferred-width + 16px;
                                     border-radius: 11px;
-                                    background: #eff6ff;
+                                    background: root.probe-status-level == 0 ? #ecfdf3
+                                        : (root.probe-status-level == 1 ? #fffaeb : #f2f4f7);
                                     border-width: 1px;
-                                    border-color: #bfdbfe;
+                                    border-color: root.probe-status-level == 0 ? #abefc6
+                                        : (root.probe-status-level == 1 ? #fedf89 : #d0d5dd);
 
                                     status-lbl := Text {
                                         width: 100%;
                                         height: 100%;
                                         text: root.probe-status-text;
-                                        color: #1d4ed8;
+                                        color: root.probe-status-level == 0 ? #067647
+                                            : (root.probe-status-level == 1 ? #b54708 : #475467);
                                         font-size: 11px;
                                         font-weight: 600;
                                         horizontal-alignment: center;
@@ -6322,6 +6372,46 @@ export component Settings inherits Window {
                                         toggled(v) => {
                                             root.probe-ac-only = v;
                                             root.probe-ac-only-toggled(v);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "悬浮窗显示今日卡顿数字";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "在悬浮窗角落显示今日卡顿计数入口（点击打开卡顿分析，悬停查看探针与卡顿详情）";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.show-event-badge;
+                                        label: "悬浮窗显示今日卡顿数字";
+                                        toggled(v) => {
+                                            root.show-event-badge = v;
+                                            root.show-event-badge-toggled(v);
                                         }
                                     }
                                 }

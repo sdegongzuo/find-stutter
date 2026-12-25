@@ -27,6 +27,8 @@ pub struct OverlayState {
     pub paused: bool,
     pub show_event_badge: bool,
     pub click_through: bool,
+    // C14, C32, C33: 高频探针暂停/关闭时的悬停简短说明；正常运行时为 None 保持静默
+    pub probe_pause_hint: Option<String>,
     skin_dirty: bool,
     initialized: bool,
     stutter_flash_until: Option<Instant>,
@@ -48,6 +50,7 @@ impl OverlayState {
             paused: false,
             show_event_badge: false,
             click_through: false,
+            probe_pause_hint: None,
             skin_dirty: true,
             initialized: false,
             stutter_flash_until: None,
@@ -333,6 +336,9 @@ pub fn format_event_badge_tip(state: &OverlayState, flash_active: bool) -> Strin
         if let Some(summary) = &state.last_event_summary {
             lines.push(format!("原因：{}", summary));
         }
+    }
+    if let Some(hint) = &state.probe_pause_hint {
+        lines.push(format!("高频探针：{}", hint));
     }
     lines.push("点击打开卡顿分析".to_string());
     lines.join("\n")
@@ -958,6 +964,19 @@ mod tests {
             "overlay border {:?} is too faint against pure white",
             skin.border_color
         );
+    }
+
+    // C14, C32: 高频探针正常运行时悬停提示保持静默，电池自动暂停或手动关闭时追加一行简短说明
+    #[test]
+    fn c14_c32_event_badge_tip_stays_quiet_when_running_and_hints_when_paused() {
+        let mut state = OverlayState::new(SkinConfig::default());
+        let quiet = format_event_badge_tip(&state, false);
+        assert!(!quiet.contains("高频探针"));
+
+        state.probe_pause_hint = Some("电池供电已自动暂停".to_string());
+        let hinted = format_event_badge_tip(&state, false);
+        assert!(hinted.contains("高频探针：电池供电已自动暂停"));
+        assert!(hinted.ends_with("点击打开卡顿分析"));
     }
 
 }

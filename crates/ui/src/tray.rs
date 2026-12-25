@@ -11,7 +11,6 @@ use crate::Overlay;
 pub mod menu_id {
     pub const SHOW_HIDE: &str = "show_hide";
     pub const CLEAN_MODE: &str = "clean_mode";
-    pub const TOGGLE_PAUSE: &str = "toggle_pause";
     pub const PROCESS_LIST: &str = "process_list";
     pub const ANALYSIS: &str = "analysis";
     pub const SETTINGS: &str = "settings";
@@ -23,7 +22,6 @@ pub mod menu_id {
 pub enum TrayCommand {
     ShowHide,
     ToggleCleanMode,
-    TogglePause,
     ProcessList,
     Analysis,
     Settings,
@@ -115,7 +113,6 @@ fn run_tray_loop(
             let cmd = match ev.id().0.as_str() {
                 menu_id::SHOW_HIDE => Some(TrayCommand::ShowHide),
                 menu_id::CLEAN_MODE => Some(TrayCommand::ToggleCleanMode),
-                menu_id::TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
                 menu_id::PROCESS_LIST => Some(TrayCommand::ProcessList),
                 menu_id::ANALYSIS => Some(TrayCommand::Analysis),
                 menu_id::SETTINGS => Some(TrayCommand::Settings),
@@ -176,7 +173,6 @@ fn build_menu() -> anyhow::Result<(tray_icon::menu::Menu, tray_icon::menu::MenuI
     let menu = Menu::new();
     let show_hide = MenuItem::with_id(menu_id::SHOW_HIDE, "显示/隐藏悬浮窗", true, None);
     let clean_mode = MenuItem::with_id(menu_id::CLEAN_MODE, "纯净模式（隐藏并暂停）", true, None);
-    let toggle_pause = MenuItem::with_id(menu_id::TOGGLE_PAUSE, "暂停/恢复刷新", true, None);
     let sep1 = PredefinedMenuItem::separator();
     let process_list = MenuItem::with_id(menu_id::PROCESS_LIST, "进程详情", true, None);
     let analysis = MenuItem::with_id(menu_id::ANALYSIS, "卡顿分析", true, None);
@@ -192,7 +188,6 @@ fn build_menu() -> anyhow::Result<(tray_icon::menu::Menu, tray_icon::menu::MenuI
     menu.append_items(&[
         &show_hide,
         &clean_mode,
-        &toggle_pause,
         &sep1,
         &process_list,
         &analysis,
@@ -240,19 +235,6 @@ pub fn apply_command(
             }
         }
         TrayCommand::ToggleCleanMode => toggle_clean_mode(),
-        TrayCommand::TogglePause => {
-            if is_clean_mode {
-                toggle_clean_mode();
-            } else {
-                let mut s = state.lock();
-                s.paused = !s.paused;
-                crate::overlay::apply_metrics(ui, &mut s);
-                log::info!(
-                    "托盘暂停监控: {}",
-                    if s.paused { "暂停" } else { "恢复" }
-                );
-            }
-        }
         TrayCommand::ProcessList => open_process(),
         TrayCommand::Analysis => open_analysis(),
         TrayCommand::Settings => {

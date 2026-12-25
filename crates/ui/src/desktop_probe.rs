@@ -117,6 +117,32 @@ impl DesktopProbeController {
             "运行中（已插电）".into()
         }
     }
+
+    // C32, C33: 设置页探针状态胶囊语义色等级（0=运行中/绿，1=电池自动暂停/琥珀，2=关闭或挂起/灰）
+    pub fn status_level(&self) -> i32 {
+        if self.in_standby() || self.is_clean_paused() || !self.probe_enabled() {
+            2
+        } else if self.probe_ac_only() && self.on_battery() {
+            1
+        } else {
+            0
+        }
+    }
+
+    // C14, C32, C33: 探针正常运行时返回 None 保持悬浮窗悬停提示静默，仅在暂停或关闭时返回简短说明
+    pub fn paused_hint(&self) -> Option<String> {
+        if self.in_standby() {
+            Some("现代待机挂起中".into())
+        } else if self.is_clean_paused() {
+            Some("纯净模式暂停中".into())
+        } else if !self.probe_enabled() {
+            Some("已手动关闭".into())
+        } else if self.probe_ac_only() && self.on_battery() {
+            Some("电池供电已自动暂停".into())
+        } else {
+            None
+        }
+    }
 }
 
 pub fn start(
@@ -745,27 +771,39 @@ mod win {
             assert!(msg_pump_stalled(false, 520, 500));
         }
 
-        // C31, C32, C33: 探针控制器状态文案准确反映插电、电池自动停、手动关闭、纯净暂停与现代待机
+        // C14, C31, C32, C33: 探针控制器状态文案、语义色等级与悬停静默提示准确反映各运行态
         #[test]
         fn c31_c32_c33_probe_controller_status_summary() {
             let gate = PowerGate::new(false);
             let ctrl = DesktopProbeController::new(Arc::clone(&gate), ProbePrefs::default());
             assert!(ctrl.status_summary().contains("已插电"));
+            assert_eq!(ctrl.status_level(), 0);
+            assert_eq!(ctrl.paused_hint(), None);
 
             gate.set_on_battery(true);
             assert!(ctrl.status_summary().contains("自动暂停"));
+            assert_eq!(ctrl.status_level(), 1);
+            assert_eq!(ctrl.paused_hint().as_deref(), Some("电池供电已自动暂停"));
 
             ctrl.set_probe_ac_only(false);
             assert!(ctrl.status_summary().contains("运行中"));
+            assert_eq!(ctrl.status_level(), 0);
+            assert_eq!(ctrl.paused_hint(), None);
 
             ctrl.set_probe_enabled(false);
             assert!(ctrl.status_summary().contains("手动关闭"));
+            assert_eq!(ctrl.status_level(), 2);
+            assert_eq!(ctrl.paused_hint().as_deref(), Some("已手动关闭"));
 
             ctrl.set_clean_paused(true);
             assert!(ctrl.status_summary().contains("纯净模式"));
+            assert_eq!(ctrl.status_level(), 2);
+            assert_eq!(ctrl.paused_hint().as_deref(), Some("纯净模式暂停中"));
 
             gate.set_suspended(true);
             assert!(ctrl.status_summary().contains("现代待机"));
+            assert_eq!(ctrl.status_level(), 2);
+            assert_eq!(ctrl.paused_hint().as_deref(), Some("现代待机挂起中"));
         }
     }
 }

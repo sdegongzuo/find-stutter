@@ -1100,25 +1100,14 @@ pub fn reconcile_geometry(win: &slint::Window) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeMenuCmd {
-
-    TogglePause = 1,
-
     ToggleClickThrough = 2,
-
     Quit = 3,
-
     ProcessList = 4,
-
     Analysis = 5,
-
     HideOverlay = 6,
-
     Settings = 7,
-
     ToggleEventBadge = 8,
-
     ToggleCleanMode = 9,
-
     QuitWithService = 10,
 }
 
@@ -1138,18 +1127,18 @@ pub fn show_error_dialog(title: &str, text: &str) {
     }
 }
 
-
+// C27, C33: 悬浮窗右键菜单按「页面导航 / 纯净与显示 / 退出」三组分隔排布，去掉与纯净模式语义重叠的半暂停项
 pub fn show_context_menu(
     window: &Overlay,
     x_logical: f32,
     y_logical: f32,
-    paused: bool,
+    click_through: bool,
     allow_hide: bool,
     show_event_badge: bool,
 ) -> Option<NativeMenuCmd> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_CHECKED, MF_STRING,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_CHECKED, MF_SEPARATOR,
+        MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     };
 
     let hwnd = extract_hwnd(window)?;
@@ -1164,33 +1153,6 @@ pub fn show_context_menu(
             }
         };
 
-        if allow_hide {
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                NativeMenuCmd::ToggleCleanMode as usize,
-                wide("纯净模式（隐藏并暂停）"),
-            );
-        }
-        let toggle_text = if paused { "恢复刷新" } else { "暂停刷新" };
-        let _ = AppendMenuW(hmenu, MF_STRING, NativeMenuCmd::TogglePause as usize, wide(toggle_text));
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            NativeMenuCmd::ToggleClickThrough as usize,
-            wide("点击穿透"),
-        );
-        let badge_flags = if show_event_badge {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            hmenu,
-            badge_flags,
-            NativeMenuCmd::ToggleEventBadge as usize,
-            wide("显示卡顿数字"),
-        );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -1210,8 +1172,15 @@ pub fn show_context_menu(
             wide("设置…"),
         );
 
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
 
         if allow_hide {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                NativeMenuCmd::ToggleCleanMode as usize,
+                wide("纯净模式（隐藏并暂停）"),
+            );
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
@@ -1219,6 +1188,31 @@ pub fn show_context_menu(
                 wide("隐藏悬浮窗"),
             );
         }
+        let badge_flags = if show_event_badge {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            hmenu,
+            badge_flags,
+            NativeMenuCmd::ToggleEventBadge as usize,
+            wide("显示卡顿数字"),
+        );
+        let click_flags = if click_through {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            hmenu,
+            click_flags,
+            NativeMenuCmd::ToggleClickThrough as usize,
+            wide("点击穿透"),
+        );
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -1252,7 +1246,6 @@ pub fn show_context_menu(
         reset_mouse_state_after_menu(hwnd);
 
         match cmd.0 as u32 {
-            1 => Some(NativeMenuCmd::TogglePause),
             2 => Some(NativeMenuCmd::ToggleClickThrough),
             3 => Some(NativeMenuCmd::Quit),
             4 => Some(NativeMenuCmd::ProcessList),

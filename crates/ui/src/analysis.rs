@@ -392,6 +392,7 @@ impl AnalysisWindow {
             let mut rc_primary = String::from("未判定");
             let mut rc_confidence = 0.0f32;
             let mut rc_confidence_label = String::from("—");
+            let mut rc_advice = String::new();
             let mut rc_chain = String::new();
             let mut rc_deviation = String::from("（无元凶数据）");
             let mut rc_profile = String::from("（无画像数据）");
@@ -418,6 +419,7 @@ impl AnalysisWindow {
                     let (conf, label) = analytics::root_cause_confidence(ev);
                     rc_confidence = conf;
                     rc_confidence_label = label.to_string();
+                    rc_advice = analytics::cause_troubleshooting_advice(ev);
 
                     let chain: Vec<String> = analytics::cause_chain(ev)
                         .iter()
@@ -519,6 +521,24 @@ impl AnalysisWindow {
                             analytics::cause_kind_label(*k),
                             culprit_desc.join("\n")
                         ),
+                        None if ev.primary_cause == Some(find_stutter_core::CauseKind::UiFrozen)
+                            || ev.cause_kinds.contains(&find_stutter_core::CauseKind::UiFrozen) =>
+                        {
+                            if culprit_desc.is_empty() {
+                                "界面冻结（前台窗口无响应，未捕获到进程快照）".to_string()
+                            } else {
+                                format!("界面冻结（前台无响应应用）\n{}", culprit_desc.join("\n"))
+                            }
+                        }
+                        None if ev.primary_cause == Some(find_stutter_core::CauseKind::SystemFreeze)
+                            || ev.cause_kinds.contains(&find_stutter_core::CauseKind::SystemFreeze) =>
+                        {
+                            if culprit_desc.is_empty() {
+                                "系统冻结（桌面消息泵或内核调度阻塞，未锁定单一前台应用）".to_string()
+                            } else {
+                                format!("系统冻结（阻塞期间高活跃进程）\n{}", culprit_desc.join("\n"))
+                            }
+                        }
                         None if culprit_desc.is_empty() => "（未识别到软件级根因）".to_string(),
                         None => format!("（未识别到软件级主因）\n{}", culprit_desc.join("\n")),
                     };
@@ -594,6 +614,7 @@ impl AnalysisWindow {
                 ui.set_rc_primary(SharedString::from(rc_primary));
                 ui.set_rc_confidence(rc_confidence);
                 ui.set_rc_confidence_label(SharedString::from(rc_confidence_label));
+                ui.set_rc_advice(SharedString::from(rc_advice));
                 ui.set_rc_chain(SharedString::from(rc_chain));
                 ui.set_rc_deviation(SharedString::from(rc_deviation));
                 ui.set_rc_profile(SharedString::from(rc_profile));
@@ -926,6 +947,16 @@ impl AnalysisWindow {
             }
         });
 
+        // C29: 切换是否隐藏改版前仅因 CPU 波动记录的历史误报
+        let current_for_legacy = current_range.clone();
+        let refresh_for_legacy = refresh.clone();
+        let weak_legacy = ui.as_weak();
+        ui.on_legacy_filter_changed(move |_hide| {
+            if let Some(ui) = weak_legacy.upgrade() {
+                refresh_for_legacy.table(&ui, current_for_legacy.lock().unwrap().clone(), true);
+            }
+        });
+
         let current_for_sort = current_range.clone();
         let refresh_for_sort = refresh.clone();
         let weak_sort = ui.as_weak();
@@ -1254,6 +1285,7 @@ struct TableQuery {
     period: String,
     bucket_index: i32,
     sort: EventSort,
+    hide_legacy_noise: bool,
 }
 
 struct AnalysisRefresh {
@@ -1316,6 +1348,7 @@ impl AnalysisRefresh {
             period: ui.get_period_filter().to_string(),
             bucket_index: ui.get_bucket_index(),
             sort: read_event_sort(ui),
+            hide_legacy_noise: ui.get_hide_legacy_noise(),
         };
         let weak = ui.as_weak();
         let db = self.db.clone();
@@ -1330,11 +1363,23 @@ impl AnalysisRefresh {
                         if !query.period.is_empty() {
                             events.retain(|event| in_period(&event.time_local, &query.period, query.bucket_index));
                         }
+                        let hidden_legacy = if query.hide_legacy_noise {
+                            let before = events.len();
+                            events.retain(|event| !event.is_legacy_noise);
+                            before - events.len()
+                        } else {
+                            0
+                        };
                         let total = events.len();
-                        let text = match query.drill {
+                        let base = match query.drill {
                             Some(_) => format!("已筛选 {total} 条"),
                             None if !query.period.is_empty() => format!("已筛选 {total} 条"),
                             None => format!("{total} 条事件"),
+                        };
+                        let text = if hidden_legacy > 0 {
+                            format!("{base}（已隐藏 {hidden_legacy} 条旧版误报）")
+                        } else {
+                            base
                         };
                         (events, text)
                     }
@@ -1611,6 +1656,7 @@ fn set_event_rows(
             severity: SharedString::from(event.severity_cn.clone()),
             causes: SharedString::from(event.causes_text.clone()),
             culprits: SharedString::from(event.culprits_text.clone()),
+            is_direct_freeze: event.is_direct_freeze,
         })
         .collect();
     *table_events.lock().unwrap() = events;

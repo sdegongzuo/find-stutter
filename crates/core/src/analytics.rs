@@ -1751,6 +1751,72 @@ pub struct EventRow {
 
     // C2: 事件距开机秒数，界面详情据此判断并显示启动风暴期
     pub since_boot_secs: Option<u64>,
+
+    // C29: 标识改版前仅因纯高负载/CPU 突增产生的旧版误报记录，供界面一键过滤
+    pub is_legacy_noise: bool,
+
+    // C29, C30: 标识直接反映操作受阻的冻结/驱动超时/磁盘错误事件
+    pub is_direct_freeze: bool,
+}
+
+// C29: 仅命中非压力类原因（如旧版 CPU spike）且无任何真实阻塞/冻结信号时，视为旧版误报记录
+pub fn is_legacy_load_noise(causes: &[String]) -> bool {
+    let mut saw_known = false;
+    for cause in causes {
+        if cause.starts_with(BUILD_INDUCED_CAUSE_PREFIX) {
+            continue;
+        }
+        if let Some(kind) = CauseKind::from_cause(cause) {
+            saw_known = true;
+            if kind.is_pressure() {
+                return false;
+            }
+        }
+    }
+    saw_known
+}
+
+// C29, C30: 判断触发原因中是否包含直接表示操作受阻的冻结/超时/I/O 错误
+pub fn has_direct_freeze(causes: &[String]) -> bool {
+    causes
+        .iter()
+        .filter_map(|c| CauseKind::from_cause(c))
+        .any(CauseKind::is_direct_freeze)
+}
+
+// C29, C30: 按真实卡顿主因给出简洁可落地的排查建议，旧版纯 CPU 波动记录明确标注可忽略
+pub fn cause_troubleshooting_advice(event: &StutterEvent) -> String {
+    let primary = event
+        .primary_cause
+        .or_else(|| event.cause_kinds.first().copied())
+        .or_else(|| event.causes.iter().find_map(|c| CauseKind::from_cause(c)));
+    let top_app = event.culprits.first().map(|c| c.name.as_str());
+    match primary {
+        Some(CauseKind::UiFrozen) => match top_app {
+            Some(app) => format!(
+                "前台应用 {app} 的界面消息循环无响应（点击/操作受阻）。建议先重启该软件或禁用近期新增插件/硬件加速；若频繁复现，可查看下方第三方模块与调用栈热点。"
+            ),
+            None => "前台软件界面消息循环无响应（点击/操作受阻）。建议检查对应应用的插件、硬件加速或将其更新/重启。".to_string(),
+        },
+        Some(CauseKind::SystemFreeze) => "Windows 桌面消息泵或内核调度出现整机停顿（鼠标/输入受阻）。建议排查下方系统事件日志与 ±60 秒资源曲线，重点留意显卡/网卡驱动 DPC、磁盘阻塞或安全软件实时扫描。".to_string(),
+        Some(CauseKind::DriverTimeout) => "显卡驱动响应超时并触发 TDR 重置（Display 4101），期间画面与输入会短暂冻结。建议更新或回退显卡驱动，必要时关闭浏览器/常用软件的 GPU 硬件加速。".to_string(),
+        Some(CauseKind::DiskIoError) => "磁盘控制器报告 I/O 错误或超时（disk 7/51/153），等待读写的程序会随之假死。建议检查 SSD 健康度（S.M.A.R.T.）、NVMe 驱动/固件及电源管理设置。".to_string(),
+        Some(CauseKind::HardwareError) => "系统记录到硬件级异常（WHEA），可能引发整机冻结或重启。建议检查内存稳定性、降压/超频设置与主板 BIOS/芯片组驱动。".to_string(),
+        Some(CauseKind::DiskBusy) => "磁盘队列持续饱和且 I/O 延迟飙高，导致依赖文件读写的软件卡顿。建议查看上方高磁盘 I/O 进程，避开大文件复制、索引或杀毒全盘扫描。".to_string(),
+        Some(CauseKind::MemLow) => "可用内存不足并伴随大量磁盘换页，切窗口或操作时会明显卡顿。建议关闭占用内存过高的后台程序或清理长期未重启的浏览器标签页。".to_string(),
+        Some(CauseKind::DpcInterrupt | CauseKind::InterruptStorm) => "内核驱动 DPC/中断占用过高抢占了 CPU 调度时间。建议更新网卡、声卡、显卡或外设驱动，并在高发时排查外接 USB/扩展坞设备。".to_string(),
+        Some(CauseKind::ProcessHandleLeak | CauseKind::GdiObjectLeak) => match top_app {
+            Some(app) => format!(
+                "{app} 存在句柄或 GDI 对象持续泄漏风险，长期运行会拖慢整个桌面。建议先重启该软件并留意是否持续上涨。"
+            ),
+            None => "存在进程句柄或 GDI 对象异常堆积，长期运行会拖慢系统响应。建议重启相关进程或软件。".to_string(),
+        },
+        Some(CauseKind::ServiceCrash) => "关键系统或软件服务发生崩溃重启。建议查看下方 Windows 事件日志确认故障模块并更新对应软件。".to_string(),
+        Some(CauseKind::CpuSpike | CauseKind::CpuHigh) => {
+            "该记录由旧版 CPU 负载波动规则触发，未直接证实操作受阻；当前版本已改按真实界面/系统冻结判定，仅作历史性能参考。".to_string()
+        }
+        _ => "建议结合下方 ±60 秒资源变化曲线、系统事件日志与关联进程进一步定位根因。".to_string(),
+    }
 }
 
 
@@ -1762,17 +1828,6 @@ fn severity_cn(sev: &str) -> String {
         _ => sev,
     };
     s.to_string()
-}
-
-
-fn join_causes(json: &str) -> String {
-    let causes: Vec<String> = serde_json::from_str(json).unwrap_or_default();
-    causes
-        .iter()
-        .map(|c| c.trim())
-        .filter(|c| !c.is_empty())
-        .collect::<Vec<_>>()
-        .join("；")
 }
 
 
@@ -2071,7 +2126,15 @@ pub fn load_events_sorted(
         let ts_secs = DateTime::parse_from_rfc3339(&ts)
             .map(|d| d.timestamp())
             .unwrap_or(0);
-        let causes_text = join_causes(&causes_json);
+        let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
+        let causes_text = causes
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("；");
+        let is_legacy_noise = is_legacy_load_noise(&causes);
+        let is_direct_freeze = has_direct_freeze(&causes);
         let (culprit_names, culprits_text) = parse_culprits(&culprits_json);
         out.push(EventRow {
             id,
@@ -2083,6 +2146,8 @@ pub fn load_events_sorted(
             culprits_text,
             culprit_names,
             since_boot_secs: since_boot_raw.and_then(|v| u64::try_from(v).ok()),
+            is_legacy_noise,
+            is_direct_freeze,
         });
     }
 
@@ -2514,5 +2579,52 @@ mod since_boot_reader_tests {
         assert_eq!(rows[1].name, "ChatGPT");
         assert_eq!(rows[2].name, "Memory Compression");
         assert_eq!(rows[3].name, "Alpha");
+    }
+
+    // C29, C30: 区分旧版纯 CPU 波动误报与真实冻结事件，并为各类真实卡顿生成定向排查建议
+    #[test]
+    fn c29_c30_legacy_noise_detection_and_real_freeze_advice() {
+        assert!(is_legacy_load_noise(&["CPU spike: 17.5% → 46.8%".into()]));
+        assert!(is_legacy_load_noise(&[
+            "CPU spike: 22.0% → 58.0%".into(),
+            format!("{BUILD_INDUCED_CAUSE_PREFIX}：编译/链接进程 rustc.exe"),
+        ]));
+        assert!(!is_legacy_load_noise(&[
+            "CPU spike: 23.9% → 60.1%".into(),
+            "Disk busy 100.0% (IO 42.9ms)".into(),
+        ]));
+        assert!(!is_legacy_load_noise(&["UI frozen: chrome.exe 无响应 2100ms".into()]));
+        assert!(!is_legacy_load_noise(&["System freeze: 桌面冻结 1800ms".into()]));
+
+        assert!(has_direct_freeze(&["UI frozen: chrome.exe 无响应 2100ms".into()]));
+        assert!(has_direct_freeze(&["System freeze: 桌面冻结 1800ms".into()]));
+        assert!(has_direct_freeze(&["显卡驱动 TDR 超时 (Display 4101)".into()]));
+        assert!(!has_direct_freeze(&["CPU spike: 17.5% → 46.8%".into()]));
+
+        let ui_ev = StutterEvent {
+            primary_cause: Some(CauseKind::UiFrozen),
+            culprits: vec![ProcessBrief { name: "Code.exe".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let ui_advice = cause_troubleshooting_advice(&ui_ev);
+        assert!(ui_advice.contains("Code.exe") && ui_advice.contains("消息循环无响应"));
+
+        let sys_ev = StutterEvent {
+            primary_cause: Some(CauseKind::SystemFreeze),
+            ..Default::default()
+        };
+        assert!(cause_troubleshooting_advice(&sys_ev).contains("桌面消息泵"));
+
+        let tdr_ev = StutterEvent {
+            primary_cause: Some(CauseKind::DriverTimeout),
+            ..Default::default()
+        };
+        assert!(cause_troubleshooting_advice(&tdr_ev).contains("TDR"));
+
+        let legacy_ev = StutterEvent {
+            primary_cause: Some(CauseKind::CpuSpike),
+            ..Default::default()
+        };
+        assert!(cause_troubleshooting_advice(&legacy_ev).contains("旧版"));
     }
 }

@@ -73,11 +73,14 @@ fn finish_full_exit_on_ui_thread(res: Result<(), String>) {
 fn build_monitor_settings_state(
     probe_ctrl: &desktop_probe::DesktopProbeController,
     full_exit_busy: &AtomicBool,
+    show_event_badge: bool,
 ) -> settings::MonitorSettingsState {
     settings::MonitorSettingsState {
         probe_enabled: probe_ctrl.probe_enabled(),
         probe_ac_only: probe_ctrl.probe_ac_only(),
         probe_status_text: probe_ctrl.status_summary(),
+        probe_status_level: probe_ctrl.status_level(),
+        show_event_badge,
         clean_mode_active: probe_ctrl.is_clean_paused(),
         full_exit_busy: full_exit_busy.load(Ordering::Acquire),
     }
@@ -192,6 +195,7 @@ pub fn run() -> anyhow::Result<()> {
         Arc::clone(&power_gate),
         saved_probe_prefs,
     );
+    state.lock().probe_pause_hint = probe_ctrl.paused_hint();
     let full_exit_busy = Arc::new(AtomicBool::new(false));
 
     let reader = Arc::new(DbReader::new(config.storage.db_path.clone()));
@@ -413,11 +417,25 @@ pub fn run() -> anyhow::Result<()> {
 
     let sync_settings_monitor = {
         let slot_holder = settings_win.clone();
+        let state_holder = state.clone();
+        let weak_ui = ui.as_weak();
         let probe_ctrl = Arc::clone(&probe_ctrl);
         let full_exit_busy = Arc::clone(&full_exit_busy);
         Rc::new(move || {
+            let show_event_badge = {
+                let mut s = state_holder.lock();
+                s.probe_pause_hint = probe_ctrl.paused_hint();
+                let show = s.show_event_badge;
+                if !probe_ctrl.is_clean_paused() {
+                    if let Some(ui) = weak_ui.upgrade() {
+                        overlay::apply_metrics(&ui, &mut s);
+                    }
+                }
+                show
+            };
             if let Some(window) = slot_holder.lock().unwrap().as_ref() {
-                let monitor = build_monitor_settings_state(&probe_ctrl, &full_exit_busy);
+                let monitor =
+                    build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
                 window.sync_monitor(&monitor);
             }
         })
@@ -559,7 +577,9 @@ pub fn run() -> anyhow::Result<()> {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
             let mut slot = slot_holder.lock().unwrap();
-            let monitor = build_monitor_settings_state(&probe_ctrl, &full_exit_busy);
+            let show_event_badge = state_holder.lock().show_event_badge;
+            let monitor =
+                build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
             if let Some(window) = slot.as_ref() {
                 window.set_current(&active);
                 window.sync_monitor(&monitor);
@@ -613,6 +633,24 @@ pub fn run() -> anyhow::Result<()> {
                             log::info!(
                                 "设置页：卡顿高频探针仅插电启用 {}",
                                 if ac_only { "开启" } else { "关闭" }
+                            );
+                            sync();
+                        });
+                    }
+                    {
+                        let state_for_badge = state_holder.clone();
+                        let sync = Rc::clone(&sync_settings_monitor);
+                        window.on_show_event_badge_toggled(move |show| {
+                            {
+                                let mut s = state_for_badge.lock();
+                                s.show_event_badge = show;
+                            }
+                            if !skin::save_show_event_badge(show) {
+                                log::warn!("保存卡顿数字显示偏好失败");
+                            }
+                            log::info!(
+                                "设置页：{}今日卡顿数字",
+                                if show { "显示" } else { "隐藏" }
                             );
                             sync();
                         });
@@ -765,10 +803,11 @@ pub fn run() -> anyhow::Result<()> {
     let open_settings_for_menu = open_settings.clone();
     let toggle_clean_for_menu = Rc::clone(&toggle_clean_mode);
     let quit_service_for_menu = Rc::clone(&quit_with_service);
+    let sync_settings_for_menu = Rc::clone(&sync_settings_monitor);
     ui.on_menu_requested(move |x: f32, y: f32| {
-        let (paused, show_event_badge) = {
+        let (click_through, show_event_badge) = {
             let s = state_for_menu.lock();
-            (s.paused, s.show_event_badge)
+            (s.click_through, s.show_event_badge)
         };
         if let Some(ui) = weak_ui_for_menu.upgrade() {
             let allow_hide = tray_ok_for_menu.load(std::sync::atomic::Ordering::Relaxed);
@@ -776,23 +815,13 @@ pub fn run() -> anyhow::Result<()> {
                 &ui,
                 x,
                 y,
-                paused,
+                click_through,
                 allow_hide,
                 show_event_badge,
             );
             match cmd {
                 Some(crate::window::NativeMenuCmd::ToggleCleanMode) => {
                     toggle_clean_for_menu();
-                }
-                Some(crate::window::NativeMenuCmd::TogglePause) => {
-                    let mut s = state_for_menu.lock();
-                    s.paused = !s.paused;
-                    let p = s.paused;
-                    log::info!("右键菜单暂停监控: {}", if p { "暂停" } else { "恢复" });
-
-                    if let Some(ui2) = weak_ui_for_menu.upgrade() {
-                        overlay::apply_metrics(&ui2, &mut s);
-                    }
                 }
                 Some(crate::window::NativeMenuCmd::ToggleClickThrough) => {
                     let mut s = state_for_menu.lock();
@@ -805,9 +834,11 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 }
                 Some(crate::window::NativeMenuCmd::ToggleEventBadge) => {
-                    let mut s = state_for_menu.lock();
-                    s.show_event_badge = !s.show_event_badge;
-                    let show = s.show_event_badge;
+                    let show = {
+                        let mut s = state_for_menu.lock();
+                        s.show_event_badge = !s.show_event_badge;
+                        s.show_event_badge
+                    };
                     if !skin::save_show_event_badge(show) {
                         log::warn!("保存卡顿数字显示偏好失败");
                     }
@@ -815,9 +846,7 @@ pub fn run() -> anyhow::Result<()> {
                         "右键菜单{}今日卡顿数字",
                         if show { "显示" } else { "隐藏" }
                     );
-                    if let Some(ui2) = weak_ui_for_menu.upgrade() {
-                        overlay::apply_metrics(&ui2, &mut s);
-                    }
+                    sync_settings_for_menu();
                 }
                 Some(crate::window::NativeMenuCmd::ProcessList) => {
                     open_process_for_menu(None, None);
