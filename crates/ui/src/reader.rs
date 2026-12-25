@@ -1,27 +1,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use find_stutter_core::logger::{read_latest_sample_summary, LatestSampleSummary};
-use find_stutter_core::{CauseKind, Config, ProcessBrief, StutterEvent};
+use find_stutter_core::logger::{LatestSampleSummary, read_latest_sample_summary};
+use find_stutter_core::{CauseKind, Config, StutterEvent};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 
-
-fn events_has_column(conn: &Connection, column: &str) -> bool {
-    conn.prepare("PRAGMA table_info(stutter_events)")
-        .and_then(|mut stmt| {
-            let names: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(names.iter().any(|n| n == column))
-        })
-        .unwrap_or(false)
-}
-
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceHealth {
-
     Running,
 
     Stale,
@@ -37,7 +23,6 @@ impl ServiceHealth {
     }
 }
 
-
 #[derive(Debug, Clone)]
 pub struct PollResult {
     pub summary: Option<LatestSampleSummary>,
@@ -47,31 +32,33 @@ pub struct PollResult {
 
     pub last_heartbeat: Option<String>,
 
-
     pub today_net_bytes: (u64, u64),
-
 
     pub week_net_bytes: (u64, u64),
 }
-
 
 struct LiveConn {
     conn: Connection,
     events_build_induced: bool,
     events_causes: bool,
     events_primary_cause: bool,
+    columns: std::collections::HashSet<String>,
     light_read: Option<(i64, LightRead)>,
 }
 
 #[derive(Clone)]
 struct LightRead {
+    today: chrono::NaiveDate,
+    today_event_count: u32,
     summary: Option<LatestSampleSummary>,
     heartbeat: Option<String>,
     event_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_id: i64,
 }
 
 impl LiveConn {
     fn read_current(&mut self, want_event_detail: bool) -> LightRead {
+        let today = chrono::Local::now().date_naive();
         let version = if want_event_detail {
             None
         } else {
@@ -79,38 +66,105 @@ impl LiveConn {
                 .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
                 .ok()
         };
-        if let Some((cached_version, cached)) = &self.light_read {
-            if Some(*cached_version) == version {
-                return cached.clone();
-            }
+        if let Some((cached_version, cached)) = &self.light_read
+            && cached.today == today
+            && Some(*cached_version) == version
+        {
+            return cached.clone();
         }
 
         let summary = read_latest_sample_summary(&self.conn);
-        let heartbeat = self.conn
-            .query_row("SELECT timestamp FROM service_heartbeat WHERE id = 1", [], |row| {
-                row.get::<_, String>(0)
-            })
+        let heartbeat = self
+            .conn
+            .query_row(
+                "SELECT timestamp FROM service_heartbeat WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
             .optional();
+        let mut last_id = 0;
         let event_at = if want_event_detail {
             Ok(None)
         } else {
             self.conn
-                .query_row("SELECT timestamp FROM stutter_events ORDER BY id DESC LIMIT 1", [], |row| {
-                    let timestamp: String = row.get(0)?;
-                    Ok(chrono::DateTime::parse_from_rfc3339(&timestamp)
-                        .ok()
-                        .map(|date| date.with_timezone(&chrono::Utc)))
-                })
+                .query_row(
+                    "SELECT timestamp,id FROM stutter_events ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| {
+                        last_id = row.get(1)?;
+                        let timestamp: String = row.get(0)?;
+                        Ok(chrono::DateTime::parse_from_rfc3339(&timestamp)
+                            .ok()
+                            .map(|date| date.with_timezone(&chrono::Utc)))
+                    },
+                )
                 .optional()
                 .map(Option::flatten)
         };
-        let cache_version = version.filter(|_| {
-            summary.is_ok() && heartbeat.is_ok() && event_at.is_ok()
-        });
+        let cache_version =
+            version.filter(|_| summary.is_ok() && heartbeat.is_ok() && event_at.is_ok());
+        let conn = &self.conn;
+        // C14, C29: 悬浮窗今日卡顿数字与「卡顿分析 → 今日」共用真实卡顿过滤口径，避免徽章显示 >0 而点开为空
+        let today_event_count: u32 = if !want_event_detail
+            && let Some((_, previous)) = &self.light_read
+            && previous.today == today
+            && previous.last_id == last_id
+            && previous.event_at == event_at.as_ref().ok().copied().flatten()
+        {
+            previous.today_event_count
+        } else {
+            let (start, end) = find_stutter_core::logger::local_today_bounds();
+            let causes_sql = if self.events_causes {
+                "COALESCE(causes, '[]')"
+            } else {
+                "'[]'"
+            };
+            let primary_sql = if self.events_primary_cause {
+                "primary_cause"
+            } else {
+                "NULL"
+            };
+            let build_filter = if self.events_build_induced {
+                " AND COALESCE(build_induced,0) = 0"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT {causes_sql}, {primary_sql} FROM stutter_events \
+                 WHERE timestamp >= ?1 AND timestamp < ?2{build_filter}"
+            );
+            conn.prepare(&sql)
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(rusqlite::params![start, end], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    })?;
+                    let mut count = 0u32;
+                    for r in rows {
+                        let (causes_json, primary_json) = r?;
+                        let causes: Vec<String> =
+                            serde_json::from_str(&causes_json).unwrap_or_default();
+                        let primary: Option<CauseKind> = match primary_json {
+                            Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
+                            _ => None,
+                        };
+                        if find_stutter_core::analytics::is_real_stutter_event(
+                            false, &causes, primary,
+                        ) {
+                            count += 1;
+                        }
+                    }
+                    Ok(count)
+                })
+                .unwrap_or(0)
+        };
+
         let read = LightRead {
+            today,
+            today_event_count,
             summary: summary.ok().flatten(),
             heartbeat: heartbeat.ok().flatten(),
             event_at: event_at.ok().flatten(),
+            last_id,
         };
         if !want_event_detail {
             self.light_read = cache_version.map(|version| (version, read.clone()));
@@ -118,7 +172,6 @@ impl LiveConn {
         read
     }
 }
-
 
 struct TrafficCursor {
     week_start: chrono::DateTime<chrono::Utc>,
@@ -151,7 +204,6 @@ fn clamp_bytes(v: i64) -> u64 {
     v.max(0) as u64
 }
 
-
 pub struct DbReader {
     db_path: PathBuf,
     conn: Mutex<Option<LiveConn>>,
@@ -162,36 +214,28 @@ pub struct DbReader {
 
     pub stale_threshold: Duration,
 
-
     traffic_refresh_every: u32,
 
-
     traffic_tick: std::sync::atomic::AtomicU32,
-
 
     traffic: Mutex<Option<TrafficCursor>>,
 
     traffic_reconcile_every: Duration,
-
 
     today_estimated: std::sync::atomic::AtomicBool,
 
     week_estimated: std::sync::atomic::AtomicBool,
 }
 
-
 const TRAFFIC_REFRESH_EVERY: u32 = 10;
-
 
 const TRAFFIC_RECONCILE_EVERY: Duration = Duration::from_secs(30 * 60);
 
 impl DbReader {
-
     pub fn from_config() -> Self {
         let config = Config::load_or_default("config.toml");
         Self::new(config.storage.db_path)
     }
-
 
     pub fn new<P: Into<PathBuf>>(db_path: P) -> Self {
         Self {
@@ -209,16 +253,15 @@ impl DbReader {
         }
     }
 
-
     pub fn today_traffic_estimated(&self) -> bool {
-        self.today_estimated.load(std::sync::atomic::Ordering::Relaxed)
+        self.today_estimated
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
-
 
     pub fn week_traffic_estimated(&self) -> bool {
-        self.week_estimated.load(std::sync::atomic::Ordering::Relaxed)
+        self.week_estimated
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
-
 
     fn cached_traffic(&self) -> ((u64, u64), (u64, u64)) {
         self.traffic
@@ -228,38 +271,34 @@ impl DbReader {
             .unwrap_or(((0, 0), (0, 0)))
     }
 
-
     pub fn poll(&self) -> PollResult {
         self.poll_impl(true)
     }
-
 
     pub fn poll_light(&self) -> PollResult {
         self.poll_impl(false)
     }
 
-
     fn poll_impl(&self, want_event_detail: bool) -> PollResult {
-
         let cached = self.cached_traffic();
 
         let mut guard = self.conn.lock();
         if guard.is_none() {
             match Connection::open_with_flags(
                 &self.db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             ) {
                 Ok(c) => {
                     let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
                     find_stutter_core::logger::tune_sqlite_memory(&c);
-                    let events_build_induced = events_has_column(&c, "build_induced");
-                    let events_causes = events_has_column(&c, "causes");
-                    let events_primary_cause = events_has_column(&c, "primary_cause");
+                    let columns = find_stutter_core::analytics::event_columns(&c);
                     *guard = Some(LiveConn {
                         conn: c,
-                        events_build_induced,
-                        events_causes,
-                        events_primary_cause,
+                        events_build_induced: columns.contains("build_induced"),
+                        events_causes: columns.contains("causes"),
+                        events_primary_cause: columns.contains("primary_cause"),
+                        columns,
                         light_read: None,
                     });
                 }
@@ -289,7 +328,13 @@ impl DbReader {
             };
         };
 
-        let LightRead { mut summary, mut heartbeat, event_at } = live.read_current(want_event_detail);
+        let LightRead {
+            mut summary,
+            mut heartbeat,
+            event_at,
+            today_event_count,
+            ..
+        } = live.read_current(want_event_detail);
         let conn = &live.conn;
 
         let live_snap = {
@@ -301,47 +346,16 @@ impl DbReader {
         };
         let live_fresh = live_snap.as_ref().and_then(|snap| {
             let hb = snap.heartbeat_utc()?;
-            let age_ms = chrono::Utc::now().signed_duration_since(hb).num_milliseconds().max(0) as u64;
+            let age_ms = chrono::Utc::now()
+                .signed_duration_since(hb)
+                .num_milliseconds()
+                .max(0) as u64;
             (Duration::from_millis(age_ms) < self.stale_threshold).then_some(snap)
         });
         if let Some(snap) = live_fresh {
             summary = Some(snap.summary.clone());
             heartbeat = snap.heartbeat_rfc3339();
         }
-
-
-        // C14, C29: 悬浮窗今日卡顿数字与「卡顿分析 → 今日」共用真实卡顿过滤口径，避免徽章显示 >0 而点开为空
-        let today_event_count: u32 = {
-            let (start, end) = find_stutter_core::logger::local_today_bounds();
-            let causes_sql = if live.events_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
-            let primary_sql = if live.events_primary_cause { "primary_cause" } else { "NULL" };
-            let build_filter = if live.events_build_induced { " AND build_induced = 0" } else { "" };
-            let sql = format!(
-                "SELECT {causes_sql}, {primary_sql} FROM stutter_events \
-                 WHERE timestamp BETWEEN ?1 AND ?2{build_filter}"
-            );
-            conn.prepare(&sql)
-                .and_then(|mut stmt| {
-                    let rows = stmt.query_map(rusqlite::params![start, end], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                    })?;
-                    let mut count = 0u32;
-                    for r in rows {
-                        let (causes_json, primary_json) = r?;
-                        let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
-                        let primary: Option<CauseKind> = match primary_json {
-                            Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
-                            _ => None,
-                        };
-                        if find_stutter_core::analytics::is_real_stutter_event(false, &causes, primary) {
-                            count += 1;
-                        }
-                    }
-                    Ok(count)
-                })
-                .unwrap_or(0)
-        };
-
 
         let (today_net_bytes, week_net_bytes) = {
             let db_ver = conn
@@ -359,166 +373,43 @@ impl DbReader {
             let tick = self
                 .traffic_tick
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if ver_changed || tick % self.traffic_refresh_every == 0 {
-                if let Err(e) = self.refresh_traffic(conn) {
-                    log::warn!("DbReader: 刷新累计流量失败，沿用上次缓存: {e}");
-                }
+            if (ver_changed || tick.is_multiple_of(self.traffic_refresh_every))
+                && let Err(e) = self.refresh_traffic(conn)
+            {
+                log::warn!("DbReader: 刷新累计流量失败，沿用上次缓存: {e}");
             }
             let (mut today, mut week) = self.cached_traffic();
-            if let Some(snap) = live_fresh {
-                if snap.unflushed_today_ymd == find_stutter_core::live_shm::local_today_ymd() {
-                    today.0 = today.0.saturating_add(snap.unflushed_today_sent);
-                    today.1 = today.1.saturating_add(snap.unflushed_today_recv);
-                    week.0 = week.0.saturating_add(snap.unflushed_today_sent);
-                    week.1 = week.1.saturating_add(snap.unflushed_today_recv);
-                }
+            if let Some(snap) = live_fresh
+                && snap.unflushed_today_ymd == find_stutter_core::live_shm::local_today_ymd()
+            {
+                today.0 = today.0.saturating_add(snap.unflushed_today_sent);
+                today.1 = today.1.saturating_add(snap.unflushed_today_recv);
+                week.0 = week.0.saturating_add(snap.unflushed_today_sent);
+                week.1 = week.1.saturating_add(snap.unflushed_today_recv);
             }
             (today, week)
         };
 
-
         let event: Option<StutterEvent> = if want_event_detail {
-            let columns: Vec<String> = conn
-                .prepare("PRAGMA table_info(stutter_events)")
-                .and_then(|mut stmt| {
-                    let names: Vec<String> = stmt
-                        .query_map([], |row| row.get::<_, String>(1))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(names)
-                })
-                .unwrap_or_default();
-            let has_culprits = columns.iter().any(|n| n == "culprits");
-
-
-            let has_cause_kinds = columns.iter().any(|n| n == "cause_kinds");
-
-            let has_build_induced = columns.iter().any(|n| n == "build_induced");
-
-            let mut select =
-                "id, timestamp, duration_ms, severity, causes, snapshot".to_string();
-            if has_culprits {
-                select.push_str(", culprits");
+            let mut current = find_stutter_core::analytics::load_latest_event(conn, &live.columns)
+                .ok()
+                .flatten();
+            if let Some(event) = current.as_mut()
+                && event.cause_kinds.is_empty()
+            {
+                event.cause_kinds = event
+                    .causes
+                    .iter()
+                    .filter_map(|c| CauseKind::from_cause(c))
+                    .collect();
             }
-            if has_cause_kinds {
-                select.push_str(", cause_kinds, primary_cause, cause_first_touch, onset_ts");
-            }
-            if has_build_induced {
-                select.push_str(", build_induced");
-            }
-            let has_peaks = columns.iter().any(|n| n == "peaks");
-            if has_peaks {
-                select.push_str(", peaks");
-            }
-            // C2: 旧库无 since_boot_secs 列时不查询，界面详情里按未记录处理
-            let has_since_boot = columns.iter().any(|n| n == "since_boot_secs");
-            if has_since_boot {
-                select.push_str(", since_boot_secs");
-            }
-            let event_sql = format!(
-                "SELECT {} FROM stutter_events ORDER BY id DESC LIMIT 1",
-                select
-            );
-            conn.query_row(&event_sql, [], |row| {
-                let id: i64 = row.get(0)?;
-                let ts_str: String = row.get(1)?;
-                let duration_ms: i64 = row.get(2)?;
-                let severity_str: String = row.get(3)?;
-                let causes_str: String = row.get(4)?;
-                let snapshot_str: String = row.get(5)?;
-                let timestamp = chrono::DateTime::parse_from_rfc3339(&ts_str)
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now());
-                let severity = match severity_str.as_str() {
-                    "critical" => find_stutter_core::Severity::Critical,
-                    "major" => find_stutter_core::Severity::Major,
-                    _ => find_stutter_core::Severity::Minor,
-                };
-                let causes: Vec<String> =
-                    serde_json::from_str(&causes_str).unwrap_or_default();
-                let snapshot: find_stutter_core::Sample =
-                    serde_json::from_str(&snapshot_str).unwrap_or_default();
-                let mut idx = 6usize;
-                let culprits: Vec<ProcessBrief> = if has_culprits {
-                    let culprits_str: String = row.get(idx)?;
-                    idx += 1;
-                    serde_json::from_str(&culprits_str).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let (cause_kinds, primary_cause, cause_first_touch, onset_ts) = if has_cause_kinds {
-                    let cause_kinds_str: String = row.get(idx)?;
-                    idx += 1;
-                    let primary_cause_str: String = row.get(idx)?;
-                    idx += 1;
-                    let cause_first_touch_str: String = row.get(idx)?;
-                    idx += 1;
-                    let onset_ts: Option<i64> = row.get(idx)?;
-                    (
-                        serde_json::from_str(&cause_kinds_str).unwrap_or_default(),
-                        serde_json::from_str(&primary_cause_str).unwrap_or_default(),
-                        serde_json::from_str(&cause_first_touch_str).unwrap_or_default(),
-                        onset_ts,
-                    )
-                } else {
-                    (Vec::new(), None, std::collections::HashMap::new(), None)
-                };
-                let build_induced = if has_build_induced {
-                    row.get::<_, i64>(idx)? != 0
-                } else {
-                    false
-                };
-                if has_build_induced {
-                    idx += 1;
-                }
-                // C2: 事件窗口内峰值（旧库无 peaks 列或无记录时为 None，不伪造 0）
-                let peaks: Option<find_stutter_core::EventPeaks> = if has_peaks {
-                    row.get::<_, Option<String>>(idx)?
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                } else {
-                    None
-                };
-                if has_peaks {
-                    idx += 1;
-                }
-                // C2: 事件距开机秒数（旧库无列或 NULL 时为 None，不伪造 0）
-                let since_boot_secs: Option<u64> = if has_since_boot {
-                    row.get::<_, Option<i64>>(idx)?
-                        .and_then(|v| u64::try_from(v).ok())
-                } else {
-                    None
-                };
-                let mut event = StutterEvent {
-                    id,
-                    timestamp,
-                    duration_ms: duration_ms as u64,
-                    severity,
-                    causes,
-                    cause_kinds,
-                    primary_cause,
-                    cause_first_touch,
-                    onset_ts,
-                    snapshot,
-                    culprits,
-                    build_induced,
-                    peaks,
-                    since_boot_secs,
-                };
-
-
-                if event.cause_kinds.is_empty() && !event.causes.is_empty() {
-                    event.cause_kinds = event
-                        .causes
-                        .iter()
-                        .filter_map(|c| CauseKind::from_cause(c))
-                        .collect();
-                }
-                Ok(event)
-            })
-            .ok()
+            current
         } else {
-            event_at.map(|timestamp| StutterEvent { timestamp, ..Default::default() })
+            event_at.map(|timestamp| StutterEvent {
+                timestamp,
+                ..Default::default()
+            })
         };
-
 
         let health = if let Some(ts) = &heartbeat {
             match chrono::DateTime::parse_from_rfc3339(ts) {
@@ -548,7 +439,6 @@ impl DbReader {
             week_net_bytes,
         }
     }
-
 
     fn refresh_traffic(&self, conn: &Connection) -> anyhow::Result<()> {
         let (today_start, now) = find_stutter_core::logger::local_today_bounds_utc();
@@ -613,7 +503,6 @@ impl DbReader {
             .store(week_estimated, std::sync::atomic::Ordering::Relaxed);
     }
 
-
     pub fn close(&self) {
         *self.conn.lock() = None;
         *self.traffic.lock() = None;
@@ -628,20 +517,25 @@ mod tests {
     fn c14_light_poll_keeps_health_fresh_and_invalidates_on_a_commit() {
         let uri = "file:c14-overlay-poll?mode=memory&cache=shared";
         let writer = Connection::open(uri).unwrap();
-        writer.execute_batch(
-            "CREATE TABLE samples (
+        writer
+            .execute_batch(
+                "CREATE TABLE samples (
                 id INTEGER PRIMARY KEY, timestamp TEXT, cpu_usage REAL, mem_usage_percent REAL,
                 mem_available_mb INTEGER, net_sent_bps INTEGER, net_recv_bps INTEGER,
                 disk_read_bps INTEGER, disk_write_bps INTEGER, gpu_usage REAL, cpu_temp REAL
              );
              CREATE TABLE service_heartbeat (id INTEGER PRIMARY KEY, timestamp TEXT);
              CREATE TABLE stutter_events (id INTEGER PRIMARY KEY, timestamp TEXT);",
-        ).unwrap();
+            )
+            .unwrap();
         let ts = chrono::Utc::now().to_rfc3339();
-        writer.execute("INSERT INTO service_heartbeat VALUES (1, ?1)", [&ts]).unwrap();
+        writer
+            .execute("INSERT INTO service_heartbeat VALUES (1, ?1)", [&ts])
+            .unwrap();
         let mut reader = DbReader::new(uri);
         *reader.conn.lock() = Some(LiveConn {
             conn: Connection::open(uri).unwrap(),
+            columns: find_stutter_core::analytics::event_columns(&Connection::open(uri).unwrap()),
             events_build_induced: false,
             events_causes: false,
             events_primary_cause: false,
@@ -654,8 +548,13 @@ mod tests {
         assert_eq!(reader.poll_light().health, ServiceHealth::Stale);
 
         let tx = writer.unchecked_transaction().unwrap();
-        tx.execute("INSERT INTO stutter_events VALUES (1, ?1)", [&ts]).unwrap();
-        tx.execute("INSERT INTO samples (timestamp, cpu_usage) VALUES (?1, 23.5)", [&ts]).unwrap();
+        tx.execute("INSERT INTO stutter_events VALUES (1, ?1)", [&ts])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO samples (timestamp, cpu_usage) VALUES (?1, 23.5)",
+            [&ts],
+        )
+        .unwrap();
         tx.commit().unwrap();
         let poll = reader.poll_light();
         assert_eq!(poll.summary.unwrap().cpu_usage_percent, 23.5);
@@ -681,7 +580,9 @@ mod tests {
             )
             .unwrap();
         let ts = chrono::Utc::now().to_rfc3339();
-        writer.execute("INSERT INTO service_heartbeat VALUES (1, ?1)", [&ts]).unwrap();
+        writer
+            .execute("INSERT INTO service_heartbeat VALUES (1, ?1)", [&ts])
+            .unwrap();
         writer.execute(
             "INSERT INTO stutter_events VALUES (1, ?1, '[\"CPU spike: 20% → 60%\"]', '\"CpuSpike\"', 0)",
             [&ts],
@@ -694,14 +595,17 @@ mod tests {
             "INSERT INTO stutter_events VALUES (3, ?1, '[\"UI frozen: Code.exe 无响应 2200ms\"]', '\"UiFrozen\"', 0)",
             [&ts],
         ).unwrap();
-        writer.execute(
-            "INSERT INTO stutter_events VALUES (4, ?1, '[]', NULL, 0)",
-            [&ts],
-        ).unwrap();
+        writer
+            .execute(
+                "INSERT INTO stutter_events VALUES (4, ?1, '[]', NULL, 0)",
+                [&ts],
+            )
+            .unwrap();
 
         let reader = DbReader::new(uri);
         *reader.conn.lock() = Some(LiveConn {
             conn: Connection::open(uri).unwrap(),
+            columns: find_stutter_core::analytics::event_columns(&Connection::open(uri).unwrap()),
             events_build_induced: true,
             events_causes: true,
             events_primary_cause: true,

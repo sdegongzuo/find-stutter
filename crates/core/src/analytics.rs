@@ -20,67 +20,82 @@ pub enum TimeRange {
 // C2, C30: 自定义时段支持 RFC3339 与本地时间（YYYY-MM-DD[ HH:MM[:SS]]），与界面输入框占位提示一致
 pub fn parse_custom_time_bound(raw: &str, is_end: bool) -> Option<DateTime<Utc>> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
+        return dt
+            .with_timezone(&Utc)
+            .checked_add_signed(ChronoDuration::nanoseconds(i64::from(is_end)));
     }
     let normalized = s.replace('T', " ");
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S") {
-        return ndt
-            .and_local_timezone(Local)
-            .earliest()
-            .map(|d| d.with_timezone(&Utc));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M") {
-        let adjusted = if is_end {
-            ndt + ChronoDuration::seconds(59)
-        } else {
-            ndt
-        };
-        return adjusted
-            .and_local_timezone(Local)
-            .earliest()
-            .map(|d| d.with_timezone(&Utc));
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let ndt = if is_end {
-            d.and_hms_opt(23, 59, 59)?
-        } else {
-            d.and_hms_opt(0, 0, 0)?
-        };
-        return ndt
-            .and_local_timezone(Local)
-            .earliest()
-            .map(|dt| dt.with_timezone(&Utc));
+    let (local, step) = if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        (d.and_hms_opt(0, 0, 0)?, ChronoDuration::days(1))
+    } else if let Ok(d) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M") {
+        (d, ChronoDuration::minutes(1))
+    } else {
+        (
+            NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S").ok()?,
+            ChronoDuration::seconds(1),
+        )
+    };
+    local_to_utc(if is_end {
+        local.checked_add_signed(step)?
+    } else {
+        local
+    })
+}
+
+pub(crate) fn local_to_utc(mut local: NaiveDateTime) -> Option<DateTime<Utc>> {
+    use chrono::Timelike;
+    for _ in 0..=1440 {
+        if let Some(dt) = local.and_local_timezone(Local).earliest() {
+            return Some(dt.with_timezone(&Utc));
+        }
+        local = local
+            .with_second(0)?
+            .checked_add_signed(ChronoDuration::minutes(1))?;
     }
     None
 }
 
+pub fn parse_time_bound_exclusive(input: &str, is_end: bool) -> anyhow::Result<DateTime<Utc>> {
+    parse_custom_time_bound(input, is_end).ok_or_else(|| anyhow::anyhow!("无法解析时间 {input}"))
+}
+
+pub fn resolve_time_bounds(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    let (today, now) = crate::logger::local_today_bounds_utc();
+    let start = from
+        .map(|s| parse_time_bound_exclusive(s, false))
+        .transpose()?
+        .unwrap_or(today);
+    let end = to
+        .map(|s| parse_time_bound_exclusive(s, true))
+        .transpose()?
+        .unwrap_or(now);
+    anyhow::ensure!(start < end, "开始时间必须早于结束边界");
+    Ok((start.to_rfc3339(), end.to_rfc3339()))
+}
+
 impl TimeRange {
-
-
-    pub fn bounds(&self) -> (String, String) {
+    pub fn bounds_checked(&self) -> anyhow::Result<(String, String)> {
         let now = Utc::now();
         let start = match self {
-            TimeRange::Today => {
-
-
-                crate::logger::local_today_bounds_utc().0
+            Self::Today => return resolve_time_bounds(None, None),
+            Self::Last7 => now - ChronoDuration::days(7),
+            Self::Last30 => now - ChronoDuration::days(30),
+            Self::Custom(a, b) => {
+                return resolve_time_bounds(
+                    (!a.trim().is_empty()).then_some(a),
+                    (!b.trim().is_empty()).then_some(b),
+                );
             }
-            TimeRange::Last7 => now - ChronoDuration::days(7),
-            TimeRange::Last30 => now - ChronoDuration::days(30),
-            TimeRange::Custom(from, _) => parse_custom_time_bound(from, false)
-                .unwrap_or_else(|| crate::logger::local_today_bounds_utc().0),
         };
-        let end = match self {
-            TimeRange::Custom(_, to) => parse_custom_time_bound(to, true).unwrap_or(now),
-            _ => now,
-        };
-        (start.to_rfc3339(), end.to_rfc3339())
+        Ok((start.to_rfc3339(), now.to_rfc3339()))
     }
-
+    pub fn bounds(&self) -> (String, String) {
+        self.bounds_checked().expect("invalid time range")
+    }
 
     pub fn from_index(idx: i32) -> Self {
         match idx {
@@ -91,7 +106,6 @@ impl TimeRange {
         }
     }
 
-
     pub fn label(&self) -> &'static str {
         match self {
             TimeRange::Today => "今日",
@@ -101,7 +115,6 @@ impl TimeRange {
         }
     }
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrendPoint {
@@ -276,43 +289,44 @@ pub fn load_trend(
     range: &TimeRange,
     bucket: TrendBucket,
 ) -> anyhow::Result<Vec<TrendPoint>> {
-    let (start, end) = range.bounds();
-
-    let bucket_expr = match bucket {
-        TrendBucket::Hour => "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'localtime'))",
-        TrendBucket::QuarterHour => "strftime('%Y-%m-%d %H:', datetime(timestamp, 'localtime')) \
-            || printf('%02d', (CAST(strftime('%M', datetime(timestamp, 'localtime')) AS INTEGER) / 15) * 15)",
-        TrendBucket::Day => "strftime('%Y-%m-%d', datetime(timestamp, 'localtime'))",
-    };
-    let sql = format!(
-        "SELECT {bucket_expr} AS bucket,
-                COUNT(*)                                            AS cnt,
-                COALESCE(SUM(duration_ms), 0)                       AS total_ms,
-                SUM(CASE severity WHEN 'critical' THEN 1 ELSE 0 END) AS c_crit,
-                SUM(CASE severity WHEN 'major'    THEN 1 ELSE 0 END) AS c_major,
-                SUM(CASE severity WHEN 'minor'    THEN 1 ELSE 0 END) AS c_minor
-         FROM stutter_events
-         WHERE timestamp BETWEEN ?1 AND ?2
-         GROUP BY bucket ORDER BY bucket"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![start, end], |row| {
-        Ok(TrendPoint {
-            bucket: row.get(0)?,
-            count: row.get::<_, i64>(1)? as u32,
-            total_duration_ms: row.get::<_, i64>(2)? as u64,
-            critical_count: row.get::<_, i64>(3)? as u32,
-            major_count: row.get::<_, i64>(4)? as u32,
-            minor_count: row.get::<_, i64>(5)? as u32,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    Ok(trend(
+        &load_filtered_event_rows(conn, range, EventScope::RealOnly)?,
+        bucket,
+    ))
 }
 
+pub fn trend(events: &[StutterEvent], bucket: TrendBucket) -> Vec<TrendPoint> {
+    use chrono::Timelike;
+    let mut points = std::collections::BTreeMap::new();
+    for e in events {
+        let local = e.timestamp.with_timezone(&Local);
+        let key = match bucket {
+            TrendBucket::Hour => local.format("%Y-%m-%d %H:00").to_string(),
+            TrendBucket::Day => local.format("%Y-%m-%d").to_string(),
+            TrendBucket::QuarterHour => format!(
+                "{}:{:02}",
+                local.format("%Y-%m-%d %H"),
+                local.minute() / 15 * 15
+            ),
+        };
+        let p = points.entry(key.clone()).or_insert_with(|| TrendPoint {
+            bucket: key,
+            count: 0,
+            total_duration_ms: 0,
+            critical_count: 0,
+            major_count: 0,
+            minor_count: 0,
+        });
+        p.count += 1;
+        p.total_duration_ms = p.total_duration_ms.saturating_add(e.duration_ms);
+        match e.severity {
+            Severity::Critical => p.critical_count += 1,
+            Severity::Major => p.major_count += 1,
+            Severity::Minor => p.minor_count += 1,
+        }
+    }
+    points.into_values().collect()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CulpritSummary {
@@ -323,7 +337,6 @@ pub struct CulpritSummary {
     pub max_mem_mb: u64,
 }
 
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct CauseTypeCount {
     pub cause_type: String,
@@ -331,43 +344,20 @@ pub struct CauseTypeCount {
     pub percent: f32,
 }
 
-
-fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
-    conn.prepare(&format!("PRAGMA table_info({})", table))
-        .and_then(|mut stmt| {
-            let names: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(names.iter().any(|n| n == column))
-        })
-        .unwrap_or(false)
-}
-
-
 pub fn load_culprits(
     conn: &Connection,
     range: &TimeRange,
     limit: usize,
 ) -> anyhow::Result<Vec<CulpritSummary>> {
-    if !has_column(conn, "stutter_events", "culprits") {
-        return Ok(Vec::new());
-    }
-    let (start, end) = range.bounds();
-    let mut stmt = conn.prepare(
-        "SELECT culprits, duration_ms FROM stutter_events \
-         WHERE timestamp BETWEEN ?1 AND ?2 AND culprits IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![start, end], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-    })?;
-
-    use std::collections::HashMap;
-
+    Ok(culprits(
+        &load_filtered_event_rows(conn, range, EventScope::RealOnly)?,
+        limit,
+    ))
+}
+pub fn culprits(events: &[StutterEvent], limit: usize) -> Vec<CulpritSummary> {
     let mut agg: HashMap<String, CulpritSummary> = HashMap::new();
-    for r in rows {
-        let (json, dur) = r?;
-        let culprits: Vec<ProcessBrief> = serde_json::from_str(&json).unwrap_or_default();
-        for c in culprits {
+    for event in events {
+        for c in &event.culprits {
             let entry = agg.entry(c.name.clone()).or_insert_with(|| CulpritSummary {
                 name: c.name.clone(),
                 count: 0,
@@ -376,7 +366,7 @@ pub fn load_culprits(
                 max_mem_mb: 0,
             });
             entry.count += 1;
-            entry.total_duration_ms += dur;
+            entry.total_duration_ms = entry.total_duration_ms.saturating_add(event.duration_ms);
             entry.max_cpu_percent = entry.max_cpu_percent.max(c.cpu_usage_percent);
             entry.max_mem_mb = entry.max_mem_mb.max(c.mem_used_mb);
         }
@@ -392,9 +382,8 @@ pub fn load_culprits(
             .then_with(|| a.name.cmp(&b.name))
     });
     out.truncate(limit);
-    Ok(out)
+    out
 }
-
 
 pub fn classify_cause(cause: &str) -> &'static str {
     if cause.starts_with(BUILD_INDUCED_CAUSE_PREFIX) {
@@ -406,42 +395,29 @@ pub fn classify_cause(cause: &str) -> &'static str {
     }
 }
 
-
 pub fn load_cause_types(
     conn: &Connection,
     range: &TimeRange,
 ) -> anyhow::Result<Vec<CauseTypeCount>> {
-    if !has_column(conn, "stutter_events", "causes") {
-        return Ok(Vec::new());
-    }
-    let (start, end) = range.bounds();
-    // C2: 与 KPI 事件数口径一致——构建自伤事件不计入卡顿原因分布的分母与计数
-    let not_build = if has_column(conn, "stutter_events", "build_induced") {
-        " AND COALESCE(build_induced, 0) = 0"
-    } else {
-        ""
-    };
-    let mut stmt = conn.prepare(
-        &format!(
-            "SELECT causes FROM stutter_events \
-             WHERE timestamp BETWEEN ?1 AND ?2 AND causes IS NOT NULL{not_build}",
-        ),
-    )?;
-    let rows = stmt.query_map(params![start, end], |row| row.get::<_, String>(0))?;
+    Ok(cause_types(&load_filtered_event_rows(
+        conn,
+        range,
+        EventScope::RealOnly,
+    )?))
+}
 
-    use std::collections::HashMap;
+pub fn cause_types(events: &[StutterEvent]) -> Vec<CauseTypeCount> {
     let mut tally: HashMap<&'static str, u32> = HashMap::new();
     let mut events_with_causes: u32 = 0;
-    for r in rows {
-        let json = r?;
-        let causes: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+    for e in events {
+        let causes = &e.causes;
         if causes.is_empty() {
             continue;
         }
         events_with_causes += 1;
         let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
         for c in causes {
-            let cause_type = classify_cause(&c);
+            let cause_type = classify_cause(c);
             if seen.insert(cause_type) {
                 *tally.entry(cause_type).or_insert(0) += 1;
             }
@@ -462,77 +438,49 @@ pub fn load_cause_types(
             .collect()
     };
 
-    out.sort_by(|a, b| b.count.cmp(&a.count));
-    Ok(out)
+    out.sort_by_key(|a| std::cmp::Reverse(a.count));
+    out
 }
 
-
 pub fn load_kpi(conn: &Connection, range: &TimeRange) -> anyhow::Result<KpiSummary> {
-    let (start, end) = range.bounds();
-
-
-    let not_build = if has_column(conn, "stutter_events", "build_induced") {
-        " AND build_induced = 0"
-    } else {
-        ""
-    };
-
-
-    let event_count: u32 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2{not_build}"
-            ),
-            params![start, end],
-            |row| row.get::<_, i64>(0).map(|n| n as u32),
-        )
-        .unwrap_or(0);
-
-
-    let worst_duration_ms: u64 = conn
-        .query_row(
-            &format!(
-                "SELECT COALESCE(MAX(duration_ms), 0) FROM stutter_events \
-                 WHERE timestamp BETWEEN ?1 AND ?2{not_build}"
-            ),
-            params![start, end],
-            |row| row.get::<_, i64>(0).map(|n| n as u64),
-        )
-        .unwrap_or(0);
-
-
+    Ok(kpi(&load_filtered_event_rows(
+        conn,
+        range,
+        EventScope::RealOnly,
+    )?))
+}
+pub fn kpi(events: &[StutterEvent]) -> KpiSummary {
+    let event_count = events.len() as u32;
+    let worst_duration_ms = events
+        .iter()
+        .map(|e| e.duration_ms)
+        .max()
+        .unwrap_or_default();
     let peak_period = {
-        let trend = load_trend(conn, range, TrendBucket::Hour).unwrap_or_default();
+        let trend = trend(events, TrendBucket::Hour);
         trend
             .iter()
             .max_by_key(|p| p.count)
-            .and_then(|p| {
-
-                p.bucket.split(' ').nth(1).map(|h| h.to_string())
-            })
+            .and_then(|p| p.bucket.split(' ').nth(1).map(|h| h.to_string()))
             .unwrap_or_else(|| "—".to_string())
     };
 
-
-    let top_culprit = load_culprits(conn, range, 1)
-        .ok()
-        .and_then(|mut v| v.pop())
+    let top_culprit = culprits(events, 1)
+        .pop()
         .map(|c| c.name)
         .unwrap_or_else(|| "—".to_string());
 
-    Ok(KpiSummary {
+    KpiSummary {
         event_count,
         worst_duration_ms,
         peak_period,
         top_culprit,
-    })
+    }
 }
-
 
 pub fn load_kpi_today(conn: &Connection) -> anyhow::Result<KpiSummary> {
     load_kpi(conn, &TimeRange::Today)
 }
-
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SampleRow {
@@ -587,7 +535,7 @@ pub fn load_samples_range(
                 dpc_percent, interrupt_percent, context_switches_per_sec,
                 kernel_paged_bytes, kernel_nonpaged_bytes, handle_count
          FROM samples
-         WHERE timestamp BETWEEN ?1 AND ?2
+         WHERE timestamp >= ?1 AND timestamp < ?2
          ORDER BY timestamp DESC
          LIMIT ?3",
     )?;
@@ -711,55 +659,24 @@ pub struct EventSnapshot {
 }
 
 
+const SNAPSHOT_SQL: &str =
+    "SELECT cpu_usage,mem_usage_percent,disk_read_bps,disk_write_bps,gpu_usage
+ FROM samples WHERE timestamp>=?1 AND timestamp<?2
+ ORDER BY ABS((julianday(timestamp)-2440587.5)*86400-?3),timestamp LIMIT 1";
+
 pub fn load_event_snapshot(conn: &Connection, ts_secs: i64) -> Option<EventSnapshot> {
-    let lo = ts_secs - 3;
-    let hi = ts_secs + 3;
-
-    let avg = conn
-        .query_row(
-            "SELECT AVG(cpu_usage), AVG(mem_usage_percent), AVG(disk_read_bps),
-                    AVG(disk_write_bps), AVG(gpu_usage)
-             FROM samples
-             WHERE CAST(strftime('%s', timestamp) AS INTEGER) BETWEEN ?1 AND ?2",
-            params![lo, hi],
-            |row| {
-                Ok((
-                    row.get::<_, Option<f64>>(0)?,
-                    row.get::<_, Option<f64>>(1)?,
-                    row.get::<_, Option<f64>>(2)?,
-                    row.get::<_, Option<f64>>(3)?,
-                    row.get::<_, Option<f64>>(4)?,
-                ))
-            },
-        )
-        .ok();
-    if let Some((Some(c), Some(m), Some(dr), Some(dw), gpu)) = avg {
-        return Some(EventSnapshot {
-            cpu_usage_percent: c as f32,
-            mem_usage_percent: m as f32,
-            disk_read_bps: dr,
-            disk_write_bps: dw,
-            gpu_usage_percent: gpu.map(|v| v as f32),
-        });
-    }
-
+    let lo = DateTime::from_timestamp(ts_secs.checked_sub(3)?, 0)?.to_rfc3339();
+    let hi = DateTime::from_timestamp(ts_secs.checked_add(4)?, 0)?.to_rfc3339();
     let nearest = conn
-        .query_row(
-            "SELECT cpu_usage, mem_usage_percent, disk_read_bps, disk_write_bps, gpu_usage
-             FROM samples
-             ORDER BY ABS(CAST(strftime('%s', timestamp) AS INTEGER) - ?1) ASC
-             LIMIT 1",
-            params![ts_secs],
-            |row| {
-                Ok((
-                    row.get::<_, f64>(0)?,
-                    row.get::<_, f64>(1)?,
-                    row.get::<_, f64>(2)?,
-                    row.get::<_, f64>(3)?,
-                    row.get::<_, Option<f64>>(4)?,
-                ))
-            },
-        )
+        .query_row(SNAPSHOT_SQL, params![lo, hi, ts_secs], |row| {
+            Ok((
+                row.get::<_, f64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+            ))
+        })
         .ok();
     nearest.map(|(c, m, dr, dw, gpu)| EventSnapshot {
         cpu_usage_percent: c as f32,
@@ -769,7 +686,6 @@ pub fn load_event_snapshot(conn: &Connection, ts_secs: i64) -> Option<EventSnaps
         gpu_usage_percent: gpu.map(|v| v as f32),
     })
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceView {
@@ -882,7 +798,7 @@ fn downsample_samples(
 
     let mut ev_stmt = conn.prepare(
         "SELECT CAST(strftime('%s', timestamp) AS INTEGER) AS t
-         FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2",
+         FROM stutter_events WHERE timestamp >= ?1 AND timestamp < ?2",
     )?;
     let ev_rows = ev_stmt.query_map(params![start, end], |row| row.get::<_, i64>(0))?;
     let mut event_bucket_indices: Vec<i64> = Vec::new();
@@ -914,7 +830,7 @@ impl ResourceSampleCache {
         width_px: u32,
         rolling: bool,
     ) -> anyhow::Result<ResourceData> {
-        let (start, end) = range.bounds();
+        let (start, end) = range.bounds_checked()?;
         downsample_samples(read, &start, &end, width_px, Some((self, rolling)))
     }
 }
@@ -1051,7 +967,7 @@ fn load_sample_points(
     let mut stmt = conn.prepare(&format!(
         "SELECT ((CAST(strftime('%s', timestamp) AS INTEGER) - ?3) / ?4) AS bucket, {SAMPLE_STATISTICS}
          FROM samples
-         WHERE timestamp BETWEEN ?1 AND ?2
+         WHERE timestamp >= ?1 AND timestamp < ?2
          GROUP BY bucket HAVING ?5 IS NULL OR bucket >= ?5 ORDER BY bucket",
     ))?;
     let rows = stmt.query_map(
@@ -1142,7 +1058,7 @@ pub fn load_resource_samples(
     range: &TimeRange,
     width_px: u32,
 ) -> anyhow::Result<ResourceData> {
-    let (start, end) = range.bounds();
+    let (start, end) = range.bounds_checked()?;
     downsample_samples(conn, &start, &end, width_px, None)
 }
 
@@ -1426,7 +1342,7 @@ pub fn weighted_culprits(events: &[StutterEvent], limit: usize) -> Vec<WeightedC
             });
             entry.weight += w;
             entry.count += 1;
-            entry.total_duration_ms += e.duration_ms;
+            entry.total_duration_ms = entry.total_duration_ms.saturating_add(e.duration_ms);
         }
     }
     let mut out: Vec<WeightedCulprit> = agg.into_values().collect();
@@ -1553,7 +1469,7 @@ pub fn cooccurrence_pairs(events: &[StutterEvent]) -> Vec<CoOccurrence> {
         .into_iter()
         .map(|(pair, count)| CoOccurrence { pair, count })
         .collect();
-    out.sort_by(|a, b| b.count.cmp(&a.count));
+    out.sort_by_key(|a| std::cmp::Reverse(a.count));
     out
 }
 
@@ -1674,8 +1590,8 @@ pub fn detect_core(sample: &Sample, cfg: &DetectionConfig) -> Vec<String> {
         ));
     }
 
-    if let Some(t) = sample.cpu_temp_celsius {
-        if t > cfg.thermal_threshold_celsius
+    if let Some(t) = sample.cpu_temp_celsius
+        && t > cfg.thermal_threshold_celsius
             && sample.cpu_freq_mhz.is_some()
             && sample.cpu_usage_percent > WHATIF_THERMAL_LOAD_MIN_USAGE
         {
@@ -1685,7 +1601,6 @@ pub fn detect_core(sample: &Sample, cfg: &DetectionConfig) -> Vec<String> {
                 sample.cpu_freq_mhz.unwrap_or(0.0)
             ));
         }
-    }
     causes
 }
 
@@ -1723,7 +1638,7 @@ pub fn cluster_profiles(events: &[StutterEvent]) -> Vec<EventProfile> {
         let sig = signature_of(e);
         let entry = tally.entry(sig).or_insert((0, 0));
         entry.0 += 1;
-        entry.1 += e.duration_ms;
+        entry.1 = entry.1.saturating_add(e.duration_ms);
     }
     let mut out: Vec<EventProfile> = tally
         .into_iter()
@@ -1737,7 +1652,7 @@ pub fn cluster_profiles(events: &[StutterEvent]) -> Vec<EventProfile> {
             },
         })
         .collect();
-    out.sort_by(|a, b| b.count.cmp(&a.count));
+    out.sort_by_key(|a| std::cmp::Reverse(a.count));
     out
 }
 
@@ -2037,29 +1952,80 @@ pub fn load_events(conn: &Connection, range: &TimeRange) -> anyhow::Result<Vec<E
 }
 
 
-fn stutter_event_select_columns(conn: &Connection) -> String {
-    let has_causes = has_column(conn, "stutter_events", "causes");
-    let has_culprits = has_column(conn, "stutter_events", "culprits");
-    let has_kinds = has_column(conn, "stutter_events", "cause_kinds");
-    let has_primary = has_column(conn, "stutter_events", "primary_cause");
-    let has_touch = has_column(conn, "stutter_events", "cause_first_touch");
-    let has_snapshot = has_column(conn, "stutter_events", "snapshot");
-    let has_onset = has_column(conn, "stutter_events", "onset_ts");
-    let has_build = has_column(conn, "stutter_events", "build_induced");
-    // C2: 旧库没有 peaks / since_boot_secs 列时按 None 读取，不因缺列报错
-    let has_peaks = has_column(conn, "stutter_events", "peaks");
-    let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
+pub fn event_columns(conn: &Connection) -> std::collections::HashSet<String> {
+    conn.prepare("PRAGMA table_info(stutter_events)")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(1))?.collect())
+        .unwrap_or_default()
+}
 
-    let causes_sql = if has_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
-    let culprits_sql = if has_culprits { "COALESCE(culprits, '[]')" } else { "'[]'" };
-    let kinds_sql = if has_kinds { "COALESCE(cause_kinds, '[]')" } else { "'[]'" };
+pub fn load_latest_event(
+    conn: &Connection,
+    columns: &std::collections::HashSet<String>,
+) -> rusqlite::Result<Option<StutterEvent>> {
+    let cols = stutter_event_select_columns(columns);
+    conn.query_row(
+        &format!("SELECT {cols} FROM stutter_events ORDER BY id DESC LIMIT 1"),
+        [],
+        decode_stutter_event_row,
+    )
+    .optional()
+}
+
+fn stutter_event_select_columns(columns: &std::collections::HashSet<String>) -> String {
+    let has_causes = columns.contains("causes");
+    let has_culprits = columns.contains("culprits");
+    let has_kinds = columns.contains("cause_kinds");
+    let has_primary = columns.contains("primary_cause");
+    let has_touch = columns.contains("cause_first_touch");
+    let has_snapshot = columns.contains("snapshot");
+    let has_onset = columns.contains("onset_ts");
+    let has_build = columns.contains("build_induced");
+    // C2: 旧库没有 peaks / since_boot_secs 列时按 None 读取，不因缺列报错
+    let has_peaks = columns.contains("peaks");
+    let has_since_boot = columns.contains("since_boot_secs");
+
+    let causes_sql = if has_causes {
+        "COALESCE(causes, '[]')"
+    } else {
+        "'[]'"
+    };
+    let culprits_sql = if has_culprits {
+        "COALESCE(culprits, '[]')"
+    } else {
+        "'[]'"
+    };
+    let kinds_sql = if has_kinds {
+        "COALESCE(cause_kinds, '[]')"
+    } else {
+        "'[]'"
+    };
     let primary_sql = if has_primary { "primary_cause" } else { "NULL" };
-    let touch_sql = if has_touch { "COALESCE(cause_first_touch, '{}')" } else { "'{}'" };
-    let snapshot_sql = if has_snapshot { "COALESCE(snapshot, '{}')" } else { "'{}'" };
-    let onset_sql = if has_onset { "onset_ts" } else { "0" };
-    let build_sql = if has_build { "build_induced" } else { "0" };
+    let touch_sql = if has_touch {
+        "COALESCE(cause_first_touch, '{}')"
+    } else {
+        "'{}'"
+    };
+    let snapshot_sql = if has_snapshot {
+        "COALESCE(snapshot, '{}')"
+    } else {
+        "'{}'"
+    };
+    let onset_sql = if has_onset {
+        "COALESCE(onset_ts,0)"
+    } else {
+        "0"
+    };
+    let build_sql = if has_build {
+        "COALESCE(build_induced,0)"
+    } else {
+        "0"
+    };
     let peaks_sql = if has_peaks { "peaks" } else { "NULL" };
-    let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
+    let since_boot_sql = if has_since_boot {
+        "since_boot_secs"
+    } else {
+        "NULL"
+    };
 
     format!(
         "id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, \
@@ -2070,7 +2036,7 @@ fn stutter_event_select_columns(conn: &Connection) -> String {
 fn decode_stutter_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StutterEvent> {
     let id: i64 = row.get(0)?;
     let ts: String = row.get(1)?;
-    let dur: u64 = row.get::<_, i64>(2)? as u64;
+    let dur: u64 = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
     let sev: String = row.get(3)?;
     let causes_json: String = row.get(4)?;
     let culprits_json: String = row.get(5)?;
@@ -2122,14 +2088,53 @@ fn decode_stutter_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stutter
     })
 }
 
-pub fn load_full_events(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventScope {
+    #[default]
+    RealOnly,
+    All,
+}
+
+pub fn load_filtered_event_rows(
     conn: &Connection,
     range: &TimeRange,
+    scope: EventScope,
 ) -> anyhow::Result<Vec<StutterEvent>> {
-    let (start, end) = range.bounds();
-    let cols = stutter_event_select_columns(conn);
+    let (start, end) = range.bounds_checked()?;
+    load_event_interval(conn, &start, &end, scope)
+}
+pub fn load_event_interval(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    scope: EventScope,
+) -> anyhow::Result<Vec<StutterEvent>> {
+    let mut rows = read_interval(conn, start, end, scope)?;
+    if scope == EventScope::RealOnly {
+        rows.retain(|e| is_real_stutter_event(e.build_induced, &e.causes, e.primary_cause));
+    }
+    Ok(rows)
+}
+
+pub fn load_full_events(conn: &Connection, range: &TimeRange) -> anyhow::Result<Vec<StutterEvent>> {
+    load_filtered_event_rows(conn, range, EventScope::All)
+}
+
+fn read_interval(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    scope: EventScope,
+) -> anyhow::Result<Vec<StutterEvent>> {
+    let columns = event_columns(conn);
+    let cols = stutter_event_select_columns(&columns);
+    let filter = if scope == EventScope::RealOnly && columns.contains("build_induced") {
+        "AND COALESCE(build_induced,0)=0"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT {cols} FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
+        "SELECT {cols} FROM stutter_events WHERE timestamp >= ?1 AND timestamp < ?2 {filter} ORDER BY timestamp"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![start, end], decode_stutter_event_row)?;
@@ -2139,7 +2144,6 @@ pub fn load_full_events(
     }
     Ok(out)
 }
-
 
 fn parse_severity(s: &str) -> Severity {
     match s {
@@ -2247,13 +2251,14 @@ pub fn load_events_sorted(
     range: &TimeRange,
     sort: &EventSort,
 ) -> anyhow::Result<Vec<EventRow>> {
-    let (start, end) = range.bounds();
-    let has_causes = has_column(conn, "stutter_events", "causes");
-    let has_culprits = has_column(conn, "stutter_events", "culprits");
+    let (start, end) = range.bounds_checked()?;
+    let columns=event_columns(conn);
+    let has_causes = columns.contains("causes");
+    let has_culprits = columns.contains("culprits");
     // C2: 旧库无 since_boot_secs / build_induced / primary_cause 列时按默认值读取
-    let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
-    let has_build = has_column(conn, "stutter_events", "build_induced");
-    let has_primary = has_column(conn, "stutter_events", "primary_cause");
+    let has_since_boot = columns.contains("since_boot_secs");
+    let has_build = columns.contains("build_induced");
+    let has_primary = columns.contains("primary_cause");
 
     let causes_sql = if has_causes {
         "COALESCE(causes, '[]')"
@@ -2270,7 +2275,7 @@ pub fn load_events_sorted(
     let primary_sql = if has_primary { "primary_cause" } else { "NULL" };
     let sql = format!(
         "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, {since_boot_sql}, {build_sql}, {primary_sql} \
-         FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
+         FROM stutter_events WHERE timestamp >= ?1 AND timestamp < ?2 ORDER BY timestamp"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -2278,7 +2283,7 @@ pub fn load_events_sorted(
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)? as u64,
+            u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, String>(5)?,
@@ -2387,7 +2392,7 @@ pub fn load_real_stutter_events(
 
 // C2, C29: 按主键精准读取单条完整卡顿事件，避免点选列表时整段重扫 stutter_events
 pub fn load_event_by_id(conn: &Connection, event_id: i64) -> anyhow::Result<Option<StutterEvent>> {
-    let cols = stutter_event_select_columns(conn);
+    let cols = stutter_event_select_columns(&event_columns(conn));
     let sql = format!("SELECT {cols} FROM stutter_events WHERE id = ?1");
     let mut stmt = conn.prepare(&sql)?;
     Ok(stmt.query_row(params![event_id], decode_stutter_event_row).optional()?)
@@ -2514,27 +2519,22 @@ mod cause_classification_tests {
         let types = load_cause_types(&conn, &range).unwrap();
         let get = |name: &str| types.iter().find(|t| t.cause_type == name).cloned();
 
-        // C2: 磁盘繁忙在事件1、2 各计一次 = 2/3 事件
+        // C2: 磁盘繁忙在事件1、2 各计一次，构建自伤不进入分母
         let disk = get("磁盘繁忙").expect("应归为磁盘繁忙");
         assert_eq!(disk.count, 2);
-        assert!((disk.percent - 200.0 / 3.0).abs() < 0.01, "percent={}", disk.percent);
+        assert!((disk.percent - 100.0).abs() < 0.01, "percent={}", disk.percent);
 
         let spike = get("CPU 突增").unwrap();
         assert_eq!(spike.count, 1);
-        assert!((spike.percent - 100.0 / 3.0).abs() < 0.01, "percent={}", spike.percent);
-        let build = get("构建自伤").unwrap();
-        assert_eq!(build.count, 1);
-        assert!((build.percent - 100.0 / 3.0).abs() < 0.01, "percent={}", build.percent);
-        let other = get("其他").unwrap();
-        assert_eq!(other.count, 1);
-        assert!((other.percent - 100.0 / 3.0).abs() < 0.01, "percent={}", other.percent);
+        assert!((spike.percent - 50.0).abs() < 0.01, "percent={}", spike.percent);
+        assert!(get("构建自伤").is_none() && get("其他").is_none());
         assert!(get("DPC 风暴").is_none(), "区间外事件不应计入");
 
         // C2: count 降序排序
         assert_eq!(types[0].cause_type, "磁盘繁忙");
         assert!(types.windows(2).all(|w| w[0].count >= w[1].count));
-        // C2: 事件2 的两条原因归两类各计一次，事件1 去重后只计一次，类别 count 之和 = 2 + 1 + 1 + 1
-        assert_eq!(types.iter().map(|t| t.count).sum::<u32>(), 5);
+        // C2: 事件2 的两条原因归两类各计一次，事件1 去重后只计一次，类别 count 之和 = 2 + 1
+        assert_eq!(types.iter().map(|t| t.count).sum::<u32>(), 3);
 
         // C2: 只有空 causes 的区间返回空列表，不做除零
         let empty_range = TimeRange::Custom(
@@ -2765,7 +2765,7 @@ mod since_boot_reader_tests {
         for (i, ends) in [("ChatGPT", "Memory Compression"), ("Memory Compression", "ChatGPT")].iter().enumerate() {
             let culprits = serde_json::to_string(&vec![brief(ends.0), brief(ends.1)]).unwrap();
             conn.execute(
-                "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES (?1, 1400, 'major', '[]', '{}', ?2)",
+                "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES (?1, 1400, 'major', '[\"UI frozen: app\"]', '{}', ?2)",
                 params![format!("2026-12-14T0{}:00:00+00:00", i + 5), culprits],
             )
             .unwrap();
@@ -2778,17 +2778,17 @@ mod since_boot_reader_tests {
 
         // C2: 时长不等时仍先比总时长，count/duration 相同才按名称
         conn.execute(
-            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T09:00:00+00:00', 1400, 'major', '[]', '{}', ?1)",
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T09:00:00+00:00', 1400, 'major', '[\"UI frozen: app\"]', '{}', ?1)",
             params![serde_json::to_string(&vec![brief("Zeta")]).unwrap()],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T10:00:00+00:00', 1400, 'major', '[]', '{}', ?1)",
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T10:00:00+00:00', 1400, 'major', '[\"UI frozen: app\"]', '{}', ?1)",
             params![serde_json::to_string(&vec![brief("Alpha")]).unwrap()],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T11:00:00+00:00', 9000, 'major', '[]', '{}', ?1)",
+            "INSERT INTO stutter_events (timestamp, duration_ms, severity, causes, snapshot, culprits) VALUES ('2026-12-14T11:00:00+00:00', 9000, 'major', '[\"UI frozen: app\"]', '{}', ?1)",
             params![serde_json::to_string(&vec![brief("Zeta")]).unwrap()],
         )
         .unwrap();
@@ -2883,6 +2883,9 @@ mod since_boot_reader_tests {
         )
         .unwrap();
 
+        let kpi=load_kpi(&conn,&range()).unwrap();
+        assert_eq!((kpi.event_count,kpi.worst_duration_ms),(2,3100));
+        assert_eq!(load_trend(&conn,&range(),TrendBucket::Hour).unwrap().iter().map(|p|p.count).sum::<u32>(),2);
         let rows = load_real_stutter_events(&conn, &range()).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, 4);
@@ -2929,4 +2932,55 @@ mod since_boot_reader_tests {
         assert!(parse_custom_time_bound("2026-12-14", true).is_some());
         assert!(parse_custom_time_bound("not-a-date", false).is_none());
     }
+}
+
+#[test]
+fn c2_c29_ranges_and_snapshot_index() {
+    let (lo, hi) = resolve_time_bounds(Some("2026-12-14"), Some("2026-12-14")).unwrap();
+    assert_eq!(
+        hi,
+        parse_time_bound_exclusive("2026-12-15", false)
+            .unwrap()
+            .to_rfc3339()
+    );
+    assert_eq!(
+        hi,
+        parse_time_bound_exclusive("2026-12-14 23:59", true)
+            .unwrap()
+            .to_rfc3339()
+    );
+    assert_eq!(
+        hi,
+        parse_time_bound_exclusive("2026-12-14 23:59:59", true)
+            .unwrap()
+            .to_rfc3339()
+    );
+    assert!(
+        TimeRange::Custom("bad".into(), hi.clone())
+            .bounds_checked()
+            .is_err()
+    );
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE samples(timestamp TEXT,cpu_usage REAL,mem_usage_percent REAL,disk_read_bps REAL,disk_write_bps REAL,gpu_usage REAL);
+        CREATE INDEX idx_samples_ts ON samples(timestamp);
+        CREATE TABLE stutter_events(id INTEGER PRIMARY KEY,timestamp TEXT,duration_ms INTEGER,severity TEXT,causes TEXT,build_induced INTEGER);").unwrap();
+    let plan: String = conn
+        .query_row(
+            &format!("EXPLAIN QUERY PLAN {SNAPSHOT_SQL}"),
+            params![lo, hi, 0],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("SEARCH samples USING INDEX idx_samples_ts"),
+        "{plan}"
+    );
+    let last = DateTime::parse_from_rfc3339(&hi).unwrap() - ChronoDuration::nanoseconds(1);
+    for ts in [lo, last.to_rfc3339(), hi] {
+        conn.execute("INSERT INTO stutter_events(timestamp,duration_ms,severity,causes) VALUES(?1,-5,'major','[\"UI frozen: app\"]')",[ts]).unwrap();
+    }
+    let range = TimeRange::Custom("2026-12-14".into(), "2026-12-14".into());
+    let kpi = load_kpi(&conn, &range).unwrap();
+    assert_eq!((kpi.event_count, kpi.worst_duration_ms), (2, 0));
+    assert_eq!(load_real_stutter_events(&conn, &range).unwrap().len(), 2);
 }

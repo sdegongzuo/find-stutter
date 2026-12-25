@@ -1,42 +1,19 @@
 use std::path::Path;
 
-use chrono::Utc;
-use find_stutter_core::analytics::{
-    self, TimeRange, TrendBucket,
-};
+use find_stutter_core::analytics::{self, TrendBucket};
 use find_stutter_core::{Config, StutterEvent};
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::timeparse::parse_time_arg;
-
-
-pub fn resolve_range(from: Option<&str>, to: Option<&str>) -> anyhow::Result<(String, String)> {
-    let start = match from {
-        Some(s) => parse_time_arg(s)
-            .ok_or_else(|| anyhow::anyhow!("无法解析 --from \"{}\"（支持 RFC3339、YYYY-MM-DD HH:MM:SS、YYYY-MM-DD）", s))?
-            .to_rfc3339(),
-        None => analytics::TimeRange::Today.bounds().0,
-    };
-    let end = match to {
-        Some(s) => parse_time_arg(s)
-            .ok_or_else(|| anyhow::anyhow!("无法解析 --to \"{}\"（支持 RFC3339、YYYY-MM-DD HH:MM:SS、YYYY-MM-DD）", s))?
-            .to_rfc3339(),
-        None => Utc::now().to_rfc3339(),
-    };
-    Ok((start, end))
-}
-
+pub use analytics::resolve_time_bounds as resolve_range;
 
 pub fn open_db(db_path: &Path) -> anyhow::Result<Connection> {
     analytics::open_readonly(db_path)
 }
 
-
 pub fn db_path_from_config() -> String {
     Config::load_or_default("config.toml").storage.db_path
 }
-
 
 pub fn sql_json(conn: &Connection, sql: &str) -> anyhow::Result<Value> {
     let mut stmt = conn
@@ -56,9 +33,9 @@ pub fn sql_json(conn: &Connection, sql: &str) -> anyhow::Result<Value> {
                 rusqlite::types::ValueRef::Integer(n) => json!(n),
                 rusqlite::types::ValueRef::Real(f) => json!(f),
                 rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
-                rusqlite::types::ValueRef::Blob(b) => json!(
-                    b.iter().map(|x| format!("{:02x}", x)).collect::<String>()
-                ),
+                rusqlite::types::ValueRef::Blob(b) => {
+                    json!(b.iter().map(|x| format!("{:02x}", x)).collect::<String>())
+                }
             };
             m.insert(name.clone(), v);
         }
@@ -67,7 +44,6 @@ pub fn sql_json(conn: &Connection, sql: &str) -> anyhow::Result<Value> {
     Ok(Value::Array(arr))
 }
 
-
 pub fn events_json(
     conn: &Connection,
     from: Option<&str>,
@@ -75,8 +51,8 @@ pub fn events_json(
     limit: usize,
 ) -> anyhow::Result<Value> {
     let (start, end) = resolve_range(from, to)?;
-    let range = TimeRange::Custom(start.clone(), end.clone());
-    let mut events = analytics::load_full_events(conn, &range)?;
+    let mut events =
+        analytics::load_event_interval(conn, &start, &end, analytics::EventScope::RealOnly)?;
 
     if events.len() > limit {
         let split = events.len() - limit;
@@ -86,12 +62,18 @@ pub fn events_json(
     Ok(Value::Array(arr))
 }
 
-
 pub fn event_to_json(e: &StutterEvent) -> Value {
     let mut m = Map::new();
+    m.insert(
+        "is_real_stutter".into(),
+        json!(analytics::is_real_stutter_event(
+            e.build_induced,
+            &e.causes,
+            e.primary_cause
+        )),
+    );
     m.insert("id".into(), json!(e.id));
     m.insert("timestamp".into(), json!(e.timestamp.to_rfc3339()));
-
 
     m.insert(
         "onset_ts".into(),
@@ -112,11 +94,12 @@ pub fn event_to_json(e: &StutterEvent) -> Value {
     );
     m.insert(
         "cause_kinds".into(),
-        json!(e
-            .cause_kinds
-            .iter()
-            .map(|k| format!("{:?}", k))
-            .collect::<Vec<_>>()),
+        json!(
+            e.cause_kinds
+                .iter()
+                .map(|k| format!("{:?}", k))
+                .collect::<Vec<_>>()
+        ),
     );
     m.insert("causes".into(), json!(e.causes));
 
@@ -134,18 +117,17 @@ pub fn event_to_json(e: &StutterEvent) -> Value {
             .unwrap_or(Value::Null),
     );
 
-
     m.insert(
         "cause_first_touch_offset_ms".into(),
-        json!(e
-            .cause_first_touch
-            .iter()
-            .map(|(k, v)| (format!("{:?}", k), *v))
-            .collect::<std::collections::BTreeMap<String, i64>>()),
+        json!(
+            e.cause_first_touch
+                .iter()
+                .map(|(k, v)| (format!("{:?}", k), *v))
+                .collect::<std::collections::BTreeMap<String, i64>>()
+        ),
     );
     Value::Object(m)
 }
-
 
 fn culprits_json(culprits: &[find_stutter_core::ProcessBrief]) -> Value {
     Value::Array(
@@ -170,7 +152,6 @@ fn culprits_json(culprits: &[find_stutter_core::ProcessBrief]) -> Value {
     )
 }
 
-
 pub fn samples_json(
     conn: &Connection,
     from: Option<&str>,
@@ -178,7 +159,6 @@ pub fn samples_json(
     limit: usize,
 ) -> anyhow::Result<Value> {
     let (start, end) = resolve_range(from, to)?;
-
 
     let rows = analytics::load_samples_range(conn, &start, &end, limit)?;
     let out: Vec<Value> = rows
@@ -221,11 +201,9 @@ pub fn samples_json(
     Ok(Value::Array(out))
 }
 
-
 fn opt_f32(v: Option<f64>) -> Option<f32> {
     v.map(|x| x as f32)
 }
-
 
 pub fn analysis_json(
     conn: &Connection,
@@ -233,11 +211,11 @@ pub fn analysis_json(
     to: Option<&str>,
 ) -> anyhow::Result<Value> {
     let (start, end) = resolve_range(from, to)?;
-    let range = TimeRange::Custom(start.clone(), end.clone());
-
+    let events =
+        analytics::load_event_interval(conn, &start, &end, analytics::EventScope::RealOnly)?;
 
     let kpi = {
-        let k = analytics::load_kpi(conn, &range)?;
+        let k = analytics::kpi(&events);
         json!({
             "count": k.event_count,
             "worst_duration_ms": k.worst_duration_ms,
@@ -246,8 +224,7 @@ pub fn analysis_json(
         })
     };
 
-
-    let trend = analytics::load_trend(conn, &range, TrendBucket::Hour)?;
+    let trend = analytics::trend(&events, TrendBucket::Hour);
     let trend_json: Vec<Value> = trend
         .iter()
         .map(|p| {
@@ -262,8 +239,7 @@ pub fn analysis_json(
         })
         .collect();
 
-
-    let culprits = analytics::load_culprits(conn, &range, 10)?;
+    let culprits = analytics::culprits(&events, 10);
     let culprits_json: Vec<Value> = culprits
         .iter()
         .map(|c| {
@@ -277,15 +253,13 @@ pub fn analysis_json(
         })
         .collect();
 
-
-    let cause_types = analytics::load_cause_types(conn, &range)?;
+    let cause_types = analytics::cause_types(&events);
     let cause_types_json: Vec<Value> = cause_types
         .iter()
         .map(|c| json!({ "cause_type": c.cause_type, "count": c.count, "percent": c.percent }))
         .collect();
 
-
-    let root_cause = latest_root_cause(conn, &range)?;
+    let root_cause = latest_root_cause(&events)?;
 
     Ok(json!({
         "range": { "from": start, "to": end },
@@ -297,9 +271,7 @@ pub fn analysis_json(
     }))
 }
 
-
-fn latest_root_cause(conn: &Connection, range: &TimeRange) -> anyhow::Result<Value> {
-    let events = analytics::load_full_events(conn, range)?;
+fn latest_root_cause(events: &[StutterEvent]) -> anyhow::Result<Value> {
     let Some(last) = events.last() else {
         return Ok(json!({
             "event_id": null,
@@ -318,7 +290,7 @@ fn latest_root_cause(conn: &Connection, range: &TimeRange) -> anyhow::Result<Val
         .into_iter()
         .map(|k| format!("{:?}", k))
         .collect();
-    let profiles = analytics::cluster_profiles(&events);
+    let profiles = analytics::cluster_profiles(events);
     let profile_match = analytics::match_profile(last, &profiles);
     Ok(json!({
         "event_id": last.id,
@@ -331,7 +303,6 @@ fn latest_root_cause(conn: &Connection, range: &TimeRange) -> anyhow::Result<Val
         "profile_match": profile_match,
     }))
 }
-
 
 pub fn config_json() -> Value {
     let loaded = Config::load("config.toml");
@@ -347,7 +318,6 @@ pub fn config_json() -> Value {
     })
 }
 
-
 #[cfg(test)]
 mod event_json_tests {
     use super::*;
@@ -357,7 +327,11 @@ mod event_json_tests {
     #[test]
     fn c2_event_to_json_exposes_peaks_or_null() {
         let mut event = StutterEvent::default();
-        assert!(event_to_json(&event).get("peaks").is_some_and(Value::is_null));
+        assert!(
+            event_to_json(&event)
+                .get("peaks")
+                .is_some_and(Value::is_null)
+        );
 
         event.peaks = Some(EventPeaks {
             max_cpu_percent: 84.0,
@@ -384,11 +358,45 @@ mod event_json_tests {
         assert!(v.get("since_boot_secs").is_some_and(Value::is_null));
         assert_eq!(v["in_boot_storm"], json!(false));
 
-        for (secs, storm) in [(0u64, true), (58, true), (87, true), (120, true), (121, false), (3600, false)] {
+        for (secs, storm) in [
+            (0u64, true),
+            (58, true),
+            (87, true),
+            (120, true),
+            (121, false),
+            (3600, false),
+        ] {
             event.since_boot_secs = Some(secs);
             let v = event_to_json(&event);
             assert_eq!(v["since_boot_secs"], json!(secs), "secs={secs}");
             assert_eq!(v["in_boot_storm"], json!(storm), "secs={secs}");
         }
     }
+}
+
+#[test]
+fn c2_c29_cli_and_ui_share_the_last_second() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE stutter_events(id INTEGER PRIMARY KEY, timestamp TEXT, duration_ms INTEGER,severity TEXT,causes TEXT,build_induced INTEGER);").unwrap();
+    let day = "2026-12-14";
+    let last = analytics::parse_time_bound_exclusive(day, true).unwrap()
+        - chrono::Duration::nanoseconds(1);
+    for (cause, build) in [
+        ("CPU spike: 10% → 80%", Some(0)),
+        ("UI frozen: test", Some(1)),
+        ("UI frozen: test", None),
+    ] {
+        conn.execute("INSERT INTO stutter_events(timestamp,duration_ms,severity,causes,build_induced) VALUES(?1,-1,'major',?2,?3)",rusqlite::params![last.to_rfc3339(),json!([cause]).to_string(),build]).unwrap();
+    }
+    let ui = analytics::load_real_stutter_events(
+        &conn,
+        &analytics::TimeRange::Custom(day.into(), day.into()),
+    )
+    .unwrap();
+    assert_eq!(ui.len(), 1);
+    let analysis = analysis_json(&conn, Some(day), Some(day)).unwrap();
+    assert_eq!(analysis["kpi"]["count"], ui.len());
+    let events = events_json(&conn, Some(day), Some(day), 10).unwrap();
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["is_real_stutter"], true);
 }

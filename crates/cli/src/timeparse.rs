@@ -1,44 +1,15 @@
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
-
-
+use chrono::{DateTime, Utc};
 pub fn parse_time_arg(s: &str) -> Option<DateTime<Utc>> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
-    }
-
-
-    let normalized = s.replace('T', " ");
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S") {
-        return Some(ndt.and_local_timezone(Local).single()?.with_timezone(&Utc));
-    }
-
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M") {
-        return Some(ndt.and_local_timezone(Local).single()?.with_timezone(&Utc));
-    }
-
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let ndt = d.and_hms_opt(0, 0, 0)?;
-        return Some(ndt.and_local_timezone(Local).single()?.with_timezone(&Utc));
-    }
-    None
+    find_stutter_core::analytics::parse_custom_time_bound(s, false)
 }
-
-
-// C2: Export 的时间边界需换算成与库内 timestamp 一致的 UTC RFC3339 字符串（+00:00 后缀），再做 BETWEEN 比较
 pub fn export_bound_utc_rfc3339(raw: &str) -> Option<String> {
-    parse_time_arg(raw).map(|dt| dt.to_rfc3339())
+    parse_time_arg(raw).map(|d| d.to_rfc3339())
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
+    use chrono::{Local, NaiveDate, Timelike};
 
     // C2: 不带时区的命令行时间按当前系统本地时区解析，带偏移的 RFC3339 按其自身偏移解析
     #[test]

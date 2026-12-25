@@ -135,7 +135,7 @@ pub fn trend(args: TrendArgs<'_>) -> anyhow::Result<serde_json::Value> {
         (None, None) => (None, None),
         (Some(from), Some(to)) => {
             let from_dt = parse_time_arg(from).ok_or_else(|| anyhow::anyhow!("无法解析 --from \"{from}\""))?;
-            let to_dt = parse_time_arg(to).ok_or_else(|| anyhow::anyhow!("无法解析 --to \"{to}\""))?;
+            let to_dt = find_stutter_core::analytics::parse_time_bound_exclusive(to, true)?;
             (Some(from_dt.timestamp_millis()), Some(to_dt.timestamp_millis()))
         }
         _ => anyhow::bail!("需要同时给出 --from 和 --to"),
@@ -222,14 +222,10 @@ pub fn investigate(args: InvestigateArgs<'_>) -> anyhow::Result<serde_json::Valu
         ),
         None => None,
     };
-    let to_ms = match args.to {
-        Some(raw) => Some(
-            parse_time_arg(raw)
-                .ok_or_else(|| anyhow::anyhow!("invalid --to timestamp: {raw}"))?
-                .timestamp_millis(),
-        ),
-        None => None,
-    };
+    let to_ms = args.to
+        .map(|raw| find_stutter_core::analytics::parse_time_bound_exclusive(raw, true))
+        .transpose()?
+        .map(|dt| dt.timestamp_millis());
     let q = find_stutter_core::investigate::InvestigateQuery {
         name: args.name.map(str::to_string),
         pid: args.pid,
@@ -257,6 +253,18 @@ fn open(db: Option<&str>) -> anyhow::Result<Connection> {
         .map(|s| s.to_string())
         .unwrap_or_else(query::db_path_from_config);
     query::open_db(std::path::Path::new(&path))
+}
+
+fn range_ms(from: Option<&str>, to: Option<&str>) -> anyhow::Result<(i64, i64)> {
+    let to_dt = match to {
+        Some(raw) => find_stutter_core::analytics::parse_time_bound_exclusive(raw, true)?,
+        None => Utc::now(),
+    };
+    let from_dt = match from {
+        Some(raw) => parse_time_arg(raw).ok_or_else(|| anyhow::anyhow!("无法解析 --from \"{raw}\""))?,
+        None => to_dt - Duration::hours(24),
+    };
+    Ok((from_dt.timestamp_millis(), to_dt.timestamp_millis()))
 }
 
 #[cfg(test)]
@@ -290,17 +298,19 @@ mod tests {
 
         let path = dir.join(format!("cli-match-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut cfg = ResourceTrackConfig::default();
-        cfg.process_handle_growth = 30;
-        cfg.system_handle_growth = 100_000;
-        cfg.system_handle_drop = 100_000;
-        cfg.app_handle_growth = 100_000;
-        cfg.process_handle_high = 1_000_000;
-        cfg.process_commit_growth_bytes = u64::MAX / 4;
-        cfg.system_avail_drop_bytes = u64::MAX / 4;
-        cfg.process_thread_growth = 100_000;
-        cfg.flush_interval_ms = 0;
-        cfg.post_secs = 2;
+        let cfg = ResourceTrackConfig {
+            process_handle_growth: 30,
+            system_handle_growth: 100_000,
+            system_handle_drop: 100_000,
+            app_handle_growth: 100_000,
+            process_handle_high: 1_000_000,
+            process_commit_growth_bytes: u64::MAX / 4,
+            system_avail_drop_bytes: u64::MAX / 4,
+            process_thread_growth: 100_000,
+            flush_interval_ms: 0,
+            post_secs: 2,
+            ..Default::default()
+        };
         let mut tracker = ResourceTracker::new(cfg);
         let t0 = chrono::Utc::now().timestamp_millis() - 20_000;
         let cpu = HashMap::new();
@@ -434,19 +444,21 @@ mod tests {
             find_stutter_core::resource_store::write_minute(&conn, minute).unwrap();
         }
 
-        let mut cfg = ResourceTrackConfig::default();
-        cfg.process_handle_growth = 30;
-        cfg.system_handle_growth = 100_000;
-        cfg.system_handle_drop = 100_000;
-        cfg.app_handle_growth = 100_000;
-        cfg.process_handle_high = 1_000_000;
-        cfg.process_commit_growth_bytes = u64::MAX / 4;
-        cfg.system_avail_drop_bytes = u64::MAX / 4;
-        cfg.process_thread_growth = 100_000;
-        cfg.flush_interval_ms = 0;
-        cfg.post_secs = 4;
-        cfg.retain_secs = 180;
-        cfg.max_event_secs = 600;
+        let cfg = ResourceTrackConfig {
+            process_handle_growth: 30,
+            system_handle_growth: 100_000,
+            system_handle_drop: 100_000,
+            app_handle_growth: 100_000,
+            process_handle_high: 1_000_000,
+            process_commit_growth_bytes: u64::MAX / 4,
+            system_avail_drop_bytes: u64::MAX / 4,
+            process_thread_growth: 100_000,
+            flush_interval_ms: 0,
+            post_secs: 4,
+            retain_secs: 180,
+            max_event_secs: 600,
+            ..Default::default()
+        };
         let mut tracker = ResourceTracker::new(cfg);
         tracker.inject_identity(find_stutter_core::win32::ProcessIdentity {
             exe_path: Some(r"C:\App\chrome.exe".into()),
@@ -611,16 +623,4 @@ mod tests {
         assert_eq!(phase, "manual");
         let _ = std::fs::remove_file(&path);
     }
-}
-
-fn range_ms(from: Option<&str>, to: Option<&str>) -> anyhow::Result<(i64, i64)> {
-    let to_dt = match to {
-        Some(raw) => parse_time_arg(raw).ok_or_else(|| anyhow::anyhow!("无法解析 --to \"{raw}\""))?,
-        None => Utc::now(),
-    };
-    let from_dt = match from {
-        Some(raw) => parse_time_arg(raw).ok_or_else(|| anyhow::anyhow!("无法解析 --from \"{raw}\""))?,
-        None => to_dt - Duration::hours(24),
-    };
-    Ok((from_dt.timestamp_millis(), to_dt.timestamp_millis()))
 }

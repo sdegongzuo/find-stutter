@@ -98,6 +98,7 @@ const SAMPLE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const HEARTBEAT_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 
 
+#[cfg(test)]
 fn events_has_column(conn: &Connection, column: &str) -> bool {
     conn.prepare("PRAGMA table_info(stutter_events)")
         .and_then(|mut stmt| {
@@ -870,7 +871,7 @@ impl Logger {
                     disk_read_bps, disk_write_bps, net_sent_bps, net_recv_bps,
                     net_sent_total, net_recv_total, gpu_usage, cpu_temp, gpu_temp,
                     process_count, thread_count, commit_bytes, commit_limit, page_reads_per_sec
-             FROM samples WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp",
+             FROM samples WHERE timestamp >= ?1 AND timestamp < ?2 ORDER BY timestamp",
         )?;
 
         let mut wtr = csv::Writer::from_path(output)?;
@@ -956,11 +957,10 @@ impl Logger {
     pub fn cleanup(&self) -> anyhow::Result<()> {
 
 
-        if self.config.hot_retention_days > 0 {
-            if let Err(e) = self.downsample_cold_samples(self.config.hot_retention_days as i64) {
+        if self.config.hot_retention_days > 0
+            && let Err(e) = self.downsample_cold_samples(self.config.hot_retention_days as i64) {
                 warn!("冷数据降采样失败（本轮跳过，不影响过期清理）: {}", e);
             }
-        }
         let res = self.cleanup_inner(
             self.config.retention_days as i64,
             self.config.event_retention_days as i64,
@@ -1086,21 +1086,8 @@ impl Logger {
     pub fn event_count_today(&self) -> anyhow::Result<u32> {
 
 
-        let (start, end) = local_today_bounds();
-
-
-        let sql = if events_has_column(&self.conn, "build_induced") {
-            "SELECT COUNT(*) FROM stutter_events \
-             WHERE timestamp BETWEEN ?1 AND ?2 AND build_induced = 0"
-        } else {
-            "SELECT COUNT(*) FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2"
-        };
-        let count: u32 = self
-            .conn
-            .query_row(sql, params![start, end], |row| row.get(0))?;
-        Ok(count)
+        Ok(crate::analytics::load_real_stutter_events(&self.conn,&crate::analytics::TimeRange::Today)?.len() as u32)
     }
-
 
     pub fn touch_heartbeat(&mut self) -> anyhow::Result<()> {
         if self.last_heartbeat.is_none_or(|last| last.elapsed() >= HEARTBEAT_FALLBACK_INTERVAL) {
@@ -1195,11 +1182,7 @@ pub struct LatestSampleSummary {
 pub fn local_today_bounds_utc() -> (DateTime<Utc>, DateTime<Utc>) {
     let now_local = Local::now();
     let midnight_local = now_local.date_naive().and_hms_opt(0, 0, 0).unwrap();
-    let start = Local
-        .from_local_datetime(&midnight_local)
-        .single()
-        .unwrap_or(now_local)
-        .with_timezone(&Utc);
+    let start=crate::analytics::local_to_utc(midnight_local).expect("local day");
     let end = Utc::now();
     (start, end)
 }
@@ -1644,8 +1627,10 @@ mod daily_traffic_aggregate_tests {
     }
 
     fn memory_logger() -> Logger {
-        let mut config = StorageConfig::default();
-        config.db_path = ":memory:".to_string();
+        let config = StorageConfig {
+            db_path: ":memory:".to_string(),
+            ..Default::default()
+        };
         Logger::new(&config).unwrap()
     }
 
@@ -1807,8 +1792,10 @@ mod daily_traffic_aggregate_tests {
                     ('2026-12-05T12:10:00', 300, 400);",
             ).unwrap();
         }
-        let mut config = StorageConfig::default();
-        config.db_path = path.to_string_lossy().to_string();
+        let config = StorageConfig {
+            db_path: path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&config).unwrap();
         assert!(traffic_day_agg_ready(&logger.conn));
         assert_agg_matches_raw(&logger);
@@ -1835,8 +1822,10 @@ mod daily_traffic_aggregate_tests {
     #[test]
     fn c2_readonly_connection_without_aggregate_falls_back_to_scan() {
         let path = temp_db("readonly");
-        let mut config = StorageConfig::default();
-        config.db_path = path.to_string_lossy().to_string();
+        let config = StorageConfig {
+            db_path: path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&config).unwrap();
         logger
             .conn
@@ -1872,8 +1861,10 @@ mod heartbeat_tests {
 
     #[test]
     fn c2_sample_and_heartbeat_advance_in_the_same_flush() {
-        let mut config = StorageConfig::default();
-        config.db_path = ":memory:".to_string();
+        let config = StorageConfig {
+            db_path: ":memory:".to_string(),
+            ..Default::default()
+        };
         let mut logger = Logger::new(&config).unwrap();
         logger.touch_heartbeat().unwrap();
         let original = logger.latest_heartbeat().unwrap().unwrap();
@@ -1903,8 +1894,10 @@ mod kernel_pool_persistence_tests {
     // C2: 内核池与全机句柄必须随采样落库并可回读，Agent 才能分析「当时」的系统资源
     #[test]
     fn c2_kernel_pool_and_handles_roundtrip_through_samples() {
-        let mut config = StorageConfig::default();
-        config.db_path = ":memory:".to_string();
+        let config = StorageConfig {
+            db_path: ":memory:".to_string(),
+            ..Default::default()
+        };
         let mut logger = Logger::new(&config).unwrap();
 
         let sample = Sample {
@@ -1961,8 +1954,10 @@ mod event_peaks_persistence_tests {
     // C2: 卡顿事件窗口峰值必须随事件落库，Agent 直接查库就能拿到「当时最坏」
     #[test]
     fn c2_peaks_roundtrip_through_stutter_events() {
-        let mut config = StorageConfig::default();
-        config.db_path = ":memory:".to_string();
+        let config = StorageConfig {
+            db_path: ":memory:".to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&config).unwrap();
 
         let event = StutterEvent {
@@ -2024,8 +2019,10 @@ mod event_peaks_persistence_tests {
             .unwrap();
         }
 
-        let mut config = StorageConfig::default();
-        config.db_path = path.to_string_lossy().to_string();
+        let config = StorageConfig {
+            db_path: path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&config).unwrap();
         assert!(events_has_column(&logger.conn, "peaks"));
 
@@ -2277,8 +2274,10 @@ mod since_boot_persistence_tests {
     // C2: 新库写入带开机后秒数的事件必须原样回读；未记录的写 NULL，不能伪造 0
     #[test]
     fn c2_since_boot_secs_roundtrip_and_null_when_absent() {
-        let mut config = StorageConfig::default();
-        config.db_path = ":memory:".to_string();
+        let config = StorageConfig {
+            db_path: ":memory:".to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&config).unwrap();
         let with_boot = StutterEvent {
             since_boot_secs: Some(58),
@@ -2335,8 +2334,10 @@ mod since_boot_persistence_tests {
             )
             .unwrap();
         }
-        let mut config = StorageConfig::default();
-        config.db_path = path.to_string_lossy().to_string();
+        let config = StorageConfig {
+            db_path: path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let logger = Logger::new(&config).unwrap();
         assert!(events_has_column(&logger.conn, "since_boot_secs"));
         let legacy: Option<i64> = logger
