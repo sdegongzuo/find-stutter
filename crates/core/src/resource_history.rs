@@ -97,7 +97,7 @@ impl Level {
     }
 
     pub fn mean(&self) -> Option<f64> {
-        (self.weight_ms > 0).then(|| self.wsum as f64 / self.weight_ms as f64)
+        (self.weight_ms > 0).then_some(self.wsum as f64 / self.weight_ms as f64)
     }
 }
 
