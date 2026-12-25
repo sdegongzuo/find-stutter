@@ -186,8 +186,48 @@ impl AnalysisWindow {
         let refresh_for_apply = refresh.clone();
         let weak_apply = ui.as_weak();
         ui.on_custom_range_applied(move |from: SharedString, to: SharedString| {
-            let range = TimeRange::Custom(from.to_string(), to.to_string());
-            *custom_for_apply.lock().unwrap() = Some((from.to_string(), to.to_string()));
+            let from_s = from.trim().to_string();
+            let to_s = to.trim().to_string();
+            let parsed_from = if from_s.is_empty() {
+                None
+            } else {
+                match analytics::parse_custom_time_bound(&from_s, false) {
+                    Some(dt) => Some(dt),
+                    None => {
+                        if let Some(ui) = weak_apply.upgrade() {
+                            ui.set_export_status(SharedString::from(
+                                "开始时间格式无效，示例：2026-12-01 00:00:00",
+                            ));
+                        }
+                        return;
+                    }
+                }
+            };
+            let parsed_to = if to_s.is_empty() {
+                None
+            } else {
+                match analytics::parse_custom_time_bound(&to_s, true) {
+                    Some(dt) => Some(dt),
+                    None => {
+                        if let Some(ui) = weak_apply.upgrade() {
+                            ui.set_export_status(SharedString::from(
+                                "结束时间格式无效，示例：2026-12-03 23:59:59",
+                            ));
+                        }
+                        return;
+                    }
+                }
+            };
+            if let (Some(s), Some(e)) = (parsed_from, parsed_to) {
+                if s > e {
+                    if let Some(ui) = weak_apply.upgrade() {
+                        ui.set_export_status(SharedString::from("开始时间不能晚于结束时间"));
+                    }
+                    return;
+                }
+            }
+            let range = TimeRange::Custom(from_s.clone(), to_s.clone());
+            *custom_for_apply.lock().unwrap() = Some((from_s, to_s));
             *current_for_apply.lock().unwrap() = range.clone();
             if let Some(ui) = weak_apply.upgrade() {
                 ui.set_export_status(SharedString::default());
@@ -329,6 +369,8 @@ impl AnalysisWindow {
     }
 
     pub fn refresh_with_anchor(&self, avoid_overlay: Option<&slint::Window>) {
+        // C14: 从悬浮窗或托盘再次点开「卡顿分析」时切回卡顿视图，避免停留在上次的「资源历史」
+        self.ui.set_resource_mode(false);
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
             crate::window::ensure_app_window_for(self.ui.window());
@@ -351,23 +393,21 @@ impl AnalysisWindow {
 
 type RefreshJob = Box<dyn FnOnce(RefreshToken) + Send>;
 
-struct RefreshQueue<K> {
-    state: Mutex<RefreshState<K>>,
+struct RefreshQueue {
+    state: Mutex<RefreshState>,
     generation: Arc<AtomicU64>,
     thread_name: &'static str,
 }
 
-struct RefreshState<K> {
-    key: Option<K>,
+struct RefreshState {
     pending: Option<(RefreshJob, RefreshToken)>,
     running: bool,
 }
 
-impl<K: PartialEq + Send + 'static> RefreshQueue<K> {
+impl RefreshQueue {
     fn new(thread_name: &'static str) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(RefreshState {
-                key: None,
                 pending: None,
                 running: false,
             }),
@@ -376,9 +416,8 @@ impl<K: PartialEq + Send + 'static> RefreshQueue<K> {
         })
     }
 
-    fn request(self: &Arc<Self>, key: K, job: impl FnOnce(RefreshToken) + Send + 'static) {
+    fn request(self: &Arc<Self>, job: impl FnOnce(RefreshToken) + Send + 'static) {
         let mut state = self.state.lock().unwrap();
-        state.key = Some(key);
         let revision = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         state.pending = Some((
             Box::new(job),
@@ -422,7 +461,6 @@ impl<K: PartialEq + Send + 'static> RefreshQueue<K> {
 
     fn invalidate(&self) {
         let mut state = self.state.lock().unwrap();
-        state.key = None;
         state.pending = None;
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
@@ -457,8 +495,8 @@ impl RefreshToken {
 
 struct AnalysisRefresh {
     db: PathBuf,
-    list_queue: Arc<RefreshQueue<TimeRange>>,
-    detail_queue: Arc<RefreshQueue<i64>>,
+    list_queue: Arc<RefreshQueue>,
+    detail_queue: Arc<RefreshQueue>,
     all_events: Arc<Mutex<Vec<EventRow>>>,
     visible_events: Arc<Mutex<Vec<EventRow>>>,
 }
@@ -491,7 +529,7 @@ impl AnalysisRefresh {
         let weak = ui.as_weak();
         let db = self.db.clone();
         let this = Arc::clone(self);
-        self.list_queue.request(range.clone(), move |token| {
+        self.list_queue.request(move |token| {
             let loaded = analytics::open_readonly(&db).and_then(|conn| {
                 let _ = analytics::ensure_indexes(&conn);
                 analytics::load_real_stutter_events(&conn, &range)
@@ -625,7 +663,7 @@ impl AnalysisRefresh {
         let db = self.db.clone();
         let weak = ui.as_weak();
         let ts_secs = event.ts_secs;
-        self.detail_queue.request(event_id, move |token| {
+        self.detail_queue.request(move |token| {
             let Ok(conn) = analytics::open_readonly(&db) else {
                 token.post(weak, move |ui| {
                     if ui.get_selected_event_key().parse::<i64>().ok() != Some(event_id) {
@@ -896,18 +934,14 @@ fn to_slint_event_row(event: &EventRow) -> crate::EventRow {
         .cloned()
         .unwrap_or_default();
     crate::EventRow {
-        id: event.id as i32,
         key: SharedString::from(event.id.to_string()),
         time_short: SharedString::from(time_short),
-        time_full: SharedString::from(event.time_local.as_str()),
         duration: SharedString::from(analytics::format_duration(event.duration_ms)),
         duration_ms: event.duration_ms as i32,
-        severity: SharedString::from(event.severity_cn.as_str()),
         type_label: SharedString::from(event.primary_label.as_str()),
         category: event.category as i32,
         summary: SharedString::from(event.summary_text.as_str()),
         culprit_top: SharedString::from(culprit_top),
-        is_direct_freeze: event.is_direct_freeze,
     }
 }
 
@@ -926,7 +960,6 @@ fn format_boot_note(secs: u64) -> String {
     }
 }
 
-// C2: 窗口内峰值（卡顿期间最坏值）格式化，与结束时快照分开展示
 fn format_peaks_line(peaks: Option<&EventPeaks>) -> String {
     let Some(p) = peaks else {
         return "这条旧记录未采集窗口峰值".to_string();
@@ -975,7 +1008,6 @@ fn format_peaks_line(peaks: Option<&EventPeaks>) -> String {
     }
 }
 
-// C2: 完整呈现事件结束时系统快照，包含实际采集到的内核分页/非分页池与全机句柄数
 fn format_snapshot_line(snapshot: &Sample) -> String {
     let mut parts = Vec::new();
     if snapshot.cpu_usage_percent > 0.0 || snapshot.mem_usage_percent > 0.0 {
@@ -1121,9 +1153,9 @@ mod analysis_ui_tests {
         assert_eq!(format_boot_note(7385), "开机后 2 小时 3 分");
     }
 
-    // C2: 快照格式化必须读取真实的内核分页/非分页池与全机句柄，不能再硬编码“当时未采集”
+    // C30: 卡顿记录备查详情必须展示实际采集到的内核分页/非分页池与全机句柄
     #[test]
-    fn c2_format_snapshot_line_includes_kernel_pool_and_handles() {
+    fn c30_format_snapshot_line_includes_kernel_pool_and_handles() {
         let snap = Sample {
             cpu_usage_percent: 42.5,
             mem_usage_percent: 78.2,

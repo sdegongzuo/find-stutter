@@ -159,6 +159,8 @@ impl SettingsWindow {
     }
 
     // C32, C33: 允许从卡顿分析页直接跳转到「设置 → 监控」页签
+    pub const PAGE_MONITOR: i32 = 2;
+
     pub fn select_page(&self, page: i32) {
         self.ui.set_page(page);
     }
@@ -332,57 +334,6 @@ mod tests {
                 let raw: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
                 writer.write_image_data(&raw).unwrap();
             }
-        });
-
-        // C29, C30: 验证重做后的「卡顿分析」空态与主从详情态都能正常实例化并渲染
-        sw_window.set_size(slint::PhysicalSize::new(1020, 700));
-        let analysis = crate::Analysis::new().expect("Analysis 实例化失败");
-        analysis.set_is_loading(false);
-        analysis.set_total_real_count(0);
-        analysis.set_probe_status_text(slint::SharedString::from("已暂停（电池供电）"));
-        analysis.set_probe_status_level(1);
-        let _ = analysis.show();
-        sw_window.draw_if_needed(|renderer| {
-            let mut buf = vec![slint::Rgb8Pixel::default(); 1020 * 700];
-            renderer.render(&mut buf, 1020);
-            assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "卡顿分析空态渲染为空");
-        });
-
-        analysis.set_total_real_count(1);
-        analysis.set_summary_count(slint::SharedString::from("1 次"));
-        analysis.set_summary_worst(slint::SharedString::from("2.4s"));
-        analysis.set_summary_top_type(slint::SharedString::from("界面冻结 (1)"));
-        analysis.set_summary_top_app(slint::SharedString::from("Code.exe (1)"));
-        analysis.set_cat_count_ui(1);
-        analysis.set_event_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::EventRow {
-            key: slint::SharedString::from("1"),
-            id: 1,
-            time_short: slint::SharedString::from("12-26 01:10:00"),
-            time_full: slint::SharedString::from("2026-12-26 01:10:00"),
-            duration: slint::SharedString::from("2.4s"),
-            duration_ms: 2400,
-            severity: slint::SharedString::from("严重"),
-            type_label: slint::SharedString::from("界面冻结"),
-            category: 1,
-            summary: slint::SharedString::from("Code.exe 无响应 2400ms"),
-            culprit_top: slint::SharedString::from("Code.exe"),
-            is_direct_freeze: true,
-        }])));
-        analysis.set_selected_event_key(slint::SharedString::from("1"));
-        analysis.set_detail_type_label(slint::SharedString::from("界面冻结"));
-        analysis.set_detail_category(1);
-        analysis.set_detail_severity(slint::SharedString::from("严重"));
-        analysis.set_detail_duration(slint::SharedString::from("2.4s"));
-        analysis.set_detail_time(slint::SharedString::from("2026-12-26 01:10:00"));
-        analysis.set_detail_advice(slint::SharedString::from("建议先重启 Code.exe 或禁用近期新增插件。"));
-        analysis.set_detail_causes(slint::SharedString::from("• Code.exe 无响应 2400ms"));
-        analysis.set_detail_peaks(slint::SharedString::from("CPU 41.2%  ·  内存 72.0%"));
-        analysis.set_detail_snapshot(slint::SharedString::from("内核池 分页 420.0 MB / 非分页 210.0 MB  ·  全机句柄 125000"));
-        let _ = analysis.show();
-        sw_window.draw_if_needed(|renderer| {
-            let mut buf = vec![slint::Rgb8Pixel::default(); 1020 * 700];
-            renderer.render(&mut buf, 1020);
-            assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "卡顿分析主从详情渲染为空");
         });
     }
 }

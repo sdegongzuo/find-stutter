@@ -100,18 +100,61 @@ pub fn exit_code(report: &SystemDiagReport) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use find_stutter_core::resource_diag::{build_diagnosis_report_with_owners, PoolTagEntry};
+    use std::collections::HashMap;
 
-    // C7: 无头诊断必须能在没有界面时生成完整归因与处置建议
+    // C7: 无头诊断必须能在没有界面时生成完整归因与处置建议，且在空载洁净系统上也不崩溃
     #[cfg(windows)]
     #[test]
     fn c7_headless_diagnose_produces_attribution_and_actions() {
-        let report = live_report();
-        assert!(!report.findings.is_empty(), "应有至少一条归因条目");
-        assert!(!report.summary_line.is_empty());
-        assert!(!report.handle_breakdown.is_empty());
-        let json = report_json(&report);
-        assert!(json["findings"].is_array());
+        let live = live_report();
+        assert!(!live.summary_line.is_empty());
+        assert!(!live.handle_breakdown.is_empty());
+        let live_json = report_json(&live);
+        assert!(live_json["findings"].is_array());
+        assert!(live_json["verdict"]["headline"].is_string());
+
+        let gib = 1u64 << 30;
+        let synthetic = build_diagnosis_report_with_owners(
+            Some(PoolSnapshot {
+                total: 32 * gib,
+                available: 12 * gib,
+                paged: 3 * gib,
+                nonpaged: gib,
+                handles: 180_000,
+            }),
+            &[PoolTagEntry {
+                tag: "Vi54".into(),
+                paged_bytes: 2 * gib,
+                nonpaged_bytes: 0,
+                paged_live_allocs: 20_000,
+                nonpaged_live_allocs: 0,
+                driver_file: Some("dxgmms2.sys".into()),
+            }],
+            &[("File".into(), 6000), ("Event".into(), 4000)],
+            &[
+                DiagProcess {
+                    pid: 4,
+                    name: "System".into(),
+                    handle_count: Some(12_000),
+                    thread_count: Some(200),
+                },
+                DiagProcess {
+                    pid: 4242,
+                    name: "leaky.exe".into(),
+                    handle_count: Some(15_000),
+                    thread_count: Some(40),
+                },
+            ],
+            &HashMap::new(),
+            None,
+            10_000,
+            &HashMap::new(),
+        );
+        assert!(!synthetic.findings.is_empty(), "高内核池/高句柄场景应生成至少一条归因条目");
+        assert_eq!(exit_code(&synthetic), 2);
+        let json = report_json(&synthetic);
+        assert!(json["findings"].as_array().is_some_and(|a| !a.is_empty()));
         assert!(json["verdict"]["headline"].is_string());
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
     }
 }

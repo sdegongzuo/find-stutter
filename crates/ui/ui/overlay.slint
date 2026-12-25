@@ -3268,17 +3268,13 @@ component SegmentedPill inherits Rectangle {
 
 struct EventRow {
     key: string,
-    id: int,
     time-short: string,
-    time-full: string,
     duration: string,
     duration-ms: int,
-    severity: string,
     type-label: string,
     category: int,
     summary: string,
     culprit-top: string,
-    is-direct-freeze: bool,
 }
 
 component StutterTypeBadge inherits Rectangle {
@@ -3469,7 +3465,13 @@ export component Analysis inherits Window {
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.show-custom-editor) {
+                if (root.resource-mode) {
+                    if (root.rh-view != 0) {
+                        root.rh-back();
+                    } else {
+                        root.close-requested();
+                    }
+                } else if (root.show-custom-editor) {
                     root.show-custom-editor = false;
                 } else if (root.selected-category != 0) {
                     root.category-changed(0);
@@ -3479,7 +3481,11 @@ export component Analysis inherits Window {
                 return accept;
             }
             if (event.text == Key.F5) {
-                root.refresh-requested();
+                if (root.resource-mode) {
+                    root.rh-range-picked(root.rh-range);
+                } else {
+                    root.refresh-requested();
+                }
                 return accept;
             }
             return reject;
@@ -3698,7 +3704,13 @@ export component Analysis inherits Window {
                         ToolbarChip {
                             label: "刷新";
                             tip: "立即刷新 (F5)";
-                            clicked => { root.refresh-requested(); }
+                            clicked => {
+                                if (root.resource-mode) {
+                                    root.rh-range-picked(root.rh-range);
+                                } else {
+                                    root.refresh-requested();
+                                }
+                            }
                         }
                     }
 

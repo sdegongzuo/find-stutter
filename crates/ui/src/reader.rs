@@ -58,6 +58,8 @@ pub struct PollResult {
 struct LiveConn {
     conn: Connection,
     events_build_induced: bool,
+    events_causes: bool,
+    events_primary_cause: bool,
     light_read: Option<(i64, LightRead)>,
 }
 
@@ -251,9 +253,13 @@ impl DbReader {
                     let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
                     find_stutter_core::logger::tune_sqlite_memory(&c);
                     let events_build_induced = events_has_column(&c, "build_induced");
+                    let events_causes = events_has_column(&c, "causes");
+                    let events_primary_cause = events_has_column(&c, "primary_cause");
                     *guard = Some(LiveConn {
                         conn: c,
                         events_build_induced,
+                        events_causes,
+                        events_primary_cause,
                         light_read: None,
                     });
                 }
@@ -304,21 +310,36 @@ impl DbReader {
         }
 
 
+        // C14, C29: 悬浮窗今日卡顿数字与「卡顿分析 → 今日」共用真实卡顿过滤口径，避免徽章显示 >0 而点开为空
         let today_event_count: u32 = {
             let (start, end) = find_stutter_core::logger::local_today_bounds();
-
-
-            let sql = if live.events_build_induced {
-                "SELECT COUNT(*) FROM stutter_events \
-                 WHERE timestamp BETWEEN ?1 AND ?2 AND build_induced = 0"
-            } else {
-                "SELECT COUNT(*) FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2"
-            };
-            conn.query_row(sql, rusqlite::params![start, end], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map(|n| n as u32)
-            .unwrap_or(0)
+            let causes_sql = if live.events_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
+            let primary_sql = if live.events_primary_cause { "primary_cause" } else { "NULL" };
+            let build_filter = if live.events_build_induced { " AND build_induced = 0" } else { "" };
+            let sql = format!(
+                "SELECT {causes_sql}, {primary_sql} FROM stutter_events \
+                 WHERE timestamp BETWEEN ?1 AND ?2{build_filter}"
+            );
+            conn.prepare(&sql)
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(rusqlite::params![start, end], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    })?;
+                    let mut count = 0u32;
+                    for r in rows {
+                        let (causes_json, primary_json) = r?;
+                        let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
+                        let primary: Option<CauseKind> = match primary_json {
+                            Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
+                            _ => None,
+                        };
+                        if find_stutter_core::analytics::is_real_stutter_event(false, &causes, primary) {
+                            count += 1;
+                        }
+                    }
+                    Ok(count)
+                })
+                .unwrap_or(0)
         };
 
 
@@ -622,6 +643,8 @@ mod tests {
         *reader.conn.lock() = Some(LiveConn {
             conn: Connection::open(uri).unwrap(),
             events_build_induced: false,
+            events_causes: false,
+            events_primary_cause: false,
             light_read: None,
         });
 
@@ -637,5 +660,53 @@ mod tests {
         let poll = reader.poll_light();
         assert_eq!(poll.summary.unwrap().cpu_usage_percent, 23.5);
         assert_eq!(poll.event.unwrap().timestamp.to_rfc3339(), ts);
+    }
+
+    // C14, C29: 悬浮窗今日卡顿计数仅统计真实卡顿，不把旧版纯 CPU 波动或构建自伤算进徽章
+    #[test]
+    fn c14_c29_today_event_count_excludes_legacy_cpu_noise() {
+        let uri = "file:c14-c29-today-count?mode=memory&cache=shared";
+        let writer = Connection::open(uri).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE samples (
+                    id INTEGER PRIMARY KEY, timestamp TEXT, cpu_usage REAL, mem_usage_percent REAL,
+                    mem_available_mb INTEGER, net_sent_bps INTEGER, net_recv_bps INTEGER,
+                    disk_read_bps INTEGER, disk_write_bps INTEGER, gpu_usage REAL, cpu_temp REAL
+                 );
+                 CREATE TABLE service_heartbeat (id INTEGER PRIMARY KEY, timestamp TEXT);
+                 CREATE TABLE stutter_events (
+                    id INTEGER PRIMARY KEY, timestamp TEXT, causes TEXT, primary_cause TEXT, build_induced INTEGER
+                 );",
+            )
+            .unwrap();
+        let ts = chrono::Utc::now().to_rfc3339();
+        writer.execute("INSERT INTO service_heartbeat VALUES (1, ?1)", [&ts]).unwrap();
+        writer.execute(
+            "INSERT INTO stutter_events VALUES (1, ?1, '[\"CPU spike: 20% → 60%\"]', '\"CpuSpike\"', 0)",
+            [&ts],
+        ).unwrap();
+        writer.execute(
+            "INSERT INTO stutter_events VALUES (2, ?1, '[\"UI frozen: Code.exe 无响应 2200ms\"]', '\"UiFrozen\"', 1)",
+            [&ts],
+        ).unwrap();
+        writer.execute(
+            "INSERT INTO stutter_events VALUES (3, ?1, '[\"UI frozen: Code.exe 无响应 2200ms\"]', '\"UiFrozen\"', 0)",
+            [&ts],
+        ).unwrap();
+        writer.execute(
+            "INSERT INTO stutter_events VALUES (4, ?1, '[]', NULL, 0)",
+            [&ts],
+        ).unwrap();
+
+        let reader = DbReader::new(uri);
+        *reader.conn.lock() = Some(LiveConn {
+            conn: Connection::open(uri).unwrap(),
+            events_build_induced: true,
+            events_causes: true,
+            events_primary_cause: true,
+            light_read: None,
+        });
+        assert_eq!(reader.poll().today_event_count, 1);
     }
 }

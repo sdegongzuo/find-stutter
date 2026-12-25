@@ -670,7 +670,7 @@ pub fn run() -> anyhow::Result<()> {
                         let active = state_for_set.lock().skin().id.clone();
                         open_settings_for_mon(active);
                         if let Some(sw) = settings_slot.lock().unwrap().as_ref() {
-                            sw.select_page(2);
+                            sw.select_page(crate::settings::SettingsWindow::PAGE_MONITOR);
                         }
                     });
                     let window_arc = Arc::new(window);

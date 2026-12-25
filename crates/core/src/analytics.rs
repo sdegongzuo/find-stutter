@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Utc};
 use crate::{
     CauseKind, DetectionConfig, ProcessBrief, ProcessModule, RootCauseReport, Sample, Severity,
     StackSample, StutterEvent, WindowsEventRecord, BUILD_INDUCED_CAUSE_PREFIX,
@@ -17,6 +17,47 @@ pub enum TimeRange {
     Custom(String, String),
 }
 
+// C2, C30: 自定义时段支持 RFC3339 与本地时间（YYYY-MM-DD[ HH:MM[:SS]]），与界面输入框占位提示一致
+pub fn parse_custom_time_bound(raw: &str, is_end: bool) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let normalized = s.replace('T', " ");
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S") {
+        return ndt
+            .and_local_timezone(Local)
+            .earliest()
+            .map(|d| d.with_timezone(&Utc));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M") {
+        let adjusted = if is_end {
+            ndt + ChronoDuration::seconds(59)
+        } else {
+            ndt
+        };
+        return adjusted
+            .and_local_timezone(Local)
+            .earliest()
+            .map(|d| d.with_timezone(&Utc));
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let ndt = if is_end {
+            d.and_hms_opt(23, 59, 59)?
+        } else {
+            d.and_hms_opt(0, 0, 0)?
+        };
+        return ndt
+            .and_local_timezone(Local)
+            .earliest()
+            .map(|dt| dt.with_timezone(&Utc));
+    }
+    None
+}
+
 impl TimeRange {
 
 
@@ -30,17 +71,11 @@ impl TimeRange {
             }
             TimeRange::Last7 => now - ChronoDuration::days(7),
             TimeRange::Last30 => now - ChronoDuration::days(30),
-            TimeRange::Custom(from, _) => {
-
-                DateTime::parse_from_rfc3339(from)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc())
-            }
+            TimeRange::Custom(from, _) => parse_custom_time_bound(from, false)
+                .unwrap_or_else(|| crate::logger::local_today_bounds_utc().0),
         };
         let end = match self {
-            TimeRange::Custom(_, to) => DateTime::parse_from_rfc3339(to)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or(now),
+            TimeRange::Custom(_, to) => parse_custom_time_bound(to, true).unwrap_or(now),
             _ => now,
         };
         (start.to_rfc3339(), end.to_rfc3339())
@@ -1769,18 +1804,22 @@ pub struct EventRow {
 }
 
 impl EventRow {
-    // C29: 仅保留非构建自伤且非旧版纯负载波动的真实卡顿记录
+    // C29: 仅保留非构建自伤且命中真实冻结/阻塞信号（非空原因且非旧版纯负载波动）的卡顿记录
     pub fn is_real_stutter(&self) -> bool {
-        !self.build_induced && !self.is_legacy_noise
+        !self.build_induced && self.primary_kind.is_some_and(CauseKind::is_pressure)
     }
 }
 
-// C29: 真实卡顿过滤口径——剔除构建自伤及旧版纯 CPU/非压力波动误报
-pub fn is_real_stutter_event(build_induced: bool, causes: &[String]) -> bool {
+// C29, C30: 真实卡顿统一过滤口径——供卡顿分析列表与悬浮窗今日计数共用，剔除构建自伤、空原因及旧版纯 CPU 波动
+pub fn is_real_stutter_event(
+    build_induced: bool,
+    causes: &[String],
+    primary: Option<CauseKind>,
+) -> bool {
     if build_induced || causes.iter().any(|c| c.starts_with(BUILD_INDUCED_CAUSE_PREFIX)) {
         return false;
     }
-    !is_legacy_load_noise(causes)
+    resolve_primary_cause(primary, causes).is_some_and(CauseKind::is_pressure)
 }
 
 // C29, C30: 优先取直接冻结信号，其次取有效阻塞/压力主因，避免旧版附带的 CPU spike 抢占主因展示
@@ -1940,12 +1979,10 @@ pub fn has_direct_freeze(causes: &[String]) -> bool {
         .any(CauseKind::is_direct_freeze)
 }
 
-// C29, C30: 按真实卡顿主因给出简洁可落地的排查建议，旧版纯 CPU 波动记录明确标注可忽略
+// C29, C30: 按真实卡顿主因给出简洁可落地的排查建议，与列表主因徽章共用 resolve_primary_cause 避免前后矛盾
 pub fn cause_troubleshooting_advice(event: &StutterEvent) -> String {
-    let primary = event
-        .primary_cause
-        .or_else(|| event.cause_kinds.first().copied())
-        .or_else(|| event.causes.iter().find_map(|c| CauseKind::from_cause(c)));
+    let primary = resolve_primary_cause(event.primary_cause, &event.causes)
+        .or_else(|| event.cause_kinds.first().copied());
     let top_app = event.culprits.first().map(|c| c.name.as_str());
     match primary {
         Some(CauseKind::UiFrozen) => match top_app {
@@ -2000,11 +2037,7 @@ pub fn load_events(conn: &Connection, range: &TimeRange) -> anyhow::Result<Vec<E
 }
 
 
-pub fn load_full_events(
-    conn: &Connection,
-    range: &TimeRange,
-) -> anyhow::Result<Vec<StutterEvent>> {
-    let (start, end) = range.bounds();
+fn stutter_event_select_columns(conn: &Connection) -> String {
     let has_causes = has_column(conn, "stutter_events", "causes");
     let has_culprits = has_column(conn, "stutter_events", "culprits");
     let has_kinds = has_column(conn, "stutter_events", "cause_kinds");
@@ -2013,118 +2046,96 @@ pub fn load_full_events(
     let has_snapshot = has_column(conn, "stutter_events", "snapshot");
     let has_onset = has_column(conn, "stutter_events", "onset_ts");
     let has_build = has_column(conn, "stutter_events", "build_induced");
-    // C2: 旧库没有 peaks 列时按无峰值读取，不因缺列报错
+    // C2: 旧库没有 peaks / since_boot_secs 列时按 None 读取，不因缺列报错
     let has_peaks = has_column(conn, "stutter_events", "peaks");
-    // C2: 旧库没有 since_boot_secs 列时按未记录读取（None），不因缺列报错
     let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
 
     let causes_sql = if has_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
-    let culprits_sql = if has_culprits {
-        "COALESCE(culprits, '[]')"
-    } else {
-        "'[]'"
-    };
-    let kinds_sql = if has_kinds {
-        "COALESCE(cause_kinds, '[]')"
-    } else {
-        "'[]'"
-    };
+    let culprits_sql = if has_culprits { "COALESCE(culprits, '[]')" } else { "'[]'" };
+    let kinds_sql = if has_kinds { "COALESCE(cause_kinds, '[]')" } else { "'[]'" };
     let primary_sql = if has_primary { "primary_cause" } else { "NULL" };
-    let touch_sql = if has_touch {
-        "COALESCE(cause_first_touch, '{}')"
-    } else {
-        "'{}'"
-    };
-    let snapshot_sql = if has_snapshot {
-        "COALESCE(snapshot, '{}')"
-    } else {
-        "'{}'"
-    };
+    let touch_sql = if has_touch { "COALESCE(cause_first_touch, '{}')" } else { "'{}'" };
+    let snapshot_sql = if has_snapshot { "COALESCE(snapshot, '{}')" } else { "'{}'" };
     let onset_sql = if has_onset { "onset_ts" } else { "0" };
     let build_sql = if has_build { "build_induced" } else { "0" };
     let peaks_sql = if has_peaks { "peaks" } else { "NULL" };
     let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
 
+    format!(
+        "id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, \
+         {kinds_sql}, {primary_sql}, {touch_sql}, {snapshot_sql}, {onset_sql}, {build_sql}, {peaks_sql}, {since_boot_sql}"
+    )
+}
+
+fn decode_stutter_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StutterEvent> {
+    let id: i64 = row.get(0)?;
+    let ts: String = row.get(1)?;
+    let dur: u64 = row.get::<_, i64>(2)? as u64;
+    let sev: String = row.get(3)?;
+    let causes_json: String = row.get(4)?;
+    let culprits_json: String = row.get(5)?;
+    let kinds_json: String = row.get(6)?;
+    let primary_json: Option<String> = row.get(7)?;
+    let touch_json: String = row.get(8)?;
+    let snapshot_json: String = row.get(9)?;
+    let onset: i64 = row.get(10)?;
+    let build_induced: i64 = row.get(11)?;
+    let peaks_json: Option<String> = row.get(12)?;
+    let since_boot_raw: Option<i64> = row.get(13)?;
+
+    let timestamp = DateTime::parse_from_rfc3339(&ts)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
+    let cause_kinds: Vec<CauseKind> = serde_json::from_str(&kinds_json).unwrap_or_default();
+    let primary_cause: Option<CauseKind> = match primary_json {
+        Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
+        _ => None,
+    };
+    let cause_first_touch: HashMap<CauseKind, i64> =
+        serde_json::from_str(&touch_json).unwrap_or_default();
+    let snapshot: Sample = serde_json::from_str(&snapshot_json).unwrap_or_default();
+    let culprits: Vec<ProcessBrief> = serde_json::from_str(&culprits_json).unwrap_or_default();
+    // C2: 峰值列存的是 EventPeaks JSON；NULL、空串或坏 JSON 都按无峰值处理，保留旧事件可读
+    let peaks: Option<crate::EventPeaks> = match peaks_json {
+        Some(s) if !s.trim().is_empty() && s != "null" => serde_json::from_str(&s).unwrap_or(None),
+        _ => None,
+    };
+    // C2: 事件距开机秒数；NULL 或负值（旧库脏数据）按未记录 None 处理
+    let since_boot_secs: Option<u64> = since_boot_raw.and_then(|v| u64::try_from(v).ok());
+
+    Ok(StutterEvent {
+        id,
+        timestamp,
+        duration_ms: dur,
+        severity: parse_severity(&sev),
+        causes,
+        cause_kinds,
+        primary_cause,
+        cause_first_touch,
+        onset_ts: if onset <= 0 { None } else { Some(onset) },
+        snapshot,
+        culprits,
+        build_induced: build_induced != 0,
+        peaks,
+        since_boot_secs,
+    })
+}
+
+pub fn load_full_events(
+    conn: &Connection,
+    range: &TimeRange,
+) -> anyhow::Result<Vec<StutterEvent>> {
+    let (start, end) = range.bounds();
+    let cols = stutter_event_select_columns(conn);
     let sql = format!(
-        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, \
-         {kinds_sql}, {primary_sql}, {touch_sql}, {snapshot_sql}, {onset_sql}, {build_sql}, {peaks_sql}, {since_boot_sql} \
-         FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
+        "SELECT {cols} FROM stutter_events WHERE timestamp BETWEEN ?1 AND ?2 ORDER BY timestamp"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![start, end], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)? as u64,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, Option<String>>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, String>(9)?,
-            row.get::<_, i64>(10)?,
-            row.get::<_, i64>(11)?,
-            row.get::<_, Option<String>>(12)?,
-            row.get::<_, Option<i64>>(13)?,
-        ))
-    })?;
+    let rows = stmt.query_map(params![start, end], decode_stutter_event_row)?;
     let mut out = Vec::new();
     for r in rows {
-        let (
-            id,
-            ts,
-            dur,
-            sev,
-            causes_json,
-            culprits_json,
-            kinds_json,
-            primary_json,
-            touch_json,
-            snapshot_json,
-            onset,
-            build_induced,
-            peaks_json,
-            since_boot_raw,
-        ) = r?;
-        let timestamp = DateTime::parse_from_rfc3339(&ts)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
-        let cause_kinds: Vec<CauseKind> = serde_json::from_str(&kinds_json).unwrap_or_default();
-        let primary_cause: Option<CauseKind> = match primary_json {
-            Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
-            _ => None,
-        };
-        let cause_first_touch: HashMap<CauseKind, i64> =
-            serde_json::from_str(&touch_json).unwrap_or_default();
-        let snapshot: Sample = serde_json::from_str(&snapshot_json).unwrap_or_default();
-        let culprits: Vec<ProcessBrief> = serde_json::from_str(&culprits_json).unwrap_or_default();
-        // C2: 峰值列存的是 EventPeaks JSON；NULL、空串或坏 JSON 都按无峰值处理，保留旧事件可读
-        let peaks: Option<crate::EventPeaks> = match peaks_json {
-            Some(s) if !s.trim().is_empty() && s != "null" => serde_json::from_str(&s).unwrap_or(None),
-            _ => None,
-        };
-        // C2: 事件距开机秒数；NULL 或负值（旧库脏数据）按未记录 None 处理
-        let since_boot_secs: Option<u64> = since_boot_raw.and_then(|v| u64::try_from(v).ok());
-        out.push(StutterEvent {
-            id,
-            timestamp,
-            duration_ms: dur,
-            severity: parse_severity(&sev),
-            causes,
-            cause_kinds,
-            primary_cause,
-            cause_first_touch,
-            onset_ts: if onset <= 0 { None } else { Some(onset) },
-            snapshot,
-            culprits,
-            build_induced: build_induced != 0,
-            // C2: 从库里读回事件窗口内峰值，Agent 分析时能看到当时最坏值
-            peaks,
-            // C2: 从库里读回事件距开机秒数，Agent 与界面据此识别启动风暴期卡顿
-            since_boot_secs,
-        });
+        out.push(r?);
     }
     Ok(out)
 }
@@ -2376,108 +2387,10 @@ pub fn load_real_stutter_events(
 
 // C2, C29: 按主键精准读取单条完整卡顿事件，避免点选列表时整段重扫 stutter_events
 pub fn load_event_by_id(conn: &Connection, event_id: i64) -> anyhow::Result<Option<StutterEvent>> {
-    let has_causes = has_column(conn, "stutter_events", "causes");
-    let has_culprits = has_column(conn, "stutter_events", "culprits");
-    let has_kinds = has_column(conn, "stutter_events", "cause_kinds");
-    let has_primary = has_column(conn, "stutter_events", "primary_cause");
-    let has_touch = has_column(conn, "stutter_events", "cause_first_touch");
-    let has_snapshot = has_column(conn, "stutter_events", "snapshot");
-    let has_onset = has_column(conn, "stutter_events", "onset_ts");
-    let has_build = has_column(conn, "stutter_events", "build_induced");
-    let has_peaks = has_column(conn, "stutter_events", "peaks");
-    let has_since_boot = has_column(conn, "stutter_events", "since_boot_secs");
-
-    let causes_sql = if has_causes { "COALESCE(causes, '[]')" } else { "'[]'" };
-    let culprits_sql = if has_culprits { "COALESCE(culprits, '[]')" } else { "'[]'" };
-    let kinds_sql = if has_kinds { "COALESCE(cause_kinds, '[]')" } else { "'[]'" };
-    let primary_sql = if has_primary { "primary_cause" } else { "NULL" };
-    let touch_sql = if has_touch { "COALESCE(cause_first_touch, '{}')" } else { "'{}'" };
-    let snapshot_sql = if has_snapshot { "COALESCE(snapshot, '{}')" } else { "'{}'" };
-    let onset_sql = if has_onset { "onset_ts" } else { "0" };
-    let build_sql = if has_build { "build_induced" } else { "0" };
-    let peaks_sql = if has_peaks { "peaks" } else { "NULL" };
-    let since_boot_sql = if has_since_boot { "since_boot_secs" } else { "NULL" };
-
-    let sql = format!(
-        "SELECT id, timestamp, duration_ms, severity, {causes_sql}, {culprits_sql}, \
-         {kinds_sql}, {primary_sql}, {touch_sql}, {snapshot_sql}, {onset_sql}, {build_sql}, {peaks_sql}, {since_boot_sql} \
-         FROM stutter_events WHERE id = ?1"
-    );
+    let cols = stutter_event_select_columns(conn);
+    let sql = format!("SELECT {cols} FROM stutter_events WHERE id = ?1");
     let mut stmt = conn.prepare(&sql)?;
-    let row = stmt
-        .query_row(params![event_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? as u64,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, Option<String>>(12)?,
-                row.get::<_, Option<i64>>(13)?,
-            ))
-        })
-        .optional()?;
-
-    let Some((
-        id,
-        ts,
-        dur,
-        sev,
-        causes_json,
-        culprits_json,
-        kinds_json,
-        primary_json,
-        touch_json,
-        snapshot_json,
-        onset,
-        build_induced,
-        peaks_json,
-        since_boot_raw,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let timestamp = DateTime::parse_from_rfc3339(&ts)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    let causes: Vec<String> = serde_json::from_str(&causes_json).unwrap_or_default();
-    let cause_kinds: Vec<CauseKind> = serde_json::from_str(&kinds_json).unwrap_or_default();
-    let primary_cause: Option<CauseKind> = match primary_json {
-        Some(s) if s != "null" => serde_json::from_str(&s).unwrap_or(None),
-        _ => None,
-    };
-    let cause_first_touch: HashMap<CauseKind, i64> =
-        serde_json::from_str(&touch_json).unwrap_or_default();
-    let snapshot: Sample = serde_json::from_str(&snapshot_json).unwrap_or_default();
-    let culprits: Vec<ProcessBrief> = serde_json::from_str(&culprits_json).unwrap_or_default();
-    let peaks: Option<crate::EventPeaks> = match peaks_json {
-        Some(s) if !s.trim().is_empty() && s != "null" => serde_json::from_str(&s).unwrap_or(None),
-        _ => None,
-    };
-    let since_boot_secs: Option<u64> = since_boot_raw.and_then(|v| u64::try_from(v).ok());
-    Ok(Some(StutterEvent {
-        id,
-        timestamp,
-        duration_ms: dur,
-        severity: parse_severity(&sev),
-        causes,
-        cause_kinds,
-        primary_cause,
-        cause_first_touch,
-        onset_ts: if onset <= 0 { None } else { Some(onset) },
-        snapshot,
-        culprits,
-        build_induced: build_induced != 0,
-        peaks,
-        since_boot_secs,
-    }))
+    Ok(stmt.query_row(params![event_id], decode_stutter_event_row).optional()?)
 }
 
 // C29, C30: 导出区间内真实卡顿事件 CSV（与新界面统计口径完全一致）
@@ -2510,34 +2423,6 @@ pub fn export_real_events_csv(
     }
     wtr.flush()?;
     Ok(rows.len())
-}
-
-
-pub fn export_events_csv(
-    conn: &Connection,
-    range: &TimeRange,
-    path: &Path,
-) -> anyhow::Result<()> {
-    let rows = load_events(conn, range)?;
-    let mut wtr = csv::Writer::from_path(path)?;
-    wtr.write_record([
-        "时间",
-        "持续毫秒",
-        "严重程度",
-        "触发原因",
-        "元凶进程",
-    ])?;
-    for r in &rows {
-        wtr.write_record([
-            &r.time_local,
-            &r.duration_ms.to_string(),
-            &r.severity_cn,
-            &r.causes_text,
-            &r.culprits_text,
-        ])?;
-    }
-    wtr.flush()?;
-    Ok(())
 }
 
 
@@ -2991,6 +2876,12 @@ mod since_boot_reader_tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO stutter_events (id, timestamp, duration_ms, severity, causes, snapshot, primary_cause, build_induced)
+             VALUES (5, '2026-12-14T03:25:00+00:00', 1100, 'minor', '[]', '{}', NULL, 0)",
+            [],
+        )
+        .unwrap();
 
         let rows = load_real_stutter_events(&conn, &range()).unwrap();
         assert_eq!(rows.len(), 2);
@@ -3006,10 +2897,36 @@ mod since_boot_reader_tests {
         assert_eq!(rows[1].category, 3);
         assert_eq!(rows[1].summary_text, "磁盘队列繁忙 100.0%（IO 42.9ms）");
 
+        assert!(!is_real_stutter_event(false, &[], None));
+        assert!(!is_real_stutter_event(false, &["CPU spike: 20% → 60%".into()], Some(CauseKind::CpuSpike)));
+        assert!(is_real_stutter_event(
+            false,
+            &["CPU spike: 20% → 60%".into(), "Disk busy 100.0% (IO 42.9ms)".into()],
+            Some(CauseKind::CpuSpike),
+        ));
+
+        // C29, C30: 混合事件（旧版 primary_cause=CpuSpike + 真实磁盘阻塞）的排查建议必须与显示主因一致
+        let mixed = load_event_by_id(&conn, 3).unwrap().expect("应读到 id=3");
+        assert!(cause_troubleshooting_advice(&mixed).contains("磁盘队列"));
+
         // C2: 按主键精准读取单条完整事件
         let single = load_event_by_id(&conn, 4).unwrap().expect("应读到 id=4");
         assert_eq!(single.id, 4);
         assert_eq!(single.primary_cause, Some(CauseKind::UiFrozen));
         assert!(load_event_by_id(&conn, 999).unwrap().is_none());
+
+        // C2, C30: 自定义时间范围同时支持本地时间字符串与 RFC3339
+        let local_start = parse_custom_time_bound("2026-12-14 08:00:00", false).unwrap();
+        let expected_start = chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(local_start, expected_start);
+        assert!(parse_custom_time_bound("2026-12-14", true).is_some());
+        assert!(parse_custom_time_bound("not-a-date", false).is_none());
     }
 }

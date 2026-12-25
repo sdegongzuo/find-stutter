@@ -40,16 +40,26 @@ mod tests {
     use super::*;
     use chrono::Timelike;
 
-    // C2: 不带时区的命令行时间按本机本地时间（Asia/Shanghai）解析，带偏移的 RFC3339 按其自身偏移解析
+    // C2: 不带时区的命令行时间按当前系统本地时区解析，带偏移的 RFC3339 按其自身偏移解析
     #[test]
     fn c2_local_time_is_parsed_in_local_zone_and_rfc3339_keeps_its_offset() {
-        assert_eq!(Local::now().offset().local_minus_utc(), 8 * 3600);
+        let local_expected = |y, m, d, hh, mm, ss| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(hh, mm, ss)
+                .unwrap()
+                .and_local_timezone(Local)
+                .single()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+
         let local = parse_time_arg("2026-12-14 19:00").unwrap();
-        assert_eq!((local.hour(), local.minute()), (11, 0));
+        assert_eq!(local, local_expected(2026, 12, 14, 19, 0, 0));
         let local_sec = parse_time_arg("2026-12-14 19:00:30").unwrap();
-        assert_eq!((local_sec.hour(), local_sec.minute(), local_sec.second()), (11, 0, 30));
+        assert_eq!(local_sec, local_expected(2026, 12, 14, 19, 0, 30));
         let date_only = parse_time_arg("2026-12-14").unwrap();
-        assert_eq!(date_only.to_rfc3339(), "2026-12-13T16:00:00+00:00");
+        assert_eq!(date_only, local_expected(2026, 12, 14, 0, 0, 0));
 
         let plus8 = parse_time_arg("2026-12-14T19:00:00+08:00").unwrap();
         assert_eq!((plus8.hour(), plus8.minute()), (11, 0));
@@ -62,12 +72,25 @@ mod tests {
     // C2: Export 边界转成 UTC 的 +00:00 形式，与落库 timestamp 字符串可直接比较
     #[test]
     fn c2_export_bound_is_utc_rfc3339_with_stored_suffix() {
-        let from = export_bound_utc_rfc3339("2026-12-14 19:00").unwrap();
+        let expected_local = NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(19, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let local_bound = export_bound_utc_rfc3339("2026-12-14 19:00").unwrap();
+        assert_eq!(local_bound, expected_local);
+        assert!(local_bound.ends_with("+00:00"));
+
+        let from = export_bound_utc_rfc3339("2026-12-14T19:00:00+08:00").unwrap();
         assert_eq!(from, "2026-12-14T11:00:00+00:00");
         let to = export_bound_utc_rfc3339("2026-12-15T03:00:00+08:00").unwrap();
         assert_eq!(to, "2026-12-14T19:00:00+00:00");
         assert!(export_bound_utc_rfc3339("not-a-time").is_none());
-        // 与库内实际存储的 UTC 串做 BETWEEN 字符串比较：UTC 19:00 的事件应被 +08:00 的 03:00 上限包含
+        // C2: 与库内实际存储的 UTC 串做 BETWEEN 字符串比较：UTC 19:00 前的事件应被 +08:00 的 03:00 上限包含
         let stored = "2026-12-14T18:59:59.500000000+00:00";
         assert!(from.as_str() <= stored && stored <= to.as_str());
         let outside = "2026-12-14T11:00:00.000000100+00:00";
