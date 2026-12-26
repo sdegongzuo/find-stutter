@@ -15,6 +15,8 @@ pub struct MonitorSettingsState {
     pub show_event_badge: bool,
     pub clean_mode_active: bool,
     pub full_exit_busy: bool,
+    pub overlay_layout: crate::skin::OverlayLayoutMode,
+    pub autohide: crate::skin::AutoHidePrefs,
 }
 
 pub struct SettingsWindow {
@@ -134,6 +136,24 @@ impl SettingsWindow {
         self.ui.on_theme_picked(move |id: SharedString| cb(id.to_string()));
     }
 
+    pub fn on_overlay_layout_picked(&self, cb: impl Fn(crate::skin::OverlayLayoutMode) + 'static) {
+        self.ui
+            .on_overlay_layout_picked(move |idx| cb(crate::skin::OverlayLayoutMode::from_index(idx)));
+    }
+
+    pub fn on_autohide_enabled_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_autohide_enabled_toggled(cb);
+    }
+
+    pub fn on_autohide_style_picked(&self, cb: impl Fn(crate::skin::AutoHideStyle) + 'static) {
+        self.ui
+            .on_autohide_style_picked(move |idx| cb(crate::skin::AutoHideStyle::from_index(idx)));
+    }
+
+    pub fn on_autohide_peek_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_autohide_peek_toggled(cb);
+    }
+
     pub fn on_probe_enabled_toggled(&self, cb: impl Fn(bool) + 'static) {
         self.ui.on_probe_enabled_toggled(cb);
     }
@@ -207,6 +227,10 @@ pub fn sync_monitor_state(ui: &crate::Settings, monitor: &MonitorSettingsState) 
     ui.set_show_event_badge(monitor.show_event_badge);
     ui.set_clean_mode_active(monitor.clean_mode_active);
     ui.set_full_exit_busy(monitor.full_exit_busy);
+    ui.set_overlay_layout(monitor.overlay_layout.as_index());
+    ui.set_autohide_enabled(monitor.autohide.enabled);
+    ui.set_autohide_style(monitor.autohide.style.as_index());
+    ui.set_autohide_peek_on_alert(monitor.autohide.peek_on_alert);
 }
 
 fn index_of(ui: &crate::Settings, id: &str) -> Option<i32> {
@@ -301,12 +325,30 @@ mod tests {
             show_event_badge: true,
             clean_mode_active: false,
             full_exit_busy: false,
+            overlay_layout: crate::skin::OverlayLayoutMode::Compact,
+            autohide: crate::skin::AutoHidePrefs {
+                enabled: true,
+                style: crate::skin::AutoHideStyle::PeekMetrics,
+                peek_on_alert: true,
+            },
         };
         super::sync_monitor_state(&ui, &monitor);
         assert!(ui.get_probe_enabled());
         assert!(ui.get_probe_ac_only());
         assert_eq!(ui.get_probe_status_level(), 0);
         assert!(ui.get_show_event_badge());
+        assert_eq!(ui.get_overlay_layout(), 1);
+        assert!(ui.get_autohide_enabled());
+        assert_eq!(ui.get_autohide_style(), 1);
+        assert!(ui.get_autohide_peek_on_alert());
+        // C34, C35, C36: 校验悬浮窗设置页（page=3）可正常渲染
+        ui.set_page(3);
+        let _ = ui.show();
+        sw_window.draw_if_needed(|renderer| {
+            let mut buf = vec![slint::Rgb8Pixel::default(); 520 * 300];
+            renderer.render(&mut buf, 520);
+            assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "悬浮窗设置页渲染为空");
+        });
         ui.set_page(2);
         let _ = ui.show();
         sw_window.draw_if_needed(|renderer| {

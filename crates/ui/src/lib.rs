@@ -3,6 +3,7 @@ pub mod resource_page;
 pub mod analytics;
 pub mod app_split;
 pub mod auto_start;
+pub mod autohide;
 pub mod chart;
 pub mod compare;
 pub mod elevate;
@@ -76,6 +77,8 @@ fn build_monitor_settings_state(
     probe_ctrl: &desktop_probe::DesktopProbeController,
     full_exit_busy: &AtomicBool,
     show_event_badge: bool,
+    overlay_layout: skin::OverlayLayoutMode,
+    autohide: skin::AutoHidePrefs,
 ) -> settings::MonitorSettingsState {
     settings::MonitorSettingsState {
         probe_enabled: probe_ctrl.probe_enabled(),
@@ -85,6 +88,8 @@ fn build_monitor_settings_state(
         show_event_badge,
         clean_mode_active: probe_ctrl.is_clean_paused(),
         full_exit_busy: full_exit_busy.load(Ordering::Acquire),
+        overlay_layout,
+        autohide,
     }
 }
 
@@ -186,7 +191,14 @@ pub fn run() -> anyhow::Result<()> {
     let skin_cfg = skin::SkinConfig::load(&config.ui.skin);
     let mut initial_state = OverlayState::new(skin_cfg);
     initial_state.show_event_badge = skin::saved_show_event_badge();
+    initial_state.layout_mode = skin::saved_overlay_layout();
+    let initial_autohide = skin::saved_autohide_prefs();
     let state = Arc::new(Mutex::new(initial_state));
+    let autohide_engine = Rc::new(RefCell::new(autohide::AutoHideEngine::new(
+        initial_autohide,
+    )));
+    let autohide_timer = Rc::new(Timer::default());
+    let autohide_fast_mode = Rc::new(std::cell::Cell::new(false));
 
 
     // C31, C32: 启动 Windows 现代待机与插电/电池状态监听，并加载持久化的高频探针偏好
@@ -209,32 +221,125 @@ pub fn run() -> anyhow::Result<()> {
 
 
     let ui = Overlay::new()?;
+    ui.set_autohide_style(initial_autohide.style.as_index());
 
-    // C14: 告警条展开/收起让悬浮窗变高后，贴边的那一侧留在屏幕内
+    // C35, C36: 驱动贴边自动隐藏的定时与平滑滑动（未吸附或待机挂起时彻底停表零唤醒）
+    type AutoHideDriver = Rc<RefCell<Option<Rc<dyn Fn(bool, bool)>>>>;
+    let autohide_driver: AutoHideDriver = Rc::new(RefCell::new(None));
+    let apply_autohide_out = {
+        let driver = Rc::clone(&autohide_driver);
+        Rc::new(move |ui: &Overlay, out: autohide::StepOutput| {
+            ui.set_autohide_dock_edge(out.dock_edge_code);
+            ui.set_autohide_collapsed(out.collapsed_visual);
+            if out.collapsed_visual {
+                ui.invoke_tooltip_hover(false);
+            }
+            if let Some((x, y)) = out.move_to {
+                crate::window::move_window_pos(ui.window(), x, y);
+            }
+            if let Some(drive) = driver.borrow().as_ref() {
+                drive(out.keep_timer, out.animating);
+            }
+        })
+    };
+    {
+        let weak_ui = ui.as_weak();
+        let engine = Rc::clone(&autohide_engine);
+        let timer_ah = Rc::clone(&autohide_timer);
+        let fast_flag = Rc::clone(&autohide_fast_mode);
+        let apply_out = Rc::clone(&apply_autohide_out);
+        let driver_impl: Rc<dyn Fn(bool, bool)> = Rc::new(move |keep_timer, animating| {
+            if !keep_timer {
+                timer_ah.stop();
+                fast_flag.set(false);
+                return;
+            }
+            let interval = if animating {
+                autohide::ANIM_TICK_INTERVAL
+            } else {
+                autohide::IDLE_POLL_INTERVAL
+            };
+            if timer_ah.running() {
+                if fast_flag.get() != animating {
+                    fast_flag.set(animating);
+                    timer_ah.set_interval(interval);
+                }
+                return;
+            }
+            fast_flag.set(animating);
+            let weak_ui_tick = weak_ui.clone();
+            let engine_tick = Rc::clone(&engine);
+            let apply_tick = Rc::clone(&apply_out);
+            timer_ah.start(slint::TimerMode::Repeated, interval, move || {
+                let Some(ui) = weak_ui_tick.upgrade() else {
+                    return;
+                };
+                if !ui.window().is_visible() {
+                    return;
+                }
+                let cursor = crate::window::cursor_screen_px();
+                let out = engine_tick
+                    .borrow_mut()
+                    .step(std::time::Instant::now(), cursor);
+                apply_tick(&ui, out);
+            });
+        });
+        *autohide_driver.borrow_mut() = Some(driver_impl);
+    }
+
+    // C14, C34, C35: 布局切换或告警条展开引起尺寸变化时，吸附态同步更新目标坐标，普通态保持留在屏幕内
     let weak_ui_for_layout = ui.as_weak();
+    let autohide_for_layout = Rc::clone(&autohide_engine);
     ui.on_layout_resized(move |logical_w, logical_h| {
         if let Some(ui) = weak_ui_for_layout.upgrade() {
-            crate::window::shift_overlay_for_size(ui.window(), logical_w, logical_h);
+            let scale = ui.window().scale_factor().max(0.5);
+            let phys_w = (logical_w * scale).round().max(1.0) as i32;
+            let phys_h = (logical_h * scale).round().max(1.0) as i32;
+            let docked = autohide_for_layout.borrow().is_docked();
+            if docked {
+                if let Some((nx, ny)) = autohide_for_layout
+                    .borrow_mut()
+                    .on_size_changed(phys_w, phys_h, scale)
+                {
+                    crate::window::move_window_pos(ui.window(), nx, ny);
+                }
+            } else {
+                crate::window::shift_overlay_for_size(ui.window(), logical_w, logical_h);
+            }
         }
     });
 
 
+    // C35: 累计拖拽位移（而非单帧增量），避免高回报率鼠标平稳拖拽时漏判 drag_ended 导致无法贴边吸附
     let dragged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drag_accum = Rc::new(std::cell::Cell::new(0.0f32));
     let dragged_for_move = dragged.clone();
+    let drag_accum_for_move = Rc::clone(&drag_accum);
     let weak_ui_for_drag = ui.as_weak();
+    let autohide_for_drag = Rc::clone(&autohide_engine);
     ui.on_drag_moved(move |dx, dy| {
-        use slint::PhysicalPosition;
-        if dx.abs() + dy.abs() > 3.0 {
+        let total = drag_accum_for_move.get() + dx.abs() + dy.abs();
+        drag_accum_for_move.set(total);
+        if total > 3.0 {
             dragged_for_move.store(true, std::sync::atomic::Ordering::Relaxed);
+            autohide_for_drag.borrow_mut().set_dragging(true);
+            if let Some(ui) = weak_ui_for_drag.upgrade() {
+                ui.set_autohide_collapsed(false);
+            }
         }
         if let Some(ui) = weak_ui_for_drag.upgrade() {
             let window = ui.window();
             let scale = window.scale_factor();
-            let pos = window.position();
+            let (cur_x, cur_y) = crate::window::native_rect(window)
+                .map(|(x, y, _, _)| (x, y))
+                .unwrap_or_else(|| {
+                    let p = window.position();
+                    (p.x, p.y)
+                });
 
-            let new_x = pos.x + (dx * scale) as i32;
-            let new_y = pos.y + (dy * scale) as i32;
-            window.set_position(PhysicalPosition::new(new_x, new_y));
+            let new_x = cur_x + (dx * scale).round() as i32;
+            let new_y = cur_y + (dy * scale).round() as i32;
+            crate::window::move_window_pos(window, new_x, new_y);
         }
     });
 
@@ -242,17 +347,51 @@ pub fn run() -> anyhow::Result<()> {
     let snap_enabled = config.ui.snap_enabled;
     let snap_threshold = config.ui.snap_threshold;
     let weak_ui_for_drag_end = ui.as_weak();
+    let autohide_for_drag_end = Rc::clone(&autohide_engine);
+    let apply_autohide_for_drag = Rc::clone(&apply_autohide_out);
+    let state_for_drag_end = state.clone();
+    let drag_accum_for_end = Rc::clone(&drag_accum);
     ui.on_drag_ended(move || {
+        drag_accum_for_end.set(0.0);
+        autohide_for_drag_end.borrow_mut().set_dragging(false);
         if !dragged.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if !snap_enabled {
-            return;
-        }
-        if let Some(ui) = weak_ui_for_drag_end.upgrade()
-            && crate::window::snap_to_work_area(ui.window(), snap_threshold) {
+        if let Some(ui) = weak_ui_for_drag_end.upgrade() {
+            let was_docked = autohide_for_drag_end.borrow().is_docked();
+            let autohide_on = autohide_for_drag_end.borrow().prefs().enabled;
+            if snap_enabled
+                && !autohide_on
+                && crate::window::snap_to_work_area(ui.window(), snap_threshold)
+            {
                 log::info!("贴边吸附：已吸附到工作区边缘");
             }
+            if let Some(rect) = crate::window::native_rect(ui.window()) {
+                let scale = ui.window().scale_factor().max(0.5);
+                let thr = (snap_threshold.max(14.0) * scale).round() as i32;
+                let monitors = crate::window::all_monitor_rects();
+                let now = std::time::Instant::now();
+                let initial_alert = state_for_drag_end.lock().has_alert_for_peek(now);
+                let out = autohide_for_drag_end.borrow_mut().evaluate_dock_from_rect(
+                    rect,
+                    scale,
+                    &monitors,
+                    thr,
+                    now,
+                    initial_alert,
+                );
+                if out.dock_edge_code != 0 {
+                    log::info!(
+                        "贴边自动隐藏：已吸附（edge={}, rect={:?}）",
+                        out.dock_edge_code,
+                        rect
+                    );
+                } else if was_docked {
+                    log::info!("贴边自动隐藏：已拖离边缘，恢复常驻显示");
+                }
+                apply_autohide_for_drag(&ui, out);
+            }
+        }
     });
     #[cfg(windows)]
     tooltip::attach(&ui);
@@ -261,6 +400,25 @@ pub fn run() -> anyhow::Result<()> {
         overlay::apply_metrics(&ui, &mut s);
     }
     ui.show()?;
+
+    if initial_autohide.enabled
+        && let Some(rect) = crate::window::native_rect(ui.window())
+    {
+        let scale = ui.window().scale_factor().max(0.5);
+        let thr = (snap_threshold.max(14.0) * scale).round() as i32;
+        let monitors = crate::window::all_monitor_rects();
+        let now = std::time::Instant::now();
+        let initial_alert = state.lock().has_alert_for_peek(now);
+        let out = autohide_engine.borrow_mut().evaluate_dock_from_rect(
+            rect,
+            scale,
+            &monitors,
+            thr,
+            now,
+            initial_alert,
+        );
+        apply_autohide_out(&ui, out);
+    }
 
 
     crate::window::ensure_tool_window_for(ui.window());
@@ -366,19 +524,27 @@ pub fn run() -> anyhow::Result<()> {
         let weak_ui = ui.as_weak();
         let probe_ctrl = Arc::clone(&probe_ctrl);
         let full_exit_busy = Arc::clone(&full_exit_busy);
+        let autohide_holder = Rc::clone(&autohide_engine);
         Rc::new(move || {
-            let show_event_badge = {
+            let (show_event_badge, overlay_layout) = {
                 let mut s = state_holder.lock();
                 s.probe_pause_hint = probe_ctrl.paused_hint();
                 let show = s.show_event_badge;
+                let layout = s.layout_mode;
                 if !probe_ctrl.is_clean_paused()
                     && let Some(ui) = weak_ui.upgrade() {
                         overlay::apply_metrics(&ui, &mut s);
                     }
-                show
+                (show, layout)
             };
-            let monitor =
-                build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
+            let autohide = autohide_holder.borrow().prefs();
+            let monitor = build_monitor_settings_state(
+                &probe_ctrl,
+                &full_exit_busy,
+                show_event_badge,
+                overlay_layout,
+                autohide,
+            );
             if let Some(window) = slot_holder.lock().unwrap().as_ref() {
                 window.sync_monitor(&monitor);
             }
@@ -386,6 +552,70 @@ pub fn run() -> anyhow::Result<()> {
             if let Some(window) = analysis_holder.lock().unwrap().as_ref() {
                 window.sync_probe_status(&monitor.probe_status_text, monitor.probe_status_level);
             }
+        })
+    };
+
+    // C34: 统一应用并持久化悬浮窗布局模式（设置页与右键菜单共用）
+    let apply_layout_mode = {
+        let state_holder = state.clone();
+        let sync = Rc::clone(&sync_settings_monitor);
+        Rc::new(move |mode: skin::OverlayLayoutMode| {
+            {
+                let mut s = state_holder.lock();
+                s.set_layout_mode(mode);
+            }
+            if !skin::save_overlay_layout(mode) {
+                log::warn!("保存悬浮窗布局模式失败: {:?}", mode);
+            }
+            log::info!("切换悬浮窗布局模式: {}", mode.label());
+            sync();
+        })
+    };
+
+    // C35, C36: 统一应用并持久化贴边自动隐藏偏好（设置页与右键菜单共用）
+    let apply_autohide_prefs = {
+        let weak_ui = ui.as_weak();
+        let state_holder = state.clone();
+        let engine = Rc::clone(&autohide_engine);
+        let apply_out = Rc::clone(&apply_autohide_out);
+        let sync = Rc::clone(&sync_settings_monitor);
+        Rc::new(move |prefs: skin::AutoHidePrefs| {
+            if !skin::save_autohide_prefs(prefs) {
+                log::warn!("保存贴边自动隐藏偏好失败");
+            }
+            let now = std::time::Instant::now();
+            let initial_alert = state_holder.lock().has_alert_for_peek(now);
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.set_autohide_style(prefs.style.as_index());
+                let rect = crate::window::native_rect(ui.window());
+                let scale = ui.window().scale_factor().max(0.5);
+                let thr = (snap_threshold.max(14.0) * scale).round() as i32;
+                let monitors = crate::window::all_monitor_rects();
+                let out = engine.borrow_mut().set_prefs(
+                    prefs,
+                    rect,
+                    scale,
+                    &monitors,
+                    thr,
+                    now,
+                    initial_alert,
+                );
+                if out.dock_edge_code != 0 {
+                    log::info!("贴边自动隐藏：当前已在边缘，立即进入吸附态（edge={}）", out.dock_edge_code);
+                }
+                apply_out(&ui, out);
+            } else {
+                let _ = engine.borrow_mut().set_prefs(
+                    prefs,
+                    None,
+                    1.0,
+                    &[],
+                    14,
+                    now,
+                    initial_alert,
+                );
+            }
+            sync();
         })
     };
 
@@ -402,6 +632,8 @@ pub fn run() -> anyhow::Result<()> {
         let traffic_slot = traffic_win.clone();
         let timer = Rc::clone(&timer);
         let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let autohide_for_clean = Rc::clone(&autohide_engine);
+        let autohide_driver_clean = Rc::clone(&autohide_driver);
         let previous=std::cell::Cell::new((false,false));
         Rc::new(move |active: bool| {
             if active==probe_ctrl.is_clean_paused(){return;}
@@ -421,6 +653,10 @@ pub fn run() -> anyhow::Result<()> {
             if active {
                 log::info!("纯净暂停模式：已开启（隐藏悬浮窗、关闭二级窗口并暂停全部监控）");
                 timer.stop();
+                autohide_for_clean.borrow_mut().set_suspended(true);
+                if let Some(drive) = autohide_driver_clean.borrow().as_ref() {
+                    drive(false, false);
+                }
                 if let Some(ui) = weak_ui.upgrade() {
                     ui.invoke_tooltip_hover(false);
                     let _ = ui.hide();
@@ -457,6 +693,11 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 if !probe_ctrl.in_standby() {
                     timer.restart();
+                    autohide_for_clean.borrow_mut().set_suspended(false);
+                    let keep = autohide_for_clean.borrow().is_active_timer_needed();
+                    if let Some(drive) = autohide_driver_clean.borrow().as_ref() {
+                        drive(keep, false);
+                    }
                 }
             }
             sync_settings_monitor();
@@ -526,14 +767,26 @@ pub fn run() -> anyhow::Result<()> {
         let toggle_clean_mode = Rc::clone(&toggle_clean_mode);
         let quit_with_service = Rc::clone(&quit_with_service);
         let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let apply_layout_for_set = Rc::clone(&apply_layout_mode);
+        let apply_autohide_for_set = Rc::clone(&apply_autohide_prefs);
+        let autohide_for_set = Rc::clone(&autohide_engine);
         // 当前主题由调用方带进来，避免在这里抢 OverlayState 的锁与调用方互相等待
         Rc::new(move |active: String| {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
             let mut slot = slot_holder.lock().unwrap();
-            let show_event_badge = state_holder.lock().show_event_badge;
-            let monitor =
-                build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
+            let (show_event_badge, overlay_layout) = {
+                let s = state_holder.lock();
+                (s.show_event_badge, s.layout_mode)
+            };
+            let autohide = autohide_for_set.borrow().prefs();
+            let monitor = build_monitor_settings_state(
+                &probe_ctrl,
+                &full_exit_busy,
+                show_event_badge,
+                overlay_layout,
+                autohide,
+            );
             if let Some(window) = slot.as_ref() {
                 window.set_current(&active);
                 window.sync_monitor(&monitor);
@@ -561,6 +814,46 @@ pub fn run() -> anyhow::Result<()> {
                             }
                         }
                     });
+                    {
+                        let apply_layout = Rc::clone(&apply_layout_for_set);
+                        window.on_overlay_layout_picked(move |mode| apply_layout(mode));
+                    }
+                    {
+                        let engine = Rc::clone(&autohide_for_set);
+                        let apply_ah = Rc::clone(&apply_autohide_for_set);
+                        window.on_autohide_enabled_toggled(move |enabled| {
+                            let mut prefs = engine.borrow().prefs();
+                            prefs.enabled = enabled;
+                            log::info!(
+                                "设置页：贴边自动隐藏 {}",
+                                if enabled { "开启" } else { "关闭" }
+                            );
+                            apply_ah(prefs);
+                        });
+                    }
+                    {
+                        let engine = Rc::clone(&autohide_for_set);
+                        let apply_ah = Rc::clone(&apply_autohide_for_set);
+                        window.on_autohide_style_picked(move |style| {
+                            let mut prefs = engine.borrow().prefs();
+                            prefs.style = style;
+                            log::info!("设置页：贴边收起样式 {:?}", style);
+                            apply_ah(prefs);
+                        });
+                    }
+                    {
+                        let engine = Rc::clone(&autohide_for_set);
+                        let apply_ah = Rc::clone(&apply_autohide_for_set);
+                        window.on_autohide_peek_toggled(move |peek| {
+                            let mut prefs = engine.borrow().prefs();
+                            prefs.peek_on_alert = peek;
+                            log::info!(
+                                "设置页：异常自动探头 {}",
+                                if peek { "开启" } else { "关闭" }
+                            );
+                            apply_ah(prefs);
+                        });
+                    }
                     {
                         let ctrl = Arc::clone(&probe_ctrl);
                         let sync = Rc::clone(&sync_settings_monitor);
@@ -651,12 +944,22 @@ pub fn run() -> anyhow::Result<()> {
         let open_process = open_process.clone();
         let open_settings = open_settings.clone();
         let anchor = ui.as_weak();
+        let autohide_for_ana = Rc::clone(&autohide_engine);
         Rc::new(move || {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
-            let show_event_badge = state_holder.lock().show_event_badge;
-            let monitor =
-                build_monitor_settings_state(&probe_ctrl, &full_exit_busy, show_event_badge);
+            let (show_event_badge, overlay_layout) = {
+                let s = state_holder.lock();
+                (s.show_event_badge, s.layout_mode)
+            };
+            let autohide = autohide_for_ana.borrow().prefs();
+            let monitor = build_monitor_settings_state(
+                &probe_ctrl,
+                &full_exit_busy,
+                show_event_badge,
+                overlay_layout,
+                autohide,
+            );
             let mut slot = slot_holder.lock().unwrap();
             if let Some(window) = slot.as_ref() {
                 window.sync_probe_status(&monitor.probe_status_text, monitor.probe_status_level);
@@ -825,15 +1128,27 @@ pub fn run() -> anyhow::Result<()> {
     let open_analysis_for_menu = open_analysis.clone();
     let open_process_for_menu = open_process.clone();
     let open_settings_for_menu = open_settings.clone();
+    let open_traffic_for_menu = open_traffic.clone();
     let toggle_clean_for_menu = Rc::clone(&toggle_clean_mode);
     let quit_service_for_menu = Rc::clone(&quit_with_service);
     let sync_settings_for_menu = Rc::clone(&sync_settings_monitor);
+    let apply_layout_for_menu = Rc::clone(&apply_layout_mode);
+    let apply_autohide_for_menu = Rc::clone(&apply_autohide_prefs);
+    let autohide_for_menu = Rc::clone(&autohide_engine);
     ui.on_menu_requested(move |x: f32, y: f32| {
-        let (click_through, show_event_badge) = {
+        let (click_through, show_event_badge, layout_mode) = {
             let s = state_for_menu.lock();
-            (s.click_through, s.show_event_badge)
+            (s.click_through, s.show_event_badge, s.layout_mode)
         };
+        let autohide_enabled = autohide_for_menu.borrow().prefs().enabled;
         if let Some(ui) = weak_ui_for_menu.upgrade() {
+            if let Some((ex, ey)) = autohide_for_menu
+                .borrow_mut()
+                .set_menu_open(true, std::time::Instant::now())
+            {
+                crate::window::move_window_pos(ui.window(), ex, ey);
+            }
+            ui.set_autohide_collapsed(false);
             let allow_hide = tray_ok_for_menu.load(std::sync::atomic::Ordering::Relaxed);
             let cmd = crate::window::show_context_menu(
                 &ui,
@@ -842,7 +1157,12 @@ pub fn run() -> anyhow::Result<()> {
                 click_through,
                 allow_hide,
                 show_event_badge,
+                layout_mode,
+                autohide_enabled,
             );
+            autohide_for_menu
+                .borrow_mut()
+                .set_menu_open(false, std::time::Instant::now());
             match cmd {
                 Some(crate::window::NativeMenuCmd::ToggleCleanMode) => {
                     toggle_clean_for_menu();
@@ -871,6 +1191,33 @@ pub fn run() -> anyhow::Result<()> {
                         if show { "显示" } else { "隐藏" }
                     );
                     sync_settings_for_menu();
+                }
+                Some(crate::window::NativeMenuCmd::ToggleAutoHide) => {
+                    let mut prefs = autohide_for_menu.borrow().prefs();
+                    prefs.enabled = !prefs.enabled;
+                    log::info!(
+                        "右键菜单{}贴边自动隐藏",
+                        if prefs.enabled { "开启" } else { "关闭" }
+                    );
+                    apply_autohide_for_menu(prefs);
+                }
+                Some(crate::window::NativeMenuCmd::LayoutStandard) => {
+                    apply_layout_for_menu(skin::OverlayLayoutMode::Standard);
+                }
+                Some(crate::window::NativeMenuCmd::LayoutCompact) => {
+                    apply_layout_for_menu(skin::OverlayLayoutMode::Compact);
+                }
+                Some(crate::window::NativeMenuCmd::LayoutMicro) => {
+                    apply_layout_for_menu(skin::OverlayLayoutMode::Micro);
+                }
+                Some(crate::window::NativeMenuCmd::LayoutTwoCol) => {
+                    apply_layout_for_menu(skin::OverlayLayoutMode::TwoCol);
+                }
+                Some(crate::window::NativeMenuCmd::LayoutSingleRow) => {
+                    apply_layout_for_menu(skin::OverlayLayoutMode::SingleRow);
+                }
+                Some(crate::window::NativeMenuCmd::TrafficStats) => {
+                    open_traffic_for_menu();
                 }
                 Some(crate::window::NativeMenuCmd::ProcessList) => {
                     open_process_for_menu(None, None);
@@ -1052,16 +1399,27 @@ pub fn run() -> anyhow::Result<()> {
     };
     UI_TRAY_DISPATCH.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&drain_tray)));
 
-    // C31, C32: 电源与现代待机变化时立即更新 UI 定时器（待机停定时器、唤醒立刻恢复）并刷新设置页探针状态
+    // C31, C32, C36: 电源与现代待机变化时立即更新 UI 与贴边自动隐藏定时器（待机零唤醒、唤醒立刻恢复）
     {
         let probe_ctrl = Arc::clone(&probe_ctrl);
         let timer = Rc::clone(&timer);
         let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let autohide_for_power = Rc::clone(&autohide_engine);
+        let autohide_driver_power = Rc::clone(&autohide_driver);
         let on_power: Rc<dyn Fn()> = Rc::new(move || {
             if probe_ctrl.in_standby() {
                 timer.stop();
+                autohide_for_power.borrow_mut().set_suspended(true);
+                if let Some(drive) = autohide_driver_power.borrow().as_ref() {
+                    drive(false, false);
+                }
             } else if !probe_ctrl.is_clean_paused() {
                 timer.restart();
+                autohide_for_power.borrow_mut().set_suspended(false);
+                let keep = autohide_for_power.borrow().is_active_timer_needed();
+                if let Some(drive) = autohide_driver_power.borrow().as_ref() {
+                    drive(keep, false);
+                }
             }
             sync_settings_monitor();
         });
@@ -1112,6 +1470,10 @@ pub fn run() -> anyhow::Result<()> {
 
 
     let prof_tick = std::env::var("FIND_STUTTER_PROF").as_deref() == Ok("1");
+    let autohide_for_tick = Rc::clone(&autohide_engine);
+    let apply_autohide_for_tick = Rc::clone(&apply_autohide_out);
+    let last_peek_event_ts: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>> =
+        std::cell::Cell::new(None);
     timer.start(
         slint::TimerMode::Repeated,
         POLL_INTERVAL,
@@ -1208,11 +1570,27 @@ pub fn run() -> anyhow::Result<()> {
             let prof_c = std::time::Instant::now();
             if !paused {
                 if let Some(ui) = weak_ui.upgrade() {
-                    let mut s = state_for_tick.lock();
-                    overlay::apply_metrics(&ui, &mut s);
+                    let (alert_active, new_stutter_peek) = {
+                        let mut s = state_for_tick.lock();
+                        overlay::apply_metrics(&ui, &mut s);
 
-                    if let Some(tb) = &taskbar_for_tick {
-                        tb.apply(&s);
+                        if let Some(tb) = &taskbar_for_tick {
+                            tb.apply(&s);
+                        }
+                        let now = std::time::Instant::now();
+                        let fresh_stutter = s.is_stutter_alert_active(now)
+                            && s.last_event_at != last_peek_event_ts.get();
+                        if fresh_stutter {
+                            last_peek_event_ts.set(s.last_event_at);
+                        }
+                        (s.has_alert_for_peek(now), fresh_stutter)
+                    };
+                    if let Some(out) = autohide_for_tick.borrow_mut().on_alert_status(
+                        std::time::Instant::now(),
+                        alert_active,
+                        new_stutter_peek,
+                    ) {
+                        apply_autohide_for_tick(&ui, out);
                     }
                 }
             } else if let Some(ui) = weak_ui.upgrade() {

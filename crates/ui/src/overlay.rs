@@ -4,7 +4,7 @@ use find_stutter_core::{logger::LatestSampleSummary, StutterEvent};
 use slint::{Brush, Color, SharedString};
 
 use crate::reader::ServiceHealth;
-use crate::skin::SkinConfig;
+use crate::skin::{OverlayLayoutMode, SkinConfig};
 
 // C14: 检测到新卡顿后悬浮窗保持短暂高亮提示的时长
 const STUTTER_FLASH_DURATION: Duration = Duration::from_secs(6);
@@ -12,9 +12,175 @@ const STUTTER_FLASH_DURATION: Duration = Duration::from_secs(6);
 // C14: 仅对最近 60 秒内发生的事件触发「刚刚发生卡顿」闪动，避免历史记录误闪
 const RECENT_STUTTER_WINDOW_SECS: i64 = 60;
 
+// C34: 不同布局模式下的有效尺寸与排版参数，适配全部皮肤并保持固定宽度
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutGeometry {
+    pub width: f32,
+    pub height: f32,
+    pub edge_pad: f32,
+    pub border_radius: f32,
+    pub top_cap_height: f32,
+    pub font_size: f32,
+    pub net_font_size: f32,
+    pub prefix_size: f32,
+    pub unit_size: f32,
+    pub row_height: f32,
+    pub row_gap: f32,
+    pub col_gap: f32,
+    pub cell_pad_x: f32,
+    pub badge_w: f32,
+    pub col1_permille: i32,
+    pub col2_permille: i32,
+    pub show_today_col: bool,
+    pub single_row: bool,
+    pub cpu_label: &'static str,
+    pub mem_label: &'static str,
+    pub short_bps_unit: bool,
+    pub compact_bytes_digits: bool,
+}
+
+// C34: 按当前皮肤与所选布局模式计算固定窗口几何参数
+pub fn effective_layout_geometry(skin: &SkinConfig, mode: OverlayLayoutMode) -> LayoutGeometry {
+    match mode {
+        OverlayLayoutMode::Standard => LayoutGeometry {
+            width: skin.width,
+            height: skin.height,
+            edge_pad: skin.edge_pad.max(4.0),
+            border_radius: skin.border_radius,
+            top_cap_height: skin.top_cap_height.max(0.0),
+            font_size: skin.font_size,
+            net_font_size: (skin.font_size - 0.5).max(13.0),
+            prefix_size: 10.5,
+            unit_size: 10.0,
+            row_height: 19.0,
+            row_gap: 2.0,
+            col_gap: 4.0,
+            cell_pad_x: 2.0,
+            badge_w: 24.0,
+            col1_permille: 335,
+            col2_permille: 325,
+            show_today_col: true,
+            single_row: false,
+            cpu_label: "CPU",
+            mem_label: "内存",
+            short_bps_unit: false,
+            compact_bytes_digits: false,
+        },
+        OverlayLayoutMode::Compact => LayoutGeometry {
+            width: 206.0,
+            height: 38.0,
+            edge_pad: 5.5,
+            border_radius: skin.border_radius.min(12.0),
+            top_cap_height: if skin.top_cap_height > 0.0 {
+                (skin.top_cap_height * 0.56).min(4.5)
+            } else {
+                0.0
+            },
+            font_size: skin.font_size,
+            net_font_size: (skin.font_size - 0.5).max(13.0),
+            prefix_size: 10.0,
+            unit_size: 9.5,
+            row_height: 16.0,
+            row_gap: 1.5,
+            col_gap: 3.5,
+            cell_pad_x: 1.0,
+            badge_w: 21.0,
+            col1_permille: 345,
+            col2_permille: 295,
+            show_today_col: true,
+            single_row: false,
+            cpu_label: "CPU",
+            mem_label: "内存",
+            short_bps_unit: true,
+            compact_bytes_digits: true,
+        },
+        OverlayLayoutMode::Micro => LayoutGeometry {
+            width: 172.0,
+            height: 33.0,
+            edge_pad: 5.0,
+            border_radius: skin.border_radius.min(10.0),
+            top_cap_height: if skin.top_cap_height > 0.0 {
+                (skin.top_cap_height * 0.45).min(3.5)
+            } else {
+                0.0
+            },
+            font_size: 13.5,
+            net_font_size: 13.0,
+            prefix_size: 9.5,
+            unit_size: 9.0,
+            row_height: 14.0,
+            row_gap: 1.0,
+            col_gap: 3.5,
+            cell_pad_x: 1.0,
+            badge_w: 19.0,
+            col1_permille: 312,
+            col2_permille: 318,
+            show_today_col: true,
+            single_row: false,
+            cpu_label: "C",
+            mem_label: "M",
+            short_bps_unit: true,
+            compact_bytes_digits: true,
+        },
+        OverlayLayoutMode::TwoCol => LayoutGeometry {
+            width: 153.0,
+            height: 38.0,
+            edge_pad: 5.5,
+            border_radius: skin.border_radius.min(12.0),
+            top_cap_height: if skin.top_cap_height > 0.0 {
+                (skin.top_cap_height * 0.56).min(4.5)
+            } else {
+                0.0
+            },
+            font_size: skin.font_size,
+            net_font_size: (skin.font_size - 0.5).max(13.0),
+            prefix_size: 10.0,
+            unit_size: 9.5,
+            row_height: 16.0,
+            row_gap: 1.5,
+            col_gap: 4.0,
+            cell_pad_x: 1.0,
+            badge_w: 21.0,
+            col1_permille: 485,
+            col2_permille: 0,
+            show_today_col: false,
+            single_row: false,
+            cpu_label: "CPU",
+            mem_label: "内存",
+            short_bps_unit: true,
+            compact_bytes_digits: true,
+        },
+        OverlayLayoutMode::SingleRow => LayoutGeometry {
+            width: 254.0,
+            height: 24.0,
+            edge_pad: 6.0,
+            border_radius: skin.border_radius.min(11.0),
+            top_cap_height: 0.0,
+            font_size: 13.0,
+            net_font_size: 12.5,
+            prefix_size: 9.5,
+            unit_size: 9.0,
+            row_height: 18.0,
+            row_gap: 0.0,
+            col_gap: 4.0,
+            cell_pad_x: 1.0,
+            badge_w: 20.0,
+            col1_permille: 205,
+            col2_permille: 205,
+            show_today_col: false,
+            single_row: true,
+            cpu_label: "C",
+            mem_label: "M",
+            short_bps_unit: true,
+            compact_bytes_digits: true,
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlayState {
     skin: SkinConfig,
+    pub layout_mode: OverlayLayoutMode,
     pub last_summary: Option<LatestSampleSummary>,
     pub last_event_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_event_summary: Option<String>,
@@ -38,6 +204,7 @@ impl OverlayState {
     pub fn new(skin: SkinConfig) -> Self {
         Self {
             skin,
+            layout_mode: OverlayLayoutMode::Standard,
             last_summary: None,
             last_event_at: None,
             last_event_summary: None,
@@ -64,6 +231,29 @@ impl OverlayState {
     pub fn set_skin(&mut self, skin: SkinConfig) {
         self.skin = skin;
         self.skin_dirty = true;
+    }
+
+    // C34: 切换布局模式后标记重算几何，立即在悬浮窗生效
+    pub fn set_layout_mode(&mut self, mode: OverlayLayoutMode) {
+        if self.layout_mode != mode {
+            self.layout_mode = mode;
+            self.skin_dirty = true;
+        }
+    }
+
+    // C36: 检测当前是否处于高 CPU / 内存告警，供贴边隐藏异常探头使用
+    pub fn has_high_resource_alert(&self) -> bool {
+        self.last_summary.as_ref().is_some_and(|s| {
+            (s.cpu_usage_percent.is_finite() && s.cpu_usage_percent >= CPU_WARNING_PERCENT)
+                || (s.mem_usage_percent.is_finite() && s.mem_usage_percent >= MEM_WARNING_PERCENT)
+        })
+    }
+
+    // C36: 当前是否存在需要向用户探头提醒的异常（新卡顿、高资源负载或服务异常/暂停）
+    pub fn has_alert_for_peek(&self, now: Instant) -> bool {
+        self.is_stutter_alert_active(now)
+            || self.should_show_alert_bar()
+            || self.has_high_resource_alert()
     }
 
     pub fn update_from_poll(&mut self, poll: &crate::reader::PollResult) {
@@ -352,11 +542,13 @@ pub fn format_today_down_traffic(recv: u64) -> String {
     format!("↓{}", crate::process_list::format_bytes(recv))
 }
 
-// C26: 固定宽度下优先减少显示位数/精度，今日流量数字最多 5 个字符，实时网速最多 4 个字符
+// C26, C34: 固定宽度下优先减少显示位数/精度；紧致/微缩/两列/单行模式使用更短的 K/s、M/s 单位并限 4 字符数字
 const MAX_BYTES_DIGIT_CHARS: usize = 5;
+const MAX_BYTES_COMPACT_DIGIT_CHARS: usize = 4;
 const MAX_BPS_DIGIT_CHARS: usize = 4;
 const BYTE_UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
 const BPS_UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+const BPS_SHORT_UNITS: [&str; 5] = ["B/s", "K/s", "M/s", "G/s", "T/s"];
 
 fn format_scaled_parts(
     mut value: f64,
@@ -400,8 +592,21 @@ pub fn format_bytes_parts(bytes: u64) -> (String, String) {
     )
 }
 
+pub fn format_bytes_parts_compact(bytes: u64) -> (String, String) {
+    format_scaled_parts(
+        bytes as f64,
+        0,
+        &BYTE_UNITS,
+        MAX_BYTES_COMPACT_DIGIT_CHARS,
+    )
+}
+
 pub fn format_bps_parts(bps: u64) -> (String, String) {
     format_scaled_parts(bps as f64, 0, &BPS_UNITS, MAX_BPS_DIGIT_CHARS)
+}
+
+pub fn format_bps_parts_compact(bps: u64) -> (String, String) {
+    format_scaled_parts(bps as f64, 0, &BPS_SHORT_UNITS, MAX_BPS_DIGIT_CHARS)
 }
 
 pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
@@ -519,32 +724,68 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     let up_arrow_active = color_of(&skin.uplink_arrow_color, color_u8(0x2e, 0x85, 0x40));
     let down_arrow_active = color_of(&skin.downlink_arrow_color, color_u8(0x3b, 0x78, 0xb5));
 
+    let geom = effective_layout_geometry(skin, state.layout_mode);
     if std::mem::take(&mut state.skin_dirty) {
-        apply_skin(ui, skin, text_color, label_color, up_arrow_active, down_arrow_active);
+        apply_skin(
+            ui,
+            skin,
+            state.layout_mode,
+            &geom,
+            text_color,
+            label_color,
+            up_arrow_active,
+            down_arrow_active,
+        );
     }
     ui.set_event_color(event_count_color(state.today_event_count, muted_color));
 
-    apply_live_metrics(ui, state, text_color, muted_color, up_arrow_active, down_arrow_active);
+    apply_live_metrics(
+        ui,
+        state,
+        &geom,
+        text_color,
+        muted_color,
+        up_arrow_active,
+        down_arrow_active,
+    );
 }
 
+#[expect(clippy::too_many_arguments)]
 fn apply_skin(
     ui: &crate::Overlay,
     skin: &SkinConfig,
+    layout_mode: OverlayLayoutMode,
+    geom: &LayoutGeometry,
     text_color: Color,
     label_color: Color,
     up_arrow_active: Color,
     down_arrow_active: Color,
 ) {
-    ui.set_skin_width(skin.width);
-    ui.set_skin_height(skin.height);
+    ui.set_layout_mode(layout_mode.as_index());
+    ui.set_skin_width(geom.width);
+    ui.set_skin_height(geom.height);
     ui.set_outer_border_width(skin.outer_border_width.max(0.0));
     ui.set_outer_border_color(color_of(&skin.outer_border_color, Color::from_argb_u8(0, 0, 0, 0)));
     ui.set_outer_halo_color(color_of(&skin.outer_halo_color, color_u8(0xf7, 0xfb, 0xff)));
-    ui.set_edge_pad(skin.edge_pad.max(4.0));
-    ui.set_text_size(skin.font_size);
+    ui.set_edge_pad(geom.edge_pad);
+    ui.set_text_size(geom.font_size);
+    ui.set_net_text_size(geom.net_font_size);
+    ui.set_prefix_size(geom.prefix_size);
+    ui.set_unit_size(geom.unit_size);
+    ui.set_row_height(geom.row_height);
+    ui.set_row_gap(geom.row_gap);
+    ui.set_col_gap(geom.col_gap);
+    ui.set_cell_pad_x(geom.cell_pad_x);
+    ui.set_badge_w(geom.badge_w);
+    ui.set_col1_permille(geom.col1_permille);
+    ui.set_col2_permille(geom.col2_permille);
+    ui.set_show_today_col(geom.show_today_col);
+    ui.set_single_row(geom.single_row);
+    ui.set_cpu_label(SharedString::from(geom.cpu_label));
+    ui.set_mem_label(SharedString::from(geom.mem_label));
     ui.set_skin_bg(Brush::SolidColor(color_of(&skin.background_color, color_u8(0xea, 0xf6, 0xe8))));
     ui.set_skin_border_color(color_of(&skin.border_color, color_u8(0xb5, 0xdc, 0xb0)));
-    ui.set_skin_border_radius(skin.border_radius);
+    ui.set_skin_border_radius(geom.border_radius);
 
     ui.set_card_top(color_of(&skin.card_top, color_u8(0xf3, 0xfb, 0xf1)));
     ui.set_card_mid(color_of(&skin.card_mid, color_u8(0xe7, 0xf5, 0xe4)));
@@ -584,7 +825,7 @@ fn apply_skin(
         .as_ref()
         .and_then(crate::skin::load_skin_image);
     let top_cap_h = if top_cap.is_some() {
-        skin.top_cap_height.max(0.0)
+        geom.top_cap_height.max(0.0)
     } else {
         0.0
     };
@@ -610,6 +851,7 @@ fn apply_skin(
 fn apply_live_metrics(
     ui: &crate::Overlay,
     state: &OverlayState,
+    geom: &LayoutGeometry,
     text_color: Color,
     muted_color: Color,
     up_arrow_active: Color,
@@ -638,8 +880,16 @@ fn apply_live_metrics(
             ui.set_cpu_color(cpu_usage_color(s.cpu_usage_percent, text_color));
             ui.set_mem_color(memory_usage_color(s.mem_usage_percent, text_color));
 
-            let (send_num, send_unit) = format_bps_parts(s.net_sent_bps);
-            let (recv_num, recv_unit) = format_bps_parts(s.net_recv_bps);
+            let (send_num, send_unit) = if geom.short_bps_unit {
+                format_bps_parts_compact(s.net_sent_bps)
+            } else {
+                format_bps_parts(s.net_sent_bps)
+            };
+            let (recv_num, recv_unit) = if geom.short_bps_unit {
+                format_bps_parts_compact(s.net_recv_bps)
+            } else {
+                format_bps_parts(s.net_recv_bps)
+            };
             ui.set_net_send_value(SharedString::from(send_num));
             ui.set_net_send_unit(SharedString::from(send_unit));
             ui.set_net_recv_value(SharedString::from(recv_num));
@@ -684,8 +934,16 @@ fn apply_live_metrics(
         }
     }
 
-    let (up_num, up_unit) = format_bytes_parts(state.today_net_bytes.0);
-    let (down_num, down_unit) = format_bytes_parts(state.today_net_bytes.1);
+    let (up_num, up_unit) = if geom.compact_bytes_digits {
+        format_bytes_parts_compact(state.today_net_bytes.0)
+    } else {
+        format_bytes_parts(state.today_net_bytes.0)
+    };
+    let (down_num, down_unit) = if geom.compact_bytes_digits {
+        format_bytes_parts_compact(state.today_net_bytes.1)
+    } else {
+        format_bytes_parts(state.today_net_bytes.1)
+    };
     ui.set_net_today_up_value(SharedString::from(up_num));
     ui.set_net_today_up_unit(SharedString::from(up_unit));
     ui.set_net_today_down_value(SharedString::from(down_num));
@@ -695,7 +953,22 @@ fn apply_live_metrics(
     ui.set_net_up_tip(SharedString::from(net_up_tip));
     ui.set_net_down_tip(SharedString::from(net_down_tip));
 
-    let flash_active = state.is_stutter_alert_active(Instant::now());
+    // C34: 两列与单行模式隐藏了今日累计流量列，把今日流量摘要保留在实时网速悬停提示中
+    let live_net_tip = if !geom.show_today_col {
+        format!(
+            "点击查看实时网络占用最高的进程\n今日累计 {} / {}（右键可打开历史流量统计）",
+            format_today_up_traffic(state.today_net_bytes.0),
+            format_today_down_traffic(state.today_net_bytes.1)
+        )
+    } else {
+        "点击查看实时网络占用最高的进程".to_string()
+    };
+    ui.set_live_send_tip(SharedString::from(live_net_tip.as_str()));
+    ui.set_live_recv_tip(SharedString::from(live_net_tip));
+
+    let now = Instant::now();
+    let flash_active = state.is_stutter_alert_active(now);
+    ui.set_autohide_alert_glow(state.has_alert_for_peek(now));
     ui.set_show_event_badge(state.show_event_badge);
     ui.set_event_count_num(state.today_event_count as i32);
     ui.set_event_badge_text(SharedString::from(format_event_badge_text(
@@ -836,9 +1109,29 @@ mod tests {
         assert_eq!((num.as_str(), unit.as_str()), ("1.0", "GB/s"));
     }
 
+    fn ensure_headless_slint_platform() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::Platform;
+
+        struct HeadlessTestPlatform;
+        impl Platform for HeadlessTestPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+                win.set_size(slint::PhysicalSize::new(320, 120));
+                Ok(win)
+            }
+        }
+
+        let _ = slint::platform::set_platform(Box::new(HeadlessTestPlatform));
+    }
+
     // C19 + C26 + C27: 悬浮窗宽度固定为皮肤宽度，优先用限位数适配；仅 100% 这种无法再减位数的情况才缩字号；隐藏卡顿数字只收起它的占位
     #[test]
     fn c19_c26_c27_overlay_width_and_badge_layout() {
+        ensure_headless_slint_platform();
         let ui = crate::Overlay::new().expect("overlay");
         ui.set_skin_width(233.0);
         ui.set_edge_pad(7.0);
@@ -977,6 +1270,101 @@ mod tests {
         let hinted = format_event_badge_tip(&state, false);
         assert!(hinted.contains("高频探针：电池供电已自动暂停"));
         assert!(hinted.ends_with("点击打开卡顿分析"));
+    }
+
+    // C34: 五种布局模式均保持固定宽度、零截断，并按预期递减占地面积与保留悬停流量摘要
+    #[test]
+    fn c34_all_five_layout_modes_fixed_width_and_zero_overflow() {
+        ensure_headless_slint_platform();
+        let skin = SkinConfig::load("frost");
+        let ui = crate::Overlay::new().expect("overlay");
+
+        let mut areas = Vec::new();
+        for mode in OverlayLayoutMode::ALL {
+            let mut state = OverlayState::new(skin.clone());
+            state.set_layout_mode(mode);
+            state.show_event_badge = false;
+            state.today_net_bytes = (
+                (1.7 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (1.2 * 1024.0 * 1024.0 * 1024.0) as u64,
+            );
+            state.last_summary = Some(LatestSampleSummary {
+                timestamp: String::new(),
+                cpu_usage_percent: 44.0,
+                mem_usage_percent: 75.0,
+                mem_available_mb: 8192,
+                net_sent_bps: 121 * 1024,
+                net_recv_bps: 38 * 1024,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                gpu_usage_percent: None,
+                cpu_temp_celsius: None,
+            });
+            apply_metrics(&ui, &mut state);
+
+            let fixed_w = ui.get_card_width();
+            let fixed_h = ui.get_skin_height();
+            areas.push((mode, fixed_w, fixed_h));
+            assert!(
+                ui.get_min_fit() > 0.90,
+                "mode {:?} normal figures shrank too much: fit={}",
+                mode,
+                ui.get_min_fit()
+            );
+
+            // 切换到极限长数，窗口宽度不得变化，且不得严重缩字或溢出
+            state.today_net_bytes = (
+                (99.9 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (128.0 * 1024.0 * 1024.0 * 1024.0) as u64,
+            );
+            state.last_summary = Some(LatestSampleSummary {
+                timestamp: String::new(),
+                cpu_usage_percent: 99.0,
+                mem_usage_percent: 96.0,
+                mem_available_mb: 512,
+                net_sent_bps: 999 * 1024,
+                net_recv_bps: (88.5 * 1024.0 * 1024.0) as u64,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                gpu_usage_percent: None,
+                cpu_temp_celsius: None,
+            });
+            apply_metrics(&ui, &mut state);
+            assert_eq!(ui.get_card_width(), fixed_w, "mode {:?} widened on long figures", mode);
+            assert!(
+                ui.get_min_fit() > 0.85,
+                "mode {:?} extreme figures fit too low: {}",
+                mode,
+                ui.get_min_fit()
+            );
+
+            if matches!(mode, OverlayLayoutMode::TwoCol | OverlayLayoutMode::SingleRow) {
+                assert!(
+                    ui.get_live_send_tip().contains("今日累计"),
+                    "mode {:?} should expose today traffic in live net tooltip",
+                    mode
+                );
+            }
+            if mode == OverlayLayoutMode::Compact {
+                assert!(ui.get_text_size() >= 15.0);
+                assert_eq!(ui.get_net_send_unit().as_str(), "K/s");
+            }
+            if mode == OverlayLayoutMode::Micro {
+                assert_eq!(ui.get_cpu_label().as_str(), "C");
+                assert_eq!(ui.get_mem_label().as_str(), "M");
+            }
+            if mode == OverlayLayoutMode::SingleRow {
+                assert!(fixed_h <= 26.0, "single row should stay titlebar-slim, got {fixed_h}");
+            }
+        }
+
+        let area_of = |m: OverlayLayoutMode| {
+            let (_, w, h) = areas.iter().find(|(mode, _, _)| *mode == m).unwrap();
+            w * h
+        };
+        assert!(area_of(OverlayLayoutMode::Compact) < area_of(OverlayLayoutMode::Standard) * 0.72);
+        assert!(area_of(OverlayLayoutMode::Micro) < area_of(OverlayLayoutMode::Compact));
+        assert!(area_of(OverlayLayoutMode::TwoCol) < area_of(OverlayLayoutMode::Compact));
     }
 
 }
