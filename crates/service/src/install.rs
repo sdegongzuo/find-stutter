@@ -11,6 +11,7 @@ pub(crate) const STAGE_REPLACE_EXE: &str = "replace_exe";
 pub(crate) const STAGE_CONFIG: &str = "config";
 pub(crate) const STAGE_START: &str = "start";
 pub(crate) const STAGE_VERIFY: &str = "verify";
+pub(crate) const STAGE_COMMITTED: &str = "committed";
 pub(crate) const INSTALL_STAGES: [&str; 5] = [
     STAGE_BACKUP,
     STAGE_REPLACE_EXE,
@@ -20,11 +21,16 @@ pub(crate) const INSTALL_STAGES: [&str; 5] = [
 ];
 
 pub(crate) fn stage_rank(stage: &str) -> Option<usize> {
+    if stage == STAGE_COMMITTED {
+        return Some(INSTALL_STAGES.len());
+    }
     INSTALL_STAGES.iter().position(|s| *s == stage)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecoveryPlan {
+    // 升级已验证成功且已写入 committed：绝不回滚 EXE/SCM，只清理已确认可信的备份目录。
+    DiscardCommitted,
     // 仅完成备份，未进入 replace_exe：服务 EXE 与 SCM 尚未改动，可直接丢弃残留备份。
     DiscardUnchanged,
     // 已有旧服务且替换阶段已开始：停服后恢复备份 EXE 与旧 SCM 配置。
@@ -45,6 +51,9 @@ pub(crate) fn plan_leftover_recovery(
             "未知的安装阶段标记 {stage:?}，无法确认 EXE/SCM 一致性"
         ));
     };
+    if stage == STAGE_COMMITTED {
+        return RecoveryPlan::DiscardCommitted;
+    }
     if rank == 0 {
         return RecoveryPlan::DiscardUnchanged;
     }
@@ -57,6 +66,55 @@ pub(crate) fn plan_leftover_recovery(
         );
     }
     RecoveryPlan::RestorePrevious
+}
+
+// 写/删除/改权限类位（与 core security 的禁用写位一致）。
+const WRITE_DELETE_FORBIDDEN_MASK: u32 = 0x4000_0000
+    | 0x1000_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x0001_0000
+    | 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0010
+    | 0x0000_0040
+    | 0x0000_0100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AclAceSummary {
+    ace_type: u8,
+    mask: u32,
+    sid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AclSummary {
+    dacl_present: bool,
+    dacl_protected: bool,
+    aces: Vec<AclAceSummary>,
+}
+
+fn is_sy_or_ba_sid(sid: &str) -> bool {
+    matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+}
+
+// 备份目录/备份文件严格策略：DACL 存在且受保护，仅含 SY/BA 的允许 ACE。
+fn acl_only_sy_ba_strict(acl: &AclSummary) -> bool {
+    acl.dacl_present
+        && acl.dacl_protected
+        && acl.aces.iter().all(|ace| ace.ace_type == 0 && is_sy_or_ba_sid(&ace.sid))
+}
+
+// 专用数据目录策略：DACL 存在，且无任何不可信主体获得写入/删除/改 ACL 权限。
+fn acl_no_untrusted_write(acl: &AclSummary) -> bool {
+    if !acl.dacl_present {
+        return false;
+    }
+    acl.aces.iter().all(|ace| match ace.ace_type {
+        0 => is_sy_or_ba_sid(&ace.sid) || (ace.mask & WRITE_DELETE_FORBIDDEN_MASK) == 0,
+        1 => true, // ACCESS_DENIED_ACE 不授予写权限
+        _ => false,
+    })
 }
 
 // SDDL 权限位解析（纯字符串逻辑，便于无管理员环境单测）：非 SY/BA 的允许 ACE 不得含写权限。
@@ -190,17 +248,29 @@ mod win {
     use std::ffi::OsString;
     use std::io::Write;
     use std::time::{Duration, Instant};
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+        SE_FILE_OBJECT, SDDL_REVISION_1,
     };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SE_DACL_PROTECTED,
+    };
     use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
     };
     use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     use windows_service::service::{
-        ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
+        ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceInfo, ServiceStartType,
+        ServiceState, ServiceType,
     };
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -288,23 +358,262 @@ mod win {
         find_stutter_core::security::program_data_dir().join("install-backup")
     }
 
+    const PROTECTED_BACKUP_FILE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SecurityDescriptorGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.0.is_null() {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+    }
+
+    fn build_security_descriptor(sddl: &str) -> anyhow::Result<(PSECURITY_DESCRIPTOR, SecurityDescriptorGuard)> {
+        let sddl_w = find_stutter_core::security::wide(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )?;
+        }
+        Ok((sd, SecurityDescriptorGuard(sd)))
+    }
+
+    unsafe fn sid_string(sid: PSID) -> anyhow::Result<String> {
+        anyhow::ensure!(!sid.0.is_null(), "SID 为空");
+        unsafe {
+            let mut out = PWSTR::null();
+            ConvertSidToStringSidW(sid, &mut out)?;
+            let text = out.to_string();
+            let _ = LocalFree(Some(HLOCAL(out.0.cast())));
+            Ok(text?)
+        }
+    }
+
+    fn create_directory_protected(path: &Path, sddl: &str) -> anyhow::Result<()> {
+        let (sd, _guard) = build_security_descriptor(sddl)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let wpath = find_stutter_core::security::wide(&path.to_string_lossy());
+        let res = unsafe { CreateDirectoryW(PCWSTR(wpath.as_ptr()), Some(&sa)) };
+        if let Err(e) = res {
+            // 并发下可能已被创建；调用方随后必须做完整可信校验（重解析/owner/DACL），绝不盲信。
+            if !find_stutter_core::security::path_exists_no_follow(path)? {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn open_no_follow_handle(path: &Path, is_dir: bool) -> anyhow::Result<HandleGuard> {
+        let wpath = find_stutter_core::security::wide(&path.to_string_lossy());
+        let flags = if is_dir {
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                0x80 | 0x0002_0000, // FILE_READ_ATTRIBUTES | READ_CONTROL
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        }
+        .map_err(|e| anyhow::anyhow!("按非重解析方式打开 {} 失败: {e}", path.display()))?;
+        Ok(HandleGuard(h))
+    }
+
+    fn handle_acl_summary(h: HANDLE, path: &Path) -> anyhow::Result<(String, AclSummary)> {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        anyhow::ensure!(err.0 == 0, "读取安全描述符失败 {}: {}", path.display(), err.0);
+        let _guard = SecurityDescriptorGuard(sd);
+        let owner_sid = unsafe { sid_string(owner)? };
+
+        let mut present = windows::core::BOOL(0);
+        let mut dacl: *mut windows::Win32::Security::ACL = std::ptr::null_mut();
+        let mut defaulted = windows::core::BOOL(0);
+        unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)? };
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision)? };
+        let dacl_protected = control & SE_DACL_PROTECTED.0 != 0;
+
+        let mut aces = Vec::new();
+        if present.as_bool() && !dacl.is_null() {
+            let count = unsafe { (*dacl).AceCount as u32 };
+            for idx in 0..count {
+                let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                unsafe { GetAce(dacl, idx, &mut ace_ptr)? };
+                anyhow::ensure!(!ace_ptr.is_null(), "GetAce 返回空指针: {}", path.display());
+                let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+                let ace_type = header.AceType;
+                if ace_type == 0 || ace_type == 1 {
+                    let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                    let sid_ptr = PSID(std::ptr::addr_of!(ace.SidStart) as *mut std::ffi::c_void);
+                    let sid = unsafe { sid_string(sid_ptr)? };
+                    aces.push(AclAceSummary { ace_type, mask: ace.Mask, sid });
+                } else {
+                    aces.push(AclAceSummary { ace_type, mask: 0, sid: String::new() });
+                }
+            }
+        }
+        Ok((owner_sid, AclSummary {
+            dacl_present: present.as_bool(),
+            dacl_protected,
+            aces,
+        }))
+    }
+
+    fn verify_handle_common(h: HANDLE, path: &Path, want_dir: bool) -> anyhow::Result<(String, AclSummary)> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(h, &mut info)? };
+        anyhow::ensure!(
+            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "拒绝重解析点 {}",
+            path.display()
+        );
+        if want_dir {
+            anyhow::ensure!(
+                info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+                "路径不是目录: {}",
+                path.display()
+            );
+        } else {
+            anyhow::ensure!(
+                info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && info.nNumberOfLinks == 1,
+                "文件不是普通文件或存在多个硬链接 (links={}) {}",
+                info.nNumberOfLinks,
+                path.display()
+            );
+        }
+        handle_acl_summary(h, path)
+    }
+
+    // 备份子目录：非重解析目录、owner 为 SY/BA、DACL 受保护且仅允许 SY/BA（绝不在校验前改 ACL）。
+    fn verify_backup_dir_trusted(path: &Path) -> anyhow::Result<()> {
+        let h = open_no_follow_handle(path, true)?;
+        let (owner, acl) = verify_handle_common(h.0, path, true)?;
+        anyhow::ensure!(is_sy_or_ba_sid(&owner), "目录所有者不是 SY/BA（{owner}）: {}", path.display());
+        anyhow::ensure!(acl_only_sy_ba_strict(&acl), "目录 DACL 非受保护或含非 SY/BA ACE: {}", path.display());
+        Ok(())
+    }
+
+    // 备份文件：普通文件、非重解析点、单硬链接、owner SY/BA、DACL 受保护且仅 SY/BA。
+    fn verify_backup_file_trusted(path: &Path) -> anyhow::Result<()> {
+        let h = open_no_follow_handle(path, false)?;
+        let (owner, acl) = verify_handle_common(h.0, path, false)?;
+        anyhow::ensure!(is_sy_or_ba_sid(&owner), "文件所有者不是 SY/BA（{owner}）: {}", path.display());
+        anyhow::ensure!(acl_only_sy_ba_strict(&acl), "文件 DACL 非受保护或含非 SY/BA ACE: {}", path.display());
+        Ok(())
+    }
+
+    // 专用数据目录：非重解析目录、owner SY/BA、DACL 不含不可信主体写权限（可选要求 DACL 已受保护）。
+    fn verify_data_dir_trusted(path: &Path, require_protected_dacl: bool) -> anyhow::Result<()> {
+        let h = open_no_follow_handle(path, true)?;
+        let (owner, acl) = verify_handle_common(h.0, path, true)?;
+        anyhow::ensure!(is_sy_or_ba_sid(&owner), "目录所有者不是 SY/BA（{owner}）: {}", path.display());
+        anyhow::ensure!(acl_no_untrusted_write(&acl), "目录 DACL 允许非特权主体写入: {}", path.display());
+        if require_protected_dacl {
+            anyhow::ensure!(acl.dacl_protected, "目录 DACL 未受保护（继承未关闭）: {}", path.display());
+        }
+        Ok(())
+    }
+
+    // C1：安装入口最先执行——先创建/核验固定专用目录信任状态，之后才可兼容性读取或枚举备份。
+    fn ensure_program_data_dir_trusted() -> anyhow::Result<PathBuf> {
+        use std::os::windows::fs::MetadataExt;
+        let base = find_stutter_core::security::program_data_dir();
+        if let Some(parent) = base.parent() {
+            let m = std::fs::symlink_metadata(parent)
+                .map_err(|e| anyhow::anyhow!("专用目录父路径不可读 {}: {e}", parent.display()))?;
+            anyhow::ensure!(
+                m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                "专用目录父路径不是非重解析目录: {}",
+                parent.display()
+            );
+        }
+        if find_stutter_core::security::path_exists_no_follow(&base)? {
+            verify_data_dir_trusted(&base, false)?;
+        } else {
+            create_directory_protected(&base, PROTECTED_BACKUP_DIR_SDDL)?;
+            verify_data_dir_trusted(&base, true)?;
+        }
+        Ok(base)
+    }
+
     fn atomic_write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        use std::os::windows::io::FromRawHandle;
         let parent = path.parent().ok_or_else(|| anyhow::anyhow!("路径缺少父目录: {}", path.display()))?;
         let tmp = parent.join(format!(".atomic-{}.tmp", unique_token()));
         let write_res = (|| -> anyhow::Result<()> {
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            // C1: 临时文件创建即带受保护 SY/BA DACL，避免落盘或 MoveFile 窗口内继承出非预期 ACL。
+            let (sd, _sd_guard) = build_security_descriptor(PROTECTED_BACKUP_FILE_SDDL)?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let wtmp_create = find_stutter_core::security::wide(&tmp.to_string_lossy());
+            let h = unsafe {
+                CreateFileW(
+                    PCWSTR(wtmp_create.as_ptr()),
+                    0x4000_0000, // GENERIC_WRITE
+                    FILE_SHARE_READ,
+                    Some(&sa),
+                    CREATE_NEW,
+                    FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+                    None,
+                )
+            }?;
+            let mut f = unsafe { std::fs::File::from_raw_handle(h.0) };
             f.write_all(bytes)?;
             f.sync_all()?;
             drop(f);
             unsafe {
-                let wtmp = find_stutter_core::security::wide(&tmp.to_string_lossy());
                 let wpath = find_stutter_core::security::wide(&path.to_string_lossy());
                 MoveFileExW(
-                    windows::core::PCWSTR(wtmp.as_ptr()),
-                    windows::core::PCWSTR(wpath.as_ptr()),
+                    PCWSTR(wtmp_create.as_ptr()),
+                    PCWSTR(wpath.as_ptr()),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                 )?;
             }
+            find_stutter_core::security::set_dacl_sddl(path, PROTECTED_BACKUP_FILE_SDDL)?;
+            verify_backup_file_trusted(path)?;
             Ok(())
         })();
         if write_res.is_err() {
@@ -323,9 +632,19 @@ mod win {
     }
 
     fn replace_exe_atomic(src: &Path, dst: &Path) -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
         let parent = dst.parent().filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| anyhow::anyhow!("目标 EXE 缺少目录: {}", dst.display()))?;
-        std::fs::create_dir_all(parent)?;
+        if find_stutter_core::security::path_exists_no_follow(parent)? {
+            let m = std::fs::symlink_metadata(parent)?;
+            anyhow::ensure!(
+                m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                "目标 EXE 父目录不是非重解析目录: {}",
+                parent.display()
+            );
+        } else {
+            create_directory_protected(parent, PROTECTED_BACKUP_DIR_SDDL)?;
+        }
         let tmp = parent.join(format!(".find-stutter-service-{}.tmp", unique_token()));
         let res = (|| -> anyhow::Result<()> {
             let mut input = std::fs::File::open(src)?;
@@ -418,7 +737,10 @@ mod win {
         account_name: Option<String>,
         was_running: bool,
         had_existing_service: bool,
+        #[serde(default)]
         target_exe: String,
+        #[serde(default)]
+        dependencies: Vec<String>,
     }
 
     fn backup_exe_path(backup_dir: &Path) -> PathBuf {
@@ -432,6 +754,7 @@ mod win {
         } else {
             (PathBuf::from(&meta.executable_path), meta.launch_arguments.iter().map(OsString::from).collect())
         };
+        anyhow::ensure!(!exe.as_os_str().is_empty(), "备份元数据缺少旧服务 EXE 路径");
         Ok(ServiceInfo {
             name: SERVICE_NAME.into(),
             display_name: OsString::from(&meta.display_name),
@@ -444,7 +767,11 @@ mod win {
             error_control: ServiceErrorControl::from_raw(meta.error_control_raw).unwrap_or(ServiceErrorControl::Normal),
             executable_path: exe,
             launch_arguments: launch_args,
-            dependencies: vec![],
+            dependencies: meta
+                .dependencies
+                .iter()
+                .map(|d| ServiceDependency::from_system_identifier(OsString::from(d)))
+                .collect(),
             account_name: meta.account_name.clone().map(OsString::from),
             account_password: None,
         })
@@ -530,10 +857,9 @@ mod win {
         Ok(snap.pid)
     }
 
-    fn cleanup_failed_first_install(
-        manager: &ServiceManager,
-        target_exe: &Path,
-    ) -> anyhow::Result<()> {
+    // 首装清理只允许删除固定服务副本路径，且必须是非重解析普通文件；绝不采用 meta.target_exe。
+    fn cleanup_failed_first_install(manager: &ServiceManager) -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
         let mut errs: Vec<String> = Vec::new();
         {
             match manager.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE) {
@@ -564,10 +890,17 @@ mod win {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        if target_exe.exists()
-            && let Err(e) = std::fs::remove_file(target_exe)
-        {
-            errs.push(format!("删除新服务 EXE 失败，残留路径 {}: {e}", target_exe.display()));
+        let target_exe = find_stutter_core::elevate::service_copy_path();
+        match std::fs::symlink_metadata(&target_exe) {
+            Ok(m) => {
+                if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    errs.push(format!("固定服务 EXE 不是非重解析普通文件，拒绝删除: {}", target_exe.display()));
+                } else if let Err(e) = std::fs::remove_file(&target_exe) {
+                    errs.push(format!("删除新服务 EXE 失败，残留路径 {}: {e}", target_exe.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errs.push(format!("读取固定服务 EXE 状态失败 {}: {e}", target_exe.display())),
         }
         if errs.is_empty() {
             Ok(())
@@ -581,20 +914,34 @@ mod win {
         backup_dir: &Path,
         target_db: &Path,
     ) -> anyhow::Result<()> {
-        let meta: BackupMeta = serde_json::from_slice(
-            &std::fs::read(backup_dir.join("meta.json"))?,
-        )?;
+        // 回滚前再次校验备份目录与元数据文件可信性（不通过事后重刷 ACL 洗白）。
+        verify_backup_dir_trusted(backup_dir)
+            .map_err(|e| anyhow::anyhow!("回滚备份目录不可信，拒绝回滚 {}: {e:#}", backup_dir.display()))?;
+        let meta_path = backup_dir.join("meta.json");
+        verify_backup_file_trusted(&meta_path)
+            .map_err(|e| anyhow::anyhow!("回滚 meta.json 不可信，拒绝回滚 {}: {e:#}", meta_path.display()))?;
+        let meta: BackupMeta = serde_json::from_slice(&std::fs::read(&meta_path)?)?;
+        let target_exe = find_stutter_core::elevate::service_copy_path();
+        anyhow::ensure!(
+            meta.target_exe.is_empty()
+                || find_stutter_core::security::paths_eq_ci(Path::new(&meta.target_exe), &target_exe),
+            "备份 meta.target_exe 与固定服务副本路径不一致，视为不可信记录（拒绝回滚，备份保留在 {}）",
+            backup_dir.display()
+        );
         let backup_exe = backup_exe_path(backup_dir);
-        let target_exe = PathBuf::from(&meta.target_exe);
 
         // a) 停止服务并确认 SCM Stopped（超时不继续覆盖文件，句柄确认状态后才释放）。
         let existing_svc = open_service_opt(manager)?;
-        if let Some(svc) = &existing_svc {
-            stop_service_and_wait(svc, Duration::from_secs(20))?;
-        }
 
         if meta.had_existing_service {
-            // b) 先验证备份哈希，复制到目标目录随机临时文件后 MoveFileExW 原子替换目标 EXE。
+            let Some(svc) = existing_svc.as_ref() else {
+                anyhow::bail!("旧服务注册不存在，拒绝盲目恢复固定 EXE/SCM；备份保留在 {}", backup_dir.display());
+            };
+            stop_service_and_wait(svc, Duration::from_secs(20))?;
+            if find_stutter_core::security::path_exists_no_follow(&backup_exe)? {
+                verify_backup_file_trusted(&backup_exe)
+                    .map_err(|e| anyhow::anyhow!("备份 EXE 不可信，拒绝覆盖: {e:#}"))?;
+            }
             anyhow::ensure!(backup_exe.exists(), "回滚备份 EXE 不存在: {}", backup_exe.display());
             let backup_hash = sha256_hex_file(&backup_exe)?;
             anyhow::ensure!(backup_hash == meta.old_exe_sha256, "备份 EXE 哈希与 meta 不符，拒绝覆盖目标 EXE");
@@ -602,85 +949,140 @@ mod win {
                 anyhow::anyhow!("回滚步骤 b（恢复旧 EXE）失败：{e:#}；未替换成功或状态不确定，备份保留在 {}", backup_dir.display())
             })?;
 
-            // c) 恢复旧 SCM 配置，失败立即 Err 且写清当前恢复进度与备份目录。
+            // c) 防安全降级评估必须先于把旧 SCM 配置恢复为 AutoStart。
             let restored_info = build_restored_service_info(&meta)?;
-            let Some(svc) = existing_svc.as_ref() else {
-                anyhow::bail!("回滚步骤 c 失败：EXE 已恢复旧版到 {}，但服务注册不存在，无法恢复 SCM 配置；备份保留在 {}", target_exe.display(), backup_dir.display());
-            };
-            let change_res = (|| -> anyhow::Result<()> {
-                if test_fail_hook("FIND_STUTTER_TEST_FAIL_ROLLBACK") {
-                    anyhow::bail!("测试注入回滚 change_config 故障 (FIND_STUTTER_TEST_FAIL_ROLLBACK=1)");
+            match old_service_safe_to_restart(&meta) {
+                Err(se) => {
+                    let mut disabled_info = restored_info.clone();
+                    disabled_info.start_type = ServiceStartType::Disabled;
+                    let disable_res = svc.change_config(&disabled_info).map_err(|e| e.to_string());
+                    match &disable_res {
+                        Ok(()) => {
+                            if let Err(ve) = verify_restored_scm_config(svc, &disabled_info) {
+                                anyhow::bail!(
+                                    "旧版本不满足安全底线（{se:#}）；禁用旧服务后 SCM 核对失败（{ve:#}），服务保持 Stopped，备份保留在 {}",
+                                    backup_dir.display()
+                                );
+                            }
+                        }
+                        Err(de) => {
+                            anyhow::bail!(
+                                "旧版本不满足安全底线（{se:#}）；且将 SCM 设为 Disabled 失败（{de}），服务保持 Stopped，备份保留在 {}",
+                                backup_dir.display()
+                            );
+                        }
+                    }
+                    anyhow::bail!(
+                        "旧版本不满足当前安全底线（{se:#}），禁止恢复自动启动；已恢复旧 EXE 并将旧 SCM 设为 Disabled，服务保持 Stopped；备份保留在 {}",
+                        backup_dir.display()
+                    );
                 }
-                svc.change_config(&restored_info)?;
-                ensure_failure_recovery(svc);
-                Ok(())
-            })();
-            if let Err(e) = change_res {
-                anyhow::bail!(
-                    "回滚步骤 c 失败：旧 EXE 已恢复到 {}，但旧 SCM 配置恢复失败（{e:#}）；备份保留在 {}，请手动 sc config 恢复或处理后备份再恢复",
-                    target_exe.display(),
-                    backup_dir.display()
-                );
-            }
-
-            // d) 仅在旧版本满足安全底线时自动重新拉起并验证；否则保持停止并保留备份返回 Err。
-            if meta.was_running {
-                let old_exe = match old_service_safe_to_restart(&meta) {
-                    Ok(p) => p,
-                    Err(se) => {
+                Ok(old_exe) => {
+                    let change_res = (|| -> anyhow::Result<()> {
+                        if test_fail_hook("FIND_STUTTER_TEST_FAIL_ROLLBACK") {
+                            anyhow::bail!("测试注入回滚 change_config 故障 (FIND_STUTTER_TEST_FAIL_ROLLBACK=1)");
+                        }
+                        svc.change_config(&restored_info)?;
+                        ensure_failure_recovery(svc);
+                        Ok(())
+                    })();
+                    if let Err(e) = change_res {
                         anyhow::bail!(
-                            "旧版本不满足当前安全底线（{se:#}），未自动重新运行；EXE 已恢复旧版且 SCM 配置已恢复，服务保持停止；备份保留在 {}",
+                            "回滚步骤 c 失败：旧 EXE 已恢复到 {}，但旧 SCM 配置恢复失败（{e:#}）；备份保留在 {}，请手动 sc config 恢复或处理后备份再恢复",
+                            target_exe.display(),
                             backup_dir.display()
                         );
                     }
-                };
-                svc.start(&[] as &[&str]).map_err(|e| {
-                    anyhow::anyhow!("回滚步骤 d 启动旧服务失败：{e}；备份保留在 {}", backup_dir.display())
-                })?;
-                let deadline = Instant::now() + Duration::from_secs(30);
-                loop {
-                    let v = find_stutter_core::service_check::verify_service_running(&old_exe, target_db)
-                        .or_else(|e| {
-                            // 极老版本可能没有 instance 心跳列：10s 后允许 SCM Running+路径+SYSTEM 基础校验兜底
-                            if Instant::now() >= deadline - Duration::from_secs(20) {
-                                verify_service_basic_running(&old_exe)
-                            } else {
-                                Err(e)
+                    verify_restored_scm_config(svc, &restored_info).map_err(|e| {
+                        anyhow::anyhow!(
+                            "回滚后 SCM 配置核对失败（{e:#}）；服务未重新启动，备份保留在 {}",
+                            backup_dir.display()
+                        )
+                    })?;
+
+                    // d) 安全底线通过后才允许拉起旧服务并验证。
+                    if meta.was_running {
+                        svc.start(&[] as &[&str]).map_err(|e| {
+                            anyhow::anyhow!("回滚步骤 d 启动旧服务失败：{e}；备份保留在 {}", backup_dir.display())
+                        })?;
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        loop {
+                            let v = find_stutter_core::service_check::verify_service_running(&old_exe, target_db)
+                                .or_else(|e| {
+                                    // 极老版本可能没有 instance 心跳列：10s 后允许 SCM Running+路径+SYSTEM 基础校验兜底
+                                    if Instant::now() >= deadline - Duration::from_secs(20) {
+                                        verify_service_basic_running(&old_exe)
+                                    } else {
+                                        Err(e)
+                                    }
+                                });
+                            if let Err(e) = v
+                                && Instant::now() >= deadline
+                            {
+                                anyhow::bail!("回滚后旧服务未通过运行验证（{e}）；备份保留在 {}", backup_dir.display());
                             }
-                        });
-                    if let Err(e) = v {
-                        if Instant::now() >= deadline {
-                            anyhow::bail!("回滚后旧服务未通过运行验证（{e}）；备份保留在 {}", backup_dir.display());
+                            std::thread::sleep(Duration::from_millis(500));
                         }
-                    } else {
-                        break;
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    drop(existing_svc);
+                    std::fs::remove_dir_all(backup_dir)?;
+                    Ok(())
                 }
             }
-            drop(existing_svc);
-            std::fs::remove_dir_all(backup_dir)?;
-            Ok(())
         } else {
+            if find_stutter_core::security::path_exists_no_follow(&backup_exe)? {
+                verify_backup_file_trusted(&backup_exe)?;
+            }
             drop(existing_svc);
-            cleanup_failed_first_install(manager, &target_exe)?;
-            let _ = std::fs::remove_dir_all(backup_dir);
+            cleanup_failed_first_install(manager)?;
+            std::fs::remove_dir_all(backup_dir)?;
             Ok(())
         }
     }
 
+    fn verify_restored_scm_config(
+        svc: &windows_service::service::Service,
+        expected: &ServiceInfo,
+    ) -> anyhow::Result<()> {
+        let cfg = svc.query_config()?;
+        let tokens = find_stutter_core::service_check::parse_command_line(&cfg.executable_path.to_string_lossy());
+        let actual_exe = tokens.first().map(PathBuf::from).unwrap_or_default();
+        anyhow::ensure!(
+            find_stutter_core::security::paths_eq_ci(&actual_exe, &expected.executable_path),
+            "SCM PathName 不一致: 期望 {} 实际 {}",
+            expected.executable_path.display(),
+            actual_exe.display()
+        );
+        anyhow::ensure!(cfg.start_type == expected.start_type, "SCM StartType 恢复不一致");
+        anyhow::ensure!(cfg.service_type == expected.service_type, "SCM ServiceType 恢复不一致");
+        anyhow::ensure!(cfg.dependencies == expected.dependencies, "SCM Dependencies 恢复不一致");
+        Ok(())
+    }
+
     pub fn recover_leftover_backups(manager: &ServiceManager) -> anyhow::Result<()> {
+        // C1: 必须先确认固定专用目录可信，再读取库/枚举任何备份子目录。
+        ensure_program_data_dir_trusted()?;
         let root = install_backup_root();
-        if !root.exists() {
+        if !find_stutter_core::security::path_exists_no_follow(&root)? {
             return Ok(());
         }
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.is_dir())
-            .collect();
+        verify_backup_dir_trusted(&root).map_err(|e| {
+            anyhow::anyhow!("备份根目录不可信，拒绝枚举或恢复 {}（未改 ACL，保留现场）: {e:#}", root.display())
+        })?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&root)? {
+            dirs.push(entry?.path());
+        }
         dirs.sort();
         for dir in dirs {
+            // 枚举到任何条目后，读取 meta/stage/备份 EXE 之前先验证目录与文件本身可信；失败保留现场并返回 Err。
+            verify_backup_dir_trusted(&dir).map_err(|e| {
+                anyhow::anyhow!("遗留备份条目不是可信目录，已保留现场且未执行任何恢复/删除 {}: {e:#}", dir.display())
+            })?;
             let meta_path = dir.join("meta.json");
+            verify_backup_file_trusted(&meta_path).map_err(|e| {
+                anyhow::anyhow!("遗留备份 meta.json 不可信，已保留现场且未读取/回滚 {}: {e:#}", meta_path.display())
+            })?;
             let meta_res: anyhow::Result<BackupMeta> = (|| {
                 Ok(serde_json::from_slice(&std::fs::read(&meta_path)?)?)
             })();
@@ -692,19 +1094,51 @@ mod win {
                     dir.join("find-stutter-service.exe").display()
                 ),
             };
-            let stage = read_stage(&dir).unwrap_or_default();
+            let fixed_exe = find_stutter_core::elevate::service_copy_path();
+            if !meta.target_exe.is_empty()
+                && !find_stutter_core::security::paths_eq_ci(Path::new(&meta.target_exe), &fixed_exe)
+            {
+                anyhow::bail!(
+                    "遗留备份 meta.target_exe（{}）与固定服务副本路径（{}）不一致，视为不可信记录；已保留现场且未执行任何替换/删除: {}",
+                    meta.target_exe,
+                    fixed_exe.display(),
+                    dir.display()
+                );
+            }
+            let stage_path = dir.join("stage.txt");
+            if !find_stutter_core::security::path_exists_no_follow(&stage_path)? {
+                anyhow::bail!(
+                    "遗留备份缺少 stage.txt，无法确认安装阶段；绝不盲删或盲目回滚，已保留现场 {}: {}",
+                    dir.display(),
+                    stage_path.display()
+                );
+            }
+            verify_backup_file_trusted(&stage_path).map_err(|e| {
+                anyhow::anyhow!("遗留备份 stage.txt 不可信，已保留现场 {}: {e:#}", stage_path.display())
+            })?;
+            let stage = read_stage(&dir).map_err(|e| {
+                anyhow::anyhow!("读取遗留备份 stage.txt 失败，已保留现场 {}: {e:#}", stage_path.display())
+            })?;
             let bexe = backup_exe_path(&dir);
-            match plan_leftover_recovery(meta.had_existing_service, &stage, bexe.exists()) {
+            let bexe_exists = find_stutter_core::security::path_exists_no_follow(&bexe)?;
+            if bexe_exists {
+                verify_backup_file_trusted(&bexe).map_err(|e| {
+                    anyhow::anyhow!("遗留备份 EXE 不可信，已保留现场且未执行恢复/删除 {}: {e:#}", bexe.display())
+                })?;
+            }
+            match plan_leftover_recovery(meta.had_existing_service, &stage, bexe_exists) {
+                RecoveryPlan::DiscardCommitted => {
+                    log::info!("升级已提交（committed），仅清理可信备份目录 {}", dir.display());
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        log::warn!("清理已提交升级的可信备份目录失败（不影响已升级系统）{}: {e}", dir.display());
+                    }
+                }
                 RecoveryPlan::DiscardUnchanged => {
-                    log::info!("清理尚未改动 EXE 的遗留备份 {}", dir.display());
+                    log::info!("清理尚未改动 EXE/SCM 的 stage=backup 遗留备份（不触碰运行中服务） {}", dir.display());
                     std::fs::remove_dir_all(&dir)?;
                 }
                 RecoveryPlan::RestorePrevious => {
                     log::warn!("恢复中断的安装备份 {}（阶段 {stage}）", dir.display());
-                    if let Some(svc) = open_service_opt(manager)? {
-                        stop_service_and_wait(&svc, Duration::from_secs(20))?;
-                        drop(svc);
-                    }
                     execute_rollback_locked(manager, &dir, &find_stutter_core::security::default_db_path())
                         .map_err(|e| anyhow::anyhow!("遗留安装崩溃恢复失败（备份保留在 {}）：{e:#}", dir.display()))?;
                 }
@@ -724,10 +1158,32 @@ mod win {
         Ok(())
     }
 
+    // P1-1/C28：从 program_data_dir() 逐级核验或带保护 SD 创建目录链，绝不裸 create_dir_all 或预建库文件。
     fn prepare_owner_and_db_dir(target_db: &Path, owner_sid: Option<&str>) -> anyhow::Result<()> {
+        let base = ensure_program_data_dir_trusted()?;
         let dir = target_db.parent().ok_or_else(|| anyhow::anyhow!("固定库缺少父目录"))?;
-        std::fs::create_dir_all(dir)?;
-        find_stutter_core::security::set_dacl_sddl(dir, "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)")?;
+        let mut chain = Vec::new();
+        let mut cur = dir;
+        loop {
+            chain.push(cur.to_path_buf());
+            if find_stutter_core::security::paths_eq_ci(cur, &base) {
+                break;
+            }
+            cur = cur.parent().ok_or_else(|| {
+                anyhow::anyhow!("数据库目录链无法回溯到专用目录 {}: {}", base.display(), dir.display())
+            })?;
+            anyhow::ensure!(chain.len() < 32, "专用目录链层级异常: {}", dir.display());
+        }
+        chain.reverse();
+        for p in &chain {
+            if find_stutter_core::security::path_exists_no_follow(p)? {
+                verify_data_dir_trusted(p, false)?;
+            } else {
+                create_directory_protected(p, PROTECTED_BACKUP_DIR_SDDL)?;
+                verify_data_dir_trusted(p, true)?;
+            }
+        }
+        find_stutter_core::security::set_dacl_sddl(dir, PROTECTED_BACKUP_DIR_SDDL)?;
         let existing_owner = find_stutter_core::security::read_service_owner_sid(target_db)?;
         if existing_owner.is_none() {
             if let Some(sid) = owner_sid.filter(|s| !s.trim().is_empty()) {
@@ -771,20 +1227,22 @@ mod win {
         owner_sid: Option<&str>,
     ) -> anyhow::Result<Option<PathBuf>> {
         let _mutex = acquire_install_mutex()?;
-        let target_db = find_stutter_core::security::default_db_path();
-
-        // C28：schema 兼容只读前置检查在任何 EXE/SCM 变更之前执行。
-        find_stutter_core::service_check::check_service_db_compatible(&target_db)?;
+        // C1/P0-1：最先以受保护方式创建/核验固定专用目录信任状态，之后才做兼容性读取与遗留备份恢复。
+        ensure_program_data_dir_trusted()?;
 
         let manager = ServiceManager::local_computer(
             None::<&str>,
             ServiceManagerAccess::CREATE_SERVICE | ServiceManagerAccess::CONNECT,
         )?;
 
-        // 崩溃恢复：先处理上次中断遗留的备份/阶段标记，再开始本次安装。
+        // 崩溃恢复：处理上次中断遗留的备份/阶段标记（内部同样先核验固定目录与备份可信性）。
         recover_leftover_backups(&manager)?;
 
-        let exe_path = crate::service_copy_path();
+        let target_db = find_stutter_core::security::default_db_path();
+        // C28：schema 兼容只读前置检查在任何 EXE/SCM 变更之前执行。
+        find_stutter_core::service_check::check_service_db_compatible(&target_db)?;
+
+        let exe_path = find_stutter_core::elevate::service_copy_path();
         let existing = open_service_opt(&manager)?;
         let had_existing_service = existing.is_some();
         let previous_path = existing
@@ -813,20 +1271,17 @@ mod win {
         }
         let was_running = matches!(state, Some(ServiceState::Running));
 
-        // 停旧服务并确认 Stopped（未停成功不进入替换）。
-        if let Some(svc) = existing.as_ref() {
-            stop_service_and_wait(svc, Duration::from_secs(25)).map_err(|e| {
-                anyhow::anyhow!("旧服务未停止，无法安全升级（未替换 EXE/SCM）: {e:#}")
-            })?;
-        }
-
-        // 在受保护目录创建唯一子目录备份旧 EXE 与 meta。
+        // P1-2：先完整完成备份（受保护目录、旧 EXE 拷贝+哈希、meta.json 与 stage=backup 原子落盘并 fsync），再停服。
         let root = install_backup_root();
-        std::fs::create_dir_all(&root)?;
-        find_stutter_core::security::set_dacl_sddl(&root, PROTECTED_BACKUP_DIR_SDDL)?;
+        if !find_stutter_core::security::path_exists_no_follow(&root)? {
+            create_directory_protected(&root, PROTECTED_BACKUP_DIR_SDDL)?;
+        }
+        verify_backup_dir_trusted(&root).map_err(|e| {
+            anyhow::anyhow!("安装备份根目录不可信，拒绝备份或升级（未停服）{}: {e:#}", root.display())
+        })?;
         let backup_dir = root.join(format!("{}-{}", chrono::Utc::now().timestamp_millis(), unique_token()));
-        std::fs::create_dir_all(&backup_dir)?;
-        find_stutter_core::security::set_dacl_sddl(&backup_dir, PROTECTED_BACKUP_DIR_SDDL)?;
+        create_directory_protected(&backup_dir, PROTECTED_BACKUP_DIR_SDDL)?;
+        verify_backup_dir_trusted(&backup_dir)?;
 
         let src_backup_candidate = old_line.as_deref().map(|l| {
             let toks = find_stutter_core::service_check::parse_command_line(l);
@@ -841,6 +1296,8 @@ mod win {
                 let be = backup_exe_path(&backup_dir);
                 std::fs::copy(copy_src, &be)?;
                 old_sha = sha256_hex_file(&be)?;
+                find_stutter_core::security::set_dacl_sddl(&be, PROTECTED_BACKUP_FILE_SDDL)?;
+                verify_backup_file_trusted(&be)?;
             }
             let cfg = old_cfg_info.as_ref();
             let meta = BackupMeta {
@@ -859,6 +1316,9 @@ mod win {
                 was_running,
                 had_existing_service,
                 target_exe: exe_path.to_string_lossy().into_owned(),
+                dependencies: cfg
+                    .map(|c| c.dependencies.iter().map(|d| d.to_system_identifier().to_string_lossy().into_owned()).collect())
+                    .unwrap_or_default(),
             };
             let meta_bytes = serde_json::to_vec_pretty(&meta)?;
             atomic_write_file(&backup_dir.join("meta.json"), &meta_bytes)?;
@@ -866,14 +1326,32 @@ mod win {
             Ok(meta)
         })();
         if let Err(e) = backup_res {
-            let _ = std::fs::remove_dir_all(&backup_dir);
-            return Err(anyhow::anyhow!("创建服务升级备份失败（未替换 EXE/SCM）: {e:#}"));
+            if let Err(re) = std::fs::remove_dir_all(&backup_dir) {
+                log::warn!("备份失败后清理本次备份目录失败 {}: {re}", backup_dir.display());
+            }
+            return Err(anyhow::anyhow!("创建服务升级备份失败（旧服务运行状态未改动，未替换 EXE/SCM）: {e:#}"));
+        }
+
+        // 固定库目录准备同样在停服前完成；失败仅清理 stage=backup 备份并返回 Err，不影响运行中的旧服务。
+        if let Err(e) = prepare_owner_and_db_dir(&target_db, owner_sid) {
+            if let Err(re) = std::fs::remove_dir_all(&backup_dir) {
+                log::warn!("清理未使用备份目录失败 {}: {re}", backup_dir.display());
+            }
+            return Err(anyhow::anyhow!("准备受保护固定库目录失败（未停服、未替换 EXE/SCM）: {e:#}"));
+        }
+
+        // 备份完整落盘且库目录就绪后才停旧服务并确认 Stopped（未停成功不进入替换）。
+        if let Some(svc) = existing.as_ref()
+            && let Err(e) = stop_service_and_wait(svc, Duration::from_secs(25))
+        {
+            if let Err(re) = std::fs::remove_dir_all(&backup_dir) {
+                log::warn!("停服失败后清理 stage=backup 备份目录失败 {}: {re}", backup_dir.display());
+            }
+            return Err(anyhow::anyhow!("旧服务未停止，无法安全升级（未替换 EXE/SCM）: {e:#}"));
         }
 
         let info = build_new_service_info(&exe_path, launch_args);
         let outcome: anyhow::Result<Option<PathBuf>> = (|| {
-            prepare_owner_and_db_dir(&target_db, owner_sid)?;
-
             write_stage(&backup_dir, STAGE_REPLACE_EXE)?;
             crate::refresh_service_copy()?;
 
@@ -931,6 +1409,13 @@ mod win {
         drop(existing);
         match outcome {
             Ok(prev) => {
+                // 升级全部验证成功后，先落盘 committed 阶段标记并 fsync，再删除备份目录。
+                write_stage(&backup_dir, STAGE_COMMITTED).map_err(|e| {
+                    anyhow::anyhow!(
+                        "升级已验证成功，但写入 committed 阶段标记失败（未回滚已升级系统，备份保留在 {}）: {e:#}",
+                        backup_dir.display()
+                    )
+                })?;
                 if let Err(e) = std::fs::remove_dir_all(&backup_dir) {
                     log::warn!("升级已验证成功，但清理本次安装备份目录 {} 失败: {e}", backup_dir.display());
                 }
@@ -948,6 +1433,7 @@ mod win {
 
     pub fn rollback_from_backup_windows(backup_dir: &Path) -> anyhow::Result<()> {
         let _mutex = acquire_install_mutex()?;
+        ensure_program_data_dir_trusted()?;
         let target_db = find_stutter_core::security::default_db_path();
         find_stutter_core::service_check::check_service_db_compatible(&target_db)?;
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
@@ -1184,18 +1670,25 @@ mod tests {
         assert_eq!(INSTALL_STAGES, ["backup", "replace_exe", "config", "start", "verify"]);
         assert_eq!(stage_rank("backup"), Some(0));
         assert_eq!(stage_rank("verify"), Some(4));
+        assert_eq!(stage_rank(STAGE_COMMITTED), Some(5));
+        assert_eq!(STAGE_COMMITTED, "committed");
         assert_eq!(stage_rank("unknown"), None);
     }
 
     #[test]
     fn crash_recovery_decision_matrix() {
         assert_eq!(plan_leftover_recovery(true, "backup", true), RecoveryPlan::DiscardUnchanged);
+        assert_eq!(plan_leftover_recovery(true, "backup", false), RecoveryPlan::DiscardUnchanged);
         assert_eq!(plan_leftover_recovery(true, "replace_exe", true), RecoveryPlan::RestorePrevious);
         assert_eq!(plan_leftover_recovery(true, "config", true), RecoveryPlan::RestorePrevious);
         assert_eq!(plan_leftover_recovery(true, "start", true), RecoveryPlan::RestorePrevious);
         assert_eq!(plan_leftover_recovery(true, "verify", true), RecoveryPlan::RestorePrevious);
         assert_eq!(plan_leftover_recovery(false, "start", true), RecoveryPlan::RemoveFirstInstall);
         assert_eq!(plan_leftover_recovery(false, "backup", true), RecoveryPlan::DiscardUnchanged);
+        // committed：无论首装/升级、备份 EXE 是否还在，都只清理备份目录、绝不回滚。
+        assert_eq!(plan_leftover_recovery(true, STAGE_COMMITTED, true), RecoveryPlan::DiscardCommitted);
+        assert_eq!(plan_leftover_recovery(true, STAGE_COMMITTED, false), RecoveryPlan::DiscardCommitted);
+        assert_eq!(plan_leftover_recovery(false, STAGE_COMMITTED, false), RecoveryPlan::DiscardCommitted);
         assert!(matches!(
             plan_leftover_recovery(true, "replace_exe", false),
             RecoveryPlan::ManualIntervention(_)
@@ -1204,6 +1697,64 @@ mod tests {
             plan_leftover_recovery(true, "garbage", true),
             RecoveryPlan::ManualIntervention(_)
         ));
+        assert!(matches!(
+            plan_leftover_recovery(true, "", true),
+            RecoveryPlan::ManualIntervention(_)
+        ));
+        assert!(matches!(
+            plan_leftover_recovery(false, "COMMITTED", true),
+            RecoveryPlan::ManualIntervention(_)
+        ));
+    }
+
+    #[test]
+    fn acl_summary_policies_enforce_strict_and_no_write_modes() {
+        let strict_ok = AclSummary {
+            dacl_present: true,
+            dacl_protected: true,
+            aces: vec![
+                AclAceSummary { ace_type: 0, mask: 0x1f01ff, sid: "S-1-5-18".into() },
+                AclAceSummary { ace_type: 0, mask: 0x1f01ff, sid: "S-1-5-32-544".into() },
+            ],
+        };
+        assert!(acl_only_sy_ba_strict(&strict_ok));
+        assert!(acl_no_untrusted_write(&strict_ok));
+
+        // 严格模式拒绝只读 AU ACE，且无继承保护/含其他 ACE 类型也不通过。
+        let mut read_only_au = strict_ok.clone();
+        read_only_au.aces.push(AclAceSummary { ace_type: 0, mask: 0x20089, sid: "S-1-5-11".into() });
+        assert!(!acl_only_sy_ba_strict(&read_only_au));
+        assert!(acl_no_untrusted_write(&read_only_au));
+
+        let mut unprotected = strict_ok.clone();
+        unprotected.dacl_protected = false;
+        assert!(!acl_only_sy_ba_strict(&unprotected));
+        assert!(acl_no_untrusted_write(&unprotected));
+
+        let mut inherit_ace = strict_ok.clone();
+        inherit_ace.aces.push(AclAceSummary { ace_type: 11, mask: 0, sid: String::new() });
+        assert!(!acl_only_sy_ba_strict(&inherit_ace));
+        assert!(!acl_no_untrusted_write(&inherit_ace));
+
+        // 非受保护目录策略：非特权写/删/改 ACL 一律拒绝，Deny ACE 不误判。
+        assert!(!acl_no_untrusted_write(&AclSummary {
+            dacl_present: true,
+            dacl_protected: true,
+            aces: vec![AclAceSummary { ace_type: 0, mask: 0x2, sid: "S-1-5-21-100".into() }],
+        }));
+        assert!(!acl_no_untrusted_write(&AclSummary {
+            dacl_present: true,
+            dacl_protected: true,
+            aces: vec![AclAceSummary { ace_type: 0, mask: 0x0001_0000, sid: "S-1-5-32-545".into() }],
+        }));
+        assert!(acl_no_untrusted_write(&AclSummary {
+            dacl_present: true,
+            dacl_protected: true,
+            aces: vec![
+                AclAceSummary { ace_type: 1, mask: 0x1f01ff, sid: "S-1-5-32-545".into() },
+                AclAceSummary { ace_type: 0, mask: 0x80, sid: "S-1-5-32-545".into() },
+            ],
+        }));
     }
 
     #[test]
