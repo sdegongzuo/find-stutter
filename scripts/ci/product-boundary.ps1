@@ -320,3 +320,4 @@ try {
     }
     try { Remove-Item $workDir, $outDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 }
+exit 0
