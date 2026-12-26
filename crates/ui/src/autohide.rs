@@ -127,17 +127,17 @@ impl StepOutput {
     }
 }
 
-// C36: 细长条形态下顶边单行胶囊的逻辑宽度（高度恒定 18px，按勾选指标横向延展）
+// C36: 细长条形态下顶边单行胶囊的逻辑宽度（高度恒定 18px，无分隔点极简紧凑排布，适配 13px 固定槽宽）
 pub fn slim_top_logical_width(prefs: AutoHidePrefs) -> f32 {
     let p = prefs.normalized();
     if p.peek_show_cpu && p.peek_show_mem && !p.peek_show_traffic && !p.peek_show_net {
-        return 118.0;
+        return 92.0;
     }
     let items = (p.peek_show_cpu as usize)
         + (p.peek_show_mem as usize)
         + (p.peek_show_traffic as usize)
         + (p.peek_show_net as usize);
-    let mut w = 16.0;
+    let mut w = 8.0;
     if p.peek_show_cpu {
         w += 40.0;
     }
@@ -148,21 +148,21 @@ pub fn slim_top_logical_width(prefs: AutoHidePrefs) -> f32 {
         w += 92.0;
     }
     if p.peek_show_net {
-        w += 104.0;
+        w += 112.0;
     }
     if items > 1 {
-        w += 12.0 * (items - 1) as f32;
+        w += 2.0 * (items - 1) as f32;
     }
     if items == 1 {
         if p.peek_show_net {
-            return w.max(124.0);
+            return w.max(120.0);
         }
         if p.peek_show_traffic {
-            return w.max(114.0);
+            return w.max(100.0);
         }
-        return w.max(76.0);
+        return w.max(60.0);
     }
-    w.max(76.0)
+    w.max(60.0)
 }
 
 // C36: 细长条形态下左右侧边竖条的露出逻辑宽度（仅 CPU/内存 34px，含流量 48px，含网速 50px）
@@ -1173,7 +1173,7 @@ mod tests {
         assert!(out.collapsed_visual);
         assert_eq!(out.move_to, Some((500, -27)));
 
-        // C36: 顶边三组全选（细长条保持 18px 高度并横向延展至 330px；切到紧凑块变为 28px 高、恢复 184px 宽）
+        // C36: 顶边三组全选（细长条保持 18px 高度并横向延展至 300px；切到紧凑块变为 28px 高、恢复 184px 宽）
         let out = engine.set_prefs(
             AutoHidePrefs {
                 enabled: true,
@@ -1187,8 +1187,8 @@ mod tests {
             &ctx(&mons, 14, t0 + Duration::from_secs(21), AlertFlags::EMPTY),
         );
         assert!(out.collapsed_visual);
-        assert_eq!(out.move_to, Some((427, -27)));
-        assert_eq!(out.resize_to, Some((330, 45)));
+        assert_eq!(out.move_to, Some((442, -27)));
+        assert_eq!(out.resize_to, Some((300, 45)));
 
         let out = engine.set_prefs(
             AutoHidePrefs {
@@ -1337,7 +1337,7 @@ mod tests {
         assert_eq!(exposed_logical_px(DockEdge::Right, slim_all), 50.0);
         assert_eq!(exposed_logical_px(DockEdge::Top, slim_all), 18.0);
         assert_eq!(slim_side_logical_height(slim_all), 122.0);
-        assert_eq!(slim_top_logical_width(slim_all), 330.0);
+        assert_eq!(slim_top_logical_width(slim_all), 300.0);
 
         // 紧凑块：顶边全选 28px，侧边按分组横向分列
         let compact_with_net = AutoHidePrefs { peek_show_net: true, ..compact_base };

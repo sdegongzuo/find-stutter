@@ -154,19 +154,19 @@ export component Overlay inherits Window {
         + (root.autohide-peek-show-traffic ? 1 : 0)
         + (root.autohide-peek-show-net ? 1 : 0);
     property <length> slim-top-raw-w:
-        16px
+        8px
         + (root.autohide-peek-show-cpu ? 40px : 0px)
         + (root.autohide-peek-show-mem ? 42px : 0px)
         + (root.autohide-peek-show-traffic ? 92px : 0px)
-        + (root.autohide-peek-show-net ? 104px : 0px)
-        + (root.peek-items > 1 ? 12px * (root.peek-items - 1) : 0px);
+        + (root.autohide-peek-show-net ? 112px : 0px)
+        + (root.peek-items > 1 ? 2px * (root.peek-items - 1) : 0px);
     property <length> slim-top-w:
         (root.autohide-peek-show-cpu && root.autohide-peek-show-mem && !root.autohide-peek-show-traffic && !root.autohide-peek-show-net)
-            ? 118px
+            ? 92px
             : (root.peek-items == 1
-                ? (root.autohide-peek-show-net ? max(124px, root.slim-top-raw-w)
-                    : (root.autohide-peek-show-traffic ? max(114px, root.slim-top-raw-w) : max(76px, root.slim-top-raw-w)))
-                : max(76px, root.slim-top-raw-w));
+                ? (root.autohide-peek-show-net ? max(120px, root.slim-top-raw-w)
+                    : (root.autohide-peek-show-traffic ? max(100px, root.slim-top-raw-w) : max(60px, root.slim-top-raw-w)))
+                : max(60px, root.slim-top-raw-w));
     property <length> slim-side-w:
         root.autohide-peek-show-net ? 50px
         : (root.autohide-peek-show-traffic ? 48px : 34px);
@@ -1013,57 +1013,51 @@ export component Overlay inherits Window {
             ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
             : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
 
-        property <length> base-1r-size: self.compact-top ? 10px : 11px;
+        property <length> base-1r-size: self.compact-top ? 10px : 13px;
         property <length> base-2r-size: root.single-row ? 9px : 10px;
-        property <string> s-cpu: root.autohide-peek-show-cpu ? ((self.compact-top ? "C" : "C ") + root.cpu-value + root.cpu-unit) : "";
-        property <string> s-mem: root.autohide-peek-show-mem ? ((self.compact-top ? "M" : "M ") + root.mem-value + root.mem-unit) : "";
         property <string> s-net-up: self.compact-top ? root.peek-net-send-short : root.peek-net-send-text;
         property <string> s-net-dn: self.compact-top ? root.peek-net-recv-short : root.peek-net-recv-text;
-        property <bool> dot-cm: root.autohide-peek-show-cpu && root.autohide-peek-show-mem && !self.compact-top;
-        property <bool> dot-tr: root.peek-has-cm && root.autohide-peek-show-traffic && !self.compact-top;
-        property <bool> dot-net: (root.peek-has-cm || root.autohide-peek-show-traffic) && root.autohide-peek-show-net && !self.compact-top;
+        property <length> gap-1r: 2px;
+        property <length> pair-gap-1r: 2px;
+        property <length> pad-x: 4px;
 
-        // C26 + C36: 量测单行/双行自然宽度，放不下时平滑缩字而不出现省略号或裁断
-        top-1r-measure := Text {
-            y: -40px;
-            color: transparent;
-            font-size: parent.base-1r-size;
-            font-weight: 700;
-            text: parent.s-cpu
-                + (parent.dot-cm ? " · " : (root.autohide-peek-show-cpu && root.autohide-peek-show-mem ? " " : ""))
-                + parent.s-mem
-                + (parent.dot-tr ? " · " : (root.peek-has-cm && root.autohide-peek-show-traffic ? " " : ""))
-                + (root.autohide-peek-show-traffic ? ("↑" + root.peek-traffic-up-text + " ↓" + root.peek-traffic-down-text) : "")
-                + (parent.dot-net ? " · " : ((root.peek-has-cm || root.autohide-peek-show-traffic) && root.autohide-peek-show-net ? " " : ""))
-                + (root.autohide-peek-show-net ? ("↑" + parent.s-net-up + " ↓" + parent.s-net-dn) : "");
-        }
+        // C26 + C36: 按最宽占位串量测固定槽宽，数值变化时不触发缩字也不带动相邻项左右跳动
+        m1-lbl-c := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "C"; }
+        m1-lbl-m := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "M"; }
+        m1-pct := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "100%"; }
+        m1-arrow := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "↑"; }
+        m1-tr-val := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "888M"; }
+        m1-net-val := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: parent.compact-top ? "888M" : "888M/s"; }
 
-        top-2r-r1-measure := Text {
-            y: -40px;
-            color: transparent;
-            font-size: parent.base-2r-size;
-            font-weight: 700;
-            text: (root.autohide-peek-show-cpu
-                ? ("C " + root.cpu-value + root.cpu-unit + " · ")
-                : ("M " + root.mem-value + root.mem-unit + " · "))
-                + "↑" + root.peek-traffic-up-text + " · ↑" + root.peek-net-send-text;
-        }
+        m2-lbl-c := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "C"; }
+        m2-lbl-m := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "M"; }
+        m2-pct := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "100%"; }
+        m2-dot := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; text: "·"; }
+        m2-arrow := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "↑"; }
+        m2-tr-val := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "888M"; }
+        m2-net-val := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "888M/s"; }
 
-        top-2r-r2-measure := Text {
-            y: -40px;
-            color: transparent;
-            font-size: parent.base-2r-size;
-            font-weight: 700;
-            text: (root.autohide-peek-show-cpu && root.autohide-peek-show-mem
-                ? ("M " + root.mem-value + root.mem-unit + " · ")
-                : "")
-                + "↓" + root.peek-traffic-down-text + " · ↓" + root.peek-net-recv-text;
-        }
+        property <length> slot1-cpu-w: m1-lbl-c.preferred-width + m1-pct.preferred-width;
+        property <length> slot1-mem-w: m1-lbl-m.preferred-width + m1-pct.preferred-width;
+        property <length> slot1-tr-item-w: m1-arrow.preferred-width + m1-tr-val.preferred-width;
+        property <length> slot1-net-item-w: m1-arrow.preferred-width + m1-net-val.preferred-width;
 
-        property <length> pad-x: self.compact-top ? 5px : 7px;
+        property <length> nat-1r-w:
+            (root.autohide-peek-show-cpu ? self.slot1-cpu-w : 0px)
+            + (root.autohide-peek-show-mem ? self.slot1-mem-w : 0px)
+            + (root.autohide-peek-show-traffic ? (self.slot1-tr-item-w * 2 + self.pair-gap-1r) : 0px)
+            + (root.autohide-peek-show-net ? (self.slot1-net-item-w * 2 + self.pair-gap-1r) : 0px)
+            + self.gap-1r * max(0, root.peek-items - 1);
+
+        property <length> slot2-cm-w: max(m2-lbl-c.preferred-width, m2-lbl-m.preferred-width) + 2px + m2-pct.preferred-width;
+        property <length> slot2-tr-item-w: m2-arrow.preferred-width + m2-tr-val.preferred-width;
+        property <length> slot2-net-item-w: m2-arrow.preferred-width + m2-net-val.preferred-width;
+        property <length> slot2-dot-w: m2-dot.preferred-width;
+        property <length> nat-2r-w: self.slot2-cm-w + self.slot2-dot-w + self.slot2-tr-item-w + self.slot2-dot-w + self.slot2-net-item-w + 4px * 4;
+
         property <length> natural-w: root.peek-top-two-row
-            ? (max(top-2r-r1-measure.preferred-width, top-2r-r2-measure.preferred-width) + 12px)
-            : (top-1r-measure.preferred-width + (root.peek-groups >= 2 ? 10px : 4px));
+            ? (self.nat-2r-w + 4px)
+            : self.nat-1r-w;
         out property <float> fit:
             self.width > self.pad-x * 2 && self.natural-w > 0px
                 ? min(1.0, max(0.60, (self.width - self.pad-x * 2) / self.natural-w))
@@ -1072,45 +1066,59 @@ export component Overlay inherits Window {
         if !root.peek-top-two-row : HorizontalLayout {
             padding-left: top-peek-pill.pad-x;
             padding-right: top-peek-pill.pad-x;
-            spacing: top-peek-pill.compact-top ? 3px : (root.peek-groups >= 2 ? 4px : 6px);
+            spacing: top-peek-pill.gap-1r;
             alignment: center;
 
-            if root.autohide-peek-show-cpu : Text {
-                text: top-peek-pill.s-cpu;
-                color: root.cpu-color;
-                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                font-weight: 700;
-                vertical-alignment: center;
+            if root.autohide-peek-show-cpu : HorizontalLayout {
+                width: top-peek-pill.slot1-cpu-w * top-peek-pill.fit;
+                spacing: 0px;
+                alignment: start;
+
+                Text {
+                    text: "C";
+                    color: root.cpu-color;
+                    font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.cpu-value + root.cpu-unit;
+                    color: root.cpu-color;
+                    font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
             }
 
-            if top-peek-pill.dot-cm : Text {
-                text: "·";
-                color: root.label-color;
-                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                vertical-alignment: center;
-            }
+            if root.autohide-peek-show-mem : HorizontalLayout {
+                width: top-peek-pill.slot1-mem-w * top-peek-pill.fit;
+                spacing: 0px;
+                alignment: start;
 
-            if root.autohide-peek-show-mem : Text {
-                text: top-peek-pill.s-mem;
-                color: root.mem-color;
-                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-
-            if top-peek-pill.dot-tr : Text {
-                text: "·";
-                color: root.label-color;
-                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                vertical-alignment: center;
+                Text {
+                    text: "M";
+                    color: root.mem-color;
+                    font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.mem-value + root.mem-unit;
+                    color: root.mem-color;
+                    font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
             }
 
             if root.autohide-peek-show-traffic : HorizontalLayout {
-                spacing: top-peek-pill.compact-top ? 2px : 4px;
+                spacing: top-peek-pill.pair-gap-1r;
                 alignment: center;
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot1-tr-item-w * top-peek-pill.fit;
                     spacing: 0px;
+                    alignment: start;
                     Text {
                         text: "↑";
                         color: root.uplink-arrow-color;
@@ -1128,7 +1136,9 @@ export component Overlay inherits Window {
                 }
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot1-tr-item-w * top-peek-pill.fit;
                     spacing: 0px;
+                    alignment: start;
                     Text {
                         text: "↓";
                         color: root.downlink-arrow-color;
@@ -1146,19 +1156,14 @@ export component Overlay inherits Window {
                 }
             }
 
-            if top-peek-pill.dot-net : Text {
-                text: "·";
-                color: root.label-color;
-                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                vertical-alignment: center;
-            }
-
             if root.autohide-peek-show-net : HorizontalLayout {
-                spacing: top-peek-pill.compact-top ? 2px : 4px;
+                spacing: top-peek-pill.pair-gap-1r;
                 alignment: center;
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot1-net-item-w * top-peek-pill.fit;
                     spacing: 0px;
+                    alignment: start;
                     Text {
                         text: "↑";
                         color: root.net-send-arrow-color;
@@ -1176,7 +1181,9 @@ export component Overlay inherits Window {
                 }
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot1-net-item-w * top-peek-pill.fit;
                     spacing: 0px;
+                    alignment: start;
                     Text {
                         text: "↓";
                         color: root.net-recv-arrow-color;
@@ -1207,24 +1214,41 @@ export component Overlay inherits Window {
                 spacing: 4px;
                 alignment: center;
 
-                Text {
-                    text: root.autohide-peek-show-cpu
-                        ? ("C " + root.cpu-value + root.cpu-unit)
-                        : ("M " + root.mem-value + root.mem-unit);
-                    color: root.autohide-peek-show-cpu ? root.cpu-color : root.mem-color;
-                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    width: top-peek-pill.slot2-cm-w * top-peek-pill.fit;
+                    spacing: 0px;
+                    Text {
+                        text: root.autohide-peek-show-cpu ? "C" : "M";
+                        color: root.autohide-peek-show-cpu ? root.cpu-color : root.mem-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-alignment: left;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.autohide-peek-show-cpu
+                            ? (root.cpu-value + root.cpu-unit)
+                            : (root.mem-value + root.mem-unit);
+                        color: root.autohide-peek-show-cpu ? root.cpu-color : root.mem-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
                 }
 
                 Text {
+                    width: top-peek-pill.slot2-dot-w * top-peek-pill.fit;
                     text: "·";
                     color: root.label-color;
                     font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                     vertical-alignment: center;
+                    horizontal-alignment: center;
                 }
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot2-tr-item-w * top-peek-pill.fit;
                     spacing: 0px;
                     Text {
                         text: "↑";
@@ -1232,24 +1256,30 @@ export component Overlay inherits Window {
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: left;
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.peek-traffic-up-text;
                         color: root.net-color;
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: right;
                     }
                 }
 
                 Text {
+                    width: top-peek-pill.slot2-dot-w * top-peek-pill.fit;
                     text: "·";
                     color: root.label-color;
                     font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                     vertical-alignment: center;
+                    horizontal-alignment: center;
                 }
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot2-net-item-w * top-peek-pill.fit;
                     spacing: 0px;
                     Text {
                         text: "↑";
@@ -1257,13 +1287,16 @@ export component Overlay inherits Window {
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: left;
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.peek-net-send-text;
                         color: root.net-send-color;
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: right;
                     }
                 }
             }
@@ -1272,22 +1305,44 @@ export component Overlay inherits Window {
                 spacing: 4px;
                 alignment: center;
 
-                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
-                    text: "M " + root.mem-value + root.mem-unit;
-                    color: root.mem-color;
-                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    width: top-peek-pill.slot2-cm-w * top-peek-pill.fit;
+                    spacing: 0px;
+                    if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                        text: "M";
+                        color: root.mem-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-alignment: left;
+                    }
+                    if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                        horizontal-stretch: 1;
+                        text: root.mem-value + root.mem-unit;
+                        color: root.mem-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
                 }
 
-                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
-                    text: "·";
-                    color: root.label-color;
-                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
-                    vertical-alignment: center;
+                Rectangle {
+                    width: top-peek-pill.slot2-dot-w * top-peek-pill.fit;
+                    background: transparent;
+                    if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "·";
+                        color: root.label-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
                 }
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot2-tr-item-w * top-peek-pill.fit;
                     spacing: 0px;
                     Text {
                         text: "↓";
@@ -1295,24 +1350,30 @@ export component Overlay inherits Window {
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: left;
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.peek-traffic-down-text;
                         color: root.net-color;
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: right;
                     }
                 }
 
                 Text {
+                    width: top-peek-pill.slot2-dot-w * top-peek-pill.fit;
                     text: "·";
                     color: root.label-color;
                     font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                     vertical-alignment: center;
+                    horizontal-alignment: center;
                 }
 
                 HorizontalLayout {
+                    width: top-peek-pill.slot2-net-item-w * top-peek-pill.fit;
                     spacing: 0px;
                     Text {
                         text: "↓";
@@ -1320,13 +1381,16 @@ export component Overlay inherits Window {
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: left;
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.peek-net-recv-text;
                         color: root.net-recv-color;
                         font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-alignment: right;
                     }
                 }
             }
