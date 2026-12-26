@@ -163,21 +163,24 @@ pub fn inspect(pid: u32, handles: bool, save: bool, db: Option<&str>) -> anyhow:
     let ts_ms = Utc::now().timestamp_millis();
     let mut snapshot_id = None;
     if save {
-        let db_path = db
-            .map(|s| s.to_string())
-            .unwrap_or_else(query::db_path_from_config);
+        let db_path = db.map(str::to_owned).unwrap_or_else(|| {
+            find_stutter_core::security::default_db_path().to_string_lossy().into_owned()
+        });
         // 受保护数据库只能由后台服务写入；先走服务数据管道，只有未被保护的本地开发库才允许直接写入
-        let via_service = find_stutter_core::service_data::send_data_request(
+        let via_service = find_stutter_core::service_data::send_data_request_detail(
             std::path::Path::new(&db_path),
             &find_stutter_core::service_data::DataRequest::InspectManual { pid, handles },
             1000,
         );
         match via_service {
-            Some(resp) if resp.ok => snapshot_id = resp.snapshot_id,
-            Some(resp) => anyhow::bail!("{}", resp.message),
-            None => {
+            Ok(resp) if resp.ok => snapshot_id = resp.snapshot_id,
+            Ok(resp) => anyhow::bail!("{}", resp.message),
+            Err(pipe_err) => {
+                if db.is_none() || protected_target(std::path::Path::new(&db_path))? {
+                    anyhow::bail!("服务数据管道不可用（{pipe_err}），受保护固定库禁止本地直接写入");
+                }
                 let conn = open_writable(db).map_err(|err| {
-                    anyhow::anyhow!("无法连接后台服务，且没有数据库写权限：{err}")
+                    anyhow::anyhow!("无法通过后台服务保存（{pipe_err}），且没有数据库直接写权限：{err}")
                 })?;
                 let row = find_stutter_core::resource_store::DeepSnapshotWrite {
                     track_key: None,
@@ -193,7 +196,9 @@ pub fn inspect(pid: u32, handles: bool, save: bool, db: Option<&str>) -> anyhow:
                     gui_objects_json: snap.gui.to_json_string(),
                     hot_threads_json: find_stutter_core::win32::hot_threads_json_string(&snap.hot_threads),
                 };
-                match resource_store::apply_deep_snapshot(&conn, &row)? {
+                match resource_store::apply_deep_snapshot(&conn, &row)
+                    .map_err(|e| anyhow::anyhow!("服务管道失败（{pipe_err}），本地写库失败：{e}"))?
+                {
                     resource_store::DeepApply::Stored(id) => snapshot_id = Some(id),
                     resource_store::DeepApply::WaitingForEvent => {
                         anyhow::bail!("manual snapshot was not stored");
@@ -259,6 +264,18 @@ pub fn investigate(args: InvestigateArgs<'_>) -> anyhow::Result<serde_json::Valu
         metric: args.metric.to_string(),
     };
     find_stutter_core::investigate::investigate_json(&conn, &q)
+}
+
+// C1 C28: 解析已有父目录，覆盖大小写、短路径及目录联接。
+fn protected_target(path: &std::path::Path) -> anyhow::Result<bool> {
+    let root = find_stutter_core::security::program_data_dir();
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute.parent().ok_or_else(|| anyhow::anyhow!("无效数据库路径"))?;
+    let resolved = parent.canonicalize()?;
+    let canonical_root = root.canonicalize().unwrap_or(root);
+    Ok(resolved.ancestors().chain(parent.ancestors()).any(|dir| {
+        find_stutter_core::security::paths_eq_ci(dir, &canonical_root)
+    }))
 }
 
 fn open_writable(db: Option<&str>) -> anyhow::Result<Connection> {

@@ -1291,21 +1291,21 @@ impl Config {
         Self::load_with(path, exe.as_deref(), cwd.as_deref())
     }
 
-    // C28: 缺少 config.toml 时默认数据库按主程序所在目录解析为绝对路径，避免 GUI、CLI 与服务漂移到不同目录或 System32
+    // C28 C37: 缺少 config.toml 时默认数据库固定为受保护 ProgramData 下的 stutter.db，避免 GUI、CLI 与服务漂移
     pub fn load_or_default(path: &str) -> Self {
         let exe = std::env::current_exe().ok();
         let cwd = std::env::current_dir().ok();
         Self::load_or_default_with(path, exe.as_deref(), cwd.as_deref())
     }
 
-    // C28: 无 config.toml 时构建以当前主程序目录为锚点的默认配置
+    // C28: 无 config.toml 时构建默认配置（db_path 锚定受保护 ProgramData 目录）
     pub fn default_for_current_exe() -> Self {
         let exe = std::env::current_exe().ok();
         let cwd = std::env::current_dir().ok();
         Self::default_for_exe(exe.as_deref(), cwd.as_deref())
     }
 
-    // C28: 把默认 stutter.db 解析到主程序所在目录（不可用时退回 cwd）
+    // C28 C37: 默认 stutter.db 固定解析到受保护 ProgramData 目录，不随 exe 位置或 cwd 变化
     pub fn resolve_default_db_path_for_exe(
         _exe_path: Option<&std::path::Path>,
         _fallback_cwd: Option<&std::path::Path>,
@@ -1334,7 +1334,7 @@ impl Config {
         match Self::load_with(path, exe_path, cwd) {
             Ok(cfg) => cfg,
             Err(e) => {
-                log::warn!("config load failed ({}), using exe-anchored defaults", e);
+                log::warn!("config load failed ({}), using protected ProgramData defaults", e);
                 Self::default_for_exe(exe_path, cwd)
             }
         }
@@ -1449,7 +1449,7 @@ mod config_path_tests {
 
     // 安全边界：无 config.toml 时默认 db_path 必须锚定到受保护的 ProgramData 目录，不受 exe 位置与 cwd 影响
     #[test]
-    fn c28_missing_config_anchors_default_db_to_exe_dir() {
+    fn c28_missing_config_anchors_default_db_to_programdata() {
         let root = temp_test_dir("no_cfg");
         let exe_dir = root.join("portable");
         let other_cwd = root.join("system32_like");
@@ -1471,7 +1471,7 @@ mod config_path_tests {
 
     // 安全边界：存在 config.toml 时相对 db_path 也解析到受保护的 ProgramData 目录
     #[test]
-    fn c28_existing_config_resolves_db_relative_to_config_dir() {
+    fn c28_existing_config_resolves_relative_db_to_programdata() {
         let root = temp_test_dir("with_cfg");
         let exe_dir = root.join("target").join("release");
         let other_cwd = root.join("elsewhere");

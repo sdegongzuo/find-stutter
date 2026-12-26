@@ -74,15 +74,6 @@ fn finish_full_exit_on_ui_thread(res: Result<(), String>) {
     }
 }
 
-// 后台清除/清理线程完成后回到界面线程更新隐私页状态提示
-fn set_privacy_status_on_ui_thread(msg: String) {
-    UI_PRIVACY_STATUS.with(|slot| {
-        if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
-            ui.set_privacy_status_text(msg.into());
-        }
-    });
-}
-
 fn build_monitor_settings_state(
     probe_ctrl: &desktop_probe::DesktopProbeController,
     full_exit_busy: &AtomicBool,
@@ -148,6 +139,7 @@ pub fn run() -> anyhow::Result<()> {
     select_renderer();
 
     let mut config = find_stutter_core::Config::load_or_default("config.toml");
+    config.storage.db_path = find_stutter_core::security::default_db_path().to_string_lossy().into_owned();
     log::info!(
         "find-stutter overlay (P3 read-only) starting, db={}",
         config.storage.db_path
@@ -174,22 +166,15 @@ pub fn run() -> anyhow::Result<()> {
     }
 
 
-    let auto = if config.ui.auto_start_service
-        && !auto_start::auto_start_disabled()
-    {
-        auto_start::ensure_service_running(std::path::Path::new(&config.storage.db_path))
-    } else {
+    // 服务状态校验与必要的 UAC 提权移到 UI 显示后异步执行，避免阻塞首屏出现
+    let auto_start_enabled = config.ui.auto_start_service && !auto_start::auto_start_disabled();
+    let auto_start_db_path = std::path::PathBuf::from(&config.storage.db_path);
+    if !auto_start_enabled {
         log::info!(
             "服务自动启动已关闭 (auto_start_service={}, FIND_STUTTER_SKIP_SERVICE={:?})",
             config.ui.auto_start_service,
             std::env::var_os("FIND_STUTTER_SKIP_SERVICE")
         );
-        auto_start::AutoStartResult::Skipped
-    };
-    if auto.is_ok() {
-        log::info!("后台服务: {}", auto.message());
-    } else {
-        log::warn!("后台服务: {}", auto.message());
     }
 
 
@@ -460,6 +445,37 @@ pub fn run() -> anyhow::Result<()> {
 
     if initial_autohide.enabled {
         evaluate_overlay_dock(&ui, false);
+    }
+
+    let startup_done = Arc::new(auto_start::StartupCompletion::new());
+    if auto_start_enabled {
+        let done = Arc::clone(&startup_done);
+        let exiting = Arc::clone(&full_exit_busy);
+        let svc_db = auto_start_db_path.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("service-autostart".into())
+            .spawn(move || {
+                if exiting.load(Ordering::Acquire) {
+                    let _ = done.set(Ok(()));
+                    return;
+                }
+                let auto = auto_start::ensure_service_running(&svc_db);
+                let _ = done.set(match &auto {
+                    auto_start::AutoStartResult::Unconfirmed(msg) => Err(msg.clone()),
+                    _ => Ok(()),
+                });
+                if auto.is_ok() {
+                    log::info!("后台服务: {}", auto.message());
+                } else {
+                    log::warn!("后台服务: {}", auto.message());
+                }
+            })
+        {
+            log::warn!("后台服务自动启动线程创建失败: {e}");
+            let _ = startup_done.set(Ok(()));
+        }
+    } else {
+        let _ = startup_done.set(Ok(()));
     }
 
 
@@ -759,14 +775,19 @@ pub fn run() -> anyhow::Result<()> {
                 return;
             }
             sync_settings_monitor();
-            let _ = std::thread::Builder::new()
+            let done = Arc::clone(&startup_done);
+            if let Err(e) = std::thread::Builder::new()
                 .name("full-exit-stop-service".into())
                 .spawn(move || {
-                    let res = crate::auto_start::stop_service_via_elevation();
+                    let res = auto_start::wait_for_startup(&done, std::time::Duration::from_secs(30))
+                        .and_then(|_| auto_start::stop_service_via_elevation());
                     let _ = slint::invoke_from_event_loop(move || {
                         finish_full_exit_on_ui_thread(res);
                     });
-                });
+                })
+            {
+                finish_full_exit_on_ui_thread(Err(format!("无法启动停服线程: {e}")));
+            }
         })
     };
 
@@ -997,17 +1018,16 @@ pub fn run() -> anyhow::Result<()> {
                         window.on_quit_with_service_requested(move || quit_all());
                     }
                     {
-                        window.on_record_window_titles_toggled(move |on| {
-                            let mut p = skin::saved_privacy_prefs();
-                            p.record_window_titles = on;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存窗口标题采集偏好失败");
-                            }
-                            log::info!("设置页：记录完整窗口标题 {}", if on { "开启" } else { "关闭" });
-                        });
-                    }
-                    {
+                        use usage_context::{PolicyEdit, enqueue_policy_edit};
                         let settings_weak = privacy_weak.clone();
+                        let db = db_path_for_privacy.clone();
+                        window.on_record_window_titles_toggled(move |on| {
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                record_window_titles: Some(on),
+                                ..Default::default()
+                            });
+                        });
+                        let db = db_path_for_privacy.clone();
                         window.on_usage_context_enabled_toggled(move |on| {
                             let mut p = skin::saved_privacy_prefs();
                             if on && !p.usage_context_consent {
@@ -1023,75 +1043,35 @@ pub fn run() -> anyhow::Result<()> {
                                 }
                                 p.usage_context_consent = true;
                             }
-                            p.usage_context_enabled = on;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存使用场景采集偏好失败");
-                            }
-                            log::info!("设置页：使用场景采集 {}", if on { "开启" } else { "关闭" });
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                usage_context_enabled: Some(on),
+                                usage_context_consent: Some(p.usage_context_consent),
+                                ..Default::default()
+                            });
                         });
-                    }
-                    {
+                        let db = db_path_for_privacy.clone();
                         window.on_privacy_mode_toggled(move |on| {
-                            let mut p = skin::saved_privacy_prefs();
-                            p.privacy_mode = on;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存隐私模式偏好失败");
-                            }
-                            log::info!("设置页：隐私模式 {}", if on { "开启" } else { "关闭" });
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                privacy_mode: Some(on),
+                                ..Default::default()
+                            });
                         });
-                    }
-                    {
                         let db = db_path_for_privacy.clone();
                         window.on_usage_retention_picked(move |days| {
-                            let days = days.clamp(1, 3650) as u32;
-                            let mut p = skin::saved_privacy_prefs();
-                            p.usage_retention_days = days;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存使用场景保留期限失败");
-                            }
-                            let db = db.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("usage-purge".into())
-                                .spawn(move || {
-                                    let _ = find_stutter_core::service_data::send_data_request(
-                                        &db,
-                                        &find_stutter_core::service_data::DataRequest::PurgeUsage {
-                                            retention_days: days,
-                                        },
-                                        800,
-                                    );
-                                });
-                            log::info!("设置页：使用场景保留期限改为 {} 天", days);
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                usage_retention_days: Some(days.clamp(1, 3650) as u32),
+                                ..Default::default()
+                            });
                         });
-                    }
-                    {
                         let db = db_path_for_privacy.clone();
-                        let settings_weak = privacy_weak.clone();
                         window.on_clear_usage_requested(move || {
-                            if let Some(ui) = settings_weak.upgrade() {
+                            if let Some(ui) = privacy_weak.upgrade() {
                                 ui.set_privacy_status_text("正在清除使用记录…".into());
                             }
-                            let db = db.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("usage-clear".into())
-                                .spawn(move || {
-                                    // 先递增代际丢弃采集线程内存缓存，再与 AppendUsage 串行执行数据库清除
-                                    let _epoch = crate::usage_context::begin_clear_epoch();
-                                    let _guard = crate::usage_context::lock_usage_io();
-                                    let resp = find_stutter_core::service_data::send_data_request(
-                                        &db,
-                                        &find_stutter_core::service_data::DataRequest::ClearUsage,
-                                        800,
-                                    );
-                                    let msg = match resp {
-                                        Some(r) if r.ok => r.message,
-                                        Some(r) => format!("清除失败：{}", r.message),
-                                        None => "清除失败：无法连接后台服务".to_string(),
-                                    };
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        set_privacy_status_on_ui_thread(msg);
-                                    });
-                                });
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                clear_usage: true,
+                                ..Default::default()
+                            });
                         });
                     }
                     {
@@ -1748,18 +1728,20 @@ pub fn run() -> anyhow::Result<()> {
             let prof_state = prof_b.elapsed().as_millis();
 
             let prof_c = std::time::Instant::now();
+            if let Some(ui) = weak_ui.upgrade()
+                && autohide_for_tick.borrow().is_docked()
+            {
+                let monitors = crate::window::all_monitor_rects();
+                if let Some(out) = autohide_for_tick
+                    .borrow_mut()
+                    .reconcile_monitors(&monitors)
+                {
+                    log::info!("贴边自动隐藏：已按显示器配置变化同步吸附状态");
+                    apply_autohide_for_tick(&ui, out);
+                }
+            }
             if !paused {
                 if let Some(ui) = weak_ui.upgrade() {
-                    if autohide_for_tick.borrow().is_docked() {
-                        let monitors = crate::window::all_monitor_rects();
-                        if let Some(out) = autohide_for_tick
-                            .borrow_mut()
-                            .reconcile_monitors(&monitors)
-                        {
-                            log::info!("贴边自动隐藏：检测到显示器配置变化，已拉回可见工作区");
-                            apply_autohide_for_tick(&ui, out);
-                        }
-                    }
                     let (alert_flags, new_stutter_peek) = {
                         let mut s = state_for_tick.lock();
                         overlay::apply_metrics(&ui, &mut s);

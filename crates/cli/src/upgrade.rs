@@ -79,7 +79,8 @@ pub fn plan_upgrade(
 
 pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
     let mut exe = plan.service_exe.clone();
-    let db = crate::query::db_path_from_config();
+    // C28: 升级验收针对固定库，不再使用 config.toml 或自定义 --db 路径。
+    let db = find_stutter_core::security::default_db_path();
     for step in &plan.steps {
         eprintln!("[upgrade] {}", step.describe());
     }
@@ -114,11 +115,8 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
                     .ok_or_else(|| anyhow::anyhow!("未找到本次构建产物"))?;
             }
             UpgradeStep::InstallStart => {
-                let mut args: Vec<String> = vec![
-                    "service-install-start".to_string(),
-                    "--db".to_string(),
-                    db.clone(),
-                ];
+                // 与 SCM 固定 service-scm 注册参数一致：不传 --db，服务库固定为 default_db_path()
+                let mut args: Vec<String> = vec!["service-install-start".to_string()];
                 if let Some(sid) = find_stutter_core::security::current_user_sid_string() {
                     args.push("--owner-sid".to_string());
                     args.push(sid);
@@ -154,14 +152,8 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
                             "服务副本与构建产物不一致"
                         );
                         let expected = elevate::service_copy_path();
-                        find_stutter_core::service_check::verify_service_running(
-                            &expected,
-                            std::path::Path::new(&db),
-                        )?;
-                        find_stutter_core::migration::verify_service_database(
-                            std::path::Path::new(&db),
-                            None,
-                        )?;
+                        find_stutter_core::service_check::verify_service_running(&expected, &db)?;
+                        find_stutter_core::service_check::verify_service_database(&db)?;
                         eprintln!("[upgrade] 校验通过：服务 Running");
                         return Ok(true);
                     }

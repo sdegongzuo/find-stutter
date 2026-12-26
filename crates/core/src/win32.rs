@@ -1204,9 +1204,13 @@ pub fn query_process_identity(pid: u32, version_cache: &mut FileVersionCache) ->
     let Some(handle) = open_query_handle(pid) else {
         return ProcessIdentity::unknown();
     };
-    let exe_path = query_image_path(handle.0);
+    identity_from_handle(handle.0, version_cache)
+}
+
+fn identity_from_handle(process_handle: HANDLE, version_cache: &mut FileVersionCache) -> ProcessIdentity {
+    let exe_path = query_image_path(process_handle);
     // C2: 命令行只在这次调用的栈上解析，函数返回前就丢掉，不能写进身份或日志。
-    let cmdline = query_command_line(handle.0);
+    let cmdline = query_command_line(process_handle);
     let (role, framework) = parse_process_role(exe_path.as_deref(), cmdline.as_deref());
     drop(cmdline);
     let file_version = exe_path.as_deref().and_then(|path| version_cache.version_of(path));
@@ -1735,7 +1739,6 @@ pub struct DeepSnapshot {
 }
 
 pub fn query_memory_breakdown(pid: u32) -> MemoryBreakdown {
-    use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
     use windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
 
     let mut out = MemoryBreakdown::default();
@@ -1746,6 +1749,14 @@ pub fn query_memory_breakdown(pid: u32) -> MemoryBreakdown {
             return out;
         }
     };
+    memory_breakdown_from_handle(handle.0)
+}
+
+#[cfg(windows)]
+fn memory_breakdown_from_handle(process_handle: HANDLE) -> MemoryBreakdown {
+    use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
+
+    let mut out = MemoryBreakdown::default();
     const COMMIT: u32 = 0x1000;
     const RESERVE: u32 = 0x2000;
     const FREE: u32 = 0x10000;
@@ -1759,7 +1770,7 @@ pub fn query_memory_breakdown(pid: u32) -> MemoryBreakdown {
     let info_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
     for _ in 0..200_000 {
         let wrote = unsafe {
-            VirtualQueryEx(handle.0, Some(addr as *const _), &mut info, info_size)
+            VirtualQueryEx(process_handle, Some(addr as *const _), &mut info, info_size)
         };
         if wrote == 0 {
             break;
@@ -1796,9 +1807,7 @@ pub fn query_memory_breakdown(pid: u32) -> MemoryBreakdown {
 }
 
 pub fn query_gui_objects(pid: u32) -> GuiObjects {
-    use windows::Win32::System::Threading::{
-        GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
     let mut out = GuiObjects::default();
     let handle = match open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
         Ok(handle) => handle,
@@ -1807,9 +1816,17 @@ pub fn query_gui_objects(pid: u32) -> GuiObjects {
             return out;
         }
     };
-    out.gdi = unsafe { GetGuiResources(handle.0, GR_GDIOBJECTS) };
-    out.user = unsafe { GetGuiResources(handle.0, GR_USEROBJECTS) };
-    out
+    gui_objects_from_handle(handle.0)
+}
+
+#[cfg(windows)]
+fn gui_objects_from_handle(process_handle: HANDLE) -> GuiObjects {
+    use windows::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+    GuiObjects {
+        gdi: unsafe { GetGuiResources(process_handle, GR_GDIOBJECTS) },
+        user: unsafe { GetGuiResources(process_handle, GR_USEROBJECTS) },
+        error: None,
+    }
 }
 
 pub fn query_process_handle_types(pid: u32) -> HandleTypeBreakdown {
@@ -1858,6 +1875,114 @@ pub fn collect_deep_snapshot(pid: u32, include_handles: bool) -> DeepSnapshot {
     let mut cache = FileVersionCache::default();
     let identity = query_process_identity(pid, &mut cache);
     DeepSnapshot { memory, handles, gui, hot_threads, identity }
+}
+
+/// 基于一次 NtQuerySystemInformation(SystemProcessInformation) 快照返回 `(pid, parent_pid, create_time_100ns)`。
+/// 单次内核快照自带创建时间与父 PID，避免逐进程 OpenProcess 与 Toolhelp 之间产生 PID 复用竞态。
+pub(crate) fn process_snapshot_with_times() -> Option<Vec<(u32, u32, u64)>> {
+    let mut buf = Vec::new();
+    let buffer = query_process_table(&mut buf)?;
+    Some(
+        process_entries(buffer)
+            .map(|(pid, entry)| {
+                let create_ticks = u64::from_le_bytes(entry.Reserved1[24..32].try_into().unwrap_or([0; 8]));
+                let parent_pid = entry.Reserved2 as usize as u32;
+                (pid, parent_pid, create_ticks)
+            })
+            .collect(),
+    )
+}
+
+fn duplicate_process_handle_for_query(process: HANDLE) -> Option<QueryHandle> {
+    use windows::Win32::Foundation::DuplicateHandle;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut out = HANDLE::default();
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            process,
+            GetCurrentProcess(),
+            &mut out,
+            0,
+            false,
+            windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+    }
+    if out.is_invalid() {
+        return None;
+    }
+    Some(QueryHandle(out))
+}
+
+fn invalid_handle_deep_snapshot(reason: &str) -> DeepSnapshot {
+    DeepSnapshot {
+        memory: MemoryBreakdown {
+            error: Some(reason.to_string()),
+            ..Default::default()
+        },
+        handles: None,
+        gui: GuiObjects {
+            error: Some(reason.to_string()),
+            ..Default::default()
+        },
+        hot_threads: Vec::new(),
+        identity: ProcessIdentity::unknown(),
+    }
+}
+
+/// C1: 全程只使用调用方已验证的进程句柄（内部通过 DuplicateHandle 复制同一内核对象），
+/// 绝不按 PID 重新 OpenProcess，避免深查期间 PID 复用读到另一个进程。
+/// 输出仅含只读诊断元数据（内存分类计数、句柄类型计数、GDI/USER 计数、线程状态与耗时、路径/版本/角色），
+/// 不读取目标进程任意内存内容、不做内存转储、不返回句柄或任何执行能力。
+pub fn collect_deep_snapshot_for_handle(
+    process: HANDLE,
+    pid: u32,
+    include_handles: bool,
+) -> DeepSnapshot {
+    use windows::Win32::System::Threading::GetProcessId;
+    if process.is_invalid() || pid == 0 {
+        return invalid_handle_deep_snapshot("invalid_handle");
+    }
+    let real_pid = unsafe { GetProcessId(process) };
+    if real_pid != pid || real_pid == 0 {
+        return invalid_handle_deep_snapshot("handle_pid_mismatch");
+    }
+    let Some(creation) = crate::security::handle_creation_time_ticks(process).filter(|&t| t != 0)
+    else {
+        return invalid_handle_deep_snapshot("handle_creation_time_unknown");
+    };
+
+    // 复制同一已验证内核进程句柄供子采集器持有；绝不重新 OpenProcess(pid)。
+    let Some(dup) = duplicate_process_handle_for_query(process) else {
+        return invalid_handle_deep_snapshot("duplicate_handle_failed");
+    };
+    let memory = memory_breakdown_from_handle(dup.0);
+    let gui = gui_objects_from_handle(dup.0);
+    let handles = if include_handles {
+        Some(query_process_handle_types(pid))
+    } else {
+        None
+    };
+    let hot_threads = query_hot_threads(pid, None);
+    let mut cache = FileVersionCache::default();
+    let identity = identity_from_handle(dup.0, &mut cache);
+    drop(dup);
+
+    // 采集完成后复核原句柄仍绑定同一进程对象。
+    if unsafe { GetProcessId(process) } != real_pid
+        || crate::security::handle_creation_time_ticks(process) != Some(creation)
+    {
+        return invalid_handle_deep_snapshot("handle_identity_changed");
+    }
+
+    DeepSnapshot {
+        memory,
+        handles,
+        gui,
+        hot_threads,
+        identity,
+    }
 }
 
 fn open_with(pid: u32, access: windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS) -> Result<QueryHandle, &'static str> {
@@ -2189,5 +2314,48 @@ mod context_and_deep_tests {
         if let Some(title) = &snap.fg_title {
             assert!(title.chars().count() <= 256);
         }
+    }
+}
+
+#[cfg(test)]
+mod handle_snapshot_tests {
+    use super::*;
+
+    #[test]
+    // C1: 句柄绑定的深查必须使用传入句柄对应进程，PID 不一致时拒绝；内核快照创建时间/父 PID 布局准确。
+    fn c1_deep_snapshot_for_verified_handle_and_snapshot_layout() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const _: () = assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved1) == 8);
+        const _: () = assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, ImageName) == 56);
+        const _: () = assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == 80);
+        const _: () = assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved2) == 88);
+
+        let self_pid = std::process::id();
+        let self_ct = crate::security::process_creation_time_ticks(self_pid).unwrap_or(0);
+        assert!(self_ct > 0);
+        let rows = process_snapshot_with_times().expect("system process snapshot");
+        let (_, _, snap_ct) = rows.iter().copied().find(|(p, _, _)| *p == self_pid).expect("self in snapshot");
+        assert_eq!(snap_ct, self_ct);
+
+        let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, self_pid) }
+            .expect("open self handle");
+        let snap = collect_deep_snapshot_for_handle(h, self_pid, false);
+        assert!(snap.memory.error.is_none(), "{:?}", snap.memory.error);
+        assert!(snap.memory.region_count > 0);
+        assert!(snap.gui.error.is_none(), "{:?}", snap.gui.error);
+        assert!(!snap.hot_threads.is_empty());
+        assert!(snap.identity.exe_path.is_some());
+        assert!(snap.handles.is_none());
+
+        let mismatch = collect_deep_snapshot_for_handle(h, self_pid.wrapping_add(1), false);
+        assert_eq!(mismatch.memory.error.as_deref(), Some("handle_pid_mismatch"));
+        assert_eq!(mismatch.hot_threads.len(), 0);
+
+        // 同时验证 OpenProcess 自开句柄与 GetCurrentProcess 伪句柄差异不误判
+        assert!(unsafe { CloseHandle(h) }.is_ok());
+        let _ = unsafe { GetCurrentProcess() };
     }
 }

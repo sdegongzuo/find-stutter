@@ -6,9 +6,8 @@ pub use service::{SERVICE_DISPLAY_NAME, SERVICE_NAME, request_stop, run_foregrou
 
 pub use find_stutter_core::elevate::{refresh_service_copy, service_copy_dir, service_copy_path};
 
-/// SCM dispatcher:被 SCM 以无参数(或 --db <绝对路径>)拉起时进入
+/// SCM dispatcher:被 SCM 以 service-scm 参数拉起时进入
 pub fn service_scm_dispatch(args: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
-    // args 里可能带 --db <path>(来自注册的 launch_arguments)
     service::run_scm_with_args(args)
 }
 
@@ -21,11 +20,27 @@ pub fn service_cmd_dispatch(cmd: &str, rest: &[std::ffi::OsString]) -> anyhow::R
 
     match sub {
         "install" | "install-start" => {
-            // C28: SCM 拉起副本时第一个参数必须是 service-scm，且 --db 始终解析为绝对路径，避免服务在 System32 下写偏数据库
-            let exe = std::env::current_exe().ok();
-            let cwd = std::env::current_dir().ok();
-            let launch_args =
-                build_scm_launch_args(db_arg.as_deref(), exe.as_deref(), cwd.as_deref());
+            // C28/C37: SCM 服务数据库固定为 default_db_path()，忽略外部 --db 覆盖并明确提示
+            if let Some(custom_db) = db_arg.as_deref().filter(|s| !s.trim().is_empty()) {
+                let fixed = find_stutter_core::security::default_db_path();
+                if !find_stutter_core::security::paths_eq_ci(
+                    std::path::Path::new(custom_db),
+                    &fixed,
+                ) {
+                    println!(
+                        "{}: 忽略自定义 --db {}，SCM 服务固定使用 {}",
+                        service::SERVICE_NAME,
+                        custom_db,
+                        fixed.display()
+                    );
+                    log::warn!(
+                        "service install: --db {} 被忽略，SCM 固定库为 {}",
+                        custom_db,
+                        fixed.display()
+                    );
+                }
+            }
+            let launch_args = build_scm_launch_args();
             let launch_refs: Vec<&str> = launch_args.iter().map(|s| s.as_str()).collect();
             let previous = install::install_with(&launch_refs, owner_sid.as_deref())?;
             if let Some(old) = previous {
@@ -100,56 +115,17 @@ fn parse_owner_sid_arg(rest: &[std::ffi::OsString]) -> Option<String> {
     None
 }
 
-// C28: 组装传递给 SCM 的启动参数，无论是否显式传 --db 或传入相对路径，都转成绝对路径
-pub(crate) fn build_scm_launch_args(
-    db_arg: Option<&str>,
-    exe_path: Option<&std::path::Path>,
-    cwd: Option<&std::path::Path>,
-) -> Vec<String> {
-    let resolved_db = match db_arg.filter(|s| !s.trim().is_empty()) {
-        Some(raw) => find_stutter_core::Config::resolve_db_path_for_exe(
-            std::path::Path::new(raw),
-            exe_path,
-            cwd,
-        )
-        .to_string_lossy()
-        .into_owned(),
-        None => {
-            find_stutter_core::Config::load_or_default_with("config.toml", exe_path, cwd)
-                .storage
-                .db_path
-        }
-    };
-    vec!["service-scm".to_string(), "--db".to_string(), resolved_db]
+// C28: SCM 注册启动参数固定为 service-scm，不携带 --db，服务在 dispatcher 内强制使用固定库
+pub(crate) fn build_scm_launch_args() -> Vec<String> {
+    vec!["service-scm".to_string()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // 安全边界：service-install / service-install-start 绝不会把相对路径原样注册到 SCM，统一锚定到 ProgramData
     #[test]
-    fn c28_build_scm_launch_args_never_passes_relative_db_path() {
-        let exe_dir = std::env::temp_dir().join("find_stutter_svc_c28_portable");
-        let other_cwd = std::env::temp_dir().join("find_stutter_svc_c28_other");
-        let exe = exe_dir.join("find-stutter.exe");
-
-        let with_rel = build_scm_launch_args(Some("stutter.db"), Some(&exe), Some(&other_cwd));
-        assert_eq!(with_rel[0], "service-scm");
-        assert_eq!(with_rel[1], "--db");
-        assert!(std::path::Path::new(&with_rel[2]).is_absolute());
-        assert_eq!(
-            std::path::PathBuf::from(&with_rel[2]),
-            find_stutter_core::security::default_db_path()
-        );
-
-        let without_arg = build_scm_launch_args(None, Some(&exe), Some(&other_cwd));
-        assert_eq!(without_arg[0], "service-scm");
-        assert_eq!(without_arg[1], "--db");
-        assert!(std::path::Path::new(&without_arg[2]).is_absolute());
-        assert_eq!(
-            std::path::PathBuf::from(&without_arg[2]),
-            find_stutter_core::security::default_db_path()
-        );
+    fn c28_scm_launch_args_are_clean_service_scm_only() {
+        assert_eq!(build_scm_launch_args(), vec!["service-scm".to_string()]);
     }
 }

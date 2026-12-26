@@ -342,6 +342,9 @@ impl DbReader {
                 .max(0) as u64;
             (Duration::from_millis(age_ms) < self.stale_threshold).then_some(snap)
         });
+        if live_fresh.is_none() {
+            *self.shm.lock() = None;
+        }
         if let Some(snap) = live_fresh {
             summary = Some(snap.summary.clone());
             heartbeat = snap.heartbeat_rfc3339();
