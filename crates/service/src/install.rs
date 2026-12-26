@@ -11,6 +11,7 @@ pub(crate) const STAGE_REPLACE_EXE: &str = "replace_exe";
 pub(crate) const STAGE_CONFIG: &str = "config";
 pub(crate) const STAGE_START: &str = "start";
 pub(crate) const STAGE_VERIFY: &str = "verify";
+const STAGE_QUARANTINED: &str = "quarantined";
 pub(crate) const STAGE_COMMITTED: &str = "committed";
 pub(crate) const INSTALL_STAGES: [&str; 5] = [
     STAGE_BACKUP,
@@ -21,6 +22,7 @@ pub(crate) const INSTALL_STAGES: [&str; 5] = [
 ];
 
 pub(crate) fn stage_rank(stage: &str) -> Option<usize> {
+    if stage == STAGE_QUARANTINED { return Some(INSTALL_STAGES.len() + 1); }
     if stage == STAGE_COMMITTED {
         return Some(INSTALL_STAGES.len());
     }
@@ -31,6 +33,7 @@ pub(crate) fn stage_rank(stage: &str) -> Option<usize> {
 pub(crate) enum RecoveryPlan {
     // 升级已验证成功且已写入 committed：绝不回滚 EXE/SCM，只清理已确认可信的备份目录。
     DiscardCommitted,
+    PreserveDisabledBackup,
     // 仅完成备份，未进入 replace_exe：服务 EXE 与 SCM 尚未改动，可直接丢弃残留备份。
     DiscardUnchanged,
     // 已有旧服务且替换阶段已开始：停服后恢复备份 EXE 与旧 SCM 配置。
@@ -53,6 +56,9 @@ pub(crate) fn plan_leftover_recovery(
     };
     if stage == STAGE_COMMITTED {
         return RecoveryPlan::DiscardCommitted;
+    }
+    if stage == STAGE_QUARANTINED && had_existing_service && backup_exe_exists {
+        return RecoveryPlan::PreserveDisabledBackup;
     }
     if rank == 0 {
         return RecoveryPlan::DiscardUnchanged;
@@ -914,9 +920,16 @@ mod win {
             verify_restored_scm_config(svc, &disabled)?;
             stop_service_and_wait(svc, Duration::from_secs(20))?;
             let restored_info = build_restored_service_info(&meta)?;
-            let old_exe = old_service_safe_to_restart(&meta).map_err(|e| anyhow::anyhow!(
-                "旧版本不满足安全底线（{e:#}），服务已禁用并停止，备份保留在 {}", backup_dir.display()
-            ))?;
+            let old_exe = match old_service_safe_to_restart(&meta) {
+                Ok(path) => path,
+                Err(e) => {
+                    // C1: 已核实禁用并停止，不再重放不满足基线的旧备份；允许下一次安装向前恢复。
+                    verify_restored_scm_config(svc, &disabled)?;
+                    anyhow::ensure!(svc.query_status()?.current_state == ServiceState::Stopped, "旧服务尚未停止");
+                    write_stage(backup_dir, STAGE_QUARANTINED)?;
+                    anyhow::bail!("旧版本不满足安全底线（{e:#}），服务已禁用并停止，备份保留在 {}，请重新安装新版本", backup_dir.display());
+                }
+            };
             replace_exe_atomic(&backup_exe, &target_exe).map_err(|e| {
                 anyhow::anyhow!("恢复旧 EXE 失败：{e:#}；服务已禁用，备份保留在 {}", backup_dir.display())
             })?;
@@ -1063,6 +1076,9 @@ mod win {
                 })?;
             }
             match plan_leftover_recovery(meta.had_existing_service, &stage, bexe_exists) {
+                RecoveryPlan::PreserveDisabledBackup => {
+                    log::warn!("保留已隔离的旧版本备份，不再执行回滚 {}", dir.display());
+                }
                 RecoveryPlan::DiscardCommitted => {
                     log::info!("升级已提交（committed），仅清理可信备份目录 {}", dir.display());
                     if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -1348,7 +1364,10 @@ mod win {
                 })?;
                 // C1: 仅记录本安装器完整验证过的固定服务副本，供下次回滚核验。
                 let proof = find_stutter_core::security::program_data_dir().join("verified-service-v1.sha256");
-                atomic_write_file(&proof, sha256_hex_file(&exe_path)?.as_bytes())?;
+                if let Err(e) = sha256_hex_file(&exe_path).and_then(|hash| atomic_write_file(&proof, hash.as_bytes())) {
+                    log::warn!("服务已安装并验证，但无法建立后续回滚资格: {e:#}");
+                    eprintln!("服务安装成功，但无法建立后续回滚资格: {e:#}");
+                }
                 if let Err(e) = std::fs::remove_dir_all(&backup_dir) {
                     log::warn!("升级已验证成功，但清理本次安装备份目录 {} 失败: {e}", backup_dir.display());
                 }
@@ -1620,6 +1639,7 @@ mod tests {
 
     #[test]
     fn crash_recovery_decision_matrix() {
+        assert_eq!(plan_leftover_recovery(true, STAGE_QUARANTINED, true), RecoveryPlan::PreserveDisabledBackup);
         assert_eq!(plan_leftover_recovery(true, "backup", true), RecoveryPlan::DiscardUnchanged);
         assert_eq!(plan_leftover_recovery(true, "backup", false), RecoveryPlan::DiscardUnchanged);
         assert_eq!(plan_leftover_recovery(true, "replace_exe", true), RecoveryPlan::RestorePrevious);

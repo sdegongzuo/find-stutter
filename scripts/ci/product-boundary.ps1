@@ -703,6 +703,23 @@ try {
     Invoke-UserCheck -UserName $ownerUser -UserSid $ownerSid -Password $ownerPass -ExpectOwnerRead $true -PipeLeaf $pipeLeaf | Out-Null
     Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
 
+    # C1: 无安全摘要的旧服务禁止回滚，但允许下一次重新安装并保留故障现场。
+    $proof = Join-Path $programDataRoot 'verified-service-v1.sha256'
+    Move-Item -LiteralPath $proof -Destination (Join-Path $programDataRoot 'ci-previous-proof')
+    $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
+    $legacyFail = Invoke-NativeExe @('service-install-start') -Binary $upgrade
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE
+    $disabled = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
+    Assert-True ($legacyFail.ExitCode -ne 0 -and $legacyFail.Output -match 'FIND_STUTTER_TEST_FAIL_AFTER_REPLACE' -and $disabled.StartMode -eq 'Disabled' -and $disabled.State -eq 'Stopped') '旧服务未被安全隔离'
+    $held = @(Get-ChildItem -LiteralPath $backupRoot -Directory)
+    Assert-True ($held.Count -eq 1) '缺少隔离备份'
+    $marker = Join-Path $held[0].FullName 'stage.txt'
+    Assert-True ((Get-Content $marker -Raw).Trim() -eq 'quarantined') '未持久化隔离状态'
+    $retry = Invoke-NativeExe @('service-install-start')
+    Assert-True ($retry.ExitCode -eq 0) "重试安装失败 $($retry.Output)"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-True ((Get-Content $marker -Raw).Trim() -eq 'quarantined' -and (Get-Content $proof -Raw) -eq $srcHash) '重试未保留现场或重建摘要'
+
     # C1: 无持久化 owner 时服务仍采集，不能自动认领或开放 IPC。
     Stop-Service FindStutter -ErrorAction Stop
     $savedOwner = Join-Path $programDataRoot 'ci-saved-owner.sid'

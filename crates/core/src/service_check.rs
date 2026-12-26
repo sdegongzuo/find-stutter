@@ -234,6 +234,11 @@ pub fn query_service_start_name(_service_name: &str) -> anyhow::Result<Option<St
 
 #[cfg(windows)]
 pub fn query_service_binary_path(service_name: &str) -> anyhow::Result<Option<String>> {
+    Ok(query_service_launch(service_name)?.map(|(path, _)| path))
+}
+
+#[cfg(windows)]
+fn query_service_launch(service_name: &str) -> anyhow::Result<Option<(String, bool)>> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
     use windows::Win32::System::Services::{
@@ -269,14 +274,15 @@ pub fn query_service_binary_path(service_name: &str) -> anyhow::Result<Option<St
         res?;
         let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
         let text = cfg.lpBinaryPathName.to_string()?;
-        Ok(Some(text))
+        Ok(Some((text, cfg.dwStartType != windows::Win32::System::Services::SERVICE_DISABLED)))
     }
 }
 
 #[cfg(windows)]
 pub fn verify_service_config(expected_exe: &Path, db_path: &Path) -> anyhow::Result<String> {
-    let line = query_service_binary_path(SERVICE_NAME)?
+    let (line, enabled) = query_service_launch(SERVICE_NAME)?
         .ok_or_else(|| anyhow::anyhow!("服务未注册"))?;
+    anyhow::ensure!(enabled, "服务已禁用，需要重新安装");
     anyhow::ensure!(
         launch_matches(&line, expected_exe, db_path),
         "SCM 注册路径或启动参数不符（期望 \"{}\" service-scm，实际: {line}）",
