@@ -143,9 +143,14 @@ fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResponse
                     });
                     return Ok(resp);
                 }
+                Some(resp) if resp.error_kind == "rate_limited" => {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
                 Some(resp) if resp.error_kind == "epoch_stale" => {
                     // 别的实例先改了策略：本轮未提交，拉取最新代际后换新的 request_id 重试
-                    if let Some(fresh) = get_privacy_state(db_path, 500) {
+                    if let Some(fresh) = resp.policy.map(|policy| CachedServer {
+                        instance_id: resp.instance_id, epoch: resp.epoch, policy,
+                    }).or_else(|| get_privacy_state(db_path, 500)) {
                         cur = fresh;
                     } else {
                         return Err("隐私策略已被其他界面更新且服务暂时不可用，请重试".into());

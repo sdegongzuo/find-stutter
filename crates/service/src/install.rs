@@ -1375,10 +1375,20 @@ mod win {
     pub fn rollback_from_backup_windows(backup_dir: &Path) -> anyhow::Result<()> {
         let _mutex = acquire_install_mutex()?;
         ensure_program_data_dir_trusted()?;
+        // C1: 手动恢复与自动恢复共用固定根目录，禁止经其他目录或联接指定备份。
+        let root = install_backup_root();
+        verify_backup_dir_trusted(&root)?;
+        let name = backup_dir.file_name().ok_or_else(|| anyhow::anyhow!("备份目录名无效"))?;
+        let fixed = root.join(name);
+        anyhow::ensure!(find_stutter_core::security::paths_eq_ci(backup_dir, &fixed), "备份必须位于固定备份根目录下");
+        verify_backup_dir_trusted(&fixed)?;
+        verify_backup_file_trusted(&fixed.join("stage.txt"))?;
+        let stage = read_stage(&fixed)?;
+        anyhow::ensure!(matches!(stage.as_str(), STAGE_REPLACE_EXE | STAGE_CONFIG | STAGE_START | STAGE_VERIFY), "备份阶段不允许回滚: {stage}");
         let target_db = find_stutter_core::security::default_db_path();
         find_stutter_core::service_check::check_service_db_compatible(&target_db)?;
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-        execute_rollback_locked(&manager, backup_dir, &target_db)
+        execute_rollback_locked(&manager, &fixed, &target_db)
     }
 
     pub fn uninstall_windows() -> anyhow::Result<()> {

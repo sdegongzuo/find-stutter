@@ -977,11 +977,10 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
             let _ = CloseHandle(pipe);
         }
     }
-    
 }
 
 #[cfg(windows)]
-fn client_auth_info(
+pub(crate) fn client_auth_info(
     pipe: windows::Win32::Foundation::HANDLE,
     owner_sid: &str,
 ) -> Option<(u32, String, u32, bool)> {
@@ -1017,7 +1016,7 @@ fn owner_sid_valid(sid: &str) -> bool {
 pub fn serve_data_pipe(_db_path: &str, _stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
 
 #[cfg(windows)]
-fn verify_data_server(handle: windows::Win32::Foundation::HANDLE) -> bool {
+pub(crate) fn verify_data_server(handle: windows::Win32::Foundation::HANDLE) -> bool {
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     let mut pid = 0u32;
     if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) }.is_err() || pid == 0 {

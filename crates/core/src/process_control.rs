@@ -1860,7 +1860,14 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
             let result = read_frame(handle, &mut io, PIPE_MAX_PAYLOAD, 60_000)
                 .and_then(|bytes| serde_json::from_slice::<KillResponse>(&bytes).ok());
             unsafe { let _ = CloseHandle(handle); }
-            return result;
+            // C3: 请求已交付时禁止上层再次提权重发，重启服务尤其不能重复执行。
+            return Some(result.unwrap_or_else(|| KillResponse {
+                status: KillStatus::Error,
+                killed_count: 0,
+                protected_pids: Vec::new(),
+                error_pids: req.targets.iter().map(|target| target.pid).collect(),
+                message: "助手已接收请求但结果无法确认，未重复执行".into(),
+            }));
         }
         unsafe { let _ = CloseHandle(handle); }
         std::thread::sleep(Duration::from_millis(40));

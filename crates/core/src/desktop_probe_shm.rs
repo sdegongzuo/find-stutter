@@ -2,7 +2,7 @@ use crate::live_shm::db_path_hash;
 use crate::power::{PowerGate, WaitOutcome};
 use chrono::Utc;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -13,9 +13,8 @@ use windows::Win32::{
     Foundation::*,
     Security::Authorization::*,
     Security::*,
-    System::{Pipes::*, Threading::*},
+    System::Threading::*,
 };
-use windows::core::PWSTR;
 
 pub const DESKTOP_INCIDENT_RING: usize = 8;
 
@@ -120,83 +119,13 @@ fn server(pipe_name: &str, owner_sid: &str) -> anyhow::Result<NamedPipeServer> {
     }
 }
 
-fn paths_eq_ci(a: &Path, b: &Path) -> bool {
-    a.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-}
-
-/// 校验管道对端进程身份：client=true 表示校验连入的客户端必须是持久化 owner。
-/// 返回 (pid, session_id, 镜像路径)。
-fn peer_process(
-    pipe: &impl AsRawHandle,
-    client: bool,
-    expected_owner_sid: Option<&str>,
-) -> anyhow::Result<(u32, u32, PathBuf)> {
-    use std::os::windows::ffi::OsStringExt;
-    let mut pid = 0;
-    let mut buf = vec![0u16; 32768];
-    let mut len = buf.len() as u32;
-    unsafe {
-        let h = HANDLE(pipe.as_raw_handle());
-        if client {
-            GetNamedPipeClientProcessId(h, &mut pid)?;
-        } else {
-            GetNamedPipeServerProcessId(h, &mut pid)?;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let result = (|| -> anyhow::Result<(u32, PathBuf)> {
-            QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )?;
-            let session_id = if client {
-                let expected = expected_owner_sid
-                    .ok_or_else(|| anyhow::anyhow!("缺少持久化 owner，拒绝探针客户端"))?;
-                let (sid, session_id, integrity_rid, app_container, _elevated) =
-                    crate::security::process_handle_token_info(process)
-                        .ok_or_else(|| anyhow::anyhow!("无法读取客户端 token 信息"))?;
-                anyhow::ensure!(sid == expected, "客户端用户身份不是持久化 owner");
-                anyhow::ensure!(
-                    integrity_rid >= 0x2000 && !app_container,
-                    "客户端完整性不足或为 AppContainer"
-                );
-                session_id
-            } else {
-                crate::security::process_handle_token_info(process)
-                    .map(|t| t.1)
-                    .unwrap_or(0)
-            };
-            Ok((session_id, PathBuf::from(
-                std::ffi::OsString::from_wide(&buf[..len as usize]),
-            )))
-        })();
-        let _ = CloseHandle(process);
-        let (session_id, path) = result?;
-        anyhow::ensure!(!path.to_string_lossy().starts_with(r"\\"), "非本地进程");
-        if !client {
-            anyhow::ensure!(
-                paths_eq_ci(&path, &crate::elevate::service_copy_path())
-                    || paths_eq_ci(&path, &std::env::current_exe()?),
-                "未知服务路径"
-            );
-            let self_pid = std::process::id();
-            anyhow::ensure!(
-                pid == self_pid || crate::security::process_is_elevated(pid),
-                "服务端未提权"
-            );
-        }
-        Ok((pid, session_id, path))
-    }
-}
-
-fn peer(pipe: &impl AsRawHandle, own: &ExeFingerprint) -> anyhow::Result<u32> {
-    let (pid, _session, path) = peer_process(pipe, false, None)?;
-    let peer_fp = file_fingerprint(&path)?;
-    anyhow::ensure!(peer_fp == *own, "服务端程序内容不匹配");
-    Ok(pid)
+// C1: 数据与桌面管道共用 SCM 服务身份及 owner token 校验。
+fn peer(pipe: &impl AsRawHandle) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::service_data::verify_data_server(HANDLE(pipe.as_raw_handle())),
+        "桌面管道对端不是受信的 FindStutter 服务"
+    );
+    Ok(())
 }
 
 /// 会话内复查对端仍是同一 owner 会话且 owner 未发生转移，防止把旧会话句柄留给新用户。
@@ -211,34 +140,9 @@ fn peer_session_still_valid(pid: u32, expected_session: u32, expected_sid: &str)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct ExeFingerprint {
-    len: u64,
-    sha256: [u8; 32],
-}
-
-fn file_fingerprint(path: &Path) -> anyhow::Result<ExeFingerprint> {
-    let len = std::fs::metadata(path)?.len();
-    Ok(ExeFingerprint {
-        len,
-        sha256: crate::security::sha256_file(path)?,
-    })
-}
-
-async fn verify_client_peer(
-    pipe: &NamedPipeServer,
-    own: &ExeFingerprint,
-    owner_sid: &str,
-) -> anyhow::Result<(u32, u32)> {
-    let (pid, session_id, path) = peer_process(pipe, true, Some(owner_sid))?;
-    let own = *own;
-    let matched = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-        let peer = file_fingerprint(&path)?;
-        Ok(peer == own)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("校验线程失败: {e}"))??;
-    anyhow::ensure!(matched, "探针版本不匹配");
+fn verify_client_peer(pipe: &NamedPipeServer, owner_sid: &str) -> anyhow::Result<(u32, u32)> {
+    let (pid, _, session_id, _) = crate::service_data::client_auth_info(HANDLE(pipe.as_raw_handle()), owner_sid)
+        .ok_or_else(|| anyhow::anyhow!("桌面探针客户端身份校验失败"))?;
     Ok((pid, session_id))
 }
 
@@ -302,7 +206,6 @@ impl DesktopHost {
         let rt = runtime()?;
         let db_path = db.to_path_buf();
         let pipe_name = name(db);
-        let own_fp = file_fingerprint(&std::env::current_exe()?)?;
         let (stop, stop_rx) = watch::channel(());
         let state = Arc::new(Mutex::new(None));
         let latest = state.clone();
@@ -352,12 +255,7 @@ impl DesktopHost {
                             if !connected {
                                 continue;
                             }
-                            let verified = tokio::select! {
-                                _ = stop_inner.changed() => None,
-                                res = verify_client_peer(&pipe, &own_fp, &owner_sid) => Some(res),
-                            };
-                            let Some(res) = verified else { break };
-                            let (pid, peer_session) = match res {
+                            let (pid, peer_session) = match verify_client_peer(&pipe, &owner_sid) {
                                 Ok(info) => info,
                                 Err(e) => {
                                     warn_peer_rejected("server", &e);
@@ -466,15 +364,6 @@ impl DesktopClient {
         let db_path = db.to_path_buf();
         std::thread::spawn(move || {
             let Ok(rt) = runtime() else { return };
-            let own_fp = match std::env::current_exe()
-                .and_then(|p| file_fingerprint(&p).map_err(std::io::Error::other))
-            {
-                Ok(fp) => fp,
-                Err(e) => {
-                    log::warn!("desktop client fingerprint failed: {e}");
-                    return;
-                }
-            };
             let mut backoff = 1;
             while !gate.is_stopped() && rx.has_changed().is_ok() {
                 if !gate.in_standby() {
@@ -501,7 +390,7 @@ impl DesktopClient {
                         let Ok(mut pipe) = ClientOptions::new().open(&addr) else {
                             return;
                         };
-                        if let Err(e) = peer(&pipe, &own_fp) {
+                        if let Err(e) = peer(&pipe) {
                             warn_peer_rejected("client", &e);
                             return;
                         }
@@ -641,11 +530,11 @@ mod tests {
 
     #[test]
     fn c28_paths_eq_ci_ignores_ascii_case() {
-        assert!(paths_eq_ci(
+        assert!(crate::security::paths_eq_ci(
             Path::new(r"C:\Program Files\FindStutter\bin\app.exe"),
             Path::new(r"c:\program files\findstutter\BIN\APP.EXE")
         ));
-        assert!(!paths_eq_ci(
+        assert!(!crate::security::paths_eq_ci(
             Path::new(r"C:\a\app.exe"),
             Path::new(r"C:\b\app.exe")
         ));

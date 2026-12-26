@@ -180,6 +180,7 @@ impl ProcessNetReader {
         }
 
 
+        self.shm = None;
         if self.conn.is_none() {
             self.conn = open_read_only(self.db_path.as_deref());
         }

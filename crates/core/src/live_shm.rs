@@ -135,7 +135,8 @@ mod platform {
     }
 
     /// 共享内存 owner 只允许 GR（读），任何写/删除/改权限位都不应出现在 owner ACE 中。C1
-    const SHM_OWNER_FORBIDDEN_MASK: u32 = crate::security::WRITE_DELETE_FORBIDDEN_MASK;
+    // C1: SECTION_MAP_READ (0x4) 在文件对象上是 FILE_APPEND_DATA，不能复用文件掩码。
+    const SHM_OWNER_FORBIDDEN_MASK: u32 = !(0x8000_0000 | 0x0002_0000 | 0x1 | FILE_MAP_READ.0);
 
     pub struct LiveShmWriter {
         handle: HANDLE,
@@ -175,7 +176,7 @@ mod platform {
             };
             let mut chosen: Option<HANDLE> = None;
             for name in [GLOBAL_NAME, LOCAL_NAME] {
-                let w = wide(name);
+                let w = wide(&format!("{name}-{}", std::process::id()));
                 let raw = unsafe {
                     CreateFileMappingW(
                         INVALID_HANDLE_VALUE,
@@ -350,8 +351,10 @@ mod platform {
         pub fn open(db_path: &Path) -> Option<Self> {
             let owner_sid = crate::security::ipc_owner_sid(db_path)?;
             let size = std::mem::size_of::<LiveShmLayout>();
+            let service = crate::service_check::query_service_status("FindStutter").ok()??;
+            if !service.running || service.pid == 0 { return None; }
             let handle = [GLOBAL_NAME, LOCAL_NAME].iter().find_map(|name| {
-                let w = wide(name);
+                let w = wide(&format!("{name}-{}", service.pid));
                 unsafe {
                     // C1: 后续 GetSecurityInfo 读取 owner/DACL 需要 READ_CONTROL，仅 FILE_MAP_READ 会让合法 owner 也校验失败。
                     let raw = OpenFileMappingW(FILE_MAP_READ.0 | 0x0002_0000, false, PCWSTR(w.as_ptr()));
@@ -460,6 +463,33 @@ mod platform {
         }
     }
 
+    // C1: 真实 section 上 GR 展开后的权限应可读，且可查询 DACL。
+    #[test]
+    fn c1_readonly_mapping_passes_owner_check() {
+        let sid = crate::security::current_user_sid_string().unwrap();
+        let name = wide(&format!("Local\\FindStutterAclTest-{}", std::process::id()));
+        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{sid})"));
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None,
+            ).unwrap();
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let writer = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, 0, 4096, PCWSTR(name.as_ptr()));
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            let writer = writer.unwrap();
+            let reader = OpenFileMappingW(FILE_MAP_READ.0 | 0x0002_0000, false, PCWSTR(name.as_ptr())).unwrap();
+            let trusted = crate::security::verify_kernel_object_security(reader, &sid, SHM_OWNER_FORBIDDEN_MASK);
+            let _ = CloseHandle(reader);
+            let _ = CloseHandle(writer);
+            assert!(trusted);
+        }
+    }
+
     impl Drop for LiveShmReader {
         fn drop(&mut self) {
             unsafe {
@@ -479,6 +509,7 @@ mod platform {
         pub fn create(_db_path: &Path) -> Option<Self> {
             None
         }
+        pub fn is_owner_valid(&self) -> bool { false }
         #[allow(clippy::too_many_arguments)]
         pub fn publish(
             &mut self,
