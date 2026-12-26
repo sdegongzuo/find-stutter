@@ -864,12 +864,7 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
     // 预热隐私协调状态（从受保护 usage_policy.json 恢复策略，instance_id 重新随机生成）。
     let _ = server_privacy();
 
-    let Ok(own_hash) = std::env::current_exe()
-        .and_then(|p| crate::security::sha256_file(&p).map_err(std::io::Error::other))
-    else {
-        log::warn!("data pipe: cannot hash service exe");
-        return;
-    };
+
     let pipe_w = wide(&pipe_name(Path::new(db_path)));
     let Some(mut io) = OverlappedIo::new() else {
         return;
@@ -949,7 +944,7 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
             continue;
         }
 
-        let auth_info = client_auth_info(pipe, &owner_sid, &own_hash);
+        let auth_info = client_auth_info(pipe, &owner_sid);
         let Some((client_pid, sid, session_id, elevated)) = auth_info else {
             log::warn!("data pipe: rejected client connection");
             unsafe {
@@ -1005,7 +1000,6 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
 fn client_auth_info(
     pipe: windows::Win32::Foundation::HANDLE,
     owner_sid: &str,
-    own_hash: &[u8; 32],
 ) -> Option<(u32, String, u32, bool)> {
     use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
     let mut client_pid = 0u32;
@@ -1023,14 +1017,9 @@ fn client_auth_info(
         out
     }?;
     let (sid, session_id, integrity_rid, is_app_container, elevated) = info;
-    // C1: 只授权持久化 owner 本人令牌，拒绝低完整性/AppContainer，防止非 owner 或沙箱进程冒充。
+    // C1: 以真实 token 的 SID、完整性级别和 AppContainer 判定授权；GUI/CLI 与 service EXE 哈希不同，
+    // 不把磁盘 EXE 哈希作为授权依据（仅 owner 本人 Medium IL 及以上、非 AppContainer 放行）。
     if sid != owner_sid || is_app_container || integrity_rid < 0x2000 {
-        return None;
-    }
-    let hash_ok = crate::security::process_exe_path(client_pid)
-        .and_then(|p| crate::security::sha256_file(&p).ok())
-        .is_some_and(|h| h == *own_hash);
-    if !hash_ok {
         return None;
     }
     Some((client_pid, sid, session_id, elevated))
@@ -1053,26 +1042,19 @@ fn verify_data_server(handle: windows::Win32::Foundation::HANDLE) -> bool {
     if pid == std::process::id() {
         return true;
     }
+    // C1: 客户端不以自身 EXE 哈希比对服务端（GUI/CLI 与 service EXE 不同文件）；
+    // 校验管道对端 PID 确实是 SCM 正在运行的 FindStutter 服务进程，且运行自受保护的服务副本路径并处于提权令牌。
+    let scm_matches = crate::service_check::query_service_status("FindStutter")
+        .ok()
+        .flatten()
+        .is_some_and(|st| st.running && st.pid == pid);
+    if !scm_matches || !crate::security::process_is_elevated(pid) {
+        return false;
+    }
     let Some(server_exe) = crate::security::process_exe_path(pid) else {
         return false;
     };
-    let Ok(own_exe) = std::env::current_exe() else {
-        return false;
-    };
-    let same_service_copy = crate::security::paths_eq_ci(
-        &server_exe,
-        &crate::elevate::service_copy_path(),
-    ) || crate::security::paths_eq_ci(&server_exe, &own_exe);
-    if !same_service_copy || !crate::security::process_is_elevated(pid) {
-        return false;
-    }
-    match (
-        crate::security::sha256_file(&server_exe),
-        crate::security::sha256_file(&own_exe),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    crate::security::paths_eq_ci(&server_exe, &crate::elevate::service_copy_path())
 }
 
 #[cfg(windows)]

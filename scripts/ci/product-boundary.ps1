@@ -439,7 +439,8 @@ try {
         $crossCountAfter = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
         Assert-True ($crossCountAfter -eq $crossCountBefore) '被拒绝的跨用户目标不得在固定库产生新快照'
 
-        # owner 账户下非服务副本 EXE（pwsh.exe）走原始连接也会被服务端客户端身份校验断开，超限/伪造帧同样拿不到成功响应
+        # 按 dot 预审口径以真实 token 授权（GUI/CLI 与服务 EXE 哈希不同，不以磁盘 EXE 哈希判客户端）；
+        # 原始管道发送超限长度前缀帧（> 64KB 上限）必须被服务端直接拒绝关闭、拿不到 ok:true，且后续合法 owner 请求仍正常。
         $uRawOut = Join-Path $outDir 'owner-raw-pipe'
         New-Item -ItemType Directory -Force -Path $uRawOut | Out-Null
         & icacls.exe $uRawOut /grant "${ownerSid}:(OI)(CI)F" | Out-Null
@@ -451,20 +452,18 @@ $detail = ''
 try {
     $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', '__PIPE__', [System.IO.Pipes.PipeDirection]::InOut)
     $c.Connect(2000)
-    $payload = [Text.Encoding]::UTF8.GetBytes('{"SetProbePrefs":{"enabled":true,"ac_only":false}}')
-    $len = [BitConverter]::GetBytes([int]$payload.Length)
+    $len = [BitConverter]::GetBytes(16777216)
     $c.Write($len, 0, 4)
-    $c.Write($payload, 0, $payload.Length)
     $c.Flush()
-    $buf = New-Object byte[] 65536
+    $buf = New-Object byte[] 4096
     $readTask = $c.ReadAsync($buf, 0, $buf.Length)
-    if ($readTask.Wait(3000)) {
+    if ($readTask.Wait(5000)) {
         $n = $readTask.Result
-        if ($n -gt 0) { $detail = [Text.Encoding]::UTF8.GetString($buf, 0, [Math]::Min($n, 200)) }
+        $detail = "read=$n"
+        if ($n -gt 0 -and [Text.Encoding]::UTF8.GetString($buf, 0, $n) -match '"ok"\s*:\s*true') { $gotOk = $true }
     } else {
         $detail = 'read timeout'
     }
-    if ($detail -match '"ok"\s*:\s*true') { $gotOk = $true }
     $c.Dispose()
 } catch { $detail = 'exception: ' + $_.Exception.Message }
 @{ got_ok = $gotOk; detail = $detail } | ConvertTo-Json -Compress | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
@@ -474,7 +473,9 @@ try {
         $pRaw = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $rawScript) -Credential (New-Object System.Management.Automation.PSCredential($ownerUser, (ConvertTo-SecureString $ownerPass -AsPlainText -Force))) -LoadUserProfile -WindowStyle Hidden -PassThru
         $null = $pRaw.WaitForExit(30000)
         $rawObj = Get-Content -LiteralPath $rawResult -Raw | ConvertFrom-Json
-        Assert-True (-not $rawObj.got_ok) "非服务 EXE 客户端在 owner 账户下也不得拿到成功管道响应: $($rawObj.detail)"
+        Assert-True (-not $rawObj.got_ok) "超限长度前缀帧不得拿到成功响应: $($rawObj.detail)"
+        $afterRaw = Invoke-OwnerPipeRequest -TargetPid $ownerSleeper.Id -ExpectSuccessLabel '超限帧拒绝后 owner 重试'
+        Assert-True ($afterRaw.exit_code -eq 0 -and $afterRaw.ok) "拒绝超限帧后 owner 合法管道请求仍应成功: $($afterRaw.raw)"
     } finally {
         try { Stop-Process -Id $ownerSleeper.Id -Force -ErrorAction SilentlyContinue } catch {}
     }

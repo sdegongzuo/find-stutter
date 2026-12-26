@@ -1101,6 +1101,53 @@ mod win {
         verify_trusted_dir_chain(dir)
     }
 
+    #[cfg(test)]
+    fn dacl_sids_from_acl(dacl: *mut ACL) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(!dacl.is_null(), "DACL 为空");
+        let mut out = Vec::new();
+        unsafe {
+            let count = (*dacl).AceCount as u32;
+            for idx in 0..count {
+                let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                GetAce(dacl, idx, &mut ace_ptr)?;
+                if ace_ptr.is_null() {
+                    continue;
+                }
+                let header = &*(ace_ptr as *const ACE_HEADER);
+                if header.AceType != 0 {
+                    continue;
+                }
+                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                let sid_ptr = PSID(std::ptr::addr_of!(ace.SidStart) as *mut std::ffi::c_void);
+                if let Some(sid) = sid_to_string(sid_ptr) {
+                    out.push(sid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // C1: 返回 DACL 中真实 SID 字符串（ConvertSidToStringSidW），不受 SDDL 把 SID 缩写为 LA/BU/SY 等别名影响。
+    #[cfg(test)]
+    pub(crate) fn dacl_ace_sids(path: &Path) -> anyhow::Result<Vec<String>> {
+        let (_sd, present, dacl) = named_path_dacl(path)?;
+        anyhow::ensure!(present, "路径无 DACL: {}", path.display());
+        dacl_sids_from_acl(dacl)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sddl_ace_sids(sddl: &str) -> anyhow::Result<Vec<String>> {
+        let sd = build_sd(sddl)?;
+        let mut present = windows::core::BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = windows::core::BOOL(0);
+        unsafe {
+            GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted)?;
+        }
+        anyhow::ensure!(present.as_bool(), "SDDL 无 DACL");
+        dacl_sids_from_acl(dacl)
+    }
+
     fn verify_trusted_file_for_acl(path: &Path) -> anyhow::Result<()> {
         let meta = std::fs::symlink_metadata(path)?;
         anyhow::ensure!(meta.is_file(), "路径不是普通文件: {}", path.display());
@@ -1557,6 +1604,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // C1: Windows SDDL 会把内置账户 SID（如 S-1-5-21-...-500）缩写为 LA 等别名；按 ACE 取 SID 必须拿到完整数值 SID。
+    #[test]
+    fn sddl_well_known_sid_alias_resolves_to_full_numeric_sid() {
+        let sids = sddl_ace_sids("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;LA)").unwrap();
+        assert_eq!(sids.len(), 3, "{sids:?}");
+        assert!(sids.iter().all(|s| s.starts_with("S-1-")), "{sids:?}");
+        assert!(sids.iter().any(|s| s == "S-1-5-18"), "{sids:?}");
+        assert!(sids.iter().any(|s| s == "S-1-5-32-544"), "{sids:?}");
+        assert!(
+            sids.iter().any(|s| s.starts_with("S-1-5-21-") && s.ends_with("-500")),
+            "{sids:?}"
+        );
+    }
+
     // C1: FindStutter 目录 DACL 检查基于真实 ACE Mask 而非 SDDL 子串匹配
     #[test]
     fn dir_dacl_readonly_owner_passes_and_users_write_rejected() {
@@ -1625,12 +1686,13 @@ mod tests {
         assert_eq!(read_service_owner_sid(&db).unwrap().as_deref(), Some(sid_a));
 
         let dir_acl = dacl_sddl_string(&dir).unwrap();
-        assert!(dir_acl.contains("D:P"), "{dir_acl}");
-        assert!(dir_acl.contains(sid_a), "{dir_acl}");
+        assert!(dir_acl.starts_with("D:P"), "{dir_acl}");
+        let dir_sids = dacl_ace_sids(&dir).unwrap();
+        assert!(dir_sids.iter().any(|s| s == sid_a), "{dir_sids:?}");
         for f in [&db, &prefs] {
-            let acl = dacl_sddl_string(f).unwrap();
-            assert!(acl.contains(sid_a), "{acl}");
-            assert!(!acl.contains("S-1-5-32-545"), "{acl}");
+            let f_sids = dacl_ace_sids(f).unwrap();
+            assert!(f_sids.iter().any(|s| s == sid_a), "{f_sids:?}");
+            assert!(!f_sids.iter().any(|s| s == "S-1-5-32-545"), "{f_sids:?}");
         }
 
         // 显式管理员转移可以切换 owner
@@ -1713,30 +1775,31 @@ mod tests {
         );
 
         let dir_acl = dacl_sddl_string(&dir).unwrap();
-        assert!(dir_acl.contains("D:P"), "{dir_acl}");
-        assert!(dir_acl.contains("SY"), "{dir_acl}");
-        assert!(dir_acl.contains("BA"), "{dir_acl}");
-        assert!(dir_acl.contains(&expected_sid), "{dir_acl}");
-        assert!(!dir_acl.contains("S-1-5-32-545"), "{dir_acl}");
+        assert!(dir_acl.starts_with("D:P"), "{dir_acl}");
+        let dir_sids = dacl_ace_sids(&dir).unwrap();
+        assert!(dir_sids.iter().any(|s| s == "S-1-5-18"), "{dir_sids:?}");
+        assert!(dir_sids.iter().any(|s| s == "S-1-5-32-544"), "{dir_sids:?}");
+        assert!(dir_sids.iter().any(|s| s == &expected_sid), "{dir_sids:?}");
+        assert!(!dir_sids.iter().any(|s| s == "S-1-5-32-545"), "{dir_sids:?}");
 
         for path in [&db, &sidecar] {
-            let file_acl = dacl_sddl_string(path).unwrap();
-            assert!(file_acl.contains("SY") && file_acl.contains("BA"), "{file_acl}");
-            assert!(file_acl.contains(&expected_sid), "{file_acl}");
-            assert!(!file_acl.contains("S-1-5-32-545"), "{file_acl}");
+            let f_sids = dacl_ace_sids(path).unwrap();
+            assert!(f_sids.iter().any(|s| s == "S-1-5-18") && f_sids.iter().any(|s| s == "S-1-5-32-544"), "{f_sids:?}");
+            assert!(f_sids.iter().any(|s| s == &expected_sid), "{f_sids:?}");
+            assert!(!f_sids.iter().any(|s| s == "S-1-5-32-545"), "{f_sids:?}");
         }
 
         let owner_file = service_owner_file_path(&db);
-        let owner_acl = dacl_sddl_string(&owner_file).unwrap();
-        assert!(owner_acl.contains("SY") && owner_acl.contains("BA"), "{owner_acl}");
-        assert!(!owner_acl.contains(&expected_sid), "所有者记录不得开放给普通用户: {owner_acl}");
+        let owner_sids = dacl_ace_sids(&owner_file).unwrap();
+        assert!(owner_sids.iter().any(|s| s == "S-1-5-18") && owner_sids.iter().any(|s| s == "S-1-5-32-544"), "{owner_sids:?}");
+        assert!(!owner_sids.iter().any(|s| s == &expected_sid), "所有者记录不得开放给普通用户: {owner_sids:?}");
 
         write_service_data_file(&db, "service_prefs.json", b"{}").unwrap();
         let prefs = dir.join("service_prefs.json");
-        let prefs_acl = dacl_sddl_string(&prefs).unwrap();
-        assert!(prefs_acl.contains("SY") && prefs_acl.contains("BA"), "{prefs_acl}");
-        assert!(prefs_acl.contains(&expected_sid), "{prefs_acl}");
-        assert!(!prefs_acl.contains("S-1-5-32-545"), "{prefs_acl}");
+        let prefs_sids = dacl_ace_sids(&prefs).unwrap();
+        assert!(prefs_sids.iter().any(|s| s == "S-1-5-18") && prefs_sids.iter().any(|s| s == "S-1-5-32-544"), "{prefs_sids:?}");
+        assert!(prefs_sids.iter().any(|s| s == &expected_sid), "{prefs_sids:?}");
+        assert!(!prefs_sids.iter().any(|s| s == "S-1-5-32-545"), "{prefs_sids:?}");
         write_service_data_file(&db, "service_prefs.json", b"{\"ok\":1}").unwrap();
         assert_eq!(std::fs::read(&prefs).unwrap(), b"{\"ok\":1}");
 
