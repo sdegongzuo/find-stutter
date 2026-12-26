@@ -192,6 +192,11 @@ CREATE TABLE IF NOT EXISTS usage_context_events (
     closed_pids_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_uce_ts ON usage_context_events(ts_ms);
+CREATE TABLE IF NOT EXISTS usage_context_batch_dedup (
+    batch_id TEXT PRIMARY KEY,
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ucbd_created ON usage_context_batch_dedup(created_ms);
 CREATE TABLE IF NOT EXISTS resource_deep_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER REFERENCES resource_anomaly_events(id) ON DELETE CASCADE,
@@ -4057,6 +4062,37 @@ pub fn insert_usage_context(conn: &Connection, snap: &crate::win32::UsageContext
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+// C1: 批次去重与批量写入必须在调用方提供的同一事务里执行，防止响应丢失重试造成重复记录。
+// 返回 true 表示本批为首次写入；false 表示 batch_id 已存在，本次未重复插入。
+pub fn insert_usage_context_batch_dedup(
+    tx: &rusqlite::Transaction<'_>,
+    events: &[crate::win32::UsageContextSnapshot],
+    batch_id: &str,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(!batch_id.trim().is_empty(), "batch_id 不能为空");
+    let now = now_unix_ms();
+    let cutoff = now - 7 * 86_400_000;
+    tx.execute("DELETE FROM usage_context_batch_dedup WHERE created_ms < ?1", params![cutoff])?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO usage_context_batch_dedup (batch_id, created_ms) VALUES (?1, ?2)",
+        params![batch_id, now],
+    )?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    for item in events {
+        insert_usage_context(tx, item)?;
+    }
+    Ok(true)
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn usage_context_at(conn: &Connection, ts_ms: i64, target_pid: u32, root_pid: u32) -> anyhow::Result<Value> {

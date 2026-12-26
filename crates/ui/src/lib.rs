@@ -997,13 +997,33 @@ pub fn run() -> anyhow::Result<()> {
                         window.on_quit_with_service_requested(move || quit_all());
                     }
                     {
+                        let db_titles = db_path_for_privacy.clone();
+                        let weak_titles = privacy_weak.clone();
                         window.on_record_window_titles_toggled(move |on| {
-                            let mut p = skin::saved_privacy_prefs();
-                            p.record_window_titles = on;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存窗口标题采集偏好失败");
-                            }
-                            log::info!("设置页：记录完整窗口标题 {}", if on { "开启" } else { "关闭" });
+                            let db = db_titles.clone();
+                            let weak = weak_titles.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("privacy-title-policy".into())
+                                .spawn(move || {
+                                    let res = crate::usage_context::apply_policy_from_ui(
+                                        &db,
+                                        crate::usage_context::PolicyEdit {
+                                            record_window_titles: Some(on),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if let Err(err) = res {
+                                        log::warn!("服务端同步窗口标题偏好失败: {err}");
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = weak.upgrade() {
+                                                ui.set_record_window_titles(!on);
+                                                ui.set_privacy_status_text(format!("窗口标题偏好保存失败：{err}"));
+                                            }
+                                        });
+                                    } else {
+                                        log::info!("设置页：记录完整窗口标题 {}（服务端已确认）", if on { "开启" } else { "关闭" });
+                                    }
+                                });
                         });
                     }
                     {
@@ -1023,21 +1043,62 @@ pub fn run() -> anyhow::Result<()> {
                                 }
                                 p.usage_context_consent = true;
                             }
-                            p.usage_context_enabled = on;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存使用场景采集偏好失败");
-                            }
-                            log::info!("设置页：使用场景采集 {}", if on { "开启" } else { "关闭" });
+                            let p_consent = p.usage_context_consent;
+                            let db = db_path_for_privacy.clone();
+                            let weak = settings_weak.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("privacy-usage-policy".into())
+                                .spawn(move || {
+                                    let res = crate::usage_context::apply_policy_from_ui(
+                                        &db,
+                                        crate::usage_context::PolicyEdit {
+                                            usage_context_enabled: Some(on),
+                                            usage_context_consent: Some(p_consent),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if let Err(err) = res {
+                                        log::warn!("服务端同步使用场景开关失败: {err}");
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = weak.upgrade() {
+                                                ui.set_usage_context_enabled(!on);
+                                                ui.set_privacy_status_text(format!("使用场景开关保存失败：{err}"));
+                                            }
+                                        });
+                                    } else {
+                                        log::info!("设置页：使用场景采集 {}（服务端已确认）", if on { "开启" } else { "关闭" });
+                                    }
+                                });
                         });
                     }
                     {
+                        let db_priv = db_path_for_privacy.clone();
+                        let weak_priv = privacy_weak.clone();
                         window.on_privacy_mode_toggled(move |on| {
-                            let mut p = skin::saved_privacy_prefs();
-                            p.privacy_mode = on;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存隐私模式偏好失败");
-                            }
-                            log::info!("设置页：隐私模式 {}", if on { "开启" } else { "关闭" });
+                            let db = db_priv.clone();
+                            let weak = weak_priv.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("privacy-mode-policy".into())
+                                .spawn(move || {
+                                    let res = crate::usage_context::apply_policy_from_ui(
+                                        &db,
+                                        crate::usage_context::PolicyEdit {
+                                            privacy_mode: Some(on),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if let Err(err) = res {
+                                        log::warn!("服务端同步隐私模式失败: {err}");
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = weak.upgrade() {
+                                                ui.set_privacy_mode(!on);
+                                                ui.set_privacy_status_text(format!("隐私模式保存失败：{err}"));
+                                            }
+                                        });
+                                    } else {
+                                        log::info!("设置页：隐私模式 {}（服务端已确认）", if on { "开启" } else { "关闭" });
+                                    }
+                                });
                         });
                     }
                     {
@@ -1053,12 +1114,12 @@ pub fn run() -> anyhow::Result<()> {
                             let _ = std::thread::Builder::new()
                                 .name("usage-purge".into())
                                 .spawn(move || {
-                                    let _ = find_stutter_core::service_data::send_data_request(
+                                    let _ = crate::usage_context::apply_policy_from_ui(
                                         &db,
-                                        &find_stutter_core::service_data::DataRequest::PurgeUsage {
-                                            retention_days: days,
+                                        crate::usage_context::PolicyEdit {
+                                            usage_retention_days: Some(days),
+                                            ..Default::default()
                                         },
-                                        800,
                                     );
                                 });
                             log::info!("设置页：使用场景保留期限改为 {} 天", days);
@@ -1075,18 +1136,16 @@ pub fn run() -> anyhow::Result<()> {
                             let _ = std::thread::Builder::new()
                                 .name("usage-clear".into())
                                 .spawn(move || {
-                                    // 先递增代际丢弃采集线程内存缓存，再与 AppendUsage 串行执行数据库清除
-                                    let _epoch = crate::usage_context::begin_clear_epoch();
-                                    let _guard = crate::usage_context::lock_usage_io();
-                                    let resp = find_stutter_core::service_data::send_data_request(
+                                    // C1: 由服务端原子清除并递增全局 epoch，只有服务端确认后才显示清除成功
+                                    let msg = match crate::usage_context::apply_policy_from_ui(
                                         &db,
-                                        &find_stutter_core::service_data::DataRequest::ClearUsage,
-                                        800,
-                                    );
-                                    let msg = match resp {
-                                        Some(r) if r.ok => r.message,
-                                        Some(r) => format!("清除失败：{}", r.message),
-                                        None => "清除失败：无法连接后台服务".to_string(),
+                                        crate::usage_context::PolicyEdit {
+                                            clear_usage: true,
+                                            ..Default::default()
+                                        },
+                                    ) {
+                                        Ok(r) => r.message,
+                                        Err(e) => format!("清除失败：{e}"),
                                     };
                                     let _ = slint::invoke_from_event_loop(move || {
                                         set_privacy_status_on_ui_thread(msg);
@@ -1748,18 +1807,20 @@ pub fn run() -> anyhow::Result<()> {
             let prof_state = prof_b.elapsed().as_millis();
 
             let prof_c = std::time::Instant::now();
+            if let Some(ui) = weak_ui.upgrade()
+                && autohide_for_tick.borrow().is_docked()
+            {
+                let monitors = crate::window::all_monitor_rects();
+                if let Some(out) = autohide_for_tick
+                    .borrow_mut()
+                    .reconcile_monitors(&monitors)
+                {
+                    log::info!("贴边自动隐藏：已按显示器配置变化同步吸附状态");
+                    apply_autohide_for_tick(&ui, out);
+                }
+            }
             if !paused {
                 if let Some(ui) = weak_ui.upgrade() {
-                    if autohide_for_tick.borrow().is_docked() {
-                        let monitors = crate::window::all_monitor_rects();
-                        if let Some(out) = autohide_for_tick
-                            .borrow_mut()
-                            .reconcile_monitors(&monitors)
-                        {
-                            log::info!("贴边自动隐藏：检测到显示器配置变化，已拉回可见工作区");
-                            apply_autohide_for_tick(&ui, out);
-                        }
-                    }
                     let (alert_flags, new_stutter_peek) = {
                         let mut s = state_for_tick.lock();
                         overlay::apply_metrics(&ui, &mut s);

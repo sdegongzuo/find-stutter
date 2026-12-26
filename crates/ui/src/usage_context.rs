@@ -1,29 +1,331 @@
+// C1: 使用记录采集与批量上报：服务端统一 epoch/策略，客户端只上报采集时同代际数据并按条数/字节双限分批。
 use crate::desktop_probe::DesktopProbeController;
 use crate::skin;
 use find_stutter_core::power::WaitOutcome;
-use find_stutter_core::service_data::{DataRequest, send_data_request};
-use find_stutter_core::win32::{sample_usage_context, usage_context_should_record};
-use std::collections::HashSet;
+use find_stutter_core::service_data::{
+    DataRequest, DataResponse, PIPE_MAX_REQUEST_BYTES, UsagePolicyState, send_data_request,
+};
+use find_stutter_core::win32::{UsageContextSnapshot, sample_usage_context, usage_context_should_record};
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-// 清除使用记录与采集线程共用：清除时提升代际并在同一把锁内与 AppendUsage 串行，避免旧缓存回写。
-static USAGE_IO_LOCK: Mutex<()> = Mutex::new(());
-static USAGE_CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
+const MAX_BATCH_EVENTS: usize = 64;
+const MAX_BATCH_BYTES: usize = PIPE_MAX_REQUEST_BYTES;
+const MAX_PENDING_EVENTS: usize = 512;
+const MAX_PENDING_AGE_MS: i64 = 10 * 60 * 1000;
 
-pub fn begin_clear_epoch() -> u64 {
-    USAGE_CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+static USAGE_IO_LOCK: Mutex<()> = Mutex::new(());
+static LOCAL_POLICY_SEQ: AtomicU64 = AtomicU64::new(1);
+static BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+struct CachedServer {
+    instance_id: String,
+    epoch: u64,
+    policy: UsagePolicyState,
+}
+
+fn shared_server() -> &'static Mutex<Option<CachedServer>> {
+    static SHARED: OnceLock<Mutex<Option<CachedServer>>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(None))
+}
+
+fn store_shared(server: &CachedServer) {
+    let mut g = shared_server().lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(server.clone());
+    LOCAL_POLICY_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+fn load_shared() -> Option<CachedServer> {
+    shared_server().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn lock_usage_io() -> std::sync::MutexGuard<'static, ()> {
     USAGE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// 落盘前复核：采集仍开启且期间没有发生清除操作，旧缓存才允许发送
+pub fn begin_clear_epoch() -> u64 {
+    LOCAL_POLICY_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[cfg(test)]
 fn usage_still_current(recording: bool, observed_epoch: u64, latest_epoch: u64) -> bool {
     recording && observed_epoch == latest_epoch
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PolicyEdit {
+    pub usage_context_enabled: Option<bool>,
+    pub usage_context_consent: Option<bool>,
+    pub privacy_mode: Option<bool>,
+    pub record_window_titles: Option<bool>,
+    pub usage_retention_days: Option<u32>,
+    pub clear_usage: bool,
+}
+
+fn new_token(prefix: &str) -> String {
+    let c = BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{prefix}{:x}{c:x}{:x}", std::process::id(), t ^ (c.wrapping_mul(0x9e3779b97f4a7c15)))
+}
+
+fn policy_prefs_apply_local(policy: &UsagePolicyState) {
+    let mut p = skin::saved_privacy_prefs();
+    p.usage_context_enabled = policy.usage_context_enabled;
+    p.usage_context_consent = policy.usage_context_consent;
+    p.privacy_mode = policy.privacy_mode;
+    p.record_window_titles = policy.record_window_titles;
+    p.usage_retention_days = policy.usage_retention_days.clamp(1, 3650);
+    let _ = skin::save_privacy_prefs(p);
+}
+
+fn get_privacy_state(db_path: &Path, wait_ms: u32) -> Option<CachedServer> {
+    let r = send_data_request(db_path, &DataRequest::GetPrivacyState, wait_ms)?;
+    if !r.ok {
+        return None;
+    }
+    Some(CachedServer {
+        instance_id: r.instance_id,
+        epoch: r.epoch,
+        policy: r.policy.unwrap_or_default(),
+    })
+}
+
+fn mutate_server(
+    db_path: &Path,
+    cur: &CachedServer,
+    req_id: &str,
+    edit: &PolicyEdit,
+) -> Option<DataResponse> {
+    send_data_request(
+        db_path,
+        &DataRequest::MutateUsagePolicy {
+            request_id: req_id.into(),
+            instance_id: cur.instance_id.clone(),
+            expected_epoch: cur.epoch,
+            usage_context_enabled: edit.usage_context_enabled,
+            usage_context_consent: edit.usage_context_consent,
+            privacy_mode: edit.privacy_mode,
+            record_window_titles: edit.record_window_titles,
+            usage_retention_days: edit.usage_retention_days,
+            clear_usage: edit.clear_usage,
+        },
+        900,
+    )
+}
+
+// C1: 修改策略/清除必须经服务端确认后才更新本地状态并返回成功；响应丢失用同一 request_id 重试不重复改 epoch。
+pub fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResponse, String> {
+    let _guard = lock_usage_io();
+    let mut cur = get_privacy_state(db_path, 500)
+        .or_else(load_shared)
+        .ok_or_else(|| "无法连接后台服务同步隐私策略".to_string())?;
+
+    for _outer in 0..3 {
+        let req_id = new_token("req-");
+        // 同一 request_id 在响应丢失时重试：若服务端已提交，直接返回缓存 ACK，不再次递增 epoch。
+        for _lost_ack_retry in 0..3 {
+            match mutate_server(db_path, &cur, &req_id, &edit) {
+                Some(resp) if resp.ok => {
+                    if let Some(policy) = &resp.policy {
+                        policy_prefs_apply_local(policy);
+                    }
+                    store_shared(&CachedServer {
+                        instance_id: resp.instance_id.clone(),
+                        epoch: resp.epoch,
+                        policy: resp.policy.clone().unwrap_or(cur.policy.clone()),
+                    });
+                    return Ok(resp);
+                }
+                Some(resp) if resp.error_kind == "epoch_stale" => {
+                    // 别的实例先改了策略：本轮未提交，拉取最新代际后换新的 request_id 重试
+                    if let Some(fresh) = get_privacy_state(db_path, 500) {
+                        cur = fresh;
+                    } else {
+                        return Err("隐私策略已被其他界面更新且服务暂时不可用，请重试".into());
+                    }
+                    break;
+                }
+                Some(resp) => {
+                    return Err(if resp.message.is_empty() {
+                        "服务端拒绝了隐私策略修改".into()
+                    } else {
+                        resp.message
+                    });
+                }
+                None => {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        }
+    }
+    Err("隐私策略未能与服务端确认，请稍后重试".into())
+}
+
+struct PendingUsage {
+    snap: UsageContextSnapshot,
+    instance_id: String,
+    epoch: u64,
+}
+
+struct PendingBatch {
+    batch_id: String,
+    instance_id: String,
+    epoch: u64,
+    events: Vec<UsageContextSnapshot>,
+}
+
+fn truncate_chars(s: &mut String, max_chars: usize) {
+    if s.chars().count() > max_chars {
+        *s = s.chars().take(max_chars).collect();
+    }
+}
+
+// 单条过大时先裁减窗口数与字段长度，保证正常窗口事件不因个别超长标题卡死整批。
+fn shrink_event(ev: &UsageContextSnapshot) -> UsageContextSnapshot {
+    let mut out = ev.clone();
+    if let Some(t) = out.fg_title.as_mut() {
+        truncate_chars(t, 200);
+    }
+    if let Some(e) = out.fg_exe.as_mut() {
+        truncate_chars(e, 200);
+    }
+    truncate_chars(&mut out.interaction_state, 32);
+    out.visible.truncate(64);
+    for row in &mut out.visible {
+        truncate_chars(&mut row.title, 120);
+    }
+    out.closed_pids.truncate(128);
+    out
+}
+
+fn batch_request_bytes(batch_id: &str, events: &[UsageContextSnapshot]) -> usize {
+    let req = DataRequest::AppendUsageBatch {
+        batch_id: batch_id.into(),
+        instance_id: "0".repeat(48),
+        epoch: u64::MAX,
+        events: events.to_vec(),
+        retention_days: u32::MAX,
+    };
+    serde_json::to_vec(&req).map(|v| v.len()).unwrap_or(usize::MAX)
+}
+
+// C1: 按 ≤64 条且序列化后 ≤48KB 双限制切批；单条超限先裁剪，裁剪后仍超则丢弃并返回丢弃数。
+fn build_batches(items: &[PendingUsage]) -> (VecDeque<PendingBatch>, usize) {
+    let mut out = VecDeque::new();
+    let mut dropped = 0usize;
+    let mut cur: Vec<UsageContextSnapshot> = Vec::new();
+    let mut cur_iid = String::new();
+    let mut cur_epoch = 0u64;
+
+    let flush_cur = |out: &mut VecDeque<PendingBatch>, cur: &mut Vec<UsageContextSnapshot>, iid: &mut String, ep: &mut u64| {
+        if cur.is_empty() {
+            return;
+        }
+        let bid = new_token("batch-");
+        out.push_back(PendingBatch {
+            batch_id: bid,
+            instance_id: std::mem::take(iid),
+            epoch: std::mem::take(ep),
+            events: std::mem::take(cur),
+        });
+    };
+
+    for item in items {
+        if !cur.is_empty() && (cur.len() >= MAX_BATCH_EVENTS || cur_iid != item.instance_id || cur_epoch != item.epoch) {
+            flush_cur(&mut out, &mut cur, &mut cur_iid, &mut cur_epoch);
+        }
+        if cur.is_empty() {
+            cur_iid = item.instance_id.clone();
+            cur_epoch = item.epoch;
+        }
+        let fits = |ev: &UsageContextSnapshot, existing: &[UsageContextSnapshot]| {
+            let mut trial = existing.to_vec();
+            trial.push(ev.clone());
+            batch_request_bytes("batch-0000000000000000-12345678", &trial) <= MAX_BATCH_BYTES
+        };
+        if fits(&item.snap, &cur) {
+            cur.push(item.snap.clone());
+        } else {
+            let shrunk = shrink_event(&item.snap);
+            if fits(&shrunk, &cur) {
+                cur.push(shrunk);
+            } else if !cur.is_empty() {
+                flush_cur(&mut out, &mut cur, &mut cur_iid, &mut cur_epoch);
+                cur_iid = item.instance_id.clone();
+                cur_epoch = item.epoch;
+                if fits(&shrunk, &[]) {
+                    cur.push(shrunk);
+                } else {
+                    dropped += 1;
+                }
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    flush_cur(&mut out, &mut cur, &mut cur_iid, &mut cur_epoch);
+    (out, dropped)
+}
+
+fn local_recording(p: &skin::PrivacyPrefs) -> bool {
+    p.usage_context_enabled && p.usage_context_consent && !p.privacy_mode
+}
+
+fn init_server_policy_if_needed(db_path: &Path) -> Option<CachedServer> {
+    let resp = send_data_request(db_path, &DataRequest::GetPrivacyState, 600)?;
+    if !resp.ok {
+        return None;
+    }
+    if !resp.policy_initialized {
+        let local = skin::saved_privacy_prefs();
+        let edit = PolicyEdit {
+            usage_context_enabled: Some(local.usage_context_enabled),
+            usage_context_consent: Some(local.usage_context_consent),
+            privacy_mode: Some(local.privacy_mode),
+            record_window_titles: Some(local.record_window_titles),
+            usage_retention_days: Some(local.usage_retention_days),
+            clear_usage: false,
+        };
+        let req_id = new_token("init-");
+        if let Some(r2) = send_data_request(
+            db_path,
+            &DataRequest::MutateUsagePolicy {
+                request_id: req_id,
+                instance_id: resp.instance_id.clone(),
+                expected_epoch: resp.epoch,
+                usage_context_enabled: edit.usage_context_enabled,
+                usage_context_consent: edit.usage_context_consent,
+                privacy_mode: edit.privacy_mode,
+                record_window_titles: edit.record_window_titles,
+                usage_retention_days: edit.usage_retention_days,
+                clear_usage: false,
+            },
+            900,
+        ) && r2.ok
+        {
+            let cs = CachedServer {
+                instance_id: r2.instance_id,
+                epoch: r2.epoch,
+                policy: r2.policy.clone().unwrap_or_default(),
+            };
+            store_shared(&cs);
+            return Some(cs);
+        }
+    }
+    let cs = CachedServer {
+        instance_id: resp.instance_id,
+        epoch: resp.epoch,
+        policy: resp.policy.unwrap_or_default(),
+    };
+    store_shared(&cs);
+    Some(cs)
 }
 
 pub fn start(db_path: String, controller: Arc<DesktopProbeController>) {
@@ -41,15 +343,19 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
     let mut last = None;
     let mut last_record = Instant::now() - Duration::from_secs(120);
     let mut last_flush = Instant::now();
-    let mut pending: Vec<find_stutter_core::win32::UsageContextSnapshot> = Vec::new();
+    let mut next_retry_at = Instant::now();
+    let mut retry_delay = Duration::from_secs(5);
+    let mut pending: Vec<PendingUsage> = Vec::new();
+    let mut ready: VecDeque<PendingBatch> = VecDeque::new();
+    let mut dropped_total: u64 = 0;
     let mut reported = false;
     let mut last_probe_prefs: Option<find_stutter_core::power::ProbePrefs> = None;
-    let mut last_privacy_sync: Option<(u32, bool, bool, bool)> = None;
-    let mut clear_epoch = USAGE_CLEAR_EPOCH.load(Ordering::Acquire);
+    let mut last_purge_days: Option<u32> = None;
+    let mut sync: Option<CachedServer> = None;
+    let mut seen_policy_seq = LOCAL_POLICY_SEQ.load(Ordering::Acquire);
+
     loop {
-        let prefs = skin::saved_privacy_prefs();
         let probe_prefs = skin::saved_stutter_probe_prefs();
-        // C32: 探针偏好变化时同步给服务端持久化到受保护数据目录
         if last_probe_prefs != Some(probe_prefs) {
             let req = DataRequest::SetProbePrefs {
                 enabled: probe_prefs.enabled,
@@ -60,108 +366,205 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
             }
         }
 
-        let recording = prefs.usage_context_enabled
-            && prefs.usage_context_consent
-            && !prefs.privacy_mode;
-        let epoch_now = USAGE_CLEAR_EPOCH.load(Ordering::Acquire);
-        if epoch_now != clear_epoch {
-            pending.clear();
-            clear_epoch = epoch_now;
+        let seq_now = LOCAL_POLICY_SEQ.load(Ordering::Acquire);
+        if seq_now != seen_policy_seq {
+            // 本进程 UI 刚完成策略变更/清除：立即同步共享缓存并丢弃旧代际缓存
+            seen_policy_seq = seq_now;
+            sync = load_shared().or_else(|| get_privacy_state(db_path, 400));
+            ready.clear();
+            pending.retain(|p| {
+                sync.as_ref().is_some_and(|s| {
+                    s.policy.recording_allowed() && p.instance_id == s.instance_id && p.epoch == s.epoch
+                })
+            });
             last_flush = Instant::now();
         }
+
+        if sync.is_none() || !sync.as_ref().is_some_and(|s| s.epoch > 0 && s.instance_id.len() >= 8) {
+            sync = init_server_policy_if_needed(db_path);
+            if let Some(s) = &sync {
+                // 同步服务端权威策略到本地显示
+                policy_prefs_apply_local(&s.policy);
+            }
+        }
+
+        let cur_prefs = skin::saved_privacy_prefs();
+        let recording = local_recording(&cur_prefs)
+            && sync.as_ref().is_some_and(|s| s.policy.recording_allowed());
         if recording {
-            let include_titles = prefs.record_window_titles && !prefs.privacy_mode;
-            let snap = sample_usage_context(&prev_visible, include_titles);
+            let titles_ok = cur_prefs.record_window_titles
+                && sync.as_ref().is_some_and(|s| s.policy.titles_allowed());
+            let snap = sample_usage_context(&prev_visible, titles_ok);
             let next_visible: HashSet<u32> = snap.visible.iter().map(|row| row.pid).collect();
             let elapsed = last_record.elapsed().as_millis() as u64;
             if usage_context_should_record(last.as_ref(), &snap, elapsed) {
                 prev_visible = next_visible;
                 last = Some(snap.clone());
                 last_record = Instant::now();
-                pending.push(snap);
+                if let Some(s) = &sync {
+                    pending.push(PendingUsage { snap, instance_id: s.instance_id.clone(), epoch: s.epoch });
+                }
             } else {
                 prev_visible = next_visible;
             }
         } else {
             prev_visible.clear();
             last = None;
-            // 关闭采集或隐私模式：立刻丢弃尚未落盘的内存缓存，避免关闭后继续写入
             pending.clear();
+            ready.clear();
             last_flush = Instant::now();
         }
 
-        // 界面只读数据库：使用记录经服务端受校验管道批量落盘
-        if !pending.is_empty() && (pending.len() >= 32 || last_flush.elapsed() >= Duration::from_secs(60)) {
+        // C1: 内存积压上限与时长上限，超出丢弃最旧记录并累计丢失计数。
+        let now_wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let stale_before = pending.len();
+        pending.retain(|p| now_wall_ms - p.snap.ts_ms <= MAX_PENDING_AGE_MS);
+        let expired = (stale_before - pending.len()) as u64;
+        let overflow = pending.len().saturating_sub(MAX_PENDING_EVENTS / 2);
+        if overflow > 0 {
+            pending.drain(0..overflow);
+        }
+        dropped_total = dropped_total.saturating_add(expired + overflow as u64);
+
+        let flush_due = (!ready.is_empty() || !pending.is_empty())
+            && Instant::now() >= next_retry_at
+            && (pending.len() >= 32 || ready.len() >= 4 || last_flush.elapsed() >= Duration::from_secs(60));
+        if flush_due {
             let _guard = lock_usage_io();
             let latest_prefs = skin::saved_privacy_prefs();
-            let latest_recording = latest_prefs.usage_context_enabled
-                && latest_prefs.usage_context_consent
-                && !latest_prefs.privacy_mode;
-            let latest_epoch = USAGE_CLEAR_EPOCH.load(Ordering::Acquire);
-            if !usage_still_current(latest_recording, clear_epoch, latest_epoch) {
+            if !local_recording(&latest_prefs) {
                 pending.clear();
-                clear_epoch = latest_epoch;
+                ready.clear();
                 last_flush = Instant::now();
-            } else {
-                let req = DataRequest::AppendUsage {
-                    events: pending.clone(),
-                    retention_days: latest_prefs.usage_retention_days,
-                };
-                match send_data_request(db_path, &req, 300) {
-                    Some(resp) if resp.ok => {
-                        pending.clear();
-                        last_flush = Instant::now();
-                        reported = false;
+            } else if let Some(s) = &sync {
+                // 先把当前 pending 中同代际的部分建成批次并入 ready 队尾，旧代际丢弃
+                let (matching, stale_count) = partition_pending(&pending, &s.instance_id, s.epoch);
+                if stale_count > 0 {
+                    dropped_total = dropped_total.saturating_add(stale_count as u64);
+                    log::warn!("使用场景丢弃 {stale_count} 条旧隐私代际缓存（累计丢失 {dropped_total}）");
+                }
+                pending.clear();
+                if !matching.is_empty() {
+                    // ready 与 pending 共享总积压上限（512 条）：超出容量时丢弃最旧待发送记录并计入丢失数
+                    let ready_events: usize = ready.iter().map(|b| b.events.len()).sum();
+                    let capacity = MAX_PENDING_EVENTS.saturating_sub(ready_events);
+                    let keep_from = matching.len().saturating_sub(capacity);
+                    let to_build: Vec<PendingUsage> = matching
+                        .into_iter()
+                        .skip(keep_from)
+                        .map(|m| PendingUsage {
+                            snap: m.snap,
+                            instance_id: m.instance_id,
+                            epoch: m.epoch,
+                        })
+                        .collect();
+                    let skipped = keep_from;
+                    if skipped > 0 {
+                        dropped_total = dropped_total.saturating_add(skipped as u64);
+                        log::warn!("使用场景因积压上限丢弃 {skipped} 条待发送记录（累计丢失 {dropped_total}）");
                     }
-                    _ => {
-                        if pending.len() > 128 {
-                            let drop_n = pending.len() - 128;
-                            pending.drain(0..drop_n);
+                    let (built, dropped_oversize) = build_batches(&to_build);
+                    if dropped_oversize > 0 {
+                        dropped_total = dropped_total.saturating_add(dropped_oversize as u64);
+                        log::warn!("使用场景丢弃 {dropped_oversize} 条超大单记录（累计丢失 {dropped_total}）");
+                    }
+                    ready.extend(built);
+                }
+
+                let mut sent_batches = 0usize;
+                let mut need_resync = false;
+                while sent_batches < 8 {
+                    let Some(front) = ready.front() else { break };
+                    // 策略/代际在 flush 锁内再次核对
+                    if front.instance_id != s.instance_id || front.epoch != s.epoch {
+                        ready.pop_front();
+                        continue;
+                    }
+                    let req = DataRequest::AppendUsageBatch {
+                        batch_id: front.batch_id.clone(),
+                        instance_id: front.instance_id.clone(),
+                        epoch: front.epoch,
+                        events: front.events.clone(),
+                        retention_days: latest_prefs.usage_retention_days,
+                    };
+                    match send_data_request(db_path, &req, 500) {
+                        Some(r) if r.ok => {
+                            ready.pop_front();
+                            sent_batches += 1;
+                            last_flush = Instant::now();
+                            reported = false;
+                            retry_delay = Duration::from_secs(5);
                         }
-                        if !reported {
-                            log::warn!("使用场景落盘失败：后台服务未就绪或不可用");
-                            reported = true;
+                        Some(r) if r.error_kind == "epoch_stale" || r.error_kind == "policy_disabled" => {
+                            need_resync = true;
+                            break;
+                        }
+                        Some(r) if r.error_kind == "bad_request" => {
+                            // 参数类永久错误：丢弃该坏批并继续后续批次，不卡死队列
+                            let n = front.events.len();
+                            ready.pop_front();
+                            dropped_total = dropped_total.saturating_add(n as u64);
+                            log::warn!("使用场景丢弃服务端拒收的坏批次 {n} 条: {}（累计丢失 {dropped_total}）", r.message);
+                        }
+                        _ => {
+                            // 临时失败/超时：保留队首且 batch_id 不变，退避后原样重试（服务端去重）
+                            next_retry_at = Instant::now() + retry_delay;
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+                            if !reported {
+                                log::warn!("使用场景落盘失败：后台服务未就绪或暂时不可用，将按原批次重试");
+                                reported = true;
+                            }
+                            break;
                         }
                     }
+                }
+                if sent_batches > 0 {
+                    next_retry_at = Instant::now();
+                }
+                if need_resync {
+                    ready.clear();
+                    pending.clear();
+                    sync = init_server_policy_if_needed(db_path);
                 }
             }
         }
 
-        // 保留期限变化时通知服务端清理过期记录
-        let key = (
-            prefs.usage_retention_days,
-            prefs.usage_context_enabled,
-            prefs.privacy_mode,
-            prefs.usage_context_consent,
-        );
-        if last_privacy_sync != Some(key) {
+        if last_purge_days != Some(cur_prefs.usage_retention_days) {
             let req = DataRequest::PurgeUsage {
-                retention_days: prefs.usage_retention_days,
+                retention_days: cur_prefs.usage_retention_days,
             };
             if send_data_request(db_path, &req, 150).is_some_and(|r| r.ok) {
-                last_privacy_sync = Some(key);
+                last_purge_days = Some(cur_prefs.usage_retention_days);
             }
         }
 
         let gate = controller.power_gate();
-        // C31, C33: 现代待机或纯净暂停模式期间阻塞挂起，零定时唤醒
         match gate.wait_or_block(Duration::from_secs(2), || {
             gate.in_standby() || controller.is_clean_paused()
         }) {
             WaitOutcome::Stopped => {
-                if !pending.is_empty() {
+                if !ready.is_empty() || !pending.is_empty() {
                     let _guard = lock_usage_io();
-                    let latest_prefs = skin::saved_privacy_prefs();
-                    let latest_recording = latest_prefs.usage_context_enabled
-                        && latest_prefs.usage_context_consent
-                        && !latest_prefs.privacy_mode;
-                    let latest_epoch = USAGE_CLEAR_EPOCH.load(Ordering::Acquire);
-                    if usage_still_current(latest_recording, clear_epoch, latest_epoch) {
-                        let req = DataRequest::AppendUsage {
-                            events: pending.clone(),
-                            retention_days: latest_prefs.usage_retention_days,
-                        };
-                        let _ = send_data_request(db_path, &req, 300);
+                    if local_recording(&skin::saved_privacy_prefs())
+                        && let Some(s) = &sync
+                        && s.policy.recording_allowed()
+                    {
+                        let (matching, _) = partition_pending(&pending, &s.instance_id, s.epoch);
+                        let (extra, _) = build_batches(&matching);
+                        ready.extend(extra);
+                        if let Some(front) = ready.front() {
+                            let req = DataRequest::AppendUsageBatch {
+                                batch_id: front.batch_id.clone(),
+                                instance_id: front.instance_id.clone(),
+                                epoch: front.epoch,
+                                events: front.events.clone(),
+                                retention_days: skin::saved_privacy_prefs().usage_retention_days,
+                            };
+                            let _ = send_data_request(db_path, &req, 500);
+                        }
                     }
                 }
                 break;
@@ -171,18 +574,105 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
     }
 }
 
+fn partition_pending(
+    items: &[PendingUsage],
+    instance_id: &str,
+    epoch: u64,
+) -> (Vec<PendingUsage>, usize) {
+    let mut keep = Vec::new();
+    let mut stale = 0usize;
+    for p in items {
+        if p.instance_id == instance_id && p.epoch == epoch {
+            keep.push(PendingUsage {
+                snap: p.snap.clone(),
+                instance_id: p.instance_id.clone(),
+                epoch: p.epoch,
+            });
+        } else {
+            stale += 1;
+        }
+    }
+    (keep, stale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn clear_epoch_or_privacy_off_discards_pending_usage() {
-        let before = USAGE_CLEAR_EPOCH.load(Ordering::Acquire);
+        let before = LOCAL_POLICY_SEQ.load(Ordering::Acquire);
         let next = begin_clear_epoch();
         assert!(next > before);
-        assert_eq!(USAGE_CLEAR_EPOCH.load(Ordering::Acquire), next);
+        assert_eq!(LOCAL_POLICY_SEQ.load(Ordering::Acquire), next);
         assert!(usage_still_current(true, next, next));
         assert!(!usage_still_current(false, next, next));
         assert!(!usage_still_current(true, next, next + 1));
+    }
+
+    fn sample_with_title(n: usize, title_len: usize) -> PendingUsage {
+        let mut visible = Vec::new();
+        for i in 0..n {
+            visible.push(find_stutter_core::win32::VisiblePid {
+                pid: i as u32 + 1,
+                minimized: false,
+                title: "窗".repeat(title_len),
+            });
+        }
+        PendingUsage {
+            snap: UsageContextSnapshot {
+                ts_ms: 1000,
+                fg_pid: Some(1),
+                fg_exe: Some("app.exe".into()),
+                fg_title: Some("标题".repeat(title_len)),
+                fg_minimized: false,
+                user_idle_ms: 0,
+                interaction_state: "active".into(),
+                visible,
+                closed_pids: vec![1, 2, 3],
+            },
+            instance_id: "srv-1".into(),
+            epoch: 7,
+        }
+    }
+
+    // C1: 积压超过 64 条时分批且每批不超过 48KB，能逐批恢复落盘。
+    #[test]
+    fn backlog_splits_by_count_and_bytes_without_stuck_batches() {
+        let items: Vec<PendingUsage> = (0..150).map(|_| sample_with_title(20, 100)).collect();
+        let (batches, dropped) = build_batches(&items);
+        assert_eq!(dropped, 0, "正常事件不应被裁剪丢弃");
+        assert!(batches.len() >= 3);
+        let total: usize = batches.iter().map(|b| b.events.len()).sum();
+        assert_eq!(total, 150);
+        for b in &batches {
+            assert!(b.events.len() <= MAX_BATCH_EVENTS);
+            assert!(batch_request_bytes(&b.batch_id, &b.events) <= MAX_BATCH_BYTES);
+            assert_eq!(b.epoch, 7);
+        }
+    }
+
+    // C1: 单条窗口标题极多时裁剪窗口数和标题长度后仍能装进批次；超大字段不造成永久卡死。
+    #[test]
+    fn oversized_event_is_shrunk_or_counted_not_stuck() {
+        let huge = sample_with_title(512, 1024);
+        let (batches, dropped) = build_batches(std::slice::from_ref(&huge));
+        assert_eq!(batches.iter().map(|b| b.events.len()).sum::<usize>() + dropped, 1);
+        for b in &batches {
+            assert!(batch_request_bytes(&b.batch_id, &b.events) <= MAX_BATCH_BYTES);
+            assert!(b.events[0].visible.len() <= 64);
+        }
+    }
+
+    // C1: 采集时 epoch 被记录并保留，epoch 不同的缓存与当前代际分区时不混入。
+    #[test]
+    fn stale_generation_items_partitioned_out_not_retagged() {
+        let mut old = sample_with_title(1, 10);
+        old.epoch = 6;
+        let cur = sample_with_title(1, 10);
+        let (keep, stale) = partition_pending(&[old, cur], "srv-1", 7);
+        assert_eq!(stale, 1);
+        assert_eq!(keep.len(), 1);
+        assert_eq!(keep[0].epoch, 7);
     }
 }

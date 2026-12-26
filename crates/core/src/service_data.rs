@@ -1,11 +1,55 @@
 // 界面 → 服务的数据写入管道：界面只读受保护数据库，使用记录/偏好等写入经此受校验通道由服务落库。
+// C1, C28: 隐私策略与清除由服务端统一持有 instance_id + epoch，写入携带采集当时代际，跨账户按持久化 owner SID 授权。
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+pub const PIPE_MAX_REQUEST_BYTES: usize = 48 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsagePolicyState {
+    pub usage_context_enabled: bool,
+    pub usage_context_consent: bool,
+    pub privacy_mode: bool,
+    pub record_window_titles: bool,
+    pub usage_retention_days: u32,
+}
+
+impl Default for UsagePolicyState {
+    fn default() -> Self {
+        Self {
+            usage_context_enabled: false,
+            usage_context_consent: false,
+            privacy_mode: false,
+            record_window_titles: false,
+            usage_retention_days: 30,
+        }
+    }
+}
+
+impl UsagePolicyState {
+    pub fn recording_allowed(&self) -> bool {
+        self.usage_context_enabled && self.usage_context_consent && !self.privacy_mode
+    }
+
+    pub fn titles_allowed(&self) -> bool {
+        self.record_window_titles && !self.privacy_mode
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DataRequest {
     AppendUsage {
+        events: Vec<crate::win32::UsageContextSnapshot>,
+        #[serde(default)]
+        retention_days: u32,
+    },
+    // C1: 携带采集时的实例与 epoch 的批量上报，batch_id 用于服务端同事务幂等去重。
+    AppendUsageBatch {
+        batch_id: String,
+        instance_id: String,
+        epoch: u64,
         events: Vec<crate::win32::UsageContextSnapshot>,
         #[serde(default)]
         retention_days: u32,
@@ -27,6 +71,26 @@ pub enum DataRequest {
         pid: u32,
         handles: bool,
     },
+    // C1: 查询服务端唯一隐私策略与代际。
+    GetPrivacyState,
+    // C1: 原子修改隐私策略/清除使用记录，携带预期代际与幂等 request_id。
+    MutateUsagePolicy {
+        request_id: String,
+        instance_id: String,
+        expected_epoch: u64,
+        #[serde(default)]
+        usage_context_enabled: Option<bool>,
+        #[serde(default)]
+        usage_context_consent: Option<bool>,
+        #[serde(default)]
+        privacy_mode: Option<bool>,
+        #[serde(default)]
+        record_window_titles: Option<bool>,
+        #[serde(default)]
+        usage_retention_days: Option<u32>,
+        #[serde(default)]
+        clear_usage: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -35,6 +99,16 @@ pub struct DataResponse {
     pub message: String,
     #[serde(default)]
     pub snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub error_kind: String,
+    #[serde(default)]
+    pub policy: Option<UsagePolicyState>,
+    #[serde(default)]
+    pub policy_initialized: bool,
 }
 
 pub fn pipe_name(db_path: &Path) -> String {
@@ -57,6 +131,148 @@ const MAX_RETENTION_DAYS: u32 = 3650;
 const MAX_VISIBLE_WINDOWS: usize = 512;
 const MAX_TEXT_CHARS: usize = 1024;
 const MAX_CLOSED_PIDS: usize = 512;
+const MAX_POLICY_FIELD_CHARS: usize = 128;
+
+// C1: 服务端内存中的统一隐私协调状态（instance_id 随机标识进程实例，重启必变）。
+struct PrivacyCoordinator {
+    instance_id: String,
+    epoch: u64,
+    policy: UsagePolicyState,
+    policy_initialized: bool,
+    recent_requests: Vec<(String, DataResponse)>,
+}
+
+impl PrivacyCoordinator {
+    fn new(instance_id: String, policy: UsagePolicyState, initialized: bool) -> Self {
+        Self {
+            instance_id,
+            epoch: 1,
+            policy: UsagePolicyState {
+                usage_retention_days: policy.usage_retention_days.clamp(1, MAX_RETENTION_DAYS),
+                ..policy
+            },
+            policy_initialized: initialized,
+            recent_requests: Vec::new(),
+        }
+    }
+
+    fn base_ok(&self, message: String) -> DataResponse {
+        DataResponse {
+            ok: true,
+            message,
+            instance_id: self.instance_id.clone(),
+            epoch: self.epoch,
+            policy: Some(self.policy.clone()),
+            policy_initialized: self.policy_initialized,
+            ..Default::default()
+        }
+    }
+
+    fn base_err(&self, kind: &str, message: String) -> DataResponse {
+        DataResponse {
+            ok: false,
+            message,
+            instance_id: self.instance_id.clone(),
+            epoch: self.epoch,
+            error_kind: kind.into(),
+            policy: Some(self.policy.clone()),
+            policy_initialized: self.policy_initialized,
+            ..Default::default()
+        }
+    }
+
+    fn remember(&mut self, req_id: String, resp: DataResponse) {
+        if self.recent_requests.len() >= 128 {
+            self.recent_requests.remove(0);
+        }
+        self.recent_requests.push((req_id, resp));
+    }
+
+    fn enforce_event_policy(&self, events: &mut [crate::win32::UsageContextSnapshot]) {
+        if !self.policy.titles_allowed() {
+            for ev in events {
+                ev.fg_title = None;
+                for row in &mut ev.visible {
+                    row.title.clear();
+                }
+            }
+        }
+    }
+}
+
+fn new_instance_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let c = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t1 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    let t2 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:016x}{:016x}{:08x}", t1 ^ c.rotate_left(13), t2, std::process::id())
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedUsagePolicy {
+    #[serde(default)]
+    policy: UsagePolicyState,
+    #[serde(default)]
+    initialized: bool,
+}
+
+fn load_persisted_usage_policy(db_path: &Path) -> (UsagePolicyState, bool) {
+    let path = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("usage_policy.json");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return (UsagePolicyState::default(), false);
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return (UsagePolicyState::default(), false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return (UsagePolicyState::default(), false);
+        }
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedUsagePolicy>(&raw).ok())
+        .map(|p| (p.policy, p.initialized))
+        .unwrap_or((UsagePolicyState::default(), false))
+}
+
+fn save_persisted_usage_policy(db_path: &str, policy: &UsagePolicyState, initialized: bool) -> anyhow::Result<()> {
+    let body = PersistedUsagePolicy { policy: policy.clone(), initialized };
+    let json = serde_json::to_vec_pretty(&body)?;
+    crate::security::write_service_data_file(Path::new(db_path), "usage_policy.json", &json)
+}
+
+fn server_privacy(db_path: &str) -> &'static Mutex<PrivacyCoordinator> {
+    static COORD: OnceLock<Mutex<PrivacyCoordinator>> = OnceLock::new();
+    COORD.get_or_init(|| {
+        let (policy, initialized) = load_persisted_usage_policy(Path::new(db_path));
+        Mutex::new(PrivacyCoordinator::new(new_instance_id(), policy, initialized))
+    })
+}
+
+fn lock_privacy(coord: &Mutex<PrivacyCoordinator>) -> std::sync::MutexGuard<'_, PrivacyCoordinator> {
+    coord.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// C1: 服务端落盘前统一检查窗口标题策略（含桌面探针共享内存上报的窗口标题）。
+pub fn server_usage_titles_allowed(db_path: &Path) -> bool {
+    let db_str = db_path.to_string_lossy().to_string();
+    let coord = server_privacy(&db_str);
+    let guard = lock_privacy(coord);
+    guard.policy_initialized && guard.policy.titles_allowed()
+}
 
 fn validate_text(value: &Option<String>, field: &str) -> anyhow::Result<()> {
     if let Some(text) = value {
@@ -68,34 +284,53 @@ fn validate_text(value: &Option<String>, field: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_usage_events(
+    events: &[crate::win32::UsageContextSnapshot],
+    retention_days: u32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(events.len() <= MAX_USAGE_EVENTS, "单次使用记录条数超过上限");
+    anyhow::ensure!(
+        retention_days <= MAX_RETENTION_DAYS,
+        "保留期限超过上限 {MAX_RETENTION_DAYS} 天"
+    );
+    for event in events {
+        anyhow::ensure!(
+            event.visible.len() <= MAX_VISIBLE_WINDOWS,
+            "可见窗口数量超过上限"
+        );
+        anyhow::ensure!(
+            event.closed_pids.len() <= MAX_CLOSED_PIDS,
+            "关闭进程数量超过上限"
+        );
+        validate_text(&event.fg_exe, "fg_exe")?;
+        validate_text(&event.fg_title, "fg_title")?;
+        anyhow::ensure!(
+            event.interaction_state.chars().count() <= 64,
+            "interaction_state 过长"
+        );
+        for row in &event.visible {
+            validate_text(&Some(row.title.clone()), "visible.title")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_token(value: &str, field: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!value.trim().is_empty(), "{field} 不能为空");
+    anyhow::ensure!(value.chars().count() <= MAX_POLICY_FIELD_CHARS, "{field} 过长");
+    Ok(())
+}
+
 // 每条命令独立校验请求形状与边界，不把客户端 EXE 哈希当成操作权限。
 fn validate_request(req: &DataRequest) -> anyhow::Result<()> {
     match req {
         DataRequest::AppendUsage { events, retention_days } => {
-            anyhow::ensure!(events.len() <= MAX_USAGE_EVENTS, "单次使用记录条数超过上限");
-            anyhow::ensure!(
-                *retention_days <= MAX_RETENTION_DAYS,
-                "保留期限超过上限 {MAX_RETENTION_DAYS} 天"
-            );
-            for event in events {
-                anyhow::ensure!(
-                    event.visible.len() <= MAX_VISIBLE_WINDOWS,
-                    "可见窗口数量超过上限"
-                );
-                anyhow::ensure!(
-                    event.closed_pids.len() <= MAX_CLOSED_PIDS,
-                    "关闭进程数量超过上限"
-                );
-                validate_text(&event.fg_exe, "fg_exe")?;
-                validate_text(&event.fg_title, "fg_title")?;
-                anyhow::ensure!(
-                    event.interaction_state.chars().count() <= 64,
-                    "interaction_state 过长"
-                );
-                for row in &event.visible {
-                    validate_text(&Some(row.title.clone()), "visible.title")?;
-                }
-            }
+            validate_usage_events(events, *retention_days)?;
+        }
+        DataRequest::AppendUsageBatch { batch_id, instance_id, events, retention_days, .. } => {
+            validate_token(batch_id, "batch_id")?;
+            validate_token(instance_id, "instance_id")?;
+            validate_usage_events(events, *retention_days)?;
         }
         DataRequest::PurgeUsage { retention_days } => {
             anyhow::ensure!(
@@ -103,7 +338,16 @@ fn validate_request(req: &DataRequest) -> anyhow::Result<()> {
                 "保留期限超过上限 {MAX_RETENTION_DAYS} 天"
             );
         }
-        DataRequest::ClearUsage | DataRequest::SetProbePrefs { .. } => {}
+        DataRequest::MutateUsagePolicy { request_id, instance_id, usage_retention_days, .. } => {
+            validate_token(request_id, "request_id")?;
+            validate_token(instance_id, "instance_id")?;
+            if let Some(days) = usage_retention_days {
+                anyhow::ensure!(*days >= 1 && *days <= MAX_RETENTION_DAYS, "保留期限无效");
+            }
+        }
+        DataRequest::ClearUsage
+        | DataRequest::GetPrivacyState
+        | DataRequest::SetProbePrefs { .. } => {}
         DataRequest::InspectLive { event_id, .. } => {
             anyhow::ensure!(*event_id > 0, "异常记录 ID 无效");
         }
@@ -117,6 +361,7 @@ fn validate_request(req: &DataRequest) -> anyhow::Result<()> {
 // 普通权限调用者只能诊断同用户、同会话的进程；管理员/提权调用者才允许全系统深查。
 fn authorize_target_pid(auth: &ClientAuth, pid: u32) -> anyhow::Result<()> {
     anyhow::ensure!(pid > 0, "PID 无效");
+    anyhow::ensure!(!auth.sid.is_empty(), "调用者 SID 为空");
     if auth.elevated {
         return Ok(());
     }
@@ -158,24 +403,200 @@ impl CommandLimiter {
 
 fn command_class(req: &DataRequest) -> (&'static str, u64) {
     match req {
-        DataRequest::AppendUsage { .. } => ("append_usage", 100),
-        DataRequest::ClearUsage => ("clear_usage", 500),
-        DataRequest::PurgeUsage { .. } => ("purge_usage", 200),
-        DataRequest::SetProbePrefs { .. } => ("probe_prefs", 100),
+        DataRequest::AppendUsage { .. } | DataRequest::AppendUsageBatch { .. } => ("append_usage", 15),
+        DataRequest::ClearUsage => ("clear_usage", 200),
+        DataRequest::PurgeUsage { .. } => ("purge_usage", 50),
+        DataRequest::SetProbePrefs { .. } => ("probe_prefs", 50),
+        DataRequest::GetPrivacyState => ("get_privacy_state", 15),
+        DataRequest::MutateUsagePolicy { .. } => ("mutate_usage_policy", 50),
         DataRequest::InspectLive { .. } => ("inspect_live", 1500),
         DataRequest::InspectManual { .. } => ("inspect_manual", 1500),
     }
 }
 
-fn handle_request(db_path: &str, req: DataRequest, auth: &ClientAuth) -> DataResponse {
-    match handle_inner(db_path, req, auth) {
-        Ok((message, snapshot_id)) => DataResponse { ok: true, message, snapshot_id },
-        Err(e) => DataResponse {
-            ok: false,
-            message: e.to_string(),
-            snapshot_id: None,
-        },
+fn handle_request(
+    db_path: &str,
+    req: DataRequest,
+    auth: &ClientAuth,
+    coord: &Mutex<PrivacyCoordinator>,
+) -> DataResponse {
+    if let Err(e) = validate_request(&req) {
+        let guard = lock_privacy(coord);
+        return guard.base_err("bad_request", e.to_string());
     }
+    execute_request(db_path, req, auth, coord)
+}
+
+fn execute_request(
+    db_path: &str,
+    req: DataRequest,
+    auth: &ClientAuth,
+    coord: &Mutex<PrivacyCoordinator>,
+) -> DataResponse {
+    match req {
+        DataRequest::AppendUsageBatch { batch_id, instance_id, epoch, mut events, retention_days } => {
+            let guard = lock_privacy(coord);
+            if !guard.policy_initialized || !guard.policy.recording_allowed() {
+                return guard.base_err("policy_disabled", "服务端当前策略未允许使用场景采集");
+            }
+            if instance_id != guard.instance_id || epoch != guard.epoch {
+                return guard.base_err("epoch_stale", "隐私策略代际已变化，旧批次已拒绝");
+            }
+            guard.enforce_event_policy(&mut events);
+            match write_usage_batch(db_path, &events, Some(&batch_id), retention_days) {
+                Ok(_) => guard.base_ok(format!("已写入 {} 条使用记录", events.len())),
+                Err(e) => guard.base_err("transient", format!("使用记录落盘失败: {e}")),
+            }
+        }
+        DataRequest::AppendUsage { mut events, retention_days } => {
+            let guard = lock_privacy(coord);
+            guard.enforce_event_policy(&mut events);
+            match write_usage_batch(db_path, &events, None, retention_days) {
+                Ok(_) => guard.base_ok(format!("已写入 {} 条使用记录", events.len())),
+                Err(e) => guard.base_err("transient", format!("使用记录落盘失败: {e}")),
+            }
+        }
+        DataRequest::ClearUsage => {
+            let mut guard = lock_privacy(coord);
+            let result: anyhow::Result<usize> = (|| {
+                let conn = open_conn(db_path)?;
+                Ok(conn.execute("DELETE FROM usage_context_events", [])?)
+            })();
+            match result {
+                Ok(n) => {
+                    guard.epoch = guard.epoch.saturating_add(1);
+                    guard.base_ok(format!("已清除 {n} 条使用记录"))
+                }
+                Err(e) => guard.base_err("transient", format!("清除失败: {e}")),
+            }
+        }
+        DataRequest::MutateUsagePolicy {
+            request_id,
+            instance_id,
+            expected_epoch,
+            usage_context_enabled,
+            usage_context_consent,
+            privacy_mode,
+            record_window_titles,
+            usage_retention_days,
+            clear_usage,
+        } => {
+            let mut guard = lock_privacy(coord);
+            if let Some((_, cached)) = guard.recent_requests.iter().find(|(id, _)| id == &request_id) {
+                return cached.clone();
+            }
+            if instance_id != guard.instance_id || expected_epoch != guard.epoch {
+                return guard.base_err("epoch_stale", "隐私策略代际已变化，请重新同步后重试");
+            }
+            let mut next_policy = guard.policy.clone();
+            if let Some(v) = usage_context_enabled { next_policy.usage_context_enabled = v; }
+            if let Some(v) = usage_context_consent { next_policy.usage_context_consent = v; }
+            if let Some(v) = privacy_mode { next_policy.privacy_mode = v; }
+            if let Some(v) = record_window_titles { next_policy.record_window_titles = v; }
+            if let Some(v) = usage_retention_days { next_policy.usage_retention_days = v.clamp(1, MAX_RETENTION_DAYS); }
+            let clear_msg_only = clear_usage;
+            let cleared = apply_policy_change_atomic(db_path, &next_policy, true, clear_usage, usage_retention_days);
+            match cleared {
+                Ok(n) => {
+                    guard.policy = next_policy;
+                    guard.policy_initialized = true;
+                    guard.epoch = guard.epoch.saturating_add(1);
+                    let msg = if clear_msg_only {
+                        format!("已清除 {n} 条使用记录")
+                    } else {
+                        "已更新隐私设置".to_string()
+                    };
+                    let resp = guard.base_ok(msg);
+                    guard.remember(request_id, resp.clone());
+                    resp
+                }
+                Err(e) => guard.base_err("transient", format!("保存隐私策略失败: {e}")),
+            }
+        }
+        DataRequest::GetPrivacyState => {
+            let guard = lock_privacy(coord);
+            guard.base_ok("ok".into())
+        }
+        DataRequest::PurgeUsage { retention_days } => {
+            let guard = lock_privacy(coord);
+            if retention_days == 0 {
+                return guard.base_ok("未设置保留期限".to_string());
+            }
+            let cutoff = now_ms() - i64::from(retention_days) * 86_400_000;
+            match open_conn(db_path).and_then(|conn| purge_before(&conn, cutoff)) {
+                Ok(n) => guard.base_ok(format!("已清理 {n} 条过期使用记录")),
+                Err(e) => guard.base_err("transient", format!("清理失败: {e}")),
+            }
+        }
+        DataRequest::SetProbePrefs { enabled, ac_only } => {
+            let guard = lock_privacy(coord);
+            let prefs = crate::power::ProbePrefs { enabled, ac_only };
+            match crate::power::write_persisted_probe_prefs(Path::new(db_path), &prefs) {
+                Ok(()) => guard.base_ok("已保存探针偏好".to_string()),
+                Err(e) => guard.base_err("transient", format!("保存探针偏好失败: {e}")),
+            }
+        }
+        DataRequest::InspectLive { event_id, instance_id } => {
+            match inspect_live(db_path, event_id, instance_id, auth) {
+                Ok((id, msg)) => DataResponse { ok: true, message: msg, snapshot_id: Some(id), ..Default::default() },
+                Err(e) => DataResponse { ok: false, message: e.to_string(), ..Default::default() },
+            }
+        }
+        DataRequest::InspectManual { pid, handles } => {
+            match save_manual_snapshot(db_path, pid, handles, auth) {
+                Ok(id) => DataResponse { ok: true, message: "已保存手动深层快照".into(), snapshot_id: Some(id), ..Default::default() },
+                Err(e) => DataResponse { ok: false, message: e.to_string(), ..Default::default() },
+            }
+        }
+    }
+}
+
+fn apply_policy_change_atomic(
+    db_path: &str,
+    next_policy: &UsagePolicyState,
+    initialized: bool,
+    clear_usage: bool,
+    retention_days: Option<u32>,
+) -> anyhow::Result<usize> {
+    let mut conn = open_conn(db_path)?;
+    let tx = conn.transaction()?;
+    let deleted = if clear_usage {
+        tx.execute("DELETE FROM usage_context_events", [])?
+    } else if let Some(days) = retention_days.filter(|d| *d >= 1) {
+        let cutoff = now_ms() - i64::from(days) * 86_400_000;
+        tx.execute("DELETE FROM usage_context_events WHERE ts_ms < ?1", [cutoff])?
+    } else {
+        0
+    };
+    // 先把策略文件原子落盘；失败则事务回滚，不改 epoch 也不返回成功。
+    save_persisted_usage_policy(db_path, next_policy, initialized)?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+fn write_usage_batch(
+    db_path: &str,
+    events: &[crate::win32::UsageContextSnapshot],
+    batch_id: Option<&str>,
+    retention_days: u32,
+) -> anyhow::Result<()> {
+    let mut conn = open_conn(db_path)?;
+    let tx = conn.transaction()?;
+    let should_insert = match batch_id {
+        Some(id) => crate::resource_store::insert_usage_context_batch_dedup(&tx, events, id)?,
+        None => true,
+    };
+    if should_insert && batch_id.is_none() {
+        for item in events {
+            crate::resource_store::insert_usage_context(&tx, item)?;
+        }
+    }
+    tx.commit()?;
+    if retention_days > 0 {
+        let cutoff = now_ms() - i64::from(retention_days) * 86_400_000;
+        let _ = purge_before(&conn, cutoff);
+    }
+    Ok(())
 }
 
 fn open_conn(db_path: &str) -> anyhow::Result<rusqlite::Connection> {
@@ -242,6 +663,56 @@ fn pick_subject_actor(actors: &[serde_json::Value], instance: Option<i64>) -> an
     Ok(first.clone())
 }
 
+#[cfg(windows)]
+struct OwnedProcessHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+// C1: 打开一次目标句柄并全程持有，身份/会话/令牌授权与深查都在同一句柄上完成，杜绝 PID 复用换人。
+#[cfg(windows)]
+fn open_authorized_target(
+    auth: &ClientAuth,
+    pid: u32,
+) -> anyhow::Result<(OwnedProcessHandle, u64)> {
+    authorize_target_pid(auth, pid)?;
+    let raw = crate::process_control::open_process_handle(pid, 0x1400)
+        .or_else(|| crate::process_control::open_process_handle(pid, 0x1000))
+        .ok_or_else(|| anyhow::anyhow!("无法打开目标进程句柄（可能已退出或无权限）"))?;
+    let owned = OwnedProcessHandle(raw);
+    let (_, created_ticks) = crate::process_control::handle_process_identity(raw)
+        .ok_or_else(|| anyhow::anyhow!("无法读取目标进程创建时间"))?;
+    anyhow::ensure!(created_ticks > 0, "目标进程创建时间无效");
+    let (target_sid, target_session, _, _, _) = crate::security::process_handle_token_info(raw)
+        .ok_or_else(|| anyhow::anyhow!("无法读取目标进程令牌"))?;
+    if !auth.elevated {
+        anyhow::ensure!(target_sid == auth.sid, "无权诊断其他用户的进程（需要管理员权限）");
+        anyhow::ensure!(Some(target_session) == auth.session, "无权诊断其他登录会话的进程（需要管理员权限）");
+    }
+    Ok((owned, created_ticks))
+}
+
+#[cfg(windows)]
+fn handle_exe_path(handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
+    use windows::core::PWSTR;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len) };
+    if ok.is_ok() {
+        String::from_utf16(&buf[..(len as usize).min(buf.len())]).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn inspect_live_in_db(
     conn: &rusqlite::Connection,
     event_id: i64,
@@ -262,10 +733,7 @@ fn inspect_live_in_db(
         .unwrap_or(0);
     anyhow::ensure!(pid > 0 && pid <= u32::MAX as i64, "主体进程没有记下 PID，无法现场深查。");
     let pid = pid as u32;
-    authorize_target_pid(auth, pid)?;
-    // 校验 PID 仍是同一次进程实例，防止 PID 复用后采到别的进程
-    let current_created = crate::security::process_creation_time_ticks(pid)
-        .ok_or_else(|| anyhow::anyhow!("主体进程已经退出，无法补采深层快照。"))?;
+    let (owned, current_created) = open_authorized_target(auth, pid)?;
     if let Some(created) = actor
         .pointer("/identity/created_at_100ns")
         .and_then(|item| item.as_i64())
@@ -280,14 +748,14 @@ fn inspect_live_in_db(
         .pointer("/identity/exe_path")
         .and_then(|item| item.as_str())
         .filter(|text| !text.is_empty())
-        && let Some(current) = crate::security::process_exe_path(pid)
+        && let Some(current) = handle_exe_path(owned.0)
     {
         anyhow::ensure!(
             crate::security::paths_eq_ci(&current, Path::new(recorded)),
             "主体进程可执行文件已变化，未写入深层快照。"
         );
     }
-    let snap = crate::win32::collect_deep_snapshot(pid, true);
+    let snap = crate::process_control::collect_deep_snapshot_for_handle(owned.0, pid, true);
     if let Some(err) = snapshot_failure(&snap) {
         anyhow::bail!("现场深查没有采到可用数据：{err}");
     }
@@ -305,7 +773,7 @@ fn inspect_live_in_db(
         event_id: Some(event_id),
         instance_id,
         pid,
-        created_at: created.map(|value| value as u64),
+        created_at: Some(current_created),
         generation: generation.map(|value| value as u32),
         ts_ms: now_ms(),
         phase: "inspect".into(),
@@ -322,21 +790,24 @@ fn inspect_live_in_db(
     }
 }
 
-fn save_manual_snapshot(
-    conn: &rusqlite::Connection,
-    pid: u32,
-    include_handles: bool,
-    auth: &ClientAuth,
-) -> anyhow::Result<i64> {
-    anyhow::ensure!(pid > 0, "PID 无效");
-    authorize_target_pid(auth, pid)?;
-    let snap = crate::win32::collect_deep_snapshot(pid, include_handles);
+#[cfg(windows)]
+fn inspect_live(db_path: &str, event_id: i64, instance_id: Option<i64>, auth: &ClientAuth) -> anyhow::Result<(i64, String)> {
+    let conn = open_conn(db_path)?;
+    let id = inspect_live_in_db(&conn, event_id, instance_id, auth)?;
+    Ok((id, "已补采现场深层快照".into()))
+}
+
+#[cfg(windows)]
+fn save_manual_snapshot(db_path: &str, pid: u32, include_handles: bool, auth: &ClientAuth) -> anyhow::Result<i64> {
+    let conn = open_conn(db_path)?;
+    let (owned, created_ticks) = open_authorized_target(auth, pid)?;
+    let snap = crate::process_control::collect_deep_snapshot_for_handle(owned.0, pid, include_handles);
     let write = crate::resource_store::DeepSnapshotWrite {
         track_key: None,
         event_id: None,
         instance_id: None,
         pid,
-        created_at: None,
+        created_at: Some(created_ticks),
         generation: None,
         ts_ms: now_ms(),
         phase: "manual".into(),
@@ -345,61 +816,10 @@ fn save_manual_snapshot(
         gui_objects_json: snap.gui.to_json_string(),
         hot_threads_json: crate::win32::hot_threads_json_string(&snap.hot_threads),
     };
-    match crate::resource_store::apply_deep_snapshot(conn, &write)? {
+    match crate::resource_store::apply_deep_snapshot(&conn, &write)? {
         crate::resource_store::DeepApply::Stored(id) => Ok(id),
         crate::resource_store::DeepApply::WaitingForEvent => {
             anyhow::bail!("manual snapshot was not stored")
-        }
-    }
-}
-
-fn handle_inner(db_path: &str, req: DataRequest, auth: &ClientAuth) -> anyhow::Result<(String, Option<i64>)> {
-    validate_request(&req)?;
-    match req {
-        DataRequest::AppendUsage {
-            events,
-            retention_days,
-        } => {
-            let mut conn = open_conn(db_path)?;
-            let tx = conn.transaction()?;
-            for item in &events {
-                crate::resource_store::insert_usage_context(&tx, item)?;
-            }
-            tx.commit()?;
-            if retention_days > 0 {
-                let cutoff = now_ms() - i64::from(retention_days) * 86_400_000;
-                let _ = purge_before(&conn, cutoff);
-            }
-            Ok((format!("已写入 {} 条使用记录", events.len()), None))
-        }
-        DataRequest::ClearUsage => {
-            let conn = open_conn(db_path)?;
-            let n = conn.execute("DELETE FROM usage_context_events", [])?;
-            Ok((format!("已清除 {} 条使用记录", n), None))
-        }
-        DataRequest::PurgeUsage { retention_days } => {
-            if retention_days == 0 {
-                return Ok(("未设置保留期限".to_string(), None));
-            }
-            let conn = open_conn(db_path)?;
-            let cutoff = now_ms() - i64::from(retention_days) * 86_400_000;
-            let n = purge_before(&conn, cutoff)?;
-            Ok((format!("已清理 {} 条过期使用记录", n), None))
-        }
-        DataRequest::SetProbePrefs { enabled, ac_only } => {
-            let prefs = crate::power::ProbePrefs { enabled, ac_only };
-            crate::power::write_persisted_probe_prefs(Path::new(db_path), &prefs)?;
-            Ok(("已保存探针偏好".to_string(), None))
-        }
-        DataRequest::InspectLive { event_id, instance_id } => {
-            let conn = open_conn(db_path)?;
-            let id = inspect_live_in_db(&conn, event_id, instance_id, auth)?;
-            Ok(("已补采现场深层快照".to_string(), Some(id)))
-        }
-        DataRequest::InspectManual { pid, handles } => {
-            let conn = open_conn(db_path)?;
-            let id = save_manual_snapshot(&conn, pid, handles, auth)?;
-            Ok(("已保存手动深层快照".to_string(), Some(id)))
         }
     }
 }
@@ -408,7 +828,7 @@ fn handle_inner(db_path: &str, req: DataRequest, auth: &ClientAuth) -> anyhow::R
 pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use crate::process_control::{
         PIPE_CONNECT_POLL_MS, PIPE_IO_TIMEOUT_MS, PIPE_MAX_PAYLOAD, OverlappedIo,
-        overlapped_connect, overlapped_read, overlapped_write, wide,
+        overlapped_connect, read_frame, wide, write_frame,
     };
     use std::sync::atomic::Ordering;
     use windows::core::PCWSTR;
@@ -427,6 +847,9 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
+    // 预热隐私协调状态（从受保护 usage_policy.json 恢复策略，instance_id 重新随机生成）。
+    let _ = server_privacy(db_path);
+
     let Ok(own_hash) = std::env::current_exe()
         .and_then(|p| crate::security::sha256_file(&p).map_err(std::io::Error::other))
     else {
@@ -440,21 +863,23 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
     let mut limiter = CommandLimiter::new();
 
     while !stop.load(Ordering::Relaxed) {
-        let Some(interactive_sid) = crate::security::interactive_user_sid_string() else {
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(PIPE_CONNECT_POLL_MS)));
-            continue;
-        };
-        // 数据归属隔离：只服务已登记的授权用户；首次登录时自动登记该交互用户并收紧 ACL。
         let db_path_obj = Path::new(db_path);
+        // C1: 只使用持久化 owner SID，绝不回退当前交互用户；owner 缺失时才首次登记。
         let owner_sid = match crate::security::read_service_owner_sid(db_path_obj) {
-            Ok(Some(owner)) => owner,
-            Ok(None) => {
-                if let Err(e) = crate::security::ensure_service_owner(db_path_obj, &interactive_sid) {
-                    log::warn!("data pipe: claim owner failed: {e}");
-                    std::thread::sleep(std::time::Duration::from_millis(u64::from(PIPE_CONNECT_POLL_MS)));
-                    continue;
+            Ok(Some(owner)) if !owner.trim().is_empty() => owner,
+            Ok(_) => {
+                if let Some(sid) = crate::security::interactive_user_sid_string() {
+                    if let Err(e) = crate::security::ensure_service_owner(db_path_obj, &sid) {
+                        log::warn!("data pipe: claim owner failed: {e}");
+                    }
                 }
-                interactive_sid.clone()
+                match crate::security::read_service_owner_sid(db_path_obj) {
+                    Ok(Some(owner)) if !owner.trim().is_empty() => owner,
+                    _ => {
+                        std::thread::sleep(std::time::Duration::from_millis(u64::from(PIPE_CONNECT_POLL_MS)));
+                        continue;
+                    }
+                }
             }
             Err(e) => {
                 log::warn!("data pipe: read owner failed: {e}");
@@ -462,14 +887,8 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
                 continue;
             }
         };
-        if owner_sid != interactive_sid {
-            // 其他账户登录时不得打开数据管道（等待授权用户会话重新成为交互用户）
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(PIPE_CONNECT_POLL_MS)));
-            continue;
-        }
-        let sid = interactive_sid;
         let sddl = wide(&format!(
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{owner_sid})"
         ));
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let sd_ok = unsafe {
@@ -516,66 +935,93 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
             continue;
         }
 
-        let mut client_pid = 0u32;
-        let client_ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }.is_ok()
-            && client_pid != 0
-            && crate::security::process_user_sid_string(client_pid).as_deref() == Some(sid.as_str())
-            && crate::security::process_session_id(client_pid)
-                == crate::security::interactive_session_id()
-            && crate::security::process_exe_path(client_pid)
-                .and_then(|p| crate::security::sha256_file(&p).ok())
-                .is_some_and(|h| h == own_hash);
-        if !client_ok {
-            log::warn!("data pipe: rejected client pid={client_pid}");
+        let auth_info = client_auth_info(pipe, &owner_sid, &own_hash);
+        let Some((client_pid, sid, session_id, elevated)) = auth_info else {
+            log::warn!("data pipe: rejected client connection");
             unsafe {
                 let _ = DisconnectNamedPipe(pipe);
                 let _ = CloseHandle(pipe);
             }
             continue;
-        }
+        };
 
-        let mut buf = vec![0u8; PIPE_MAX_PAYLOAD];
-        if let Some(n) = overlapped_read(pipe, &mut io, &mut buf, PIPE_IO_TIMEOUT_MS)
-            && n > 0
-        {
-            let slice = &buf[..(n as usize).min(PIPE_MAX_PAYLOAD)];
-            let resp = match serde_json::from_slice::<DataRequest>(slice) {
+        if let Some(frame) = read_frame(pipe, &mut io, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS) {
+            let resp = match serde_json::from_slice::<DataRequest>(&frame) {
                 Ok(req) => {
                     let (class, min_gap) = command_class(&req);
                     if !limiter.allow(class, min_gap) {
                         DataResponse {
                             ok: false,
                             message: "请求过于频繁，请稍后再试".into(),
-                            snapshot_id: None,
+                            error_kind: "rate_limited".into(),
+                            ..Default::default()
                         }
-                    } else if let Err(e) = validate_request(&req) {
-                        DataResponse { ok: false, message: e.to_string(), snapshot_id: None }
                     } else {
                         let auth = ClientAuth {
                             pid: client_pid,
-                            sid: sid.clone(),
-                            session: crate::security::process_session_id(client_pid),
-                            elevated: crate::security::process_is_elevated(client_pid),
+                            sid,
+                            session: Some(session_id),
+                            elevated,
                         };
-                        handle_request(db_path, req, &auth)
+                        handle_request(db_path, req, &auth, server_privacy(db_path))
                     }
                 }
                 Err(e) => DataResponse {
                     ok: false,
                     message: format!("请求格式无效: {e}"),
-                    snapshot_id: None,
+                    error_kind: "bad_request".into(),
+                    ..Default::default()
                 },
             };
-            if let Ok(mut bytes) = serde_json::to_vec(&resp) {
-                bytes.push(b'\n');
-                let _ = overlapped_write(pipe, &mut io, &bytes, PIPE_IO_TIMEOUT_MS);
+            if let Ok(bytes) = serde_json::to_vec(&resp) {
+                let _ = write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS);
             }
         }
-        unsafe {
+            unsafe {
             let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
         }
     }
+    
+}
+
+#[cfg(windows)]
+fn client_auth_info(
+    pipe: windows::Win32::Foundation::HANDLE,
+    owner_sid: &str,
+    own_hash: &str,
+) -> Option<(u32, String, u32, bool)> {
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    let mut client_pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }.is_err() || client_pid == 0 {
+        return None;
+    }
+    if !owner_sid_valid(owner_sid) {
+        return None;
+    }
+    let raw = crate::process_control::open_process_handle(client_pid, 0x1000)?;
+    let info = {
+        // 句柄作用域内读取真实 token 信息后立即关闭
+        let out = crate::security::process_handle_token_info(raw);
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(raw); };
+        out
+    }?;
+    let (sid, session_id, integrity_rid, is_app_container, elevated) = info;
+    // C1: 只授权持久化 owner 本人令牌，拒绝低完整性/AppContainer，防止非 owner 或沙箱进程冒充。
+    if sid != owner_sid || is_app_container || integrity_rid < 0x2000 {
+        return None;
+    }
+    let hash_ok = crate::security::process_exe_path(client_pid)
+        .and_then(|p| crate::security::sha256_file(&p).ok())
+        .is_some_and(|h| h == own_hash);
+    if !hash_ok {
+        return None;
+    }
+    Some((client_pid, sid, session_id, elevated))
+}
+
+fn owner_sid_valid(sid: &str) -> bool {
+    sid.starts_with("S-1-") && !sid.contains(char::is_whitespace)
 }
 
 #[cfg(not(windows))]
@@ -616,7 +1062,7 @@ fn verify_data_server(handle: windows::Win32::Foundation::HANDLE) -> bool {
 #[cfg(windows)]
 pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Option<DataResponse> {
     use crate::process_control::{
-        PIPE_IO_TIMEOUT_MS, PIPE_MAX_PAYLOAD, OverlappedIo, overlapped_read, overlapped_write, wide,
+        PIPE_IO_TIMEOUT_MS, PIPE_MAX_PAYLOAD, OverlappedIo, read_frame, wide, write_frame,
     };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::CloseHandle;
@@ -626,6 +1072,10 @@ pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Opt
     };
     use windows::Win32::System::Pipes::WaitNamedPipeW;
 
+    let payload = serde_json::to_vec(req).ok()?;
+    if payload.len() > PIPE_MAX_PAYLOAD {
+        return None;
+    }
     let pipe_w = wide(&pipe_name(db_path));
     let open = || unsafe {
         CreateFileW(
@@ -660,35 +1110,22 @@ pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Opt
         }
         return None;
     }
-    let Ok(mut payload) = serde_json::to_vec(req) else {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return None;
-    };
-    payload.push(b'\n');
     let Some(mut io) = OverlappedIo::new() else {
         unsafe {
             let _ = CloseHandle(handle);
         }
         return None;
     };
-    if overlapped_write(handle, &mut io, &payload, PIPE_IO_TIMEOUT_MS).is_none() {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return None;
-    }
-    let mut buf = vec![0u8; PIPE_MAX_PAYLOAD];
-    let read = overlapped_read(handle, &mut io, &mut buf, 30_000);
+    let ok_write = write_frame(handle, &mut io, &payload, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS);
+    let frame = if ok_write {
+        read_frame(handle, &mut io, PIPE_MAX_PAYLOAD, 30_000)
+    } else {
+        None
+    };
     unsafe {
         let _ = CloseHandle(handle);
     }
-    let n = read?;
-    if n == 0 {
-        return None;
-    }
-    serde_json::from_slice::<DataResponse>(&buf[..(n as usize).min(PIPE_MAX_PAYLOAD)]).ok()
+    serde_json::from_slice::<DataResponse>(&frame?).ok()
 }
 
 #[cfg(not(windows))]
@@ -739,6 +1176,17 @@ mod tests {
         let mut long_title = event();
         long_title.fg_title = Some("x".repeat(MAX_TEXT_CHARS + 1));
         assert!(validate_request(&DataRequest::AppendUsage { events: vec![long_title], retention_days: 1 }).is_err());
+
+        let batch = DataRequest::AppendUsageBatch {
+            batch_id: "b1".into(), instance_id: "i1".into(), epoch: 1,
+            events: vec![event()], retention_days: 30,
+        };
+        assert!(validate_request(&batch).is_ok());
+        assert!(validate_request(&DataRequest::MutateUsagePolicy {
+            request_id: "".into(), instance_id: "i1".into(), expected_epoch: 1,
+            usage_context_enabled: None, usage_context_consent: None, privacy_mode: None,
+            record_window_titles: None, usage_retention_days: None, clear_usage: false,
+        }).is_err());
     }
 
     #[test]
@@ -749,6 +1197,98 @@ mod tests {
         assert!(limiter.allow("clear_usage", 40), "不同命令类别独立限频");
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(limiter.allow("inspect_live", 40));
+    }
+
+    // C1: 服务端 epoch/策略串行与幂等 request_id：旧代际拒绝、相同 request_id 重试不重复递增 epoch。
+    #[test]
+    fn privacy_epoch_rejects_stale_and_replays_request_id() {
+        let dir = std::env::temp_dir().join(format!("fs-privacy-epoch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("stutter.db");
+        let db_str = db.to_string_lossy().to_string();
+        let coord = Mutex::new(PrivacyCoordinator::new("inst-1".into(), UsagePolicyState::default(), true));
+        let auth = ClientAuth { pid: 1, sid: "S-1-5-18".into(), session: Some(0), elevated: true };
+
+        let mutate = |req_id: &str, ep: u64, enabled: bool| DataRequest::MutateUsagePolicy {
+            request_id: req_id.into(), instance_id: "inst-1".into(), expected_epoch: ep,
+            usage_context_enabled: Some(enabled), usage_context_consent: Some(true),
+            privacy_mode: None, record_window_titles: Some(true),
+            usage_retention_days: None, clear_usage: false,
+        };
+        let r1 = handle_request(&db_str, mutate("req-a", 1, true), &auth, &coord);
+        assert!(r1.ok, "{}", r1.message);
+        assert_eq!(r1.epoch, 2);
+        // 响应丢失后用相同 request_id 重试：直接返回原 ACK，不重复递增 epoch
+        let r1_retry = handle_request(&db_str, mutate("req-a", 1, true), &auth, &coord);
+        assert!(r1_retry.ok);
+        assert_eq!(r1_retry.epoch, 2);
+
+        // 携带旧 epoch 的上报被拒绝并返回最新策略
+        let mut ev = event();
+        ev.fg_title = Some("secret title".into());
+        let stale = handle_request(&db_str, DataRequest::AppendUsageBatch {
+            batch_id: "batch-old".into(), instance_id: "inst-1".into(), epoch: 1,
+            events: vec![ev.clone()], retention_days: 30,
+        }, &auth, &coord);
+        assert!(!stale.ok && stale.error_kind == "epoch_stale");
+
+        // 当前 epoch 写入成功；相同 batch_id 重试不重复插入
+        let batch = |bid: &str, ep: u64| DataRequest::AppendUsageBatch {
+            batch_id: bid.into(), instance_id: "inst-1".into(), epoch: ep,
+            events: vec![ev.clone()], retention_days: 30,
+        };
+        assert!(handle_request(&db_str, batch("batch-1", 2), &auth, &coord).ok);
+        assert!(handle_request(&db_str, batch("batch-1", 2), &auth, &coord).ok);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM usage_context_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 1, "重试同批次不得重复写入");
+
+        // 关闭采集后服务端主动拒绝写入
+        let off = handle_request(&db_str, mutate("req-b", 2, false), &auth, &coord);
+        assert!(off.ok && off.epoch == 3);
+        let denied = handle_request(&db_str, batch("batch-2", 3), &auth, &coord);
+        assert!(!denied.ok && denied.error_kind == "policy_disabled");
+
+        // 清除策略再次递增 epoch，并清空数据
+        let clear = handle_request(&db_str, DataRequest::MutateUsagePolicy {
+            request_id: "req-clear".into(), instance_id: "inst-1".into(), expected_epoch: 3,
+            usage_context_enabled: None, usage_context_consent: None, privacy_mode: None,
+            record_window_titles: Some(false), usage_retention_days: None, clear_usage: true,
+        }, &auth, &coord);
+        assert!(clear.ok && clear.epoch == 4);
+        let cnt2: i64 = conn.query_row("SELECT COUNT(*) FROM usage_context_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt2, 0);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // C1: 服务端标题策略关闭时，即使客户端上报标题也在落库前去除。
+    #[test]
+    fn server_strips_titles_when_title_policy_off() {
+        let dir = std::env::temp_dir().join(format!("fs-title-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("stutter.db");
+        let db_str = db.to_string_lossy().to_string();
+        let policy = UsagePolicyState {
+            usage_context_enabled: true, usage_context_consent: true, privacy_mode: false,
+            record_window_titles: false, usage_retention_days: 30,
+        };
+        let coord = Mutex::new(PrivacyCoordinator::new("inst-2".into(), policy, true));
+        let auth = ClientAuth { pid: 1, sid: "S-1-5-18".into(), session: Some(0), elevated: true };
+        let mut ev = event();
+        ev.fg_title = Some("private".into());
+        let resp = handle_request(&db_str, DataRequest::AppendUsageBatch {
+            batch_id: "batch-strip".into(), instance_id: "inst-2".into(), epoch: 1,
+            events: vec![ev], retention_days: 30,
+        }, &auth, &coord);
+        assert!(resp.ok, "{}", resp.message);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let title: Option<String> = conn.query_row("SELECT fg_title FROM usage_context_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(title, None, "标题策略关闭时服务端不得落盘标题");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]
