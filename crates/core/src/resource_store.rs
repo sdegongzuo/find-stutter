@@ -215,6 +215,15 @@ CREATE INDEX IF NOT EXISTS idx_rds_pid_ts ON resource_deep_snapshots(pid, ts_ms)
 
 pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // C1: 隐私策略与 epoch 和 usage_context_events 存在同一 SQLite，便于同事务原子提交。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS service_privacy_policy (\
+            id INTEGER PRIMARY KEY CHECK(id = 1),\
+            policy_json TEXT NOT NULL,\
+            epoch INTEGER NOT NULL,\
+            initialized INTEGER NOT NULL DEFAULT 0\
+        );",
+    )?;
     // C2: 旧库升级时补上新语义列，历史事件保留为空而不是丢库。
     ensure_column(conn, "resource_anomaly_events", "last_triggered_ms", "INTEGER")?;
     ensure_column(conn, "resource_anomaly_events", "peak_metric", "TEXT")?;

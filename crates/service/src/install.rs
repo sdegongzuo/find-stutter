@@ -118,6 +118,7 @@ fn acl_no_untrusted_write(acl: &AclSummary) -> bool {
 }
 
 // SDDL 权限位解析（纯字符串逻辑，便于无管理员环境单测）：非 SY/BA 的允许 ACE 不得含写权限。
+#[cfg(test)]
 pub(crate) fn sddl_grants_unprivileged_write(sddl: &str) -> bool {
     for part in sddl.split('(').skip(1) {
         let body = part.trim_end_matches(')');
@@ -787,30 +788,13 @@ mod win {
         );
         anyhow::ensure!(old_exe.is_absolute(), "旧 EXE 路径不是绝对路径");
         let dir = old_exe.parent().ok_or_else(|| anyhow::anyhow!("旧 EXE 缺少父目录"))?;
-        for p in dir.ancestors() {
-            if p.as_os_str().is_empty() || p.parent().is_none() {
-                continue;
-            }
-            let meta = std::fs::symlink_metadata(p)?;
-            anyhow::ensure!(meta.is_dir(), "路径链含非目录项: {}", p.display());
-            use std::os::windows::fs::MetadataExt;
-            anyhow::ensure!(
-                meta.file_attributes() & 0x400 == 0,
-                "路径链含重解析目录: {}",
-                p.display()
-            );
-            let owner = find_stutter_core::security::owner_sid_string(p)?;
-            anyhow::ensure!(
-                matches!(owner.as_str(), "S-1-5-18" | "S-1-5-32-544"),
-                "目录所有者不是 SYSTEM/Administrators（{owner}: {}）",
-                p.display()
-            );
-            let sddl = find_stutter_core::security::dacl_sddl_string(p)?;
-            anyhow::ensure!(
-                !sddl_grants_unprivileged_write(&sddl),
-                "目录 DACL 允许普通用户写入（{}: {sddl}）",
-                p.display()
-            );
+        // C1: 只恢复固定副本，核验 Program Files 下本应用管理的两级目录。
+        anyhow::ensure!(
+            find_stutter_core::security::paths_eq_ci(old_exe, &find_stutter_core::elevate::service_copy_path()),
+            "旧 SCM 并未使用受保护的固定服务副本"
+        );
+        for p in dir.ancestors().take(2) {
+            verify_data_dir_trusted(p, true)?;
         }
         Ok(())
     }
@@ -838,23 +822,6 @@ mod win {
         }
         find_stutter_core::service_check::check_service_db_compatible(&fixed_db)?;
         Ok(old_exe)
-    }
-
-    fn verify_service_basic_running(expected_exe: &Path) -> anyhow::Result<u32> {
-        let snap = find_stutter_core::service_check::query_service_status(SERVICE_NAME)?
-            .ok_or_else(|| anyhow::anyhow!("服务未注册"))?;
-        anyhow::ensure!(snap.running && snap.pid != 0, "SCM 未处于 Running");
-        let actual = find_stutter_core::security::process_exe_path(snap.pid)
-            .ok_or_else(|| anyhow::anyhow!("无法查询运行进程路径"))?;
-        anyhow::ensure!(
-            find_stutter_core::security::paths_eq_ci(&actual, expected_exe),
-            "运行进程路径不符: {}", actual.display()
-        );
-        anyhow::ensure!(
-            find_stutter_core::security::process_user_sid_string(snap.pid).as_deref() == Some("S-1-5-18"),
-            "运行进程非 SYSTEM"
-        );
-        Ok(snap.pid)
     }
 
     // 首装清理只允许删除固定服务副本路径，且必须是非重解析普通文件；绝不采用 meta.target_exe。
@@ -937,7 +904,6 @@ mod win {
             let Some(svc) = existing_svc.as_ref() else {
                 anyhow::bail!("旧服务注册不存在，拒绝盲目恢复固定 EXE/SCM；备份保留在 {}", backup_dir.display());
             };
-            stop_service_and_wait(svc, Duration::from_secs(20))?;
             if find_stutter_core::security::path_exists_no_follow(&backup_exe)? {
                 verify_backup_file_trusted(&backup_exe)
                     .map_err(|e| anyhow::anyhow!("备份 EXE 不可信，拒绝覆盖: {e:#}"))?;
@@ -945,90 +911,61 @@ mod win {
             anyhow::ensure!(backup_exe.exists(), "回滚备份 EXE 不存在: {}", backup_exe.display());
             let backup_hash = sha256_hex_file(&backup_exe)?;
             anyhow::ensure!(backup_hash == meta.old_exe_sha256, "备份 EXE 哈希与 meta 不符，拒绝覆盖目标 EXE");
+            // C1: 恢复前先禁用固定服务，避免切回旧文件到验证完成之间被自动启动。
+            let mut disabled = build_new_service_info(&target_exe, &["service-scm"]);
+            disabled.start_type = ServiceStartType::Disabled;
+            svc.change_config(&disabled)?;
+            verify_restored_scm_config(svc, &disabled)?;
+            stop_service_and_wait(svc, Duration::from_secs(20))?;
+            let restored_info = build_restored_service_info(&meta)?;
+            let old_exe = old_service_safe_to_restart(&meta).map_err(|e| anyhow::anyhow!(
+                "旧版本不满足安全底线（{e:#}），服务已禁用并停止，备份保留在 {}", backup_dir.display()
+            ))?;
             replace_exe_atomic(&backup_exe, &target_exe).map_err(|e| {
-                anyhow::anyhow!("回滚步骤 b（恢复旧 EXE）失败：{e:#}；未替换成功或状态不确定，备份保留在 {}", backup_dir.display())
+                anyhow::anyhow!("恢复旧 EXE 失败：{e:#}；服务已禁用，备份保留在 {}", backup_dir.display())
+            })?;
+            let change_res = (|| -> anyhow::Result<()> {
+                if test_fail_hook("FIND_STUTTER_TEST_FAIL_ROLLBACK") {
+                    anyhow::bail!("测试注入回滚 change_config 故障 (FIND_STUTTER_TEST_FAIL_ROLLBACK=1)");
+                }
+                svc.change_config(&restored_info)?;
+                ensure_failure_recovery(svc);
+                Ok(())
+            })();
+            if let Err(e) = change_res {
+                anyhow::bail!(
+                    "回滚步骤 c 失败：旧 EXE 已恢复到 {}，但旧 SCM 配置恢复失败（{e:#}）；备份保留在 {}，请手动 sc config 恢复或处理后备份再恢复",
+                    target_exe.display(),
+                    backup_dir.display()
+                );
+            }
+            verify_restored_scm_config(svc, &restored_info).map_err(|e| {
+                anyhow::anyhow!(
+                    "回滚后 SCM 配置核对失败（{e:#}）；服务未重新启动，备份保留在 {}",
+                    backup_dir.display()
+                )
             })?;
 
-            // c) 防安全降级评估必须先于把旧 SCM 配置恢复为 AutoStart。
-            let restored_info = build_restored_service_info(&meta)?;
-            match old_service_safe_to_restart(&meta) {
-                Err(se) => {
-                    let mut disabled_info = restored_info.clone();
-                    disabled_info.start_type = ServiceStartType::Disabled;
-                    let disable_res = svc.change_config(&disabled_info).map_err(|e| e.to_string());
-                    match &disable_res {
-                        Ok(()) => {
-                            if let Err(ve) = verify_restored_scm_config(svc, &disabled_info) {
-                                anyhow::bail!(
-                                    "旧版本不满足安全底线（{se:#}）；禁用旧服务后 SCM 核对失败（{ve:#}），服务保持 Stopped，备份保留在 {}",
-                                    backup_dir.display()
-                                );
-                            }
+            // d) 安全底线通过后才允许拉起旧服务并验证。
+            if meta.was_running {
+                svc.start(&[] as &[&str]).map_err(|e| {
+                    anyhow::anyhow!("回滚步骤 d 启动旧服务失败：{e}；备份保留在 {}", backup_dir.display())
+                })?;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    match find_stutter_core::service_check::verify_service_running(&old_exe, target_db) {
+                        Ok(_) => break,
+                        Err(e) if Instant::now() >= deadline => {
+                            anyhow::bail!("回滚后旧服务未通过运行验证（{e}）；备份保留在 {}", backup_dir.display());
                         }
-                        Err(de) => {
-                            anyhow::bail!(
-                                "旧版本不满足安全底线（{se:#}）；且将 SCM 设为 Disabled 失败（{de}），服务保持 Stopped，备份保留在 {}",
-                                backup_dir.display()
-                            );
-                        }
+                        Err(_) => {}
                     }
-                    anyhow::bail!(
-                        "旧版本不满足当前安全底线（{se:#}），禁止恢复自动启动；已恢复旧 EXE 并将旧 SCM 设为 Disabled，服务保持 Stopped；备份保留在 {}",
-                        backup_dir.display()
-                    );
-                }
-                Ok(old_exe) => {
-                    let change_res = (|| -> anyhow::Result<()> {
-                        if test_fail_hook("FIND_STUTTER_TEST_FAIL_ROLLBACK") {
-                            anyhow::bail!("测试注入回滚 change_config 故障 (FIND_STUTTER_TEST_FAIL_ROLLBACK=1)");
-                        }
-                        svc.change_config(&restored_info)?;
-                        ensure_failure_recovery(svc);
-                        Ok(())
-                    })();
-                    if let Err(e) = change_res {
-                        anyhow::bail!(
-                            "回滚步骤 c 失败：旧 EXE 已恢复到 {}，但旧 SCM 配置恢复失败（{e:#}）；备份保留在 {}，请手动 sc config 恢复或处理后备份再恢复",
-                            target_exe.display(),
-                            backup_dir.display()
-                        );
-                    }
-                    verify_restored_scm_config(svc, &restored_info).map_err(|e| {
-                        anyhow::anyhow!(
-                            "回滚后 SCM 配置核对失败（{e:#}）；服务未重新启动，备份保留在 {}",
-                            backup_dir.display()
-                        )
-                    })?;
-
-                    // d) 安全底线通过后才允许拉起旧服务并验证。
-                    if meta.was_running {
-                        svc.start(&[] as &[&str]).map_err(|e| {
-                            anyhow::anyhow!("回滚步骤 d 启动旧服务失败：{e}；备份保留在 {}", backup_dir.display())
-                        })?;
-                        let deadline = Instant::now() + Duration::from_secs(30);
-                        loop {
-                            let v = find_stutter_core::service_check::verify_service_running(&old_exe, target_db)
-                                .or_else(|e| {
-                                    // 极老版本可能没有 instance 心跳列：10s 后允许 SCM Running+路径+SYSTEM 基础校验兜底
-                                    if Instant::now() >= deadline - Duration::from_secs(20) {
-                                        verify_service_basic_running(&old_exe)
-                                    } else {
-                                        Err(e)
-                                    }
-                                });
-                            if let Err(e) = v
-                                && Instant::now() >= deadline
-                            {
-                                anyhow::bail!("回滚后旧服务未通过运行验证（{e}）；备份保留在 {}", backup_dir.display());
-                            }
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                    }
-                    drop(existing_svc);
-                    std::fs::remove_dir_all(backup_dir)?;
-                    Ok(())
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
+            drop(existing_svc);
+            std::fs::remove_dir_all(backup_dir)?;
+            Ok(())
         } else {
             if find_stutter_core::security::path_exists_no_follow(&backup_exe)? {
                 verify_backup_file_trusted(&backup_exe)?;
@@ -1052,6 +989,10 @@ mod win {
             "SCM PathName 不一致: 期望 {} 实际 {}",
             expected.executable_path.display(),
             actual_exe.display()
+        );
+        anyhow::ensure!(
+            tokens.iter().skip(1).map(OsString::from).eq(expected.launch_arguments.iter().cloned()),
+            "SCM 启动参数恢复不一致"
         );
         anyhow::ensure!(cfg.start_type == expected.start_type, "SCM StartType 恢复不一致");
         anyhow::ensure!(cfg.service_type == expected.service_type, "SCM ServiceType 恢复不一致");

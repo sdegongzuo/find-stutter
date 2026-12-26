@@ -122,13 +122,12 @@ fn mutate_server(
 }
 
 // C1: 修改策略/清除必须经服务端确认后才更新本地状态并返回成功；响应丢失用同一 request_id 重试不重复改 epoch。
-pub fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResponse, String> {
-    let _guard = lock_usage_io();
+fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResponse, String> {
     let mut cur = get_privacy_state(db_path, 500)
         .or_else(load_shared)
         .ok_or_else(|| "无法连接后台服务同步隐私策略".to_string())?;
 
-    for _outer in 0..3 {
+    'retry: for _outer in 0..3 {
         let req_id = new_token("req-");
         // 同一 request_id 在响应丢失时重试：若服务端已提交，直接返回缓存 ACK，不再次递增 epoch。
         for _lost_ack_retry in 0..3 {
@@ -151,7 +150,7 @@ pub fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResp
                     } else {
                         return Err("隐私策略已被其他界面更新且服务暂时不可用，请重试".into());
                     }
-                    break;
+                    continue 'retry;
                 }
                 Some(resp) => {
                     return Err(if resp.message.is_empty() {
@@ -165,8 +164,62 @@ pub fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResp
                 }
             }
         }
+        break;
     }
     Err("隐私策略未能与服务端确认，请稍后重试".into())
+}
+
+// C1: 修改、清除与权威回读串行执行，按点击顺序处理。
+pub fn enqueue_policy_edit(db: std::path::PathBuf, edit: PolicyEdit) {
+    type Job = (std::path::PathBuf, PolicyEdit);
+    static EDITS: OnceLock<std::sync::mpsc::Sender<Job>> = OnceLock::new();
+    let tx = EDITS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for (db, edit) in rx {
+                let _guard = lock_usage_io();
+                let clear = edit.clear_usage;
+                let result = apply_policy_from_ui(&db, edit);
+                if let Some(state) = get_privacy_state(&db, 500) {
+                    accept_server(&state);
+                }
+                let msg = match result {
+                    Ok(r) if clear => r.message,
+                    Ok(_) => String::new(),
+                    Err(e) if clear => format!("清除失败：{e}"),
+                    Err(e) => format!("隐私设置未确认：{e}"),
+                };
+                refresh_settings(Some(msg));
+            }
+        });
+        tx
+    });
+    if tx.send((db, edit)).is_err() {
+        refresh_settings(Some("隐私设置线程已停止，未保存".into()));
+    }
+}
+
+fn accept_server(state: &CachedServer) {
+    policy_prefs_apply_local(&state.policy);
+    store_shared(state);
+}
+
+fn refresh_settings(msg: Option<String>) {
+    let _ = slint::invoke_from_event_loop(move || {
+        crate::UI_PRIVACY_STATUS.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+                let status = msg.unwrap_or_else(|| ui.get_privacy_status_text().to_string());
+                let mut state = crate::build_privacy_settings_state(status);
+                if let Some(s) = load_shared() {
+                    state.record_window_titles = s.policy.record_window_titles;
+                    state.usage_context_enabled = s.policy.usage_context_enabled;
+                    state.privacy_mode = s.policy.privacy_mode;
+                    state.usage_retention_days = s.policy.usage_retention_days as i32;
+                }
+                crate::settings::sync_privacy_state(&ui, &state);
+            }
+        });
+    });
 }
 
 struct PendingUsage {
@@ -176,6 +229,7 @@ struct PendingUsage {
 }
 
 struct PendingBatch {
+    attempts: u32,
     batch_id: String,
     instance_id: String,
     epoch: u64,
@@ -231,6 +285,7 @@ fn build_batches(items: &[PendingUsage]) -> (VecDeque<PendingBatch>, usize) {
         }
         let bid = new_token("batch-");
         out.push_back(PendingBatch {
+            attempts: 0,
             batch_id: bid,
             instance_id: std::mem::take(iid),
             epoch: std::mem::take(ep),
@@ -273,6 +328,30 @@ fn build_batches(items: &[PendingUsage]) -> (VecDeque<PendingBatch>, usize) {
     }
     flush_cur(&mut out, &mut cur, &mut cur_iid, &mut cur_epoch);
     (out, dropped)
+}
+
+// C1: 已组批和未组批事件共用容量和有效期。
+fn trim_queue(pending: &mut Vec<PendingUsage>, ready: &mut VecDeque<PendingBatch>, now: i64) -> usize {
+    let before = pending.len() + ready.iter().map(|b| b.events.len()).sum::<usize>();
+    let fresh = |s: &UsageContextSnapshot| now.saturating_sub(s.ts_ms) <= MAX_PENDING_AGE_MS;
+    pending.retain(|p| fresh(&p.snap));
+    ready.retain_mut(|b| {
+        b.events.retain(fresh);
+        !b.events.is_empty()
+    });
+    let total = pending.len() + ready.iter().map(|b| b.events.len()).sum::<usize>();
+    let mut excess = total.saturating_sub(MAX_PENDING_EVENTS);
+    while excess > 0 {
+        let Some(b) = ready.front_mut() else {
+            pending.drain(..excess);
+            break;
+        };
+        let n = excess.min(b.events.len());
+        b.events.drain(..n);
+        excess -= n;
+        if b.events.is_empty() { ready.pop_front(); }
+    }
+    before - total.min(MAX_PENDING_EVENTS)
 }
 
 fn local_recording(p: &skin::PrivacyPrefs) -> bool {
@@ -353,7 +432,7 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
     let mut last_probe_prefs: Option<find_stutter_core::power::ProbePrefs> = None;
     let mut last_purge_days: Option<u32> = None;
     let mut sync: Option<CachedServer> = None;
-    let mut seen_policy_seq = LOCAL_POLICY_SEQ.load(Ordering::Acquire);
+    let mut last_sync = Instant::now();
 
     loop {
         let probe_prefs = skin::saved_stutter_probe_prefs();
@@ -367,25 +446,29 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
             }
         }
 
-        let seq_now = LOCAL_POLICY_SEQ.load(Ordering::Acquire);
-        if seq_now != seen_policy_seq {
-            // 本进程 UI 刚完成策略变更/清除：立即同步共享缓存并丢弃旧代际缓存
-            seen_policy_seq = seq_now;
-            sync = load_shared().or_else(|| get_privacy_state(db_path, 400));
-            ready.clear();
-            pending.retain(|p| {
-                sync.as_ref().is_some_and(|s| {
-                    s.policy.recording_allowed() && p.instance_id == s.instance_id && p.epoch == s.epoch
-                })
-            });
-            last_flush = Instant::now();
-        }
-
-        if sync.is_none() || !sync.as_ref().is_some_and(|s| s.epoch > 0 && s.instance_id.len() >= 8) {
-            sync = init_server_policy_if_needed(db_path);
-            if let Some(s) = &sync {
-                // 同步服务端权威策略到本地显示
-                policy_prefs_apply_local(&s.policy);
+        {
+            let _guard = lock_usage_io();
+            let mut latest = load_shared();
+            if latest.is_none() {
+                latest = init_server_policy_if_needed(db_path);
+            } else if last_sync.elapsed() >= Duration::from_secs(10) {
+                last_sync = Instant::now();
+                if let Some(server) = get_privacy_state(db_path, 300) {
+                    latest = Some(server);
+                }
+            }
+            if let Some(server) = latest
+                && sync.as_ref().is_none_or(|s| s.instance_id != server.instance_id || s.epoch != server.epoch)
+            {
+                accept_server(&server);
+                ready.retain(|b| b.instance_id == server.instance_id && b.epoch == server.epoch);
+                pending.retain(|p| p.instance_id == server.instance_id && p.epoch == server.epoch);
+                last = None;
+                prev_visible.clear();
+                next_retry_at = Instant::now();
+                retry_delay = Duration::from_secs(5);
+                sync = Some(server);
+                refresh_settings(None);
             }
         }
 
@@ -421,14 +504,7 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let stale_before = pending.len();
-        pending.retain(|p| now_wall_ms - p.snap.ts_ms <= MAX_PENDING_AGE_MS);
-        let expired = (stale_before - pending.len()) as u64;
-        let overflow = pending.len().saturating_sub(MAX_PENDING_EVENTS / 2);
-        if overflow > 0 {
-            pending.drain(0..overflow);
-        }
-        dropped_total = dropped_total.saturating_add(expired + overflow as u64);
+        dropped_total = dropped_total.saturating_add(trim_queue(&mut pending, &mut ready, now_wall_ms) as u64);
 
         let flush_due = (!ready.is_empty() || !pending.is_empty())
             && Instant::now() >= next_retry_at
@@ -449,25 +525,7 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                 }
                 pending.clear();
                 if !matching.is_empty() {
-                    // ready 与 pending 共享总积压上限（512 条）：超出容量时丢弃最旧待发送记录并计入丢失数
-                    let ready_events: usize = ready.iter().map(|b| b.events.len()).sum();
-                    let capacity = MAX_PENDING_EVENTS.saturating_sub(ready_events);
-                    let keep_from = matching.len().saturating_sub(capacity);
-                    let to_build: Vec<PendingUsage> = matching
-                        .into_iter()
-                        .skip(keep_from)
-                        .map(|m| PendingUsage {
-                            snap: m.snap,
-                            instance_id: m.instance_id,
-                            epoch: m.epoch,
-                        })
-                        .collect();
-                    let skipped = keep_from;
-                    if skipped > 0 {
-                        dropped_total = dropped_total.saturating_add(skipped as u64);
-                        log::warn!("使用场景因积压上限丢弃 {skipped} 条待发送记录（累计丢失 {dropped_total}）");
-                    }
-                    let (built, dropped_oversize) = build_batches(&to_build);
+                    let (built, dropped_oversize) = build_batches(&matching);
                     if dropped_oversize > 0 {
                         dropped_total = dropped_total.saturating_add(dropped_oversize as u64);
                         log::warn!("使用场景丢弃 {dropped_oversize} 条超大单记录（累计丢失 {dropped_total}）");
@@ -476,7 +534,7 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                 }
 
                 let mut sent_batches = 0usize;
-                let mut need_resync = false;
+                let mut need_resync = None;
                 while sent_batches < 8 {
                     let Some(front) = ready.front() else { break };
                     // 策略/代际在 flush 锁内再次核对
@@ -495,12 +553,13 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                         Some(r) if r.ok => {
                             ready.pop_front();
                             sent_batches += 1;
+                            next_retry_at = Instant::now();
                             last_flush = Instant::now();
                             reported = false;
                             retry_delay = Duration::from_secs(5);
                         }
                         Some(r) if r.error_kind == "epoch_stale" || r.error_kind == "policy_disabled" => {
-                            need_resync = true;
+                            need_resync = Some(r);
                             break;
                         }
                         Some(r) if r.error_kind == "bad_request" => {
@@ -511,6 +570,15 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                             log::warn!("使用场景丢弃服务端拒收的坏批次 {n} 条: {}（累计丢失 {dropped_total}）", r.message);
                         }
                         _ => {
+                            let batch = ready.front_mut().unwrap();
+                            batch.attempts += 1;
+                            if batch.attempts >= 8 {
+                                dropped_total += batch.events.len() as u64;
+                                ready.pop_front();
+                                log::warn!("使用场景重试耗尽，累计丢失 {dropped_total} 条");
+                                retry_delay = Duration::from_secs(5);
+                                continue;
+                            }
                             // 临时失败/超时：保留队首且 batch_id 不变，退避后原样重试（服务端去重）
                             next_retry_at = Instant::now() + retry_delay;
                             retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
@@ -522,13 +590,16 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                         }
                     }
                 }
-                if sent_batches > 0 {
-                    next_retry_at = Instant::now();
-                }
-                if need_resync {
+                if let Some(r) = need_resync {
                     ready.clear();
                     pending.clear();
-                    sync = init_server_policy_if_needed(db_path);
+                    sync = r.policy.map(|policy| CachedServer {
+                        policy, instance_id: r.instance_id, epoch: r.epoch,
+                    }).or_else(|| get_privacy_state(db_path, 300));
+                    if let Some(server) = &sync {
+                        accept_server(server);
+                        refresh_settings(None);
+                    }
                 }
             }
         }
@@ -651,6 +722,17 @@ mod tests {
             assert!(batch_request_bytes(&b.batch_id, &b.events) <= MAX_BATCH_BYTES);
             assert_eq!(b.epoch, 7);
         }
+    }
+
+    // C1: 已组批和未组批事件共用容量和有效期。
+    #[test]
+    fn shared_queue_bound_and_expiry() {
+        let (mut ready, _) = build_batches(&[sample_with_title(1, 1), sample_with_title(1, 2)]);
+        let mut pending: Vec<_> = (0..511).map(|_| sample_with_title(1, 1)).collect();
+        assert_eq!(trim_queue(&mut pending, &mut ready, 1000), 1);
+        assert_eq!(ready[0].events.len(), 1);
+        assert_eq!(trim_queue(&mut pending, &mut ready, 1001 + MAX_PENDING_AGE_MS), 512);
+        assert!(ready.is_empty() && pending.is_empty());
     }
 
     // C1: 单条窗口标题极多时裁剪窗口数和标题长度后仍能装进批次；超大字段不造成永久卡死。

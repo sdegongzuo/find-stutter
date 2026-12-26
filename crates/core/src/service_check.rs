@@ -151,6 +151,8 @@ fn parse_heartbeat_ms(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok()
 }
 
+const HEARTBEAT_MAX_AGE_MS: i64 = 30_000;
+
 fn heartbeat_matches_instance(
     row_pid: i64,
     instance_id: &str,
@@ -158,15 +160,67 @@ fn heartbeat_matches_instance(
     timestamp: &str,
     expected_pid: u32,
     process_created_ms: i64,
+    now_ms: i64,
 ) -> bool {
     if row_pid != i64::from(expected_pid) || instance_id.is_empty() || startup_seq < 2 {
         return false;
     }
     match parse_heartbeat_ms(timestamp) {
-        Some(hb_ms) => hb_ms >= process_created_ms - HEARTBEAT_CLOCK_TOLERANCE_MS,
+        // C28: 心跳不仅要属于当前实例，还要新鲜（服务循环长期卡死时旧心跳不算健康运行）。
+        // 30s 容差远大于正常 1s tick；S0 唤醒后循环立即恢复 touch_heartbeat。
+        Some(hb_ms) => {
+            hb_ms >= process_created_ms - HEARTBEAT_CLOCK_TOLERANCE_MS
+                && now_ms - hb_ms <= HEARTBEAT_MAX_AGE_MS
+                && hb_ms - now_ms <= HEARTBEAT_CLOCK_TOLERANCE_MS * 120
+        }
         None => false,
     }
 }
+
+// C28: 标准用户不能打开 SYSTEM 进程 token（OpenProcessToken 被拒），改查 SCM 服务账户配置确认运行身份为 LocalSystem。
+#[cfg(windows)]
+pub fn query_service_start_name(service_name: &str) -> anyhow::Result<Option<String>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_CONFIG,
+    };
+    let wname = crate::security::wide(service_name);
+    unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?;
+        let svc = match OpenServiceW(scm, PCWSTR(wname.as_ptr()), SERVICE_QUERY_CONFIG) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = CloseServiceHandle(scm);
+                let code = e.code().0 & 0xFFFF;
+                if code == ERROR_SERVICE_DOES_NOT_EXIST.0 as i32 {
+                    return Ok(None);
+                }
+                return Err(e.into());
+            }
+        };
+        let mut needed = 0u32;
+        let _ = QueryServiceConfigW(svc, None, 0, &mut needed);
+        anyhow::ensure!(needed > 0, "无法查询服务配置大小");
+        let mut buf = vec![0u8; needed as usize];
+        let res = QueryServiceConfigW(
+            svc,
+            Some(buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        res?;
+        let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+        let account = cfg.lpServiceStartName.to_string()?;
+        Ok(Some(account))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_service_start_name(_service_name: &str) -> anyhow::Result<Option<String>> { Ok(None) }
 
 #[cfg(windows)]
 pub fn query_service_binary_path(service_name: &str) -> anyhow::Result<Option<String>> {
@@ -224,6 +278,7 @@ pub fn verify_service_config(expected_exe: &Path, db_path: &Path) -> anyhow::Res
 #[cfg(windows)]
 pub struct ServiceStatusSnapshot {
     pub running: bool,
+    pub stopped: bool,
     pub pid: u32,
 }
 
@@ -260,9 +315,10 @@ pub fn query_service_status(service_name: &str) -> anyhow::Result<Option<Service
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
         res?;
-        let status = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
+        let status = std::ptr::read_unaligned(buf.as_ptr().cast::<SERVICE_STATUS_PROCESS>());
         Ok(Some(ServiceStatusSnapshot {
             running: status.dwCurrentState == SERVICE_RUNNING,
+            stopped: status.dwCurrentState == windows::Win32::System::Services::SERVICE_STOPPED,
             pid: status.dwProcessId,
         }))
     }
@@ -307,14 +363,12 @@ pub fn verify_service_running(expected_exe: &Path, _db_path: &Path) -> anyhow::R
         "运行中的服务进程路径不符（实际: {}）",
         actual_exe.display()
     );
-    anyhow::ensure!(
-        crate::security::process_user_sid_string(snap.pid).as_deref() == Some("S-1-5-18"),
-        "运行中的服务进程不是 SYSTEM 身份"
-    );
-    anyhow::ensure!(
-        crate::security::process_is_elevated(snap.pid),
-        "运行中的服务进程未提权"
-    );
+    // C1: LocalSystem 账户由 SCM 配置直接确认（普通用户查 SCM 无需打开 SYSTEM token；LocalSystem 即 S-1-5-18 高权限）。
+    let start_name = query_service_start_name(SERVICE_NAME)?;
+    let is_system_account = start_name.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("LocalSystem") || s.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM") || s.eq_ignore_ascii_case(".\\LocalSystem")
+    });
+    anyhow::ensure!(is_system_account, "服务账户不是 LocalSystem（实际: {start_name:?}）");
     let created_ms = process_creation_unix_ms(snap.pid)?;
 
     let conn = rusqlite::Connection::open_with_flags(
@@ -338,6 +392,7 @@ pub fn verify_service_running(expected_exe: &Path, _db_path: &Path) -> anyhow::R
             &timestamp,
             snap.pid,
             created_ms,
+            chrono::Utc::now().timestamp_millis(),
         ),
         "心跳不属于当前服务实例或未完成启动确认（pid={row_pid}/{}, instance_id={instance_id:?}, startup_seq={startup_seq}, ts={timestamp}, proc_created_ms={created_ms}）",
         snap.pid,
@@ -350,7 +405,7 @@ pub fn query_service_binary_path(_service_name: &str) -> anyhow::Result<Option<S
 #[cfg(not(windows))]
 pub fn verify_service_config(_expected_exe: &Path, _db_path: &Path) -> anyhow::Result<String> { anyhow::bail!("非 Windows") }
 #[cfg(not(windows))]
-pub struct ServiceStatusSnapshot { pub running: bool, pub pid: u32 }
+pub struct ServiceStatusSnapshot { pub running: bool, pub stopped: bool, pub pid: u32 }
 #[cfg(not(windows))]
 pub fn query_service_status(_service_name: &str) -> anyhow::Result<Option<ServiceStatusSnapshot>> { Ok(None) }
 #[cfg(not(windows))]
@@ -359,6 +414,19 @@ pub fn verify_service_running(_expected_exe: &Path, _db_path: &Path) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_requires_fresh_timestamp_not_just_seq() {
+        let now = 1_800_000_000_000i64;
+        let ts_now = chrono::DateTime::from_timestamp_millis(now).unwrap().to_rfc3339();
+        assert!(heartbeat_matches_instance(1234, "inst", 2, &ts_now, 1234, now - 60_000, now));
+        let ts_old = chrono::DateTime::from_timestamp_millis(now - 600_000).unwrap().to_rfc3339();
+        assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_old, 1234, now - 3_600_000, now));
+        let ts_stale = chrono::DateTime::from_timestamp_millis(now - 31_000).unwrap().to_rfc3339();
+        assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_stale, 1234, now - 3_600_000, now));
+        let ts_future = chrono::DateTime::from_timestamp_millis(now + 120_000).unwrap().to_rfc3339();
+        assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_future, 1234, now - 3_600_000, now));
+    }
 
     #[test]
     fn launch_line_requires_service_scm_without_db_override() {
@@ -380,16 +448,16 @@ mod tests {
         let base_ms = 1_800_000_000_000i64;
         let ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(base_ms + 10)
             .unwrap().to_rfc3339();
-        assert!(heartbeat_matches_instance(4242, "inst-a", 2, &ts, 4242, base_ms));
-        assert!(heartbeat_matches_instance(4242, "inst-a", 3, &ts, 4242, base_ms));
+        assert!(heartbeat_matches_instance(4242, "inst-a", 2, &ts, 4242, base_ms, base_ms + 10));
+        assert!(heartbeat_matches_instance(4242, "inst-a", 3, &ts, 4242, base_ms, base_ms + 10));
         // 旧 PID、空 instance_id、startup_seq=0/1、早于进程创建的旧心跳均拒绝。
-        assert!(!heartbeat_matches_instance(41, "inst-a", 2, &ts, 4242, base_ms));
-        assert!(!heartbeat_matches_instance(4242, "", 2, &ts, 4242, base_ms));
-        assert!(!heartbeat_matches_instance(4242, "inst-a", 1, &ts, 4242, base_ms));
-        assert!(!heartbeat_matches_instance(4242, "inst-a", 0, &ts, 4242, base_ms));
+        assert!(!heartbeat_matches_instance(41, "inst-a", 2, &ts, 4242, base_ms, base_ms + 10));
+        assert!(!heartbeat_matches_instance(4242, "", 2, &ts, 4242, base_ms, base_ms + 10));
+        assert!(!heartbeat_matches_instance(4242, "inst-a", 1, &ts, 4242, base_ms, base_ms + 10));
+        assert!(!heartbeat_matches_instance(4242, "inst-a", 0, &ts, 4242, base_ms, base_ms + 10));
         let stale = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(base_ms - 60_000)
             .unwrap().to_rfc3339();
-        assert!(!heartbeat_matches_instance(4242, "inst-a", 2, stale.as_str(), 4242, base_ms));
+        assert!(!heartbeat_matches_instance(4242, "inst-a", 2, stale.as_str(), 4242, base_ms, base_ms + 10));
     }
 
     #[test]

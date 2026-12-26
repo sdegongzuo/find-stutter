@@ -817,7 +817,6 @@ mod win {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn sddl_dir_dacl_has_untrusted_write(sddl: &str) -> anyhow::Result<bool> {
         let sd = build_sd(sddl)?;
         unsafe {
@@ -1062,6 +1061,21 @@ mod win {
         Ok(())
     }
 
+    // C1: 改写权限前核对文件类型、所有者和写权限。
+    fn verify_existing_file_before_takeover(path: &Path) -> anyhow::Result<()> {
+        verify_file_shape_pre_harden(path)?;
+        let dacl = dacl_sddl_string(path)?;
+        anyhow::ensure!(!sddl_dir_dacl_has_untrusted_write(&dacl)?, "文件允许非特权主体写入，拒绝接管: {}", path.display());
+        let owner = owner_sid_string(path)?;
+        let me = current_user_sid_string();
+        anyhow::ensure!(
+            is_privileged_sid(&owner) || me.as_deref() == Some(owner.as_str()),
+            "既有文件所有者不可信（{}: {owner}），拒绝改 ACL 接管",
+            path.display()
+        );
+        Ok(())
+    }
+
     pub(crate) fn ensure_trusted_dir_created(dir: &Path, owner_sid: Option<&str>) -> anyhow::Result<()> {
         use std::os::windows::fs::MetadataExt;
         verify_chain_no_reparse_pre_harden(dir)?;
@@ -1077,7 +1091,8 @@ mod win {
                         "拒绝重解析目录 {}",
                         cur.display()
                     );
-                    // C1: 先加固 DACL 与所有者，再做完整可信目录校验（不可信主体不能因此绕过校验）。
+                    // C1: 已存在目录先验 owner/DACL 可信再改 ACL，绝不先洗白后校验。
+                    verify_trusted_dir_entry(cur)?;
                     set_dacl_sddl(cur, &sddl)?;
                     verify_trusted_dir_entry(cur)?;
                 }
@@ -1085,12 +1100,17 @@ mod win {
                     let sd = build_sd(&sddl)?;
                     let sa = sd_security_attributes(&sd);
                     let wcur = wide(&cur.to_string_lossy());
+                    let mut created_new = false;
                     unsafe {
-                        if CreateDirectoryW(PCWSTR(wcur.as_ptr()), Some(&sa)).is_err()
-                            && !path_exists_no_follow(cur)?
-                        {
+                        if CreateDirectoryW(PCWSTR(wcur.as_ptr()), Some(&sa)).is_ok() {
+                            created_new = true;
+                        } else if !path_exists_no_follow(cur)? {
                             anyhow::bail!("创建受保护目录失败: {}", cur.display());
                         }
+                    }
+                    // 并发间隙被别的进程抢先创建时按已存在目录校验；新建目录已带保护 SD 只需幂等确认。
+                    if !created_new {
+                        verify_trusted_dir_entry(cur)?;
                     }
                     set_dacl_sddl(cur, &sddl)?;
                     verify_trusted_dir_entry(cur)?;
@@ -1176,7 +1196,7 @@ mod win {
             .chain(std::iter::once(dir.join("service_prefs.json")))
         {
             if path_exists_no_follow(&file)? {
-                verify_file_shape_pre_harden(&file)?;
+                verify_existing_file_before_takeover(&file)?;
             }
         }
         Ok(())
@@ -1326,11 +1346,13 @@ mod win {
         let base = program_data_dir();
         if path_exists_no_follow(&base)? {
             verify_chain_no_reparse_pre_harden(&base)?;
+            verify_trusted_dir_entry(&base)?;
             set_dacl_sddl(&base, &dir_sddl)?;
             verify_trusted_dir_entry(&base)?;
         }
         if !paths_eq_ci(dir, &base) {
             verify_chain_no_reparse_pre_harden(dir)?;
+            verify_trusted_dir_entry(dir)?;
             set_dacl_sddl(dir, &dir_sddl)?;
             verify_trusted_dir_entry(dir)?;
         }
@@ -1340,7 +1362,7 @@ mod win {
             .chain(std::iter::once(dir.join("service_prefs.json")))
         {
             if path_exists_no_follow(&file)? {
-                verify_file_shape_pre_harden(&file)?;
+                verify_existing_file_before_takeover(&file)?;
                 set_dacl_sddl(&file, &file_sddl)?;
                 verify_trusted_file_for_acl(&file)?;
             }
@@ -1399,6 +1421,9 @@ mod win {
             current_is_elevated_admin(),
             "转移数据所有者需要已提权的 Administrators 成员身份"
         );
+        if let Some(st) = crate::service_check::query_service_status("FindStutter")? {
+            anyhow::ensure!(st.stopped, "转移数据所有者前必须先停止 FindStutter 服务（停服转移，避免旧 IPC 生命周期残留）");
+        }
         let db = validate_service_db_location(db_path)?;
         let dir = db
             .parent()

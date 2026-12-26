@@ -590,10 +590,9 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
 
         let mut active_freeze: Option<ExternalFreezeSignal> = None;
         let mut completed_freezes: Vec<ExternalFreezeSignal> = Vec::new();
+        let title_epoch = find_stutter_core::service_data::with_title_epoch(|epoch| epoch);
         if let Some(snap) = desktop_host.read() {
-            let allow_title = find_stutter_core::service_data::server_usage_titles_allowed(
-                std::path::Path::new(&config.storage.db_path),
-            );
+            let allow_title = title_epoch.is_some();
             let (act, done) = extract_desktop_signals(
                 &snap,
                 now_unix_ms,
@@ -718,6 +717,16 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
             handle_history.entry(p.pid).or_default().push(p.handle_count.unwrap_or(0));
         }
 
+        // C1: 检测器跨采样缓存原因，只允许当前代际在写库时补回当前信号的标题。
+        let mut titled = Vec::new();
+        for sig in active_freeze.iter_mut().chain(&mut completed_freezes) {
+            if sig.kind == CauseKind::UiFrozen {
+                let plain = format_ui_frozen_detail(sig.proc_name.as_deref().unwrap_or(""), "", sig.duration_ms);
+                if plain != sig.detail {
+                    titled.push((plain.clone(), std::mem::replace(&mut sig.detail, plain)));
+                }
+            }
+        }
         let freeze_input = ExternalFreezeInput {
             active: active_freeze,
             completed: completed_freezes,
@@ -756,7 +765,17 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
                 merged.severity,
                 merged.causes.join(", ")
             );
-            match logger.write_event(&merged) {
+            let result = find_stutter_core::service_data::with_title_epoch(|epoch| {
+                if epoch.is_some() && epoch == title_epoch {
+                    for cause in &mut merged.causes {
+                        if let Some((_, full)) = titled.iter().find(|(plain, _)| plain == cause) {
+                            cause.clone_from(full);
+                        }
+                    }
+                }
+                logger.write_event(&merged)
+            });
+            match result {
                 Ok(event_id) => {
                     let sampler = std::sync::Arc::clone(&stack_sampler);
                     let db_for_etw = worker_db.clone();
@@ -922,6 +941,9 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
                     diag_log(&format!("run_foreground: startup_seq=2 failed: {}", e));
                 }
             }
+        }
+        if live_shm.as_ref().is_some_and(|writer| !writer.is_owner_valid()) {
+            live_shm = None;
         }
         if live_shm.is_none() {
             // 登录前无交互用户 SID 时暂不创建共享内存，登录后自动补建

@@ -244,6 +244,11 @@ mod platform {
             })
         }
 
+        /// C1: 持久化 owner 变更后旧 writer 已作废，供服务主循环判断并重建映射。
+        pub fn is_owner_valid(&self) -> bool {
+            self.owner_valid
+        }
+
         #[expect(clippy::too_many_arguments)]
         pub fn publish(
             &mut self,
@@ -348,7 +353,8 @@ mod platform {
             let handle = [GLOBAL_NAME, LOCAL_NAME].iter().find_map(|name| {
                 let w = wide(name);
                 unsafe {
-                    let raw = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(w.as_ptr()));
+                    // C1: 后续 GetSecurityInfo 读取 owner/DACL 需要 READ_CONTROL，仅 FILE_MAP_READ 会让合法 owner 也校验失败。
+                    let raw = OpenFileMappingW(FILE_MAP_READ.0 | 0x0002_0000, false, PCWSTR(w.as_ptr()));
                     match raw {
                         Ok(h) if !h.is_invalid() => {
                             // 打开后核对对象所有者与 DACL，拒绝伪造或宽松 ACL 的共享内存。

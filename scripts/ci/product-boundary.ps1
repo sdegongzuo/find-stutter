@@ -251,6 +251,7 @@ function Invoke-UserCheck([string]$UserName, [string]$UserSid, [string]$Password
     $scriptPath = Join-Path $uOut 'check.ps1'
     $resultPath = Join-Path $uOut 'result.json'
     $template = @'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $r = [ordered]@{ db_read=$false; db_write=$false; db_delete=$false; dir_write=$false; prefs_write=$false; copy_read=$false; copy_write=$false; copy_delete=$false; owner_file_read=$false; sc_config_exit=-1; pipe_connect=$false }
 try { $c = Get-Content -LiteralPath '__DB__' -Raw -ErrorAction Stop; $r.db_read = ($null -ne $c) -or (Test-Path -LiteralPath '__DB__') } catch {}
 try { $fs = [IO.File]::Open('__DB__', 'Open', 'Write'); $fs.Close(); $r.db_write = $true } catch {}
@@ -335,6 +336,7 @@ function Invoke-OwnerPipeRequest([string]$TargetPid, [string]$ExpectSuccessLabel
     $scriptPath = Join-Path $uOut 'owner_pipe.ps1'
     $resultPath = Join-Path $uOut 'result.json'
     $template = @'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $raw = & '__EXE__' resource-inspect --pid __TPID__ --save --db '__FIXEDDB__' 2>&1
 $code = $LASTEXITCODE
 $text = ($raw | Out-String)
@@ -447,6 +449,7 @@ try {
         $rawScript = Join-Path $uRawOut 'raw_pipe.ps1'
         $rawResult = Join-Path $uRawOut 'result.json'
         $rawTemplate = @'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $gotOk = $false
 $detail = ''
 try {
@@ -487,7 +490,7 @@ try {
     & icacls.exe $otherOutDir /grant "${otherSid}:(OI)(CI)F" | Out-Null
     $oScript = Join-Path $otherOutDir 'other_cli.ps1'
     $oResult = Join-Path $otherOutDir 'result.json'
-    $oBody = "`$raw = & '$ExePath' resource-inspect --pid `$PID --save --db '$fixedDb' 2>&1; `$code = `$LASTEXITCODE; @{ exit_code = `$code; raw = (`$raw | Out-String) } | ConvertTo-Json -Compress | Set-Content -LiteralPath '$oResult' -Encoding utf8"
+    $oBody = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; `$raw = & '$ExePath' resource-inspect --pid `$PID --save --db '$fixedDb' 2>&1; `$code = `$LASTEXITCODE; @{ exit_code = `$code; raw = (`$raw | Out-String) } | ConvertTo-Json -Compress | Set-Content -LiteralPath '$oResult' -Encoding utf8"
     Set-Content -LiteralPath $oScript -Value $oBody -Encoding utf8
     $otherCountBeforeTotal = [int]((Invoke-DbQuery 'summary').Split('|')[2])
     $pOther = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $oScript) -Credential (New-Object System.Management.Automation.PSCredential($otherUser, (ConvertTo-SecureString $otherPass -AsPlainText -Force))) -WindowStyle Hidden -PassThru

@@ -74,15 +74,6 @@ fn finish_full_exit_on_ui_thread(res: Result<(), String>) {
     }
 }
 
-// 后台清除/清理线程完成后回到界面线程更新隐私页状态提示
-fn set_privacy_status_on_ui_thread(msg: String) {
-    UI_PRIVACY_STATUS.with(|slot| {
-        if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
-            ui.set_privacy_status_text(msg.into());
-        }
-    });
-}
-
 fn build_monitor_settings_state(
     probe_ctrl: &desktop_probe::DesktopProbeController,
     full_exit_busy: &AtomicBool,
@@ -148,6 +139,7 @@ pub fn run() -> anyhow::Result<()> {
     select_renderer();
 
     let mut config = find_stutter_core::Config::load_or_default("config.toml");
+    config.storage.db_path = find_stutter_core::security::default_db_path().to_string_lossy().into_owned();
     log::info!(
         "find-stutter overlay (P3 read-only) starting, db={}",
         config.storage.db_path
@@ -997,38 +989,16 @@ pub fn run() -> anyhow::Result<()> {
                         window.on_quit_with_service_requested(move || quit_all());
                     }
                     {
-                        let db_titles = db_path_for_privacy.clone();
-                        let weak_titles = privacy_weak.clone();
-                        window.on_record_window_titles_toggled(move |on| {
-                            let db = db_titles.clone();
-                            let weak = weak_titles.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("privacy-title-policy".into())
-                                .spawn(move || {
-                                    let res = crate::usage_context::apply_policy_from_ui(
-                                        &db,
-                                        crate::usage_context::PolicyEdit {
-                                            record_window_titles: Some(on),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    if let Err(err) = res {
-                                        log::warn!("服务端同步窗口标题偏好失败: {err}");
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            if let Some(ui) = weak.upgrade() {
-                                                ui.set_record_window_titles(!on);
-                                                ui.set_privacy_status_text(format!("窗口标题偏好保存失败：{err}").into());
-                                            }
-                                        });
-                                    } else {
-                                        log::info!("设置页：记录完整窗口标题 {}（服务端已确认）", if on { "开启" } else { "关闭" });
-                                    }
-                                });
-                        });
-                    }
-                    {
+                        use usage_context::{PolicyEdit, enqueue_policy_edit};
                         let settings_weak = privacy_weak.clone();
-                        let db_usage = db_path_for_privacy.clone();
+                        let db = db_path_for_privacy.clone();
+                        window.on_record_window_titles_toggled(move |on| {
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                record_window_titles: Some(on),
+                                ..Default::default()
+                            });
+                        });
+                        let db = db_path_for_privacy.clone();
                         window.on_usage_context_enabled_toggled(move |on| {
                             let mut p = skin::saved_privacy_prefs();
                             if on && !p.usage_context_consent {
@@ -1044,114 +1014,35 @@ pub fn run() -> anyhow::Result<()> {
                                 }
                                 p.usage_context_consent = true;
                             }
-                            let p_consent = p.usage_context_consent;
-                            let db = db_usage.clone();
-                            let weak = settings_weak.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("privacy-usage-policy".into())
-                                .spawn(move || {
-                                    let res = crate::usage_context::apply_policy_from_ui(
-                                        &db,
-                                        crate::usage_context::PolicyEdit {
-                                            usage_context_enabled: Some(on),
-                                            usage_context_consent: Some(p_consent),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    if let Err(err) = res {
-                                        log::warn!("服务端同步使用场景开关失败: {err}");
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            if let Some(ui) = weak.upgrade() {
-                                                ui.set_usage_context_enabled(!on);
-                                                ui.set_privacy_status_text(format!("使用场景开关保存失败：{err}").into());
-                                            }
-                                        });
-                                    } else {
-                                        log::info!("设置页：使用场景采集 {}（服务端已确认）", if on { "开启" } else { "关闭" });
-                                    }
-                                });
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                usage_context_enabled: Some(on),
+                                usage_context_consent: Some(p.usage_context_consent),
+                                ..Default::default()
+                            });
                         });
-                    }
-                    {
-                        let db_priv = db_path_for_privacy.clone();
-                        let weak_priv = privacy_weak.clone();
+                        let db = db_path_for_privacy.clone();
                         window.on_privacy_mode_toggled(move |on| {
-                            let db = db_priv.clone();
-                            let weak = weak_priv.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("privacy-mode-policy".into())
-                                .spawn(move || {
-                                    let res = crate::usage_context::apply_policy_from_ui(
-                                        &db,
-                                        crate::usage_context::PolicyEdit {
-                                            privacy_mode: Some(on),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    if let Err(err) = res {
-                                        log::warn!("服务端同步隐私模式失败: {err}");
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            if let Some(ui) = weak.upgrade() {
-                                                ui.set_privacy_mode(!on);
-                                                ui.set_privacy_status_text(format!("隐私模式保存失败：{err}").into());
-                                            }
-                                        });
-                                    } else {
-                                        log::info!("设置页：隐私模式 {}（服务端已确认）", if on { "开启" } else { "关闭" });
-                                    }
-                                });
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                privacy_mode: Some(on),
+                                ..Default::default()
+                            });
                         });
-                    }
-                    {
                         let db = db_path_for_privacy.clone();
                         window.on_usage_retention_picked(move |days| {
-                            let days = days.clamp(1, 3650) as u32;
-                            let mut p = skin::saved_privacy_prefs();
-                            p.usage_retention_days = days;
-                            if !skin::save_privacy_prefs(p) {
-                                log::warn!("保存使用场景保留期限失败");
-                            }
-                            let db = db.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("usage-purge".into())
-                                .spawn(move || {
-                                    let _ = crate::usage_context::apply_policy_from_ui(
-                                        &db,
-                                        crate::usage_context::PolicyEdit {
-                                            usage_retention_days: Some(days),
-                                            ..Default::default()
-                                        },
-                                    );
-                                });
-                            log::info!("设置页：使用场景保留期限改为 {} 天", days);
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                usage_retention_days: Some(days.clamp(1, 3650) as u32),
+                                ..Default::default()
+                            });
                         });
-                    }
-                    {
                         let db = db_path_for_privacy.clone();
-                        let settings_weak = privacy_weak.clone();
                         window.on_clear_usage_requested(move || {
-                            if let Some(ui) = settings_weak.upgrade() {
+                            if let Some(ui) = privacy_weak.upgrade() {
                                 ui.set_privacy_status_text("正在清除使用记录…".into());
                             }
-                            let db = db.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("usage-clear".into())
-                                .spawn(move || {
-                                    // C1: 由服务端原子清除并递增全局 epoch，只有服务端确认后才显示清除成功
-                                    let msg = match crate::usage_context::apply_policy_from_ui(
-                                        &db,
-                                        crate::usage_context::PolicyEdit {
-                                            clear_usage: true,
-                                            ..Default::default()
-                                        },
-                                    ) {
-                                        Ok(r) => r.message,
-                                        Err(e) => format!("清除失败：{e}"),
-                                    };
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        set_privacy_status_on_ui_thread(msg);
-                                    });
-                                });
+                            enqueue_policy_edit(db.clone(), PolicyEdit {
+                                clear_usage: true,
+                                ..Default::default()
+                            });
                         });
                     }
                     {

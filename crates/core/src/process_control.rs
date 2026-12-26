@@ -251,7 +251,7 @@ fn expand_targets(roots: &[KillTarget], tree: bool) -> Vec<KillTarget> {
 
 
 #[cfg(windows)]
-fn snapshot_alive_pids() -> HashSet<u32> {
+fn snapshot_alive_pids() -> Option<HashSet<u32>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -260,14 +260,19 @@ fn snapshot_alive_pids() -> HashSet<u32> {
 
     let mut alive = HashSet::new();
     unsafe {
+        // C3: 快照创建失败必须返回 None（未知），绝不返回空集合让调用方误判全部进程已退出。
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return alive;
+            return None;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        if Process32FirstW(snap, &mut entry).is_ok() {
+        if Process32FirstW(snap, &mut entry).is_err() {
+            let _ = CloseHandle(snap);
+            return None;
+        }
+        {
             loop {
                 if entry.th32ProcessID != 0 {
                     alive.insert(entry.th32ProcessID);
@@ -279,18 +284,20 @@ fn snapshot_alive_pids() -> HashSet<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    alive
+    Some(alive)
 }
 
+// C3: 存活查询失败/句柄打不开/退出码读取失败均返回 None（unknown），只有句柄明确非 STILL_ACTIVE 或快照明确不含该 PID 才返回 Some(false)。
 #[cfg(windows)]
-fn is_pid_still_active(pid: u32, snap_alive: &HashSet<u32>) -> bool {
+fn is_pid_still_active(pid: u32, snap_alive: Option<&HashSet<u32>>) -> Option<bool> {
     use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    if !snap_alive.contains(&pid) {
-        return false;
+    let snap = snap_alive?;
+    if !snap.contains(&pid) {
+        return Some(false);
     }
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -298,32 +305,11 @@ fn is_pid_still_active(pid: u32, snap_alive: &HashSet<u32>) -> bool {
             let ok = GetExitCodeProcess(h, &mut code).is_ok();
             let _ = CloseHandle(h);
             if ok {
-                return code == STILL_ACTIVE.0 as u32;
+                return Some(code == STILL_ACTIVE.0 as u32);
             }
         }
     }
-    true
-}
-
-// C3: 进程树终止时子进程常在退出瞬间返回 ERROR_ACCESS_DENIED，轮询确认其真实存活状态避免误报“无法结束”
-#[cfg(windows)]
-fn wait_for_exits(pids: &[u32], max_wait: Duration) -> Vec<u32> {
-    if pids.is_empty() {
-        return Vec::new();
-    }
-    let deadline = Instant::now() + max_wait;
-    loop {
-        let alive = snapshot_alive_pids();
-        let still_running: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|&pid| is_pid_still_active(pid, &alive))
-            .collect();
-        if still_running.is_empty() || Instant::now() >= deadline {
-            return still_running;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    None
 }
 
 #[cfg(windows)]
@@ -910,6 +896,7 @@ pub fn execute_kill_privileged(_req: &KillRequest) -> KillResponse {
     }
 }
 
+#[cfg(windows)]
 fn summarize_kill_result(
     total: usize,
     killed: usize,
@@ -1282,6 +1269,10 @@ struct HelperLaunchRecord {
     gui_sid: String,
     #[serde(default)]
     helper_pid: u32,
+    #[serde(default)]
+    gui_created_at_100ns: u64,
+    #[serde(default)]
+    helper_created_at_100ns: u64,
     launch_token: String,
     session_id: u32,
     pipe_name: String,
@@ -1299,6 +1290,7 @@ struct HelperWireRequest {
 struct HelperClientLaunch {
     token: String,
     helper_pid: u32,
+    helper_created_at: u64,
 }
 
 #[cfg(windows)]
@@ -1381,67 +1373,66 @@ struct ClientAuthPolicy {
 
 // C1: 通过已连接管道客户端的真实进程句柄打开其 token 读取 TokenUser SID，并核对会话与创建时间防 PID 复用。
 #[cfg(windows)]
+// C1: 校验通过后返回已验证的客户端进程句柄，由调用方持有到本次响应发送完毕，防止句柄外进程退出/PID 复用。
 fn verify_helper_client(
     pipe: windows::Win32::Foundation::HANDLE,
     policy: &ClientAuthPolicy,
-) -> bool {
+) -> Option<OwnedHandle> {
     use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::Security::TOKEN_QUERY;
 
     if policy.deny_all {
-        return false;
+        return None;
     }
     let mut pid = 0u32;
     if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.is_err() || pid == 0 {
-        return false;
+        return None;
     }
     if let Some(expected_pid) = policy.expected_pid && expected_pid != pid {
-        return false;
+        return None;
     }
     let Ok(proc_h) = open_process_with_access(pid, PROCESS_QUERY_LIMITED_INFORMATION.0) else {
-        return false;
+        return None;
     };
-    let Some((hpid, ct1)) = handle_process_identity(proc_h.0) else {
-        return false;
-    };
+    let (hpid, ct1) = handle_process_identity(proc_h.0)?;
     if hpid != pid || ct1 == 0 || process_handle_exited(proc_h.0) {
-        return false;
+        return None;
     }
     if let Some(expected_ct) = policy.expected_created_at && ct1 != expected_ct {
-        return false;
+        return None;
     }
 
     let mut token = windows::Win32::Foundation::HANDLE::default();
     if unsafe { OpenProcessToken(proc_h.0, TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
+        return None;
     }
     let token_guard = OwnedHandle(token);
     let client_sid = token_sid_string(token_guard.0);
-    let Some(client_sid) = client_sid else {
-        return false;
-    };
+    let client_sid = client_sid?;
     if client_sid != policy.gui_sid {
-        return false;
+        return None;
     }
     if crate::security::process_session_id(pid) != Some(policy.session_id) {
-        return false;
+        return None;
     }
 
-    if let (Some(expected_path), Some(expected_hash)) = (&policy.expected_exe_path, &policy.expected_exe_hash) {
-        let Some(path_str) = handle_exe_path(proc_h.0) else {
-            return false;
-        };
+    if let Some(expected_path) = &policy.expected_exe_path {
+        let path_str = handle_exe_path(proc_h.0)?;
         let path = std::path::PathBuf::from(path_str);
         if !crate::security::paths_eq_ci(&path, expected_path)
-            || crate::security::sha256_file(&path).ok() != Some(*expected_hash)
+            || policy.expected_exe_hash.is_some_and(|hash| crate::security::sha256_file(&path).ok() != Some(hash))
         {
-            return false;
+            return None;
         }
     }
 
     // 句柄持有期间再次核对创建时间一致，确认不是同一 PID 被复用后的新进程。
-    handle_process_identity(proc_h.0) == Some((pid, ct1)) && !process_handle_exited(proc_h.0)
+    if handle_process_identity(proc_h.0) == Some((pid, ct1)) && !process_handle_exited(proc_h.0) {
+        Some(proc_h)
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -1466,6 +1457,7 @@ impl Drop for LaunchFileCleanup {
 struct HelperServerLaunch {
     record: HelperLaunchRecord,
     file_path: std::path::PathBuf,
+    gui_proc: OwnedHandle,
 }
 
 // C3: 会话级短生命周期提权助手管道：首实例、发起者 SID 受限 SDDL、对端 token/会话/创建时间校验、完整帧 I/O。
@@ -1503,20 +1495,29 @@ fn serve_helper_pipe_inner(
     let expected_token = launch.as_ref().map(|l| l.record.launch_token.clone());
     let (policy, sddl) = if let Some(l) = &launch {
         let rec = &l.record;
+        // C1 / C3: launch 分支同样绑定精确 gui_pid 与句柄核实到的创建时间、exe 路径；
+        // gui_proc 句柄由 l 全程持有，覆盖整个助手服务生命周期。
+        let gui_ident_ok = handle_process_identity(l.gui_proc.0)
+            == Some((rec.gui_pid, rec.gui_created_at_100ns));
         if crate::security::validate_sid_text(&rec.gui_sid).is_err()
             || crate::security::current_session_id() != Some(rec.session_id)
+            || rec.gui_created_at_100ns == 0
+            || !gui_ident_ok
+            || process_handle_exited(l.gui_proc.0)
         {
             return;
         }
+        let exe_path = handle_exe_path(l.gui_proc.0).map(std::path::PathBuf::from);
+        let deny_all = exe_path.is_none();
         (
             ClientAuthPolicy {
                 gui_sid: rec.gui_sid.clone(),
                 session_id: rec.session_id,
-                expected_pid: None,
-                expected_created_at: None,
-                expected_exe_path: None,
+                expected_pid: Some(rec.gui_pid),
+                expected_created_at: Some(rec.gui_created_at_100ns),
+                expected_exe_path: exe_path,
                 expected_exe_hash: None,
-                deny_all: false,
+                deny_all,
             },
             user_pipe_sddl_for_sid(&rec.gui_sid),
         )
@@ -1640,12 +1641,13 @@ fn serve_helper_pipe_inner(
             continue;
         }
         let connected = overlapped_connect(pipe, &mut io, PIPE_CONNECT_POLL_MS);
-        if !connected || !verify_helper_client(pipe, &policy) {
+        let client_proc = if connected { verify_helper_client(pipe, &policy) } else { None };
+        let Some(client_proc) = client_proc else {
             unsafe {
                 let _ = CloseHandle(pipe);
             }
             continue;
-        }
+        };
 
         if let Some(raw) = read_frame(pipe, &mut io, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS) {
             let (req_opt, token_opt) = match serde_json::from_slice::<HelperWireRequest>(&raw) {
@@ -1681,15 +1683,17 @@ fn serve_helper_pipe_inner(
             };
             if let Some(resp) = resp
                 && let Ok(bytes) = serde_json::to_vec(&resp)
-                && write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS)
             {
-                // 关闭句柄前先刷新确保响应送达客户端；不调用 DisconnectNamedPipe 以免旧实例被放回可连接池引发重连竞态。
-                let _ = unsafe { windows::Win32::Storage::FileSystem::FlushFileBuffers(pipe) };
+                // C3: write_frame 的 overlapped 写完成已确认字节写入管道，不调用无界同步 FlushFileBuffers；
+                // 写完直接 CloseHandle，且不调用 DisconnectNamedPipe 以免旧实例回到可连接池引发重连竞态。
+                let _ = write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS);
             }
         }
+        // 已验证的客户端进程句柄 client_proc 在 CloseHandle(pipe) 之后才释放，句柄生命周期覆盖整个响应过程。
         unsafe {
             let _ = CloseHandle(pipe);
         }
+        drop(client_proc);
     }
 
     unsafe {
@@ -1725,45 +1729,78 @@ fn wake_pipe_for_shutdown(pipe_name: &str) -> Result<(), ()> {
     Ok(())
 }
 
-// 客户端校验服务端：必须是同一程序文件、已提权、同会话；跨管理员 UAC 时允许本次 ShellExecuteExW 启动的特定 helper_pid。
+// 客户端校验服务端：必须是同一程序文件、同会话；跨管理员 launch 分支按本次 launch 记录的 helper_pid、
+// 进程句柄创建时间与 exe 哈希核对，绝不调用 OpenProcessToken 读取另一管理员 token。成功返回持有的服务端进程句柄。
 #[cfg(windows)]
-fn verify_pipe_server(handle: windows::Win32::Foundation::HANDLE, pipe_name: &str) -> bool {
+fn verify_pipe_server(handle: windows::Win32::Foundation::HANDLE, pipe_name: &str) -> Option<OwnedHandle> {
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
     let mut pid = 0u32;
     if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) }.is_err() || pid == 0 {
-        return false;
+        return None;
     }
-    let Some(server_exe) = crate::security::process_exe_path(pid) else {
-        return false;
+    let launch_binding = {
+        let map = helper_launches_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(pipe_name)
+            .map(|ctx| (ctx.helper_pid, ctx.helper_created_at))
     };
+    let Ok(proc_h) = open_process_with_access(pid, PROCESS_QUERY_LIMITED_INFORMATION.0) else {
+        return None;
+    };
+    if let Some((expected_helper_pid, expected_helper_ct)) = launch_binding {
+        let (hpid, ct) = handle_process_identity(proc_h.0)?;
+        if hpid != expected_helper_pid || ct == 0 || process_handle_exited(proc_h.0) {
+            return None;
+        }
+        if expected_helper_ct != 0 && ct != expected_helper_ct {
+            return None;
+        }
+        let path_str = handle_exe_path(proc_h.0)?;
+        let server_exe = std::path::PathBuf::from(path_str);
+        let Ok(own_exe) = std::env::current_exe() else {
+            return None;
+        };
+        if !crate::security::paths_eq_ci(&server_exe, &own_exe) {
+            return None;
+        }
+        if crate::security::process_session_id(pid) != crate::security::current_session_id() {
+            return None;
+        }
+        let mut pid_again = 0u32;
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut pid_again) }.is_err()
+            || pid_again != expected_helper_pid
+            || handle_process_identity(proc_h.0) != Some((expected_helper_pid, ct))
+            || process_handle_exited(proc_h.0)
+        {
+            return None;
+        }
+        return Some(proc_h);
+    }
+    let server_exe = crate::security::process_exe_path(pid)?;
     let Ok(own_exe) = std::env::current_exe() else {
-        return false;
+        return None;
     };
     if !crate::security::paths_eq_ci(&server_exe, &own_exe)
         || (pid != std::process::id() && !crate::security::process_is_elevated(pid))
         || crate::security::process_session_id(pid) != crate::security::current_session_id()
     {
-        return false;
+        return None;
     }
     match (
         crate::security::sha256_file(&server_exe),
         crate::security::sha256_file(&own_exe),
     ) {
         (Ok(a), Ok(b)) if a == b => {}
-        _ => return false,
+        _ => return None,
     }
 
-    let same_user = matches!(
+    if matches!(
         (crate::security::process_user_sid_string(pid), crate::security::current_user_sid_string()),
         (Some(a), Some(b)) if a == b
-    );
-    if same_user {
-        return true;
+    ) {
+        return Some(proc_h);
     }
-    // 跨管理员 UAC：helper token 是输入凭据的管理员 SID，不是发起 GUI 的用户 SID。
-    // 这里校验服务端 PID 恰为本次 ShellExecuteExW 返回句柄对应并已记录到本进程内的 helper_pid。
-    let map = helper_launches_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(pipe_name).is_some_and(|ctx| ctx.helper_pid != 0 && ctx.helper_pid == pid)
+    None
 }
 
 #[cfg(windows)]
@@ -1774,8 +1811,6 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
         OPEN_EXISTING,
     };
-    use windows::Win32::System::Pipes::WaitNamedPipeW;
-
     let pipe_w = wide(pipe_name);
     let open = || unsafe {
         CreateFileW(
@@ -1798,35 +1833,25 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
 
     // 仅对尚未完整写出请求的失败做有限重连重试；一旦 write_frame 完整写出即只等响应不重发，
     // 避免助手响应途中断线导致重复结束进程或重复重启服务。
-    for attempt in 0..3u32 {
-        let handle = match open() {
-            Ok(h) => h,
-            Err(_) => {
-                if wait_ms == 0 {
-                    if attempt == 0 { return None; }
-                    std::thread::sleep(Duration::from_millis(30));
-                    continue;
+    let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
+    for _ in 0..3 {
+        // C3: 旧连接关闭到新实例创建之间可能暂时没有管道。
+        let handle = loop {
+            match open() {
+                Ok(h) => break h,
+                Err(e) if matches!(hresult_to_win32(e.code().0), 2 | 231) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return None; }
+                    std::thread::sleep(left.min(Duration::from_millis(20)));
                 }
-                let waited = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), wait_ms).as_bool() };
-                if !waited {
-                    if attempt == 0 { return None; }
-                    std::thread::sleep(Duration::from_millis(40));
-                    continue;
-                }
-                match open() {
-                    Ok(h) => h,
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(40));
-                        continue;
-                    }
-                }
+                Err(_) => return None,
             }
         };
 
-        if !verify_pipe_server(handle, pipe_name) {
+        let Some(_server_proc) = verify_pipe_server(handle, pipe_name) else {
             unsafe { let _ = CloseHandle(handle); }
             return None;
-        }
+        };
         let Some(mut io) = OverlappedIo::new() else {
             unsafe { let _ = CloseHandle(handle); }
             return None;
@@ -1944,10 +1969,23 @@ fn write_launch_record_to_handle(
     true
 }
 
+// C3: 终止刚拉起但 launch 绑定未完成的 helper，有界等待退出后由调用方关闭句柄。
+#[cfg(windows)]
+fn terminate_unbound_helper(process_h: windows::Win32::Foundation::HANDLE) {
+    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    if process_h.is_invalid() {
+        return;
+    }
+    unsafe {
+        let _ = TerminateProcess(process_h, 1);
+        let _ = WaitForSingleObject(process_h, 5000);
+    }
+}
+
 #[cfg(windows)]
 fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::GetProcessId;
     use windows::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -1963,10 +2001,21 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
     std::fs::create_dir_all(&dir).map_err(|_| KillStatus::Error)?;
     crate::elevate::ensure_no_reparse_in_chain(&dir).map_err(|_| KillStatus::Error)?;
 
+    // C3: 用父进程自身句柄 GetProcessTimes 读取真实 GUI 创建时间，写入 launch 供 helper 核对防 PID 复用。
+    let (self_pid, gui_created_at_100ns) = unsafe {
+        handle_process_identity(windows::Win32::System::Threading::GetCurrentProcess())
+    }
+    .ok_or(KillStatus::Error)?;
+    if self_pid != std::process::id() || gui_created_at_100ns == 0 {
+        return Err(KillStatus::Error);
+    }
+
     let mut record = HelperLaunchRecord {
         gui_pid: std::process::id(),
         gui_sid: gui_sid.clone(),
         helper_pid: 0,
+        gui_created_at_100ns,
+        helper_created_at_100ns: 0,
         launch_token: token.clone(),
         session_id,
         pipe_name: pipe_name.to_string(),
@@ -2015,28 +2064,39 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
         return Err(KillStatus::Error);
     }
 
-    let helper_pid = if !info.hProcess.is_invalid() {
-        unsafe { GetProcessId(info.hProcess) }
-    } else {
-        0
-    };
-    if !info.hProcess.is_invalid() {
-        unsafe {
-            let _ = CloseHandle(info.hProcess);
-        }
-    }
-    if helper_pid == 0 {
+    if info.hProcess.is_invalid() {
         drop(launch_guard);
         let _ = std::fs::remove_file(&file_path);
         return Err(KillStatus::Error);
     }
+    // C1 / C3: ShellExecuteExW 返回的 hProcess 由 OwnedHandle 持有，写回失败时用于立即终止未绑定 helper。
+    let helper_proc = OwnedHandle(info.hProcess);
+    let helper_pid = unsafe { GetProcessId(helper_proc.0) };
+    let helper_created_at = handle_process_identity(helper_proc.0)
+        .filter(|(hpid, ct)| *hpid == helper_pid && helper_pid != 0 && *ct != 0)
+        .map(|(_, ct)| ct);
+    let Some(helper_created_at) = helper_created_at else {
+        terminate_unbound_helper(helper_proc.0);
+        drop(helper_proc);
+        drop(launch_guard);
+        let _ = std::fs::remove_file(&file_path);
+        return Err(KillStatus::Error);
+    };
     record.helper_pid = helper_pid;
-    let _ = write_launch_record_to_handle(launch_h, &record);
+    record.helper_created_at_100ns = helper_created_at;
+    if !write_launch_record_to_handle(launch_h, &record) {
+        terminate_unbound_helper(helper_proc.0);
+        drop(helper_proc);
+        drop(launch_guard);
+        let _ = std::fs::remove_file(&file_path);
+        return Err(KillStatus::Error);
+    }
+    drop(helper_proc);
     drop(launch_guard);
 
     {
         let mut map = helper_launches_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(pipe_name.to_string(), HelperClientLaunch { token, helper_pid });
+        map.insert(pipe_name.to_string(), HelperClientLaunch { token, helper_pid, helper_created_at });
     }
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2051,31 +2111,132 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
     Err(KillStatus::Error)
 }
 
-fn merge_privileged_response(
+#[cfg(windows)]
+#[derive(Debug, Clone, Default)]
+struct LocalKillSummary {
     total: usize,
-    base_killed: usize,
-    base_not_found: usize,
-    mut base_errors: Vec<u32>,
-    mut resp: KillResponse,
-) -> KillResponse {
-    let mut killed = base_killed + resp.killed_count;
-    let not_found = base_not_found + if resp.status == KillStatus::NotFound { 1 } else { 0 };
-    base_errors.append(&mut resp.error_pids);
+    confirmed_killed: usize,
+    already_gone: usize,
+    denied_pids: Vec<u32>,
+    timed_out: Vec<u32>,
+    other_failed: Vec<u32>,
+    skipped_notes: Vec<String>,
+}
 
-    #[cfg(windows)]
-    if !resp.protected_pids.is_empty() || !base_errors.is_empty() {
-        let mut remaining = resp.protected_pids.clone();
-        remaining.extend_from_slice(&base_errors);
-        let still_alive: HashSet<u32> = wait_for_exits(&remaining, Duration::from_millis(450))
-            .into_iter()
-            .collect();
-        let gone = remaining.iter().filter(|p| !still_alive.contains(p)).count();
-        killed += gone;
-        resp.protected_pids.retain(|p| still_alive.contains(p));
-        base_errors.retain(|p| still_alive.contains(p));
+#[cfg(windows)]
+fn push_unique(list: &mut Vec<u32>, pid: u32) {
+    if !list.contains(&pid) {
+        list.push(pid);
+    }
+}
+
+// C3: 纯合并本地与提权助手结果：killed_count 只累计双方持有句柄确认退出的数量；
+// already_gone 只累计打开/核实时确认不存在的目标；denied/超时/错误/未确认目标绝不因裸 PID 消失被折算成 killed。
+#[cfg(windows)]
+fn merge_confirmed_kill_results(local: &LocalKillSummary, resp: &KillResponse) -> KillResponse {
+    let killed = local.confirmed_killed + resp.killed_count;
+    let mut protected: Vec<u32> = Vec::new();
+    for &pid in &resp.protected_pids {
+        push_unique(&mut protected, pid);
+    }
+    let mut errors: Vec<u32> = Vec::new();
+    for &pid in local.timed_out.iter().chain(&local.other_failed).chain(&resp.error_pids) {
+        if !protected.contains(&pid) {
+            push_unique(&mut errors, pid);
+        }
     }
 
-    summarize_kill_result(total, killed, not_found, resp.protected_pids, base_errors)
+    let mut unmatched_denied: Vec<u32> = Vec::new();
+    for &pid in &local.denied_pids {
+        if !protected.contains(&pid) && !errors.contains(&pid) {
+            push_unique(&mut unmatched_denied, pid);
+        }
+    }
+
+    let mut not_found = local.already_gone;
+    if resp.status == KillStatus::NotFound && resp.killed_count == 0 {
+        // 助手通过句柄核实目标原本不存在/已退出并整体返回 NotFound。
+        not_found += unmatched_denied.len();
+    } else {
+        // 助手未在 protected/error 列表中列出的 denied 目标，扣除其句柄确认 killed 数后仍有剩余的，
+        // 继续保留在 protected（未确认结束）中，绝不静默丢失或算作已结束。
+        let excess = unmatched_denied.len().saturating_sub(resp.killed_count);
+        for &pid in unmatched_denied.iter().take(excess) {
+            push_unique(&mut protected, pid);
+        }
+    }
+
+    let total = local.total.max(killed + not_found + protected.len() + errors.len());
+    let mut out = summarize_kill_result(total, killed, not_found, protected, errors);
+    if !local.skipped_notes.is_empty() && out.status == KillStatus::Killed {
+        out.status = KillStatus::Partial;
+    }
+
+    let mut parts = Vec::new();
+    if out.killed_count > 0 {
+        parts.push(format!("已确认结束 {} 个进程", out.killed_count));
+    } else {
+        parts.push("未确认结束任何目标进程".to_string());
+    }
+    if not_found > 0 {
+        parts.push(format!("{not_found} 个原本已退出或不存在"));
+    }
+    if !out.protected_pids.is_empty() {
+        parts.push(format!("{} 个权限不足或未确认结束（保留未确认状态）", out.protected_pids.len()));
+    }
+    if !out.error_pids.is_empty() {
+        parts.push(format!("{} 个超时/出错或状态未知", out.error_pids.len()));
+    }
+    if !local.skipped_notes.is_empty() {
+        let shown: Vec<&str> = local.skipped_notes.iter().take(5).map(String::as_str).collect();
+        parts.push(format!("跳过原因：{}", shown.join("、")));
+    }
+    if !resp.message.is_empty() {
+        parts.push(format!("助手详情：{}", resp.message));
+    }
+    out.message = parts.join("；");
+    out
+}
+
+// C3: 存活快照核对只用于补充 message 中的未确认原因说明；快照失败归为未知，绝不改变 killed/protected/error 归属。
+#[cfg(windows)]
+fn unconfirmed_presence_note(
+    pids: &[u32],
+    snap: Option<&HashSet<u32>>,
+    mut probe: impl FnMut(u32, &HashSet<u32>) -> Option<bool>,
+) -> String {
+    if pids.is_empty() {
+        return String::new();
+    }
+    let Some(snap) = snap else {
+        return "；存活快照查询失败，未确认目标状态归为未知/错误，不计入已结束".to_string();
+    };
+    let mut alive = 0usize;
+    let mut not_in_snap = 0usize;
+    let mut unknown = 0usize;
+    for &pid in pids {
+        match probe(pid, snap) {
+            Some(true) => alive += 1,
+            Some(false) => not_in_snap += 1,
+            None => unknown += 1,
+        }
+    }
+    format!("；未确认目标存活核对：仍存活 {alive}、快照未列出 {not_in_snap}、查询未知 {unknown}（均无持有句柄退出确认，不计入已结束）")
+}
+
+#[cfg(windows)]
+fn merge_privileged_response(local: &LocalKillSummary, resp: &KillResponse) -> KillResponse {
+    let mut merged = merge_confirmed_kill_results(local, resp);
+    let mut unconfirmed: Vec<u32> = Vec::new();
+    for &pid in merged.protected_pids.iter().chain(&merged.error_pids) {
+        push_unique(&mut unconfirmed, pid);
+    }
+    if !unconfirmed.is_empty() {
+        let snap = snapshot_alive_pids();
+        let note = unconfirmed_presence_note(&unconfirmed, snap.as_ref(), |pid, s| is_pid_still_active(pid, Some(s)));
+        merged.message.push_str(&note);
+    }
+    merged
 }
 
 fn local_stats_summary_text(stats: &KillRunStats, denied_count: usize) -> String {
@@ -2139,23 +2300,20 @@ pub fn kill_processes_smart(targets: &[KillTarget], tree: bool) -> KillResponse 
     let lock = HELPER_LOCK.get_or_init(|| Mutex::new(false));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let merge_ok = |resp: KillResponse, stats_ref: &KillRunStats| -> KillResponse {
-        let base_errors: Vec<u32> = stats_ref.timed_out.iter().chain(&stats_ref.other_failed).copied().collect();
-        let total_hint = (stats_ref.confirmed_killed + stats_ref.already_gone + denied.len() + base_errors.len()).max(targets.len());
-        let mut merged = merge_privileged_response(
-            total_hint,
-            stats_ref.confirmed_killed,
-            stats_ref.already_gone,
-            base_errors,
-            resp,
-        );
-        if !stats_ref.skipped_notes.is_empty() {
-            let shown: Vec<&str> = stats_ref.skipped_notes.iter().take(5).map(String::as_str).collect();
-            merged.message.push_str(&format!("；跳过原因：{}", shown.join("、")));
-            if merged.status == KillStatus::Killed {
-                merged.status = KillStatus::Partial;
-            }
-        }
-        merged
+        let local_summary = LocalKillSummary {
+            total: stats_ref.confirmed_killed
+                + stats_ref.already_gone
+                + denied_pids.len()
+                + stats_ref.timed_out.len()
+                + stats_ref.other_failed.len(),
+            confirmed_killed: stats_ref.confirmed_killed,
+            already_gone: stats_ref.already_gone,
+            denied_pids: denied_pids.clone(),
+            timed_out: stats_ref.timed_out.clone(),
+            other_failed: stats_ref.other_failed.clone(),
+            skipped_notes: stats_ref.skipped_notes.clone(),
+        };
+        merge_privileged_response(&local_summary, &resp)
     };
 
     if let Some(resp) = send_kill_via_pipe(&helper_pipe, &priv_req, 150) {
@@ -2551,18 +2709,236 @@ pub fn restart_services_smart(_names: &[String]) -> KillResponse {
 }
 
 #[cfg(windows)]
-fn load_validated_launch_record(
+const LAUNCH_MAX_BYTES: u64 = 64 * 1024;
+
+// C1: gui_sid 在 launch DACL 中只允许读或 GRGW；禁止 GENERIC_ALL / 改 ACL / 改 owner / DELETE 等危险权限。
+#[cfg(windows)]
+const GUI_LAUNCH_FORBIDDEN_MASK: u32 =
+    0x1000_0000 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x0100_0000;
+
+#[cfg(windows)]
+fn sid_string_from_psid(psid: windows::Win32::Security::PSID) -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    if psid.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut out = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(psid, &mut out).ok()?;
+        let text = out.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(out.0.cast())));
+        text
+    }
+}
+
+// C1: 安全描述符校验：SE_DACL_PROTECTED 必须置位，owner 只能为 SY/BA/gui_sid（或显式允许的额外测试 owner），
+// DACL 仅允许 ACCESS_ALLOWED_ACE 且 SID 仅限 SY/BA/gui_sid；SY/BA 可全权，gui_sid 只允许读或 GRGW。
+#[cfg(windows)]
+fn launch_security_descriptor_ok(
+    sd: windows::Win32::Security::PSECURITY_DESCRIPTOR,
+    gui_sid: &str,
+    extra_owner_sid: Option<&str>,
+) -> bool {
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, GetAce, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, PSID, SE_DACL_PROTECTED,
+    };
+    if sd.0.is_null() || crate::security::validate_sid_text(gui_sid).is_err() {
+        return false;
+    }
+    unsafe {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision).is_err()
+            || (control & SE_DACL_PROTECTED.0) == 0
+        {
+            return false;
+        }
+        let mut owner = PSID::default();
+        let mut owner_defaulted = windows::core::BOOL(0);
+        if GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted).is_err()
+            || owner.0.is_null()
+        {
+            return false;
+        }
+        let Some(owner_sid) = sid_string_from_psid(owner) else {
+            return false;
+        };
+        let owner_ok = owner_sid == "S-1-5-18"
+            || owner_sid == "S-1-5-32-544"
+            || owner_sid == gui_sid
+            || extra_owner_sid.is_some_and(|extra| !extra.is_empty() && extra == owner_sid);
+        if !owner_ok {
+            return false;
+        }
+        let mut present = windows::core::BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = windows::core::BOOL(0);
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted).is_err()
+            || !present.as_bool()
+            || dacl.is_null()
+        {
+            return false;
+        }
+        let count = u32::from((*dacl).AceCount);
+        if count == 0 {
+            return false;
+        }
+        for idx in 0..count {
+            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl, idx, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                return false;
+            }
+            let header = &*(ace_ptr as *const ACE_HEADER);
+            // 0 = ACCESS_ALLOWED_ACE_TYPE；拒绝 DENY / 回调 / 对象 ACE 等其它类型，避免规则歧义。
+            if header.AceType != 0 {
+                return false;
+            }
+            let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+            let sid_ptr = PSID(std::ptr::addr_of!(ace.SidStart) as *mut core::ffi::c_void);
+            let Some(sid) = sid_string_from_psid(sid_ptr) else {
+                return false;
+            };
+            if sid == "S-1-5-18" || sid == "S-1-5-32-544" {
+                continue;
+            }
+            if sid == gui_sid {
+                if (ace.Mask & GUI_LAUNCH_FORBIDDEN_MASK) != 0 {
+                    return false;
+                }
+                continue;
+            }
+            // 除 SY/BA/gui_sid 外任何其它账户的授权一律拒绝。
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn launch_file_handle_security_ok(
+    h: windows::Win32::Foundation::HANDLE,
+    gui_sid: &str,
+    extra_owner_sid: Option<&str>,
+) -> bool {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        );
+        if err.0 != 0 || sd.0.is_null() {
+            if !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            return false;
+        }
+        let ok = launch_security_descriptor_ok(sd, gui_sid, extra_owner_sid);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        ok
+    }
+}
+
+// C1: 打开并核实 launch 文件本体：普通磁盘文件、非重解析点（以 OPEN_REPARSE_POINT 打开自身后核实属性）、
+// 非目录、硬链接数恰为 1、大小合法；返回持有句柄供同一文件对象读取与 ACL 校验。
+#[cfg(windows)]
+fn open_verified_launch_handle(
+    path: &std::path::Path,
+) -> Option<(OwnedHandle, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        GetFileInformationByHandle, GetFileType, OPEN_EXISTING,
+    };
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file()
+        || meta.is_dir()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    {
+        return None;
+    }
+    let path_w = wide(&path.to_string_lossy());
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .ok()?;
+    let guard = OwnedHandle(h);
+    if unsafe { GetFileType(h) } != FILE_TYPE_DISK {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h, &mut info) }.ok()?;
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    {
+        return None;
+    }
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if size == 0 || size > LAUNCH_MAX_BYTES {
+        return None;
+    }
+    Some((guard, size))
+}
+
+#[cfg(windows)]
+fn read_launch_record_from_handle(
+    h: windows::Win32::Foundation::HANDLE,
+    size: u64,
+) -> Option<HelperLaunchRecord> {
+    use windows::Win32::Storage::FileSystem::{FILE_BEGIN, ReadFile, SetFilePointer};
+    if size == 0 || size > LAUNCH_MAX_BYTES {
+        return None;
+    }
+    unsafe {
+        if SetFilePointer(h, 0, None, FILE_BEGIN) == u32::MAX {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let mut n = 0u32;
+            if ReadFile(h, Some(&mut buf[offset..]), Some(&mut n), None).is_err() || n == 0 {
+                return None;
+            }
+            offset += n as usize;
+        }
+        serde_json::from_slice(&buf).ok()
+    }
+}
+
+#[cfg(windows)]
+fn read_verified_launch_record_once(
     path: &std::path::Path,
     token_arg: &str,
     pipe_name: &str,
     parent_pid: Option<u32>,
 ) -> Option<HelperLaunchRecord> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let record: HelperLaunchRecord = serde_json::from_slice(&bytes).ok()?;
+    let (fh, size) = open_verified_launch_handle(path)?;
+    let record = read_launch_record_from_handle(fh.0, size)?;
     if !valid_launch_token_hex(token_arg) || record.launch_token != token_arg {
         return None;
     }
@@ -2570,6 +2946,67 @@ fn load_validated_launch_record(
         return None;
     }
     if crate::security::validate_sid_text(&record.gui_sid).is_err() {
+        return None;
+    }
+    // 通过打开的文件句柄本身校验 DACL / owner，全程不重新按路径打开文件。
+    if !launch_file_handle_security_ok(fh.0, &record.gui_sid, None) {
+        return None;
+    }
+    Some(record)
+}
+
+#[cfg(windows)]
+fn launch_process_binding_ok(
+    record: &HelperLaunchRecord,
+    self_pid: u32,
+    gui_handle: windows::Win32::Foundation::HANDLE,
+) -> bool {
+    if record.helper_pid == 0
+        || record.helper_pid != self_pid
+        || record.gui_created_at_100ns == 0
+        || process_handle_exited(gui_handle)
+    {
+        return false;
+    }
+    matches!(
+        handle_process_identity(gui_handle),
+        Some((pid, ct)) if pid == record.gui_pid && ct == record.gui_created_at_100ns
+    )
+}
+
+// C1 / C3: 读取并校验可信 launch 记录，返回记录与全程持有的 GUI 进程句柄（句柄生命周期覆盖到助手服务结束）。
+#[cfg(windows)]
+fn load_validated_launch_record(
+    path: &std::path::Path,
+    token_arg: &str,
+    pipe_name: &str,
+    parent_pid: Option<u32>,
+) -> Option<(HelperLaunchRecord, OwnedHandle)> {
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+
+    // C3: 父进程拉起 helper 后需用 ShellExecuteExW 的 PID 覆写 helper_pid；helper 最多等 3 秒、每 100ms 重读一次。
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let record = loop {
+        if let Some(rec) = read_verified_launch_record_once(path, token_arg, pipe_name, parent_pid)
+            && rec.helper_pid != 0
+        {
+            break rec;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        std::thread::sleep(rem.min(Duration::from_millis(100)));
+    };
+
+    if record.helper_pid != std::process::id() || record.gui_created_at_100ns == 0
+        || Some(record.helper_created_at_100ns) != crate::security::process_creation_time_ticks(std::process::id())
+    {
+        return None;
+    }
+    let gui_h = open_process_with_access(record.gui_pid, PROCESS_QUERY_LIMITED_INFORMATION.0).ok()?;
+    if !launch_process_binding_ok(&record, std::process::id(), gui_h.0) {
         return None;
     }
     // launch 文件必须与当前仍存活的 GUI 进程 SID / 会话一致，防止跨会话或伪造记录绑定。
@@ -2581,7 +3018,10 @@ fn load_validated_launch_record(
     {
         return None;
     }
-    Some(record)
+    if !launch_process_binding_ok(&record, std::process::id(), gui_h.0) {
+        return None;
+    }
+    Some((record, gui_h))
 }
 
 #[cfg(windows)]
@@ -2589,6 +3029,7 @@ pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
     if args.len() < 3 || args[0] != ELEVATED_HELPER_ARG {
         return false;
     }
+    enable_debug_privilege();
     let pipe_name = args[1].to_string_lossy().into_owned();
     let parent_pid = args[2].to_string_lossy().parse::<u32>().ok();
     let mut launch_file_arg: Option<std::path::PathBuf> = None;
@@ -2622,7 +3063,7 @@ pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
         let _ = std::fs::remove_file(&launch_path);
         return true;
     };
-    let Some(record) = load_validated_launch_record(&launch_path, &token_arg, &pipe_name, parent_pid) else {
+    let Some((record, gui_proc)) = load_validated_launch_record(&launch_path, &token_arg, &pipe_name, parent_pid) else {
         let _ = std::fs::remove_file(&launch_path);
         return true;
     };
@@ -2631,7 +3072,7 @@ pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
         &pipe_name,
         Some(record.gui_pid),
         stop,
-        Some(HelperServerLaunch { record, file_path: launch_path }),
+        Some(HelperServerLaunch { record, file_path: launch_path, gui_proc }),
     );
     true
 }
@@ -2686,7 +3127,8 @@ mod tests {
     }
 
     #[test]
-    fn c3_exited_pid_is_not_reported_as_protected() {
+    // C3: denied/未确认目标即便裸 PID 已不在运行，也绝不计入 killed，仍保留在未确认列表并说明原因。
+    fn c3_unconfirmed_denied_pid_never_counted_as_killed() {
         let mut child = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "exit 0"])
             .spawn()
@@ -2694,17 +3136,114 @@ mod tests {
         let exited_pid = child.id();
         let _ = child.wait();
 
+        let local = LocalKillSummary {
+            total: 2,
+            confirmed_killed: 1,
+            already_gone: 0,
+            denied_pids: vec![exited_pid],
+            ..Default::default()
+        };
         let fake_resp = KillResponse {
             status: KillStatus::Protected,
             killed_count: 0,
             protected_pids: vec![exited_pid],
             error_pids: Vec::new(),
-            message: "受 Windows 系统保护，无法结束".into(),
+            message: "权限不足".into(),
         };
-        let merged = merge_privileged_response(2, 1, 0, Vec::new(), fake_resp);
+        let merged = merge_privileged_response(&local, &fake_resp);
+        assert_eq!(merged.killed_count, 1, "只保留本地句柄确认结束的 1 个，denied 目标不得加 killed");
+        assert_eq!(merged.status, KillStatus::Partial);
+        assert_eq!(merged.protected_pids, vec![exited_pid]);
+
+        // 纯合并 + 模拟存活核对：denied PID 不在存活集也不增加 killed。
+        let pure = merge_confirmed_kill_results(&local, &fake_resp);
+        assert_eq!(pure.killed_count, 1);
+        assert!(pure.protected_pids.contains(&exited_pid));
+        let empty_snap: HashSet<u32> = HashSet::new();
+        let note = unconfirmed_presence_note(&[exited_pid], Some(&empty_snap), |_, _| Some(false));
+        assert!(note.contains("快照未列出 1") && note.contains("不计入已结束"), "{note}");
+    }
+
+    #[test]
+    // C3: 存活快照查询失败归为 unknown，绝不误判已退出或增加 killed_count。
+    fn c3_snapshot_failure_unknown_never_adds_killed() {
+        assert_eq!(is_pid_still_active(1234, None), None);
+        let note = unconfirmed_presence_note(&[111, 222], None, |_, _| Some(false));
+        assert!(note.contains("快照查询失败") && note.contains("未知"), "{note}");
+
+        let local = LocalKillSummary {
+            total: 3,
+            confirmed_killed: 0,
+            already_gone: 0,
+            denied_pids: vec![111, 222],
+            timed_out: vec![333],
+            ..Default::default()
+        };
+        let resp = KillResponse {
+            status: KillStatus::Protected,
+            killed_count: 0,
+            protected_pids: vec![111, 222],
+            error_pids: Vec::new(),
+            message: "denied".into(),
+        };
+        let merged = merge_confirmed_kill_results(&local, &resp);
+        assert_eq!(merged.killed_count, 0);
+        assert_eq!(merged.protected_pids.len(), 2);
+        assert_eq!(merged.error_pids, vec![333]);
+    }
+
+    #[test]
+    // C3: 正常句柄确认结束的本地与助手数量准确累加；助手句柄确认原本不存在的目标计入 already_gone 而非 killed。
+    fn c3_confirmed_kills_and_already_gone_merge_accurately() {
+        let local = LocalKillSummary {
+            total: 5,
+            confirmed_killed: 2,
+            already_gone: 0,
+            denied_pids: vec![10, 11, 12],
+            ..Default::default()
+        };
+        let resp = KillResponse {
+            status: KillStatus::Killed,
+            killed_count: 3,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "已确认结束 3 个进程".into(),
+        };
+        let merged = merge_confirmed_kill_results(&local, &resp);
+        assert_eq!(merged.killed_count, 5);
         assert_eq!(merged.status, KillStatus::Killed);
         assert!(merged.protected_pids.is_empty());
-        assert_eq!(merged.killed_count, 2);
+
+        let local_all_denied = LocalKillSummary {
+            total: 2,
+            confirmed_killed: 0,
+            already_gone: 0,
+            denied_pids: vec![21, 22],
+            ..Default::default()
+        };
+        let nf = KillResponse {
+            status: KillStatus::NotFound,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "原本不存在".into(),
+        };
+        let merged_nf = merge_confirmed_kill_results(&local_all_denied, &nf);
+        assert_eq!(merged_nf.killed_count, 0);
+        assert_eq!(merged_nf.status, KillStatus::NotFound);
+        assert!(merged_nf.message.contains("2 个原本已退出或不存在"));
+
+        // 助手只确认杀了 1 个，另一个 denied PID 未出现在任何返回列表中：剩余 1 个必须保留为未确认。
+        let partial_resp = KillResponse {
+            status: KillStatus::Partial,
+            killed_count: 1,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "部分结束".into(),
+        };
+        let merged_p = merge_confirmed_kill_results(&local_all_denied, &partial_resp);
+        assert_eq!(merged_p.killed_count, 1);
+        assert_eq!(merged_p.protected_pids.len(), 1, "未确认目标不得凭空丢失");
     }
 
     #[test]
@@ -3077,10 +3616,13 @@ mod tests {
         let session_id = crate::security::current_session_id().expect("session");
         let token = random_launch_token_hex().expect("random token");
         let file_path = std::env::temp_dir().join(format!("fs-test-launch-{}-{token}.json", std::process::id()));
+        let self_ct = crate::security::process_creation_time_ticks(std::process::id()).expect("self ct");
         let record = HelperLaunchRecord {
             gui_pid: std::process::id(),
             gui_sid: sid.clone(),
             helper_pid: std::process::id(),
+            gui_created_at_100ns: self_ct,
+            helper_created_at_100ns: self_ct,
             launch_token: token.clone(),
             session_id,
             pipe_name: pipe.clone(),
@@ -3095,19 +3637,27 @@ mod tests {
         let stop_srv = stop.clone();
         let pipe_srv = pipe.clone();
         let fp_srv = file_path.clone();
+        let gui_h = open_process_with_access(
+            std::process::id(),
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION.0,
+        )
+        .expect("open self gui handle");
+        let gui_h_raw = gui_h.0.0 as usize;
+        std::mem::forget(gui_h);
         let handle = std::thread::spawn(move || {
+            let gui_proc = OwnedHandle(windows::Win32::Foundation::HANDLE(gui_h_raw as *mut core::ffi::c_void));
             serve_helper_pipe_inner(
                 &pipe_srv,
                 Some(std::process::id()),
                 stop_srv,
-                Some(HelperServerLaunch { record, file_path: fp_srv }),
+                Some(HelperServerLaunch { record, file_path: fp_srv, gui_proc }),
             );
         });
         std::thread::sleep(Duration::from_millis(200));
 
         {
             let mut map = helper_launches_map().lock().unwrap();
-            map.insert(pipe.clone(), HelperClientLaunch { token: token.clone(), helper_pid: std::process::id() });
+            map.insert(pipe.clone(), HelperClientLaunch { token: token.clone(), helper_pid: std::process::id(), helper_created_at: self_ct });
         }
         // 先放一个不匹配令牌的客户端请求：服务端返回 Error 且不杀子进程。
         let mut child = spawn_sleeper();
@@ -3120,7 +3670,7 @@ mod tests {
         };
         {
             let mut map = helper_launches_map().lock().unwrap();
-            map.insert(pipe.clone(), HelperClientLaunch { token: "f".repeat(32), helper_pid: std::process::id() });
+            map.insert(pipe.clone(), HelperClientLaunch { token: "f".repeat(32), helper_pid: std::process::id(), helper_created_at: self_ct });
         }
         let bad_resp = send_kill_via_pipe(&pipe, &req, 3000).expect("token mismatch returns explicit error response");
         assert_eq!(bad_resp.status, KillStatus::Error);
@@ -3128,7 +3678,7 @@ mod tests {
 
         {
             let mut map = helper_launches_map().lock().unwrap();
-            map.insert(pipe.clone(), HelperClientLaunch { token: token.clone(), helper_pid: std::process::id() });
+            map.insert(pipe.clone(), HelperClientLaunch { token: token.clone(), helper_pid: std::process::id(), helper_created_at: self_ct });
         }
         let ok_resp = send_kill_via_pipe(&pipe, &req, 3000).expect("valid token response");
         assert_eq!(ok_resp.status, KillStatus::Killed, "{}", ok_resp.message);
@@ -3140,5 +3690,168 @@ mod tests {
         let _ = wake_pipe_for_shutdown(&pipe);
         handle.join().expect("server thread join");
         assert!(!file_path.exists(), "helper 退出后 launch 文件应被清理");
+    }
+
+    #[test]
+    // C1: launch 文件安全规则：句柄 ACL/owner/SE_DACL_PROTECTED/硬链接数/重解析点校验与非提权可测核心规则。
+    fn c1_launch_file_security_and_acl_rules() {
+        use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
+        use windows::Win32::Security::{
+            PSECURITY_DESCRIPTOR,
+        };
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        };
+
+        let sid = crate::security::current_user_sid_string().expect("self sid");
+        let self_pid = std::process::id();
+        let self_ct = crate::security::process_creation_time_ticks(self_pid).expect("self ct");
+        let session_id = crate::security::current_session_id().expect("session");
+        let token = random_launch_token_hex().expect("token");
+        let pipe = format!(r"\\.\pipe\find-stutter-test-launch-acl-{self_pid}");
+        let file_path = std::env::temp_dir().join(format!("fs-test-launch-acl-{}-{token}.json", self_pid));
+        let link_path = std::env::temp_dir().join(format!("fs-test-launch-link-{}-{token}.json", self_pid));
+        let plain_path = std::env::temp_dir().join(format!("fs-test-launch-plain-{}-{token}.json", self_pid));
+
+        let record = HelperLaunchRecord {
+            gui_pid: self_pid,
+            gui_sid: sid.clone(),
+            helper_pid: self_pid,
+            gui_created_at_100ns: self_ct,
+            helper_created_at_100ns: self_ct,
+            launch_token: token.clone(),
+            session_id,
+            pipe_name: pipe.clone(),
+        };
+        let h = create_launch_file(&file_path, &record, &sid).expect("create launch file");
+        unsafe { let _ = CloseHandle(h); }
+
+        // 正向：普通用户创建的文件 owner 通常是 gui_sid 自身（或 BA），应通过校验。
+        assert!(load_validated_launch_record(&file_path, &token, &pipe, Some(self_pid)).is_some());
+        {
+            let (fh, _) = open_verified_launch_handle(&file_path).expect("verified handle");
+            assert!(launch_file_handle_security_ok(fh.0, &sid, None));
+            assert!(launch_file_handle_security_ok(fh.0, &sid, Some("S-1-5-19")));
+        }
+
+        // 硬链接数 > 1 必须拒绝（含 load_validated_launch_record 整体拒绝）。
+        std::fs::hard_link(&file_path, &link_path).expect("create hard link");
+        assert!(open_verified_launch_handle(&file_path).is_none(), "硬链接数 2 必须拒绝");
+        assert!(load_validated_launch_record(&file_path, &token, &pipe, Some(self_pid)).is_none());
+        std::fs::remove_file(&link_path).expect("remove hard link");
+        assert!(open_verified_launch_handle(&file_path).is_some(), "移除多余硬链接后恢复可校验");
+
+        // 普通继承 ACL 文件没有 SE_DACL_PROTECTED 且含其它账户 ACE，必须拒绝。
+        std::fs::write(&plain_path, b"{}").expect("write plain file");
+        if let Some((fh, _)) = open_verified_launch_handle(&plain_path) {
+            assert!(!launch_file_handle_security_ok(fh.0, &sid, None), "未保护 DACL 必须拒绝");
+        }
+
+        // 直接对内存安全描述符验证 DACL / owner / mask 规则。
+        let check_sddl = |sddl: &str, extra_owner: Option<&str>, change_owner_to: Option<&str>| -> bool {
+            let w = wide(&change_owner_to.map_or_else(|| sddl.to_owned(), |owner| sddl.replacen("O:BA", &format!("O:{owner}"), 1)));
+            unsafe {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                assert!(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    windows::core::PCWSTR(w.as_ptr()),
+                    1,
+                    &mut sd,
+                    None,
+                )
+                .is_ok());
+                let ok = launch_security_descriptor_ok(sd, &sid, extra_owner);
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+                ok
+            }
+        };
+        assert!(check_sddl(&format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})"), None, None));
+        assert!(check_sddl(&format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{sid})"), None, None), "gui_sid 只读 GR 应允许");
+        assert!(!check_sddl(&format!("O:BAD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})"), None, None), "缺少 SE_DACL_PROTECTED 应拒绝");
+        assert!(!check_sddl(&format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})(A;;GW;;;WD)"), None, None), "其它账户写权限应拒绝");
+        assert!(!check_sddl(&format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})"), None, None), "gui_sid GA 完全控制应拒绝");
+        let base_sddl = format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})");
+        assert!(!check_sddl(&base_sddl, None, Some("S-1-5-19")), "非授权 owner 应拒绝");
+        assert!(check_sddl(&base_sddl, Some("S-1-5-19"), Some("S-1-5-19")), "显式额外允许 owner 可测通过");
+
+        // 纯绑定规则：helper_pid 与 gui_created_at_100ns 任一不符即拒绝。
+        let self_h = open_process_with_access(
+            self_pid,
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION.0,
+        )
+        .expect("open self");
+        assert!(launch_process_binding_ok(&record, self_pid, self_h.0));
+        let mut wrong_helper = record.clone();
+        wrong_helper.helper_pid = self_pid.wrapping_add(1);
+        assert!(!launch_process_binding_ok(&wrong_helper, self_pid, self_h.0));
+        let mut zero_helper = record.clone();
+        zero_helper.helper_pid = 0;
+        assert!(!launch_process_binding_ok(&zero_helper, self_pid, self_h.0));
+        let mut wrong_ct = record.clone();
+        wrong_ct.gui_created_at_100ns = self_ct ^ 1;
+        assert!(!launch_process_binding_ok(&wrong_ct, self_pid, self_h.0));
+        let mut zero_ct = record.clone();
+        zero_ct.gui_created_at_100ns = 0;
+        assert!(!launch_process_binding_ok(&zero_ct, self_pid, self_h.0));
+        unsafe { let _ = CloseHandle(self_h.0); }
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_file(&link_path);
+        let _ = std::fs::remove_file(&plain_path);
+    }
+
+    #[test]
+    // C3: helper_pid 初始为 0 占位时，helper 轮询重读直到父进程补写完成并验证真实身份；超时或 PID 不符则拒绝。
+    fn c3_launch_helper_pid_poll_and_binding_checks() {
+        let sid = crate::security::current_user_sid_string().expect("self sid");
+        let self_pid = std::process::id();
+        let self_ct = crate::security::process_creation_time_ticks(self_pid).expect("self ct");
+        let session_id = crate::security::current_session_id().expect("session");
+        let token = random_launch_token_hex().expect("token");
+        let pipe = format!(r"\\.\pipe\find-stutter-test-launch-poll-{self_pid}");
+        let file_path = std::env::temp_dir().join(format!("fs-test-launch-poll-{}-{token}.json", self_pid));
+
+        let record = HelperLaunchRecord {
+            gui_pid: self_pid,
+            gui_sid: sid.clone(),
+            helper_pid: 0,
+            gui_created_at_100ns: self_ct,
+            helper_created_at_100ns: 0,
+            launch_token: token.clone(),
+            session_id,
+            pipe_name: pipe.clone(),
+        };
+        let h = create_launch_file(&file_path, &record, &sid).expect("create launch file");
+        let h_raw = h.0 as usize;
+        let record_for_writer = record.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            let handle = windows::Win32::Foundation::HANDLE(h_raw as *mut core::ffi::c_void);
+            let mut updated = record_for_writer.clone();
+            updated.helper_pid = self_pid;
+            updated.helper_created_at_100ns = self_ct;
+            let ok = write_launch_record_to_handle(handle, &updated);
+            unsafe { let _ = windows::Win32::Foundation::CloseHandle(handle); }
+            ok
+        });
+
+        let t0 = Instant::now();
+        let loaded = load_validated_launch_record(&file_path, &token, &pipe, Some(self_pid));
+        let elapsed = t0.elapsed();
+        assert!(writer.join().expect("writer join"), "后台补写 helper_pid 应成功");
+        let (loaded_rec, _gui_proc) = loaded.expect("helper_pid 补写后应校验通过");
+        assert_eq!(loaded_rec.helper_pid, self_pid);
+        assert!(elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3), "应在补写后轮询命中，实际耗时 {elapsed:?}");
+        let _ = std::fs::remove_file(&file_path);
+
+        // 非 0 但与本进程 PID 不符立即拒绝，绝不接受其它 helper 的 launch。
+        let token2 = random_launch_token_hex().expect("token2");
+        let file2 = std::env::temp_dir().join(format!("fs-test-launch-mismatch-{}-{token2}.json", self_pid));
+        let mut rec2 = record.clone();
+        rec2.helper_pid = self_pid.wrapping_add(1);
+        rec2.launch_token = token2.clone();
+        let h2 = create_launch_file(&file2, &rec2, &sid).expect("create mismatch launch");
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(h2); }
+        assert!(load_validated_launch_record(&file2, &token2, &pipe, Some(self_pid)).is_none());
+        let _ = std::fs::remove_file(&file2);
     }
 }
