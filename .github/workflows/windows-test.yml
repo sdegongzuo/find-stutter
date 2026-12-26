@@ -70,6 +70,10 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+        # PR 事件下 GITHUB_SHA 指向临时合并提交，而 main 分支保护要求必需检查出现在 PR 头提交；
+        # rustsec/audit-check 用 GITHUB_SHA 作为 check-run 的 head_sha，这里显式指向头提交。
+        env:
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
