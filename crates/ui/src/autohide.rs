@@ -1524,7 +1524,7 @@ mod tests {
         let inside = (expanded_pos.0 + 80, expanded_pos.1 + 24);
         for step_ms in [1200, 1500, 2000, 2600] {
             let s = engine.step(t0 + Duration::from_millis(step_ms), Some(inside));
-            assert_eq!(s.collapsed_visual, false, "光标在展开窗口内不得误收起");
+            assert!(!s.collapsed_visual, "光标在展开窗口内不得误收起");
         }
     }
 

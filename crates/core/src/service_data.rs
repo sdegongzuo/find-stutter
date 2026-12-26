@@ -156,10 +156,10 @@ impl PrivacyCoordinator {
         }
     }
 
-    fn base_ok(&self, message: String) -> DataResponse {
+    fn base_ok(&self, message: impl Into<String>) -> DataResponse {
         DataResponse {
             ok: true,
-            message,
+            message: message.into(),
             instance_id: self.instance_id.clone(),
             epoch: self.epoch,
             policy: Some(self.policy.clone()),
@@ -168,10 +168,10 @@ impl PrivacyCoordinator {
         }
     }
 
-    fn base_err(&self, kind: &str, message: String) -> DataResponse {
+    fn base_err(&self, kind: &str, message: impl Into<String>) -> DataResponse {
         DataResponse {
             ok: false,
-            message,
+            message: message.into(),
             instance_id: self.instance_id.clone(),
             epoch: self.epoch,
             error_kind: kind.into(),
@@ -248,16 +248,20 @@ fn load_persisted_usage_policy(db_path: &Path) -> (UsagePolicyState, bool) {
         .unwrap_or((UsagePolicyState::default(), false))
 }
 
-fn save_persisted_usage_policy(db_path: &str, policy: &UsagePolicyState, initialized: bool) -> anyhow::Result<()> {
+fn save_persisted_usage_policy(policy: &UsagePolicyState, initialized: bool) -> anyhow::Result<()> {
+    // C28, C37: 策略文件固定与受保护默认库同目录，拒绝任何自定义路径。
+    let fixed_db = crate::security::default_db_path();
     let body = PersistedUsagePolicy { policy: policy.clone(), initialized };
     let json = serde_json::to_vec_pretty(&body)?;
-    crate::security::write_service_data_file(Path::new(db_path), "usage_policy.json", &json)
+    crate::security::write_service_data_file(&fixed_db, "usage_policy.json", &json)
 }
 
-fn server_privacy(db_path: &str) -> &'static Mutex<PrivacyCoordinator> {
+fn server_privacy() -> &'static Mutex<PrivacyCoordinator> {
     static COORD: OnceLock<Mutex<PrivacyCoordinator>> = OnceLock::new();
     COORD.get_or_init(|| {
-        let (policy, initialized) = load_persisted_usage_policy(Path::new(db_path));
+        // C28, C37: 隐私策略文件只与固定库同目录，绝不跟随旧 config.toml 的自定义 db_path。
+        let fixed_db = crate::security::default_db_path();
+        let (policy, initialized) = load_persisted_usage_policy(&fixed_db);
         Mutex::new(PrivacyCoordinator::new(new_instance_id(), policy, initialized))
     })
 }
@@ -267,10 +271,8 @@ fn lock_privacy(coord: &Mutex<PrivacyCoordinator>) -> std::sync::MutexGuard<'_, 
 }
 
 // C1: 服务端落盘前统一检查窗口标题策略（含桌面探针共享内存上报的窗口标题）。
-pub fn server_usage_titles_allowed(db_path: &Path) -> bool {
-    let db_str = db_path.to_string_lossy().to_string();
-    let coord = server_privacy(&db_str);
-    let guard = lock_privacy(coord);
+pub fn server_usage_titles_allowed(_db_path: &Path) -> bool {
+    let guard = lock_privacy(server_privacy());
     guard.policy_initialized && guard.policy.titles_allowed()
 }
 
@@ -420,11 +422,21 @@ fn handle_request(
     auth: &ClientAuth,
     coord: &Mutex<PrivacyCoordinator>,
 ) -> DataResponse {
+    handle_request_with_persist(db_path, req, auth, coord, &|p, init| save_persisted_usage_policy(p, init))
+}
+
+fn handle_request_with_persist(
+    db_path: &str,
+    req: DataRequest,
+    auth: &ClientAuth,
+    coord: &Mutex<PrivacyCoordinator>,
+    persist: &dyn Fn(&UsagePolicyState, bool) -> anyhow::Result<()>,
+) -> DataResponse {
     if let Err(e) = validate_request(&req) {
         let guard = lock_privacy(coord);
         return guard.base_err("bad_request", e.to_string());
     }
-    execute_request(db_path, req, auth, coord)
+    execute_request(db_path, req, auth, coord, persist)
 }
 
 fn execute_request(
@@ -432,6 +444,7 @@ fn execute_request(
     req: DataRequest,
     auth: &ClientAuth,
     coord: &Mutex<PrivacyCoordinator>,
+    persist: &dyn Fn(&UsagePolicyState, bool) -> anyhow::Result<()>,
 ) -> DataResponse {
     match req {
         DataRequest::AppendUsageBatch { batch_id, instance_id, epoch, mut events, retention_days } => {
@@ -495,7 +508,7 @@ fn execute_request(
             if let Some(v) = record_window_titles { next_policy.record_window_titles = v; }
             if let Some(v) = usage_retention_days { next_policy.usage_retention_days = v.clamp(1, MAX_RETENTION_DAYS); }
             let clear_msg_only = clear_usage;
-            let cleared = apply_policy_change_atomic(db_path, &next_policy, true, clear_usage, usage_retention_days);
+            let cleared = apply_policy_change_atomic(db_path, &next_policy, true, clear_usage, usage_retention_days, persist);
             match cleared {
                 Ok(n) => {
                     guard.policy = next_policy;
@@ -515,7 +528,7 @@ fn execute_request(
         }
         DataRequest::GetPrivacyState => {
             let guard = lock_privacy(coord);
-            guard.base_ok("ok".into())
+            guard.base_ok("ok")
         }
         DataRequest::PurgeUsage { retention_days } => {
             let guard = lock_privacy(coord);
@@ -557,6 +570,7 @@ fn apply_policy_change_atomic(
     initialized: bool,
     clear_usage: bool,
     retention_days: Option<u32>,
+    persist: &dyn Fn(&UsagePolicyState, bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
     let mut conn = open_conn(db_path)?;
     let tx = conn.transaction()?;
@@ -569,7 +583,7 @@ fn apply_policy_change_atomic(
         0
     };
     // 先把策略文件原子落盘；失败则事务回滚，不改 epoch 也不返回成功。
-    save_persisted_usage_policy(db_path, next_policy, initialized)?;
+    persist(next_policy, initialized)?;
     tx.commit()?;
     Ok(deleted)
 }
@@ -751,7 +765,7 @@ fn inspect_live_in_db(
         && let Some(current) = handle_exe_path(owned.0)
     {
         anyhow::ensure!(
-            crate::security::paths_eq_ci(&current, Path::new(recorded)),
+            crate::security::paths_eq_ci(Path::new(&current), Path::new(recorded)),
             "主体进程可执行文件已变化，未写入深层快照。"
         );
     }
@@ -773,7 +787,7 @@ fn inspect_live_in_db(
         event_id: Some(event_id),
         instance_id,
         pid,
-        created_at: Some(current_created),
+        created_at: created.map(|value| value as u64),
         generation: generation.map(|value| value as u32),
         ts_ms: now_ms(),
         phase: "inspect".into(),
@@ -843,12 +857,12 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
-        CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        CreateNamedPipeW, DisconnectNamedPipe,
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     // 预热隐私协调状态（从受保护 usage_policy.json 恢复策略，instance_id 重新随机生成）。
-    let _ = server_privacy(db_path);
+    let _ = server_privacy();
 
     let Ok(own_hash) = std::env::current_exe()
         .and_then(|p| crate::security::sha256_file(&p).map_err(std::io::Error::other))
@@ -868,10 +882,10 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
         let owner_sid = match crate::security::read_service_owner_sid(db_path_obj) {
             Ok(Some(owner)) if !owner.trim().is_empty() => owner,
             Ok(_) => {
-                if let Some(sid) = crate::security::interactive_user_sid_string() {
-                    if let Err(e) = crate::security::ensure_service_owner(db_path_obj, &sid) {
-                        log::warn!("data pipe: claim owner failed: {e}");
-                    }
+                if let Some(sid) = crate::security::interactive_user_sid_string()
+                    && let Err(e) = crate::security::ensure_service_owner(db_path_obj, &sid)
+                {
+                    log::warn!("data pipe: claim owner failed: {e}");
                 }
                 match crate::security::read_service_owner_sid(db_path_obj) {
                     Ok(Some(owner)) if !owner.trim().is_empty() => owner,
@@ -963,7 +977,7 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
                             session: Some(session_id),
                             elevated,
                         };
-                        handle_request(db_path, req, &auth, server_privacy(db_path))
+                        handle_request(db_path, req, &auth, server_privacy())
                     }
                 }
                 Err(e) => DataResponse {
@@ -973,12 +987,14 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
                     ..Default::default()
                 },
             };
-            if let Ok(bytes) = serde_json::to_vec(&resp) {
-                let _ = write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS);
+            if let Ok(bytes) = serde_json::to_vec(&resp)
+                && write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS)
+            {
+                // C1: 关闭句柄前 FlushFileBuffers 确保响应送达；不调用 DisconnectNamedPipe 避免旧实例被放回连接池引发竞态。
+                let _ = unsafe { windows::Win32::Storage::FileSystem::FlushFileBuffers(pipe) };
             }
         }
-            unsafe {
-            let _ = DisconnectNamedPipe(pipe);
+        unsafe {
             let _ = CloseHandle(pipe);
         }
     }
@@ -989,7 +1005,7 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
 fn client_auth_info(
     pipe: windows::Win32::Foundation::HANDLE,
     owner_sid: &str,
-    own_hash: &str,
+    own_hash: &[u8; 32],
 ) -> Option<(u32, String, u32, bool)> {
     use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
     let mut client_pid = 0u32;
@@ -1013,7 +1029,7 @@ fn client_auth_info(
     }
     let hash_ok = crate::security::process_exe_path(client_pid)
         .and_then(|p| crate::security::sha256_file(&p).ok())
-        .is_some_and(|h| h == own_hash);
+        .is_some_and(|h| h == *own_hash);
     if !hash_ok {
         return None;
     }
@@ -1138,6 +1154,10 @@ mod tests {
     use super::*;
     use crate::win32::{UsageContextSnapshot, VisiblePid};
 
+    fn handle_test(db_str: &str, req: DataRequest, auth: &ClientAuth, coord: &Mutex<PrivacyCoordinator>) -> DataResponse {
+        handle_request_with_persist(db_str, req, auth, coord, &|_, _| Ok(()))
+    }
+
     fn event() -> UsageContextSnapshot {
         UsageContextSnapshot {
             ts_ms: 1,
@@ -1206,6 +1226,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("stutter.db");
+        drop(rusqlite::Connection::open(&db).unwrap());
         let db_str = db.to_string_lossy().to_string();
         let coord = Mutex::new(PrivacyCoordinator::new("inst-1".into(), UsagePolicyState::default(), true));
         let auth = ClientAuth { pid: 1, sid: "S-1-5-18".into(), session: Some(0), elevated: true };
@@ -1216,18 +1237,19 @@ mod tests {
             privacy_mode: None, record_window_titles: Some(true),
             usage_retention_days: None, clear_usage: false,
         };
-        let r1 = handle_request(&db_str, mutate("req-a", 1, true), &auth, &coord);
+        let r1 = handle_test(&db_str, mutate("req-a", 1, true), &auth, &coord);
         assert!(r1.ok, "{}", r1.message);
         assert_eq!(r1.epoch, 2);
         // 响应丢失后用相同 request_id 重试：直接返回原 ACK，不重复递增 epoch
-        let r1_retry = handle_request(&db_str, mutate("req-a", 1, true), &auth, &coord);
+        let r1_retry = handle_test(&db_str, mutate("req-a", 1, true), &auth, &coord);
         assert!(r1_retry.ok);
         assert_eq!(r1_retry.epoch, 2);
 
         // 携带旧 epoch 的上报被拒绝并返回最新策略
         let mut ev = event();
+        ev.ts_ms = now_ms();
         ev.fg_title = Some("secret title".into());
-        let stale = handle_request(&db_str, DataRequest::AppendUsageBatch {
+        let stale = handle_test(&db_str, DataRequest::AppendUsageBatch {
             batch_id: "batch-old".into(), instance_id: "inst-1".into(), epoch: 1,
             events: vec![ev.clone()], retention_days: 30,
         }, &auth, &coord);
@@ -1238,20 +1260,20 @@ mod tests {
             batch_id: bid.into(), instance_id: "inst-1".into(), epoch: ep,
             events: vec![ev.clone()], retention_days: 30,
         };
-        assert!(handle_request(&db_str, batch("batch-1", 2), &auth, &coord).ok);
-        assert!(handle_request(&db_str, batch("batch-1", 2), &auth, &coord).ok);
+        assert!(handle_test(&db_str, batch("batch-1", 2), &auth, &coord).ok);
+        assert!(handle_test(&db_str, batch("batch-1", 2), &auth, &coord).ok);
         let conn = rusqlite::Connection::open(&db).unwrap();
         let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM usage_context_events", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt, 1, "重试同批次不得重复写入");
 
         // 关闭采集后服务端主动拒绝写入
-        let off = handle_request(&db_str, mutate("req-b", 2, false), &auth, &coord);
+        let off = handle_test(&db_str, mutate("req-b", 2, false), &auth, &coord);
         assert!(off.ok && off.epoch == 3);
-        let denied = handle_request(&db_str, batch("batch-2", 3), &auth, &coord);
+        let denied = handle_test(&db_str, batch("batch-2", 3), &auth, &coord);
         assert!(!denied.ok && denied.error_kind == "policy_disabled");
 
         // 清除策略再次递增 epoch，并清空数据
-        let clear = handle_request(&db_str, DataRequest::MutateUsagePolicy {
+        let clear = handle_test(&db_str, DataRequest::MutateUsagePolicy {
             request_id: "req-clear".into(), instance_id: "inst-1".into(), expected_epoch: 3,
             usage_context_enabled: None, usage_context_consent: None, privacy_mode: None,
             record_window_titles: Some(false), usage_retention_days: None, clear_usage: true,
@@ -1270,6 +1292,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("stutter.db");
+        drop(rusqlite::Connection::open(&db).unwrap());
         let db_str = db.to_string_lossy().to_string();
         let policy = UsagePolicyState {
             usage_context_enabled: true, usage_context_consent: true, privacy_mode: false,
@@ -1278,8 +1301,9 @@ mod tests {
         let coord = Mutex::new(PrivacyCoordinator::new("inst-2".into(), policy, true));
         let auth = ClientAuth { pid: 1, sid: "S-1-5-18".into(), session: Some(0), elevated: true };
         let mut ev = event();
+        ev.ts_ms = now_ms();
         ev.fg_title = Some("private".into());
-        let resp = handle_request(&db_str, DataRequest::AppendUsageBatch {
+        let resp = handle_test(&db_str, DataRequest::AppendUsageBatch {
             batch_id: "batch-strip".into(), instance_id: "inst-2".into(), epoch: 1,
             events: vec![ev], retention_days: 30,
         }, &auth, &coord);

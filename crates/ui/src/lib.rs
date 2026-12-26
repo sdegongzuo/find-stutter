@@ -1017,7 +1017,7 @@ pub fn run() -> anyhow::Result<()> {
                                         let _ = slint::invoke_from_event_loop(move || {
                                             if let Some(ui) = weak.upgrade() {
                                                 ui.set_record_window_titles(!on);
-                                                ui.set_privacy_status_text(format!("窗口标题偏好保存失败：{err}"));
+                                                ui.set_privacy_status_text(format!("窗口标题偏好保存失败：{err}").into());
                                             }
                                         });
                                     } else {
@@ -1028,6 +1028,7 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     {
                         let settings_weak = privacy_weak.clone();
+                        let db_usage = db_path_for_privacy.clone();
                         window.on_usage_context_enabled_toggled(move |on| {
                             let mut p = skin::saved_privacy_prefs();
                             if on && !p.usage_context_consent {
@@ -1044,7 +1045,7 @@ pub fn run() -> anyhow::Result<()> {
                                 p.usage_context_consent = true;
                             }
                             let p_consent = p.usage_context_consent;
-                            let db = db_path_for_privacy.clone();
+                            let db = db_usage.clone();
                             let weak = settings_weak.clone();
                             let _ = std::thread::Builder::new()
                                 .name("privacy-usage-policy".into())
@@ -1062,7 +1063,7 @@ pub fn run() -> anyhow::Result<()> {
                                         let _ = slint::invoke_from_event_loop(move || {
                                             if let Some(ui) = weak.upgrade() {
                                                 ui.set_usage_context_enabled(!on);
-                                                ui.set_privacy_status_text(format!("使用场景开关保存失败：{err}"));
+                                                ui.set_privacy_status_text(format!("使用场景开关保存失败：{err}").into());
                                             }
                                         });
                                     } else {
@@ -1092,7 +1093,7 @@ pub fn run() -> anyhow::Result<()> {
                                         let _ = slint::invoke_from_event_loop(move || {
                                             if let Some(ui) = weak.upgrade() {
                                                 ui.set_privacy_mode(!on);
-                                                ui.set_privacy_status_text(format!("隐私模式保存失败：{err}"));
+                                                ui.set_privacy_status_text(format!("隐私模式保存失败：{err}").into());
                                             }
                                         });
                                     } else {

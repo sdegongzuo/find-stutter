@@ -47,7 +47,8 @@ pub fn lock_usage_io() -> std::sync::MutexGuard<'static, ()> {
     USAGE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn begin_clear_epoch() -> u64 {
+#[cfg(test)]
+fn begin_clear_epoch() -> u64 {
     LOCAL_POLICY_SEQ.fetch_add(1, Ordering::SeqCst) + 1
 }
 
