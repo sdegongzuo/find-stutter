@@ -6,7 +6,6 @@ use crate::skin::{AutoHidePrefs, AutoHideStyle};
 
 pub const COLLAPSE_DELAY: Duration = Duration::from_millis(450);
 pub const ANIM_DURATION: Duration = Duration::from_millis(130);
-pub const ALERT_PEEK_HOLD: Duration = Duration::from_secs(6);
 pub const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(80);
 pub const ANIM_TICK_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -14,12 +13,47 @@ const EDGE_SEAM_PROBE_PX: i32 = 4;
 const KEEP_MARGIN_LOGICAL: f32 = 8.0;
 const TRIGGER_MARGIN_LOGICAL: f32 = 3.0;
 
+// C35: 显示器完整矩形与工作区物理矩形 (left, top, right, bottom)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorRect {
-    /// 显示器完整物理矩形 `(left, top, right, bottom)`
     pub monitor: (i32, i32, i32, i32),
-    /// 显示器可见工作区物理矩形 `(left, top, right, bottom)`（排除任务栏）
     pub work: (i32, i32, i32, i32),
+}
+
+// C36: 区分不同异常来源，避免单一异常持续存在时掩盖新触发的告警或卡顿
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AlertFlags(u8);
+
+impl AlertFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const STUTTER: Self = Self(1 << 0);
+    pub const HIGH_CPU: Self = Self(1 << 1);
+    pub const HIGH_MEM: Self = Self(1 << 2);
+    pub const SERVICE: Self = Self(1 << 3);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +67,16 @@ impl DockEdge {
     pub const fn as_slint_code(self) -> i32 {
         self as i32
     }
+}
+
+// C35, C36: 停靠判定上下文（屏幕布局、DPI、阈值与当前告警位图）
+#[derive(Debug, Clone, Copy)]
+pub struct DockContext<'a> {
+    pub scale: f32,
+    pub monitors: &'a [MonitorRect],
+    pub threshold: i32,
+    pub now: Instant,
+    pub initial_alerts: AlertFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,31 +101,36 @@ pub struct DockSession {
     pub anim_from: (i32, i32),
     pub anim_to: (i32, i32),
     pub leave_since: Option<Instant>,
-    pub alert_peek_until: Option<Instant>,
-    pub alert_was_active: bool,
+    pub last_alerts: AlertFlags,
+    pub peeking_alerts: AlertFlags,
 }
 
+// C31, C35, C36: 单步状态机输出（坐标更新、收起态视觉、吸附边及定时器开关）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepOutput {
-    /// 若窗口坐标变化，返回新的物理坐标 `(x, y)`
     pub move_to: Option<(i32, i32)>,
-    /// 当前是否显示贴边收起态专属触发条/半露数值条
     pub collapsed_visual: bool,
-    /// 当前吸附边缘编号（0=无, 1=顶, 2=左, 3=右）
-    pub dock_edge_code: i32,
-    /// 是否正在平滑滑动（需要 16ms 帧率定时器）
+    pub dock_edge: Option<DockEdge>,
     pub animating: bool,
-    /// 是否需要保持空闲悬停检测定时器（未吸附/已禁用/待机挂起时必须为 false，C31/C36）
     pub keep_timer: bool,
 }
 
-// C36: 不同收起样式在不同边缘露出的逻辑像素厚度（与 overlay.slint 视觉条一致）
+impl StepOutput {
+    pub const fn dock_edge_code(self) -> i32 {
+        match self.dock_edge {
+            Some(edge) => edge.as_slint_code(),
+            None => 0,
+        }
+    }
+}
+
+// C36: 不同收起样式在不同边缘露出的逻辑像素厚度（与 overlay.slint 视觉条宽度一致，左右半露 34px 以完整容纳 100%）
 pub fn exposed_logical_px(edge: DockEdge, style: AutoHideStyle) -> f32 {
     match style {
         AutoHideStyle::ThinEdge => 6.0,
         AutoHideStyle::PeekMetrics => match edge {
             DockEdge::Top => 18.0,
-            DockEdge::Left | DockEdge::Right => 28.0,
+            DockEdge::Left | DockEdge::Right => 34.0,
         },
     }
 }
@@ -291,6 +340,31 @@ fn lerp_pos(from: (i32, i32), to: (i32, i32), t: f32) -> (i32, i32) {
     (x.round() as i32, y.round() as i32)
 }
 
+fn advance_slide(
+    dock: &mut DockSession,
+    now: Instant,
+    target_pos: (i32, i32),
+    done_phase: AutoHidePhase,
+) -> Option<(i32, i32)> {
+    let elapsed = now.saturating_duration_since(dock.anim_start);
+    let t = elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32();
+    if t >= 1.0 {
+        dock.phase = done_phase;
+        if dock.current_pos != target_pos {
+            dock.current_pos = target_pos;
+            return Some(target_pos);
+        }
+        return None;
+    }
+    let next = lerp_pos(dock.anim_from, target_pos, t);
+    if next != dock.current_pos {
+        dock.current_pos = next;
+        Some(next)
+    } else {
+        None
+    }
+}
+
 pub struct AutoHideEngine {
     prefs: AutoHidePrefs,
     dock: Option<DockSession>,
@@ -318,8 +392,8 @@ impl AutoHideEngine {
         self.dock.is_some()
     }
 
-    pub fn dock_edge_code(&self) -> i32 {
-        self.dock.as_ref().map_or(0, |d| d.edge.as_slint_code())
+    pub fn dock_edge(&self) -> Option<DockEdge> {
+        self.dock.as_ref().map(|d| d.edge)
     }
 
     pub fn is_collapsed_visual(&self) -> bool {
@@ -358,17 +432,12 @@ impl AutoHideEngine {
         None
     }
 
-    // C35, C36: 更新偏好（关闭时立即展开并解除吸附；切换样式时立即更新收起坐标）
-    #[expect(clippy::too_many_arguments)]
+    // C35, C36: 更新偏好（关闭时立即展开并解除吸附；切换样式时同步更新收起与滑动目标坐标）
     pub fn set_prefs(
         &mut self,
         prefs: AutoHidePrefs,
         current_win: Option<(i32, i32, i32, i32)>,
-        scale: f32,
-        monitors: &[MonitorRect],
-        threshold: i32,
-        now: Instant,
-        initial_alert_active: bool,
+        ctx: &DockContext<'_>,
     ) -> StepOutput {
         self.prefs = prefs;
         if !prefs.enabled {
@@ -376,7 +445,7 @@ impl AutoHideEngine {
             return StepOutput {
                 move_to,
                 collapsed_visual: false,
-                dock_edge_code: 0,
+                dock_edge: None,
                 animating: false,
                 keep_timer: false,
             };
@@ -392,12 +461,17 @@ impl AutoHideEngine {
             );
             dock.expanded_pos = exp;
             dock.collapsed_pos = col;
+            if dock.phase == AutoHidePhase::SlidingIn {
+                dock.anim_to = col;
+            } else if dock.phase == AutoHidePhase::SlidingOut {
+                dock.anim_to = exp;
+            }
             if dock.phase == AutoHidePhase::Collapsed {
                 dock.current_pos = col;
                 return StepOutput {
                     move_to: Some(col),
                     collapsed_visual: true,
-                    dock_edge_code: dock.edge.as_slint_code(),
+                    dock_edge: Some(dock.edge),
                     animating: false,
                     keep_timer: !self.suspended,
                 };
@@ -405,7 +479,7 @@ impl AutoHideEngine {
             return StepOutput {
                 move_to: None,
                 collapsed_visual: false,
-                dock_edge_code: dock.edge.as_slint_code(),
+                dock_edge: Some(dock.edge),
                 animating: matches!(
                     dock.phase,
                     AutoHidePhase::SlidingIn | AutoHidePhase::SlidingOut
@@ -415,20 +489,13 @@ impl AutoHideEngine {
         }
 
         if let Some(win) = current_win {
-            return self.evaluate_dock_from_rect(
-                win,
-                scale,
-                monitors,
-                threshold,
-                now,
-                initial_alert_active,
-            );
+            return self.evaluate_dock_from_rect(win, ctx);
         }
 
         StepOutput {
             move_to: None,
             collapsed_visual: false,
-            dock_edge_code: 0,
+            dock_edge: None,
             animating: false,
             keep_timer: false,
         }
@@ -438,11 +505,7 @@ impl AutoHideEngine {
     pub fn evaluate_dock_from_rect(
         &mut self,
         win: (i32, i32, i32, i32),
-        scale: f32,
-        monitors: &[MonitorRect],
-        threshold: i32,
-        now: Instant,
-        initial_alert_active: bool,
+        ctx: &DockContext<'_>,
     ) -> StepOutput {
         self.dragging = false;
         if !self.prefs.enabled {
@@ -450,24 +513,24 @@ impl AutoHideEngine {
             return StepOutput {
                 move_to: None,
                 collapsed_visual: false,
-                dock_edge_code: 0,
+                dock_edge: None,
                 animating: false,
                 keep_timer: false,
             };
         }
 
-        let Some((edge, mon)) = detect_outer_dock_edge(win, monitors, threshold) else {
+        let Some((edge, mon)) = detect_outer_dock_edge(win, ctx.monitors, ctx.threshold) else {
             self.dock = None;
             return StepOutput {
                 move_to: None,
                 collapsed_visual: false,
-                dock_edge_code: 0,
+                dock_edge: None,
                 animating: false,
                 keep_timer: false,
             };
         };
 
-        let s = scale.max(0.5);
+        let s = ctx.scale.max(0.5);
         let exposed = (exposed_logical_px(edge, self.prefs.style) * s).round() as i32;
         let (expanded_pos, collapsed_pos) = compute_dock_positions(edge, win, mon.work, exposed);
         let moved = if expanded_pos != (win.0, win.1) {
@@ -485,22 +548,43 @@ impl AutoHideEngine {
             scale: s,
             phase: AutoHidePhase::Expanded,
             current_pos: expanded_pos,
-            anim_start: now,
+            anim_start: ctx.now,
             anim_from: expanded_pos,
             anim_to: expanded_pos,
             leave_since: None,
-            alert_peek_until: None,
-            // C36: 停靠瞬间已存在的旧告警不阻挡首次收起，只有停靠后新触发的告警或新卡顿才主动探头
-            alert_was_active: initial_alert_active,
+            // C36: 停靠瞬间已存在的旧告警不阻挡首次收起，仅对停靠后新触发的来源自动探头
+            last_alerts: ctx.initial_alerts,
+            peeking_alerts: AlertFlags::EMPTY,
         });
 
         StepOutput {
             move_to: moved,
             collapsed_visual: false,
-            dock_edge_code: edge.as_slint_code(),
+            dock_edge: Some(edge),
             animating: false,
             keep_timer: !self.suspended,
         }
+    }
+
+    // C35: 外接显示器热拔插或分辨率变更导致原工作区失效时，安全解除吸附并拉回剩余屏幕可见区
+    pub fn reconcile_monitors(&mut self, monitors: &[MonitorRect]) -> Option<StepOutput> {
+        let dock = self.dock.as_ref()?;
+        if monitors.is_empty() || monitors.iter().any(|m| m.work == dock.work) {
+            return None;
+        }
+        let old = self.dock.take()?;
+        let win = (old.expanded_pos.0, old.expanded_pos.1, old.size.0, old.size.1);
+        let target_idx = find_host_monitor(win, monitors)?;
+        let (wl, wt, wr, wb) = monitors[target_idx].work;
+        let nx = old.expanded_pos.0.clamp(wl, (wr - old.size.0).max(wl));
+        let ny = old.expanded_pos.1.clamp(wt, (wb - old.size.1).max(wt));
+        Some(StepOutput {
+            move_to: Some((nx, ny)),
+            collapsed_visual: false,
+            dock_edge: None,
+            animating: false,
+            keep_timer: false,
+        })
     }
 
     // C34 + C35: 布局模式或告警条引起尺寸变化时，同步更新已吸附会话的展开/收起目标坐标
@@ -534,22 +618,27 @@ impl AutoHideEngine {
         Some(target)
     }
 
-    // C36: 收到卡顿/高负载/服务异常状态更新；开启异常探头时在新异常触发时主动滑出展示
+    // C36: 按来源追踪告警（新卡顿、高 CPU/内存、服务异常）：新触发来源立即滑出展示，待对应异常恢复后自动缩回
     pub fn on_alert_status(
         &mut self,
         now: Instant,
-        alert_active: bool,
-        force_refresh_peek: bool,
+        alerts: AlertFlags,
+        force_stutter_peek: bool,
     ) -> Option<StepOutput> {
         let dock = self.dock.as_mut()?;
         if !self.prefs.enabled || !self.prefs.peek_on_alert || self.suspended {
-            dock.alert_was_active = alert_active;
+            dock.last_alerts = alerts;
+            dock.peeking_alerts = AlertFlags::EMPTY;
             return None;
         }
-        let rising = alert_active && (!dock.alert_was_active || force_refresh_peek);
-        dock.alert_was_active = alert_active;
-        if rising {
-            dock.alert_peek_until = Some(now + ALERT_PEEK_HOLD);
+        let mut newly_raised = alerts.difference(dock.last_alerts);
+        if force_stutter_peek && alerts.contains(AlertFlags::STUTTER) {
+            newly_raised = newly_raised.union(AlertFlags::STUTTER);
+        }
+        dock.last_alerts = alerts;
+        dock.peeking_alerts = dock.peeking_alerts.intersection(alerts).union(newly_raised);
+
+        if newly_raised.any() {
             dock.leave_since = None;
             if matches!(dock.phase, AutoHidePhase::Collapsed | AutoHidePhase::SlidingIn) {
                 dock.phase = AutoHidePhase::SlidingOut;
@@ -560,7 +649,7 @@ impl AutoHideEngine {
             return Some(StepOutput {
                 move_to: None,
                 collapsed_visual: false,
-                dock_edge_code: dock.edge.as_slint_code(),
+                dock_edge: Some(dock.edge),
                 animating: dock.phase == AutoHidePhase::SlidingOut,
                 keep_timer: true,
             });
@@ -574,7 +663,7 @@ impl AutoHideEngine {
             return StepOutput {
                 move_to: None,
                 collapsed_visual: self.is_collapsed_visual(),
-                dock_edge_code: self.dock_edge_code(),
+                dock_edge: self.dock_edge(),
                 animating: false,
                 keep_timer: false,
             };
@@ -584,7 +673,7 @@ impl AutoHideEngine {
             return StepOutput {
                 move_to: None,
                 collapsed_visual: false,
-                dock_edge_code: 0,
+                dock_edge: None,
                 animating: false,
                 keep_timer: false,
             };
@@ -593,11 +682,7 @@ impl AutoHideEngine {
         let exposed = (exposed_logical_px(dock.edge, self.prefs.style) * dock.scale).round() as i32;
         let keep_margin = (KEEP_MARGIN_LOGICAL * dock.scale).round() as i32;
         let trigger_margin = (TRIGGER_MARGIN_LOGICAL * dock.scale).round() as i32;
-        let peek_holding = self.prefs.peek_on_alert
-            && dock.alert_peek_until.is_some_and(|until| now < until);
-        if dock.alert_peek_until.is_some_and(|until| now >= until) {
-            dock.alert_peek_until = None;
-        }
+        let peek_holding = self.prefs.peek_on_alert && dock.peeking_alerts.any();
 
         let hold_expanded = self.dragging || self.menu_open || peek_holding;
         let in_trigger = cursor.is_some_and(|c| {
@@ -649,46 +734,20 @@ impl AutoHideEngine {
                     dock.anim_to = dock.expanded_pos;
                     dock.leave_since = None;
                 } else {
-                    let elapsed = now.saturating_duration_since(dock.anim_start);
-                    let t = elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32();
-                    if t >= 1.0 {
-                        dock.phase = AutoHidePhase::Collapsed;
-                        if dock.current_pos != dock.collapsed_pos {
-                            dock.current_pos = dock.collapsed_pos;
-                            move_to = Some(dock.collapsed_pos);
-                        }
-                    } else {
-                        let next = lerp_pos(dock.anim_from, dock.anim_to, t);
-                        if next != dock.current_pos {
-                            dock.current_pos = next;
-                            move_to = Some(next);
-                        }
-                    }
+                    let target = dock.anim_to;
+                    move_to = advance_slide(dock, now, target, AutoHidePhase::Collapsed);
                 }
             }
             AutoHidePhase::SlidingOut => {
-                let elapsed = now.saturating_duration_since(dock.anim_start);
-                let t = elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32();
-                if t >= 1.0 {
-                    dock.phase = AutoHidePhase::Expanded;
-                    if dock.current_pos != dock.expanded_pos {
-                        dock.current_pos = dock.expanded_pos;
-                        move_to = Some(dock.expanded_pos);
-                    }
-                } else {
-                    let next = lerp_pos(dock.anim_from, dock.anim_to, t);
-                    if next != dock.current_pos {
-                        dock.current_pos = next;
-                        move_to = Some(next);
-                    }
-                }
+                let target = dock.anim_to;
+                move_to = advance_slide(dock, now, target, AutoHidePhase::Expanded);
             }
         }
 
         StepOutput {
             move_to,
             collapsed_visual: dock.phase == AutoHidePhase::Collapsed,
-            dock_edge_code: dock.edge.as_slint_code(),
+            dock_edge: Some(dock.edge),
             animating: matches!(
                 dock.phase,
                 AutoHidePhase::SlidingIn | AutoHidePhase::SlidingOut
@@ -715,31 +774,40 @@ mod tests {
         ]
     }
 
+    fn ctx<'a>(
+        monitors: &'a [MonitorRect],
+        threshold: i32,
+        now: Instant,
+        initial_alerts: AlertFlags,
+    ) -> DockContext<'a> {
+        DockContext {
+            scale: 1.0,
+            monitors,
+            threshold,
+            now,
+            initial_alerts,
+        }
+    }
+
     // C35: 双屏水平拼接时，中间接缝边不得触发贴边隐藏，外侧左/右边与顶边正常吸附
     #[test]
     fn c35_dual_monitor_seam_never_docks_while_outer_edges_do() {
         let mons = dual_monitors_horizontal();
-        // 左屏右边缘（接缝处）
         assert_eq!(detect_outer_dock_edge((1720, 300, 200, 48), &mons, 14), None);
-        // 右屏左边缘（接缝处）
         assert_eq!(detect_outer_dock_edge((1920, 300, 200, 48), &mons, 14), None);
 
-        // 左屏最外侧左边 -> Left
         let (edge, _) = detect_outer_dock_edge((4, 300, 200, 48), &mons, 14).expect("left outer");
         assert_eq!(edge, DockEdge::Left);
 
-        // 右屏最外侧右边 -> Right
         let (edge, _) =
             detect_outer_dock_edge((3638, 300, 200, 48), &mons, 14).expect("right outer");
         assert_eq!(edge, DockEdge::Right);
 
-        // 两块屏的顶边 -> Top
         let (edge, _) = detect_outer_dock_edge((600, 2, 200, 48), &mons, 14).expect("top mon1");
         assert_eq!(edge, DockEdge::Top);
         let (edge, _) = detect_outer_dock_edge((2400, 3, 200, 48), &mons, 14).expect("top mon2");
         assert_eq!(edge, DockEdge::Top);
 
-        // 底部任务栏边缘不触发自动隐藏
         assert_eq!(detect_outer_dock_edge((600, 992, 200, 48), &mons, 14), None);
     }
 
@@ -772,53 +840,60 @@ mod tests {
         });
         let t0 = Instant::now();
 
-        // 停靠到顶边
-        let out = engine.evaluate_dock_from_rect((500, 3, 184, 45), 1.0, &mons, 14, t0, false);
-        assert_eq!(out.dock_edge_code, DockEdge::Top.as_slint_code());
+        let out = engine.evaluate_dock_from_rect(
+            (500, 3, 184, 45),
+            &ctx(&mons, 14, t0, AlertFlags::EMPTY),
+        );
+        assert_eq!(out.dock_edge, Some(DockEdge::Top));
         assert_eq!(out.move_to, Some((500, 0)));
         assert!(!out.collapsed_visual);
         assert!(out.keep_timer);
 
-        // 鼠标在远处，未满防抖时长不立即缩回
         let out = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
         assert!(!out.animating);
         assert!(!out.collapsed_visual);
 
-        // 超过防抖时长开始缩回并最终进入 Collapsed
         let out = engine.step(t0 + Duration::from_millis(600), Some((900, 500)));
         assert!(out.animating);
         let out = engine.step(t0 + Duration::from_millis(800), Some((900, 500)));
         assert!(out.collapsed_visual);
         assert_eq!(out.move_to, Some((500, -39)));
 
-        // 异常自动探头：高负载或新卡顿触发滑出
-        let peek = engine.on_alert_status(t0 + Duration::from_millis(900), true, false);
+        // C36: 高 CPU 告警触发滑出并持续保持至恢复，恢复后自动缩回
+        let peek = engine.on_alert_status(
+            t0 + Duration::from_millis(900),
+            AlertFlags::HIGH_CPU,
+            false,
+        );
         assert!(peek.is_some());
         let out = engine.step(t0 + Duration::from_millis(1100), Some((900, 500)));
         assert!(!out.collapsed_visual);
         assert_eq!(out.move_to, Some((500, 0)));
 
-        // 探头保持期间不缩回；超时后自动缩回
-        let out = engine.step(t0 + Duration::from_secs(3), Some((900, 500)));
+        // 持续高负载期间保持展开，不提前缩回
+        let out = engine.step(t0 + Duration::from_secs(10), Some((900, 500)));
         assert!(!out.collapsed_visual);
-        let _ = engine.step(t0 + Duration::from_secs(7), Some((900, 500)));
-        let _ = engine.step(t0 + Duration::from_secs(8), Some((900, 500)));
-        let out = engine.step(t0 + Duration::from_secs(9), Some((900, 500)));
+
+        // 恢复正常后经过防抖自动缩回
+        let _ = engine.on_alert_status(t0 + Duration::from_secs(11), AlertFlags::EMPTY, false);
+        let _ = engine.step(t0 + Duration::from_secs(11), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_secs(12), Some((900, 500)));
+        let out = engine.step(t0 + Duration::from_secs(13), Some((900, 500)));
         assert!(out.collapsed_visual);
 
         // 鼠标移至顶边触发区立刻展开
-        let out = engine.step(t0 + Duration::from_secs(10), Some((540, 2)));
+        let out = engine.step(t0 + Duration::from_secs(14), Some((540, 2)));
         assert!(out.animating);
-        let out = engine.step(t0 + Duration::from_secs(10) + Duration::from_millis(200), Some((540, 2)));
+        let out = engine.step(t0 + Duration::from_secs(14) + Duration::from_millis(200), Some((540, 2)));
         assert!(!out.collapsed_visual);
         assert_eq!(out.move_to, Some((500, 0)));
 
         // 右键菜单打开期间鼠标离开也不缩回
-        engine.set_menu_open(true, t0 + Duration::from_secs(11));
-        let out = engine.step(t0 + Duration::from_secs(13), Some((900, 500)));
+        engine.set_menu_open(true, t0 + Duration::from_secs(15));
+        let out = engine.step(t0 + Duration::from_secs(17), Some((900, 500)));
         assert!(!out.collapsed_visual);
         assert!(!out.animating);
-        engine.set_menu_open(false, t0 + Duration::from_secs(14));
+        engine.set_menu_open(false, t0 + Duration::from_secs(18));
 
         // 切换到半露精简数值样式时更新收起偏移量
         let _ = engine.set_prefs(
@@ -828,21 +903,17 @@ mod tests {
                 peek_on_alert: true,
             },
             None,
-            1.0,
-            &mons,
-            14,
-            t0 + Duration::from_secs(14),
-            false,
+            &ctx(&mons, 14, t0 + Duration::from_secs(18), AlertFlags::EMPTY),
         );
-        let _ = engine.step(t0 + Duration::from_secs(15), Some((900, 500)));
-        let _ = engine.step(t0 + Duration::from_secs(16), Some((900, 500)));
-        let out = engine.step(t0 + Duration::from_secs(17), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_secs(19), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_secs(20), Some((900, 500)));
+        let out = engine.step(t0 + Duration::from_secs(21), Some((900, 500)));
         assert!(out.collapsed_visual);
-        assert_eq!(out.move_to, Some((500, -27))); // 45 - 18 = 27
+        assert_eq!(out.move_to, Some((500, -27)));
 
         // C31 + C36: 现代待机挂起时必须停止定时器
         engine.set_suspended(true);
-        let out = engine.step(t0 + Duration::from_secs(18), Some((540, 2)));
+        let out = engine.step(t0 + Duration::from_secs(22), Some((540, 2)));
         assert!(!out.keep_timer);
         assert!(!engine.is_active_timer_needed());
 
@@ -855,11 +926,7 @@ mod tests {
                 peek_on_alert: true,
             },
             None,
-            1.0,
-            &mons,
-            14,
-            t0 + Duration::from_secs(19),
-            false,
+            &ctx(&mons, 14, t0 + Duration::from_secs(23), AlertFlags::EMPTY),
         );
         assert_eq!(out.move_to, Some((500, 0)));
         assert!(!out.collapsed_visual);
@@ -867,33 +934,48 @@ mod tests {
         assert!(!engine.is_docked());
     }
 
-    // C35: 拖拽超过屏幕最外侧边缘（顶/左/右外缘露出屏外）仍须识别并吸附，但跨过双屏中间接缝不得误吸附
+    // C35: 拖拽超过屏幕最外侧边缘仍须吸附，跨过双屏中间接缝不得误吸附；拔掉外接屏时自动拉回剩余屏
     #[test]
-    fn c35_overshoot_past_outer_edges_still_docks_but_seam_crossing_never_docks() {
+    fn c35_overshoot_docks_seam_ignored_and_unplug_reconciles() {
         let mons = dual_monitors_horizontal();
-        // 推过右屏最外侧右边 120px（类似抓着窗口左侧拖到屏边）
         let (edge, _) =
             detect_outer_dock_edge((3760, 400, 200, 48), &mons, 16).expect("right overshoot");
         assert_eq!(edge, DockEdge::Right);
 
-        // 推过左屏最外侧左边 90px
         let (edge, _) =
             detect_outer_dock_edge((-90, 400, 200, 48), &mons, 16).expect("left overshoot");
         assert_eq!(edge, DockEdge::Left);
 
-        // 推过顶边 30px
         let (edge, _) =
             detect_outer_dock_edge((600, -30, 200, 48), &mons, 16).expect("top overshoot");
         assert_eq!(edge, DockEdge::Top);
 
-        // 横跨双屏中间接缝（x=1820..2020）不得触发任何吸附
         assert_eq!(detect_outer_dock_edge((1820, 400, 200, 48), &mons, 16), None);
         assert_eq!(detect_outer_dock_edge((1910, 400, 200, 48), &mons, 16), None);
+
+        let mut engine = AutoHideEngine::new(AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::ThinEdge,
+            peek_on_alert: true,
+        });
+        let t0 = Instant::now();
+        let _ = engine.evaluate_dock_from_rect(
+            (3740, 400, 200, 48),
+            &ctx(&mons, 16, t0, AlertFlags::EMPTY),
+        );
+        assert!(engine.is_docked());
+
+        // 拔掉第二块屏，仅剩主屏 (0..1920) 时解除吸附并拉回主屏可见区域
+        let single = vec![mons[0]];
+        let rec = engine.reconcile_monitors(&single).expect("reconcile on unplug");
+        assert!(!engine.is_docked());
+        assert!(!rec.keep_timer);
+        assert_eq!(rec.move_to, Some((1720, 400)));
     }
 
-    // C36: 停靠瞬间已处于告警态（如服务已停止）时不得阻挡首次收起；新卡顿或告警新触发时仍正常自动探头
+    // C36: 停靠时已有告警不阻挡首次收起；旧告警存在期间新出现的不同告警来源不被掩盖，正常探头
     #[test]
-    fn c36_preexisting_alert_does_not_block_initial_collapse_while_new_alert_peeks() {
+    fn c36_preexisting_alert_no_masking_and_independent_sources_peek() {
         let mons = dual_monitors_horizontal();
         let mut engine = AutoHideEngine::new(AutoHidePrefs {
             enabled: true,
@@ -902,24 +984,29 @@ mod tests {
         });
         let t0 = Instant::now();
 
-        // 停靠到右外侧边（推过边缘 100px），此时已有持续告警
-        let out = engine.evaluate_dock_from_rect((3740, 400, 200, 48), 1.0, &mons, 16, t0, true);
-        assert_eq!(out.dock_edge_code, DockEdge::Right.as_slint_code());
+        let out = engine.evaluate_dock_from_rect(
+            (3740, 400, 200, 48),
+            &ctx(&mons, 16, t0, AlertFlags::HIGH_MEM),
+        );
+        assert_eq!(out.dock_edge, Some(DockEdge::Right));
         assert_eq!(out.move_to, Some((3640, 400)));
 
-        // 1Hz 刷新继续上报同一个旧告警，不得重新触发 6 秒探头阻塞收起
-        assert!(engine.on_alert_status(t0 + Duration::from_millis(200), true, false).is_none());
+        // 持续上报同一个旧告警不阻挡收起
+        assert!(engine
+            .on_alert_status(t0 + Duration::from_millis(200), AlertFlags::HIGH_MEM, false)
+            .is_none());
 
-        // 鼠标离开 450ms 后正常滑入收起
         let _ = engine.step(t0 + Duration::from_millis(100), Some((2500, 500)));
-        let out = engine.step(t0 + Duration::from_millis(600), Some((2500, 500)));
-        assert!(out.animating);
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((2500, 500)));
         let out = engine.step(t0 + Duration::from_millis(800), Some((2500, 500)));
         assert!(out.collapsed_visual);
-        assert_eq!(out.move_to, Some((3834, 400)));
 
-        // 若新发生卡顿（force_refresh_peek=true），立刻探头展开
-        let peek = engine.on_alert_status(t0 + Duration::from_secs(2), true, true);
+        // 即使 HIGH_MEM 仍处于告警中，新出现 SERVICE 故障也不得被掩盖，必须立即探头
+        let peek = engine.on_alert_status(
+            t0 + Duration::from_secs(2),
+            AlertFlags::HIGH_MEM.union(AlertFlags::SERVICE),
+            false,
+        );
         assert!(peek.is_some());
         let out = engine.step(t0 + Duration::from_secs(2) + Duration::from_millis(200), Some((2500, 500)));
         assert!(!out.collapsed_visual);

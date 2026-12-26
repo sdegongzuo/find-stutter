@@ -165,8 +165,8 @@ pub fn effective_layout_geometry(skin: &SkinConfig, mode: OverlayLayoutMode) -> 
             col_gap: 4.0,
             cell_pad_x: 1.0,
             badge_w: 20.0,
-            col1_permille: 205,
-            col2_permille: 205,
+            col1_permille: 215,
+            col2_permille: 215,
             show_today_col: false,
             single_row: true,
             cpu_label: "C",
@@ -241,19 +241,30 @@ impl OverlayState {
         }
     }
 
-    // C36: 检测当前是否处于高 CPU / 内存告警，供贴边隐藏异常探头使用
-    pub fn has_high_resource_alert(&self) -> bool {
-        self.last_summary.as_ref().is_some_and(|s| {
-            (s.cpu_usage_percent.is_finite() && s.cpu_usage_percent >= CPU_WARNING_PERCENT)
-                || (s.mem_usage_percent.is_finite() && s.mem_usage_percent >= MEM_WARNING_PERCENT)
-        })
+    // C36: 按来源位图返回当前活跃告警（新卡顿、高 CPU、高内存、服务异常/暂停），供贴边隐藏按源探头与恢复缩回
+    pub fn active_alert_flags(&self, now: Instant) -> crate::autohide::AlertFlags {
+        use crate::autohide::AlertFlags;
+        let mut flags = AlertFlags::EMPTY;
+        if self.is_stutter_alert_active(now) {
+            flags = flags.union(AlertFlags::STUTTER);
+        }
+        if self.should_show_alert_bar() {
+            flags = flags.union(AlertFlags::SERVICE);
+        }
+        if let Some(s) = &self.last_summary {
+            if s.cpu_usage_percent.is_finite() && s.cpu_usage_percent >= CPU_WARNING_PERCENT {
+                flags = flags.union(AlertFlags::HIGH_CPU);
+            }
+            if s.mem_usage_percent.is_finite() && s.mem_usage_percent >= MEM_WARNING_PERCENT {
+                flags = flags.union(AlertFlags::HIGH_MEM);
+            }
+        }
+        flags
     }
 
     // C36: 当前是否存在需要向用户探头提醒的异常（新卡顿、高资源负载或服务异常/暂停）
     pub fn has_alert_for_peek(&self, now: Instant) -> bool {
-        self.is_stutter_alert_active(now)
-            || self.should_show_alert_bar()
-            || self.has_high_resource_alert()
+        self.active_alert_flags(now).any()
     }
 
     pub fn update_from_poll(&mut self, poll: &crate::reader::PollResult) {
@@ -729,7 +740,6 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
         apply_skin(
             ui,
             skin,
-            state.layout_mode,
             &geom,
             text_color,
             label_color,
@@ -750,18 +760,15 @@ pub fn apply_metrics(ui: &crate::Overlay, state: &mut OverlayState) {
     );
 }
 
-#[expect(clippy::too_many_arguments)]
 fn apply_skin(
     ui: &crate::Overlay,
     skin: &SkinConfig,
-    layout_mode: OverlayLayoutMode,
     geom: &LayoutGeometry,
     text_color: Color,
     label_color: Color,
     up_arrow_active: Color,
     down_arrow_active: Color,
 ) {
-    ui.set_layout_mode(layout_mode.as_index());
     ui.set_skin_width(geom.width);
     ui.set_skin_height(geom.height);
     ui.set_outer_border_width(skin.outer_border_width.max(0.0));

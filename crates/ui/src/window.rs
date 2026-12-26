@@ -584,18 +584,8 @@ pub fn snap_to_work_area(win: &slint::Window, threshold_logical: f32) -> bool {
         mi.rcWork
     };
 
-    let mut nx = snap_axis(x, w, work.left, work.right, threshold);
-    let mut ny = snap_axis(y, h, work.top, work.bottom, threshold);
-    // C35: 普通吸附模式下，推过屏幕最外侧边缘时也拉回贴边（双屏内侧接缝不阻拦跨屏拖拽）
-    let monitors = all_monitor_rects();
-    if let Some((edge, mon)) = crate::autohide::detect_outer_dock_edge((x, y, w, h), &monitors, threshold) {
-        match edge {
-            crate::autohide::DockEdge::Top if ny < mon.work.1 => ny = mon.work.1,
-            crate::autohide::DockEdge::Left if nx < mon.work.0 => nx = mon.work.0,
-            crate::autohide::DockEdge::Right if nx + w > mon.work.2 => nx = (mon.work.2 - w).max(mon.work.0),
-            _ => {}
-        }
-    }
+    let nx = snap_axis(x, w, work.left, work.right, threshold);
+    let ny = snap_axis(y, h, work.top, work.bottom, threshold);
     if nx == x && ny == y {
         return false;
     }
@@ -1389,14 +1379,18 @@ pub fn show_context_menu(
         );
 
 
-        let (win_x, win_y) = native_rect(window.window())
-            .map(|(x, y, _, _)| (x, y))
-            .unwrap_or_else(|| {
-                let pos = window.window().position();
-                (pos.x, pos.y)
-            });
-        let screen_x = win_x + (x_logical * scale).round() as i32;
-        let screen_y = win_y + (y_logical * scale).round() as i32;
+        let (screen_x, screen_y) = cursor_screen_px().unwrap_or_else(|| {
+            let (win_x, win_y) = native_rect(window.window())
+                .map(|(x, y, _, _)| (x, y))
+                .unwrap_or_else(|| {
+                    let pos = window.window().position();
+                    (pos.x, pos.y)
+                });
+            (
+                win_x + (x_logical * scale).round() as i32,
+                win_y + (y_logical * scale).round() as i32,
+            )
+        });
 
         let cmd = TrackPopupMenu(
             hmenu,
