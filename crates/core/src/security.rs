@@ -1190,7 +1190,7 @@ mod win {
         Ok(())
     }
 
-    fn verify_existing_target_files_for_acl(db_path: &Path, dir: &Path) -> anyhow::Result<()> {
+    pub fn verify_existing_target_files_for_acl(db_path: &Path, dir: &Path) -> anyhow::Result<()> {
         for file in std::iter::once(db_path.to_path_buf())
             .chain(db_sidecars(db_path))
             .chain(std::iter::once(dir.join("service_prefs.json")))
@@ -1553,7 +1553,7 @@ mod win {
         if rights.is_empty() || !rights.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
-        let sid = ipc_owner_sid(db_path)?;
+        let sid = read_service_owner_sid(db_path).ok()??;
         Some(scoped_sddl_for_sid(&sid, rights))
     }
 

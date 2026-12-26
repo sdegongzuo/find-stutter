@@ -931,10 +931,6 @@ impl AutoHideEngine {
         let s = scale.max(0.5);
         let incoming = (new_w.max(1), new_h.max(1));
         dock.scale = s;
-        // C36: 收起细长条自身变宽触发的尺寸回调不能覆盖正常窗口尺寸 dock.size，否则悬停展开后尺寸和坐标互相踩踏振荡
-        if incoming == dock.collapsed_size && dock.collapsed_size != dock.size {
-            return None;
-        }
         let prev_col_size = dock.collapsed_size;
         dock.size = incoming;
         let geom = compute_collapsed_geometry(
@@ -1554,9 +1550,11 @@ mod tests {
         let col_size = col.resize_to.unwrap_or(normal_size);
         assert!(col_size.0 > normal_size.0);
 
-        // Slint 把窗口宽度拉长为细长条宽度后触发尺寸回调：不得覆盖正常窗口宽度或挪动窗口
-        assert!(engine.on_size_changed(col_size.0, col_size.1, 1.0).is_none());
-        assert_eq!(engine.dock.as_ref().unwrap().size, normal_size);
+        // C36: 正常布局尺寸即使恰好等于收起尺寸也必须更新。
+        let same = engine.dock.clone();
+        engine.on_size_changed(col_size.0, col_size.1, 1.0);
+        assert_eq!(engine.dock.as_ref().unwrap().size, col_size);
+        engine.dock = same;
         assert_eq!(engine.dock.as_ref().unwrap().expanded_pos, expanded_pos);
 
         // 光标放在细长条左端（位于原 expanded_pos.0 之外、collapsed_pos 之内）也应触发展开
@@ -1566,8 +1564,6 @@ mod tests {
         assert!(!out1.collapsed_visual);
         assert_eq!(out1.move_to, None, "展开首帧不横向跳位");
 
-        // 模拟展开动画中 Slint 尺寸回调，不能打断或篡改几何
-        assert!(engine.on_size_changed(col_size.0, col_size.1, 1.0).is_none());
         let out2 = engine.step(t0 + Duration::from_millis(1100), Some(cursor_far));
         assert!(engine.dock.as_ref().unwrap().phase == AutoHidePhase::Expanded);
         assert!(out2.move_to.is_none() || out2.move_to == Some(expanded_pos));

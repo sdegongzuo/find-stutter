@@ -151,7 +151,7 @@ fn parse_heartbeat_ms(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok()
 }
 
-const HEARTBEAT_MAX_AGE_MS: i64 = 30_000;
+const HEARTBEAT_MAX_AGE_MS: i64 = 90_000;
 
 fn heartbeat_is_fresh_for_pid(
     row_pid: i64,
@@ -166,7 +166,7 @@ fn heartbeat_is_fresh_for_pid(
     }
     let hb_ms = parse_heartbeat_ms(timestamp)?;
     // C28: 心跳不仅要属于当前实例，还要新鲜（服务循环长期卡死时旧心跳不算健康运行）。
-    // 30s 容差远大于正常 1s tick；S0 唤醒后循环立即恢复 touch_heartbeat。
+    // C28: 允许正常 60s 落盘周期和调度延迟。
     if now_ms - hb_ms <= HEARTBEAT_MAX_AGE_MS && hb_ms - now_ms <= HEARTBEAT_CLOCK_TOLERANCE_MS * 120 {
         Some(hb_ms)
     } else {
@@ -468,7 +468,9 @@ mod tests {
         assert!(heartbeat_matches_instance(1234, "inst", 2, &ts_now, 1234, now - 60_000, now));
         let ts_old = chrono::DateTime::from_timestamp_millis(now - 600_000).unwrap().to_rfc3339();
         assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_old, 1234, now - 3_600_000, now));
-        let ts_stale = chrono::DateTime::from_timestamp_millis(now - 31_000).unwrap().to_rfc3339();
+        let regular = chrono::DateTime::from_timestamp_millis(now - 60_000).unwrap().to_rfc3339();
+        assert!(heartbeat_matches_instance(1234, "inst", 2, &regular, 1234, now - 120_000, now));
+        let ts_stale = chrono::DateTime::from_timestamp_millis(now - 91_000).unwrap().to_rfc3339();
         assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_stale, 1234, now - 3_600_000, now));
         let ts_future = chrono::DateTime::from_timestamp_millis(now + 120_000).unwrap().to_rfc3339();
         assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_future, 1234, now - 3_600_000, now));

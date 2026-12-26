@@ -494,7 +494,7 @@ mod win {
             }
         }
         Ok((owner_sid, AclSummary {
-            dacl_present: present.as_bool(),
+            dacl_present: present.as_bool() && !dacl.is_null(),
             dacl_protected,
             aces,
         }))
@@ -574,6 +574,9 @@ mod win {
             create_directory_protected(&base, PROTECTED_BACKUP_DIR_SDDL)?;
             verify_data_dir_trusted(&base, true)?;
         }
+        find_stutter_core::security::verify_existing_target_files_for_acl(
+            &find_stutter_core::security::default_db_path(), &base,
+        )?;
         Ok(base)
     }
 
@@ -806,20 +809,13 @@ mod win {
         let old_exe = info.executable_path;
         old_exe_acl_trusted(&old_exe)?;
         let launch_strs: Vec<String> = info.launch_arguments.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        if let Some(db_arg) = extract_db_arg_from_args(&launch_strs) {
-            anyhow::ensure!(
-                find_stutter_core::security::paths_eq_ci(Path::new(&db_arg), &fixed_db),
-                "旧 SCM --db 指向非固定库 {}（固定库为 {}）",
-                db_arg,
-                fixed_db.display()
-            );
-        } else {
-            // 无 --db 时必须是我们的 service-scm 入口（进入 dispatcher 强制固定库）
-            anyhow::ensure!(
-                launch_strs.iter().any(|a| a == "service-scm"),
-                "旧 SCM 命令行既无固定库 --db 也非 service-scm 入口，无法保证只访问固定库"
-            );
-        }
+        anyhow::ensure!(launch_strs == ["service-scm"], "旧 SCM 参数不符合固定库协议");
+        anyhow::ensure!(info.service_type == ServiceType::OWN_PROCESS
+            && meta.account_name.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("LocalSystem")),
+            "旧服务身份不符合安全基线");
+        let proof = find_stutter_core::security::program_data_dir().join("verified-service-v1.sha256");
+        verify_backup_file_trusted(&proof)?;
+        anyhow::ensure!(std::fs::read_to_string(proof)? == meta.old_exe_sha256, "旧服务未通过本安全基线验证");
         find_stutter_core::service_check::check_service_db_compatible(&fixed_db)?;
         Ok(old_exe)
     }
@@ -928,40 +924,36 @@ mod win {
                 if test_fail_hook("FIND_STUTTER_TEST_FAIL_ROLLBACK") {
                     anyhow::bail!("测试注入回滚 change_config 故障 (FIND_STUTTER_TEST_FAIL_ROLLBACK=1)");
                 }
+                let mut trial = build_restored_service_info(&meta)?;
+                trial.start_type = ServiceStartType::OnDemand;
+                svc.change_config(&trial)?;
+                verify_restored_scm_config(svc, &trial)?;
+                if meta.was_running {
+                    svc.start(&[] as &[&str]).map_err(|e| {
+                        anyhow::anyhow!("回滚步骤 d 启动旧服务失败：{e}；备份保留在 {}", backup_dir.display())
+                    })?;
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        match find_stutter_core::service_check::verify_service_running(&old_exe, target_db) {
+                            Ok(_) => break,
+                            Err(e) if Instant::now() >= deadline => {
+                                anyhow::bail!("回滚后旧服务未通过运行验证（{e}）；备份保留在 {}", backup_dir.display());
+                            }
+                            Err(_) => {}
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
                 svc.change_config(&restored_info)?;
+                verify_restored_scm_config(svc, &restored_info)?;
                 ensure_failure_recovery(svc);
                 Ok(())
             })();
             if let Err(e) = change_res {
-                anyhow::bail!(
-                    "回滚步骤 c 失败：旧 EXE 已恢复到 {}，但旧 SCM 配置恢复失败（{e:#}）；备份保留在 {}，请手动 sc config 恢复或处理后备份再恢复",
-                    target_exe.display(),
-                    backup_dir.display()
-                );
-            }
-            verify_restored_scm_config(svc, &restored_info).map_err(|e| {
-                anyhow::anyhow!(
-                    "回滚后 SCM 配置核对失败（{e:#}）；服务未重新启动，备份保留在 {}",
-                    backup_dir.display()
-                )
-            })?;
-
-            // d) 安全底线通过后才允许拉起旧服务并验证。
-            if meta.was_running {
-                svc.start(&[] as &[&str]).map_err(|e| {
-                    anyhow::anyhow!("回滚步骤 d 启动旧服务失败：{e}；备份保留在 {}", backup_dir.display())
-                })?;
-                let deadline = Instant::now() + Duration::from_secs(30);
-                loop {
-                    match find_stutter_core::service_check::verify_service_running(&old_exe, target_db) {
-                        Ok(_) => break,
-                        Err(e) if Instant::now() >= deadline => {
-                            anyhow::bail!("回滚后旧服务未通过运行验证（{e}）；备份保留在 {}", backup_dir.display());
-                        }
-                        Err(_) => {}
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                }
+                let disable = svc.change_config(&disabled).map_err(anyhow::Error::from)
+                    .and_then(|_| verify_restored_scm_config(svc, &disabled));
+                let stop = stop_service_and_wait(svc, Duration::from_secs(20));
+                anyhow::bail!("回滚验证失败 {e:#}；禁用结果 {disable:?}，停止结果 {stop:?}，保留备份 {}", backup_dir.display());
             }
             drop(existing_svc);
             std::fs::remove_dir_all(backup_dir)?;
@@ -996,6 +988,9 @@ mod win {
         );
         anyhow::ensure!(cfg.start_type == expected.start_type, "SCM StartType 恢复不一致");
         anyhow::ensure!(cfg.service_type == expected.service_type, "SCM ServiceType 恢复不一致");
+        anyhow::ensure!(cfg.error_control == expected.error_control, "SCM ErrorControl 恢复不一致");
+        let account = |value: &Option<OsString>| value.as_deref().unwrap_or_else(|| std::ffi::OsStr::new("LocalSystem")).to_ascii_lowercase();
+        anyhow::ensure!(account(&cfg.account_name) == account(&expected.account_name), "SCM 账户恢复不一致");
         anyhow::ensure!(cfg.dependencies == expected.dependencies, "SCM Dependencies 恢复不一致");
         Ok(())
     }
@@ -1281,19 +1276,13 @@ mod win {
             return Err(anyhow::anyhow!("准备受保护固定库目录失败（未停服、未替换 EXE/SCM）: {e:#}"));
         }
 
-        // 备份完整落盘且库目录就绪后才停旧服务并确认 Stopped（未停成功不进入替换）。
-        if let Some(svc) = existing.as_ref()
-            && let Err(e) = stop_service_and_wait(svc, Duration::from_secs(25))
-        {
-            if let Err(re) = std::fs::remove_dir_all(&backup_dir) {
-                log::warn!("停服失败后清理 stage=backup 备份目录失败 {}: {re}", backup_dir.display());
-            }
-            return Err(anyhow::anyhow!("旧服务未停止，无法安全升级（未替换 EXE/SCM）: {e:#}"));
-        }
-
         let info = build_new_service_info(&exe_path, launch_args);
         let outcome: anyhow::Result<Option<PathBuf>> = (|| {
+            // C1: 停服也会改变运行状态，先持久化恢复意图。
             write_stage(&backup_dir, STAGE_REPLACE_EXE)?;
+            if let Some(svc) = existing.as_ref() {
+                stop_service_and_wait(svc, Duration::from_secs(25))?;
+            }
             crate::refresh_service_copy()?;
 
             write_stage(&backup_dir, STAGE_CONFIG)?;
@@ -1357,6 +1346,9 @@ mod win {
                         backup_dir.display()
                     )
                 })?;
+                // C1: 仅记录本安装器完整验证过的固定服务副本，供下次回滚核验。
+                let proof = find_stutter_core::security::program_data_dir().join("verified-service-v1.sha256");
+                atomic_write_file(&proof, sha256_hex_file(&exe_path)?.as_bytes())?;
                 if let Err(e) = std::fs::remove_dir_all(&backup_dir) {
                     log::warn!("升级已验证成功，但清理本次安装备份目录 {} 失败: {e}", backup_dir.display());
                 }

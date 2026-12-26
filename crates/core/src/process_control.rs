@@ -1440,7 +1440,7 @@ fn user_pipe_sddl_for_sid(sid: &str) -> Vec<u16> {
     wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})"))
 }
 
-// C1: 临时 launch 文件随 helper 退出自动删除，避免凭据长期残留磁盘。
+// C1: 由发起方在握手结束后清理临时 launch 文件，避免凭据长期残留磁盘。
 #[cfg(windows)]
 struct LaunchFileCleanup(Option<std::path::PathBuf>);
 
@@ -1456,7 +1456,6 @@ impl Drop for LaunchFileCleanup {
 #[cfg(windows)]
 struct HelperServerLaunch {
     record: HelperLaunchRecord,
-    file_path: std::path::PathBuf,
     gui_proc: OwnedHandle,
 }
 
@@ -1489,7 +1488,6 @@ fn serve_helper_pipe_inner(
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    let _launch_cleanup = LaunchFileCleanup(launch.as_ref().map(|l| l.file_path.clone()));
     enable_debug_privilege();
 
     let expected_token = launch.as_ref().map(|l| l.record.launch_token.clone());
@@ -2029,6 +2027,7 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
     };
     let file_path = dir.join(format!("helper-launch-{token}.json"));
     let launch_h = create_launch_file(&file_path, &record, &gui_sid).ok_or(KillStatus::Error)?;
+    let _cleanup = LaunchFileCleanup(Some(file_path.clone()));
     let launch_guard = OwnedHandle(launch_h);
 
     let params = wide(&format!(
@@ -2063,7 +2062,6 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
 
     if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
         drop(launch_guard);
-        let _ = std::fs::remove_file(&file_path);
         let code = e.code().0;
         if code == 1223 || code == 0x800704C7u32 as i32 {
             return Err(KillStatus::UacDenied);
@@ -2073,7 +2071,6 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
 
     if info.hProcess.is_invalid() {
         drop(launch_guard);
-        let _ = std::fs::remove_file(&file_path);
         return Err(KillStatus::Error);
     }
     // C1 / C3: ShellExecuteExW 返回的 hProcess 由 OwnedHandle 持有，写回失败时用于立即终止未绑定 helper。
@@ -2086,7 +2083,6 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
         terminate_unbound_helper(helper_proc.0);
         drop(helper_proc);
         drop(launch_guard);
-        let _ = std::fs::remove_file(&file_path);
         return Err(KillStatus::Error);
     };
     record.helper_pid = helper_pid;
@@ -2095,7 +2091,6 @@ fn spawn_elevated_helper(pipe_name: &str) -> Result<(), KillStatus> {
         terminate_unbound_helper(helper_proc.0);
         drop(helper_proc);
         drop(launch_guard);
-        let _ = std::fs::remove_file(&file_path);
         return Err(KillStatus::Error);
     }
     drop(helper_proc);
@@ -3067,11 +3062,9 @@ pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
         }
     };
     let Some(token_arg) = launch_token_arg else {
-        let _ = std::fs::remove_file(&launch_path);
         return true;
     };
     let Some((record, gui_proc)) = load_validated_launch_record(&launch_path, &token_arg, &pipe_name, parent_pid) else {
-        let _ = std::fs::remove_file(&launch_path);
         return true;
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -3079,7 +3072,7 @@ pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
         &pipe_name,
         Some(record.gui_pid),
         stop,
-        Some(HelperServerLaunch { record, file_path: launch_path, gui_proc }),
+        Some(HelperServerLaunch { record, gui_proc }),
     );
     true
 }
@@ -3643,7 +3636,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = stop.clone();
         let pipe_srv = pipe.clone();
-        let fp_srv = file_path.clone();
+        let cleanup = LaunchFileCleanup(Some(file_path.clone()));
         let gui_h = open_process_with_access(
             std::process::id(),
             windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION.0,
@@ -3657,7 +3650,7 @@ mod tests {
                 &pipe_srv,
                 Some(std::process::id()),
                 stop_srv,
-                Some(HelperServerLaunch { record, file_path: fp_srv, gui_proc }),
+                Some(HelperServerLaunch { record, gui_proc }),
             );
         });
         std::thread::sleep(Duration::from_millis(200));
@@ -3696,7 +3689,9 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = wake_pipe_for_shutdown(&pipe);
         handle.join().expect("server thread join");
-        assert!(!file_path.exists(), "helper 退出后 launch 文件应被清理");
+        assert!(file_path.exists());
+        drop(cleanup);
+        assert!(!file_path.exists());
     }
 
     #[test]
