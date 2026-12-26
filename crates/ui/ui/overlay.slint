@@ -132,11 +132,66 @@ export component Overlay inherits Window {
     in property <bool> show-today-col: true;
     in property <bool> single-row: false;
 
-    // C35, C36: 贴边自动隐藏视觉状态（0=无, 1=顶, 2=左, 3=右；style: 0=细触发边, 1=半露精简数值）
+    // C35, C36: 贴边自动隐藏视觉状态（0=无, 1=顶, 2=左, 3=右；style: 0=细触发边, 1=半露精简数值；peek-layout: 0=细长条, 1=紧凑块）
     in property <int> autohide-dock-edge: 0;
     in property <bool> autohide-collapsed: false;
     in property <int> autohide-style: 0;
+    in property <int> autohide-peek-layout: 0;
+    in property <bool> autohide-peek-show-cpu: true;
+    in property <bool> autohide-peek-show-mem: true;
+    in property <bool> autohide-peek-show-net: false;
+    in property <bool> autohide-peek-show-traffic: false;
     in property <bool> autohide-alert-glow: false;
+
+    // C36: 半露精简数值自适应几何（与 autohide.rs 同源像素公式一致，支持「细长条」与「紧凑块」双形态）
+    property <bool> peek-is-slim: root.autohide-peek-layout == 0;
+    property <bool> peek-has-cm: root.autohide-peek-show-cpu || root.autohide-peek-show-mem;
+    property <int> peek-items: (root.autohide-peek-show-cpu ? 1 : 0)
+        + (root.autohide-peek-show-mem ? 1 : 0)
+        + (root.autohide-peek-show-traffic ? 1 : 0)
+        + (root.autohide-peek-show-net ? 1 : 0);
+    property <int> peek-groups: (root.peek-has-cm ? 1 : 0)
+        + (root.autohide-peek-show-traffic ? 1 : 0)
+        + (root.autohide-peek-show-net ? 1 : 0);
+    property <length> slim-top-raw-w:
+        16px
+        + (root.autohide-peek-show-cpu ? 40px : 0px)
+        + (root.autohide-peek-show-mem ? 42px : 0px)
+        + (root.autohide-peek-show-traffic ? 92px : 0px)
+        + (root.autohide-peek-show-net ? 104px : 0px)
+        + (root.peek-items > 1 ? 12px * (root.peek-items - 1) : 0px);
+    property <length> slim-top-w:
+        (root.autohide-peek-show-cpu && root.autohide-peek-show-mem && !root.autohide-peek-show-traffic && !root.autohide-peek-show-net)
+            ? 118px
+            : (root.peek-items == 1
+                ? (root.autohide-peek-show-net ? max(124px, root.slim-top-raw-w)
+                    : (root.autohide-peek-show-traffic ? max(114px, root.slim-top-raw-w) : max(76px, root.slim-top-raw-w)))
+                : max(76px, root.slim-top-raw-w));
+    property <length> slim-side-w:
+        root.autohide-peek-show-net ? 50px
+        : (root.autohide-peek-show-traffic ? 48px : 34px);
+    property <length> slim-side-h:
+        root.peek-groups >= 3 ? 122px
+        : (root.peek-groups == 2 ? 84px
+            : (root.peek-has-cm ? 0px : 46px));
+    property <bool> peek-top-two-row: !root.peek-is-slim && root.peek-groups >= 3;
+    property <length> peek-top-h: min(root.normal-height, root.peek-top-two-row ? 28px : 18px);
+    property <length> compact-side-target-w:
+        (root.peek-groups == 1 && root.peek-has-cm) ? 34px
+        : (6px
+            + (root.peek-has-cm ? 30px : 0px)
+            + (root.autohide-peek-show-traffic ? 44px : 0px)
+            + (root.autohide-peek-show-net ? 52px : 0px)
+            + (root.peek-groups > 1 ? 5px * (root.peek-groups - 1) : 0px));
+    property <length> peek-side-w: root.peek-is-slim
+        ? min(root.width, root.slim-side-w)
+        : min(root.width, root.compact-side-target-w);
+    property <bool> collapsed-slim-top:
+        root.autohide-collapsed && root.autohide-style == 1 && root.peek-is-slim && root.autohide-dock-edge == 1;
+    property <bool> collapsed-slim-side:
+        root.autohide-collapsed && root.autohide-style == 1 && root.peek-is-slim && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3);
+    out property <float> peek-top-fit: top-peek-pill.fit;
+    out property <float> peek-side-fit: side-peek-pill.fit;
 
     property <length> badge-font-size: root.single-row
         ? (root.event-count-num >= 100 ? 10px : 11.5px)
@@ -147,7 +202,9 @@ export component Overlay inherits Window {
             ? min(1.0, max(0.0, (root.badge-w - 4px) / badge-measure.preferred-width))
             : 1.0;
     out property <length> card-width: root.skin-width - (root.show-event-badge ? 0px : root.badge-w + root.col-gap);
-    width: root.card-width + root.outer-border-width * 2;
+    property <length> normal-width: root.card-width + root.outer-border-width * 2;
+    property <length> normal-height: root.top-cap-height + root.outer-border-width * 2 + (root.show-alert-bar ? root.skin-height + 18px : root.skin-height);
+    width: root.collapsed-slim-top ? max(root.normal-width, root.slim-top-w) : root.normal-width;
     // C26 + C27 + C34: 两行模式下按固定比例分配列宽，隐藏徽标只收起右侧占位
     property <int> two-row-gaps: root.show-today-col
         ? (root.show-event-badge ? 3 : 2)
@@ -189,10 +246,10 @@ export component Overlay inherits Window {
                 min(min(today-up-cell.fit, today-down-cell.fit), min(live-send-cell.fit, live-recv-cell.fit))
             )
             : min(min(cpu-cell.fit, mem-cell.fit), min(live-send-cell.fit, live-recv-cell.fit)));
-    height: root.top-cap-height + root.outer-border-width * 2 + (root.show-alert-bar ? root.skin-height + 18px : root.skin-height);
+    height: root.collapsed-slim-side ? max(root.normal-height, root.slim-side-h) : root.normal-height;
     callback layout-resized(length, length);
-    changed width => { root.layout-resized(self.width, self.height); }
-    changed height => { root.layout-resized(self.width, self.height); }
+    changed normal-width => { root.layout-resized(self.normal-width, self.normal-height); }
+    changed normal-height => { root.layout-resized(self.normal-width, self.normal-height); }
     always-on-top: true;
     title: "find-stutter";
     icon: @image-url("../assets/find-stutter.svg");
@@ -271,6 +328,12 @@ export component Overlay inherits Window {
     in property <string> net-recv-label: "↓";
     in property <string> net-recv-value: "--";
     in property <string> net-recv-unit: "";
+    in property <string> peek-net-send-text: "--";
+    in property <string> peek-net-recv-text: "--";
+    in property <string> peek-net-send-short: "--";
+    in property <string> peek-net-recv-short: "--";
+    in property <string> peek-traffic-up-text: "--";
+    in property <string> peek-traffic-down-text: "--";
 
     in property <string> net-today-up-value: "--";
     in property <string> net-today-up-unit: "";
@@ -910,7 +973,7 @@ export component Overlay inherits Window {
         }
     }
 
-    // C36: 贴边收起态专属触发条 / 半露精简数值条（贴合露出边缘，不出现被裁断的半截文字）
+    // C36: 贴边收起态专属触发条 / 半露精简数值条（贴合露出边缘，支持自由勾选 CPU/内存/实时网速/今日流量）
     if root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 0 : Rectangle {
         x: max(12px, parent.width * 0.14);
         y: parent.height - 6px;
@@ -922,45 +985,350 @@ export component Overlay inherits Window {
         background: root.autohide-alert-glow ? root.flash-border : root.uplink-arrow-color.with-alpha(0.72);
     }
 
-    if root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 1 : Rectangle {
-        x: max(8px, (parent.width - min(parent.width - 16px, 118px)) / 2);
-        y: parent.height - 18px;
-        width: min(parent.width - 16px, 118px);
-        height: 18px;
-        border-radius: 8px;
+    top-peek-pill := Rectangle {
+        visible: root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 1;
+        property <bool> compact-top: !root.peek-is-slim && !root.peek-top-two-row && root.peek-groups >= 2 && parent.width < 168px;
+        property <length> compact-target-w: root.peek-top-two-row
+            ? min(parent.width - 4px, 198px)
+            : ((!root.autohide-peek-show-traffic && !root.autohide-peek-show-net)
+                ? (root.autohide-peek-show-cpu && root.autohide-peek-show-mem
+                    ? min(parent.width - 16px, 118px)
+                    : min(parent.width - 16px, 76px))
+                : (root.peek-groups == 1
+                    ? min(parent.width - 12px, 132px)
+                    : min(parent.width - 4px, 226px)));
+        property <length> pill-w: root.peek-is-slim
+            ? min(parent.width, root.slim-top-w)
+            : max(48px, self.compact-target-w);
+        x: root.peek-is-slim
+            ? max(0px, (parent.width - self.pill-w) / 2)
+            : max(2px, (parent.width - self.pill-w) / 2);
+        y: parent.height - root.peek-top-h;
+        width: self.pill-w;
+        height: root.peek-top-h;
+        border-radius: root.peek-top-two-row ? 9px : 8px;
         border-width: 1px;
         border-color: root.autohide-alert-glow ? root.flash-border : (root.outer-border-width > 0px ? root.outer-border-color : root.skin-border-color);
         background: root.autohide-alert-glow
             ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
             : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
 
-        HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            spacing: 6px;
+        property <length> base-1r-size: self.compact-top ? 10px : 11px;
+        property <length> base-2r-size: root.single-row ? 9px : 10px;
+        property <string> s-cpu: root.autohide-peek-show-cpu ? ((self.compact-top ? "C" : "C ") + root.cpu-value + root.cpu-unit) : "";
+        property <string> s-mem: root.autohide-peek-show-mem ? ((self.compact-top ? "M" : "M ") + root.mem-value + root.mem-unit) : "";
+        property <string> s-net-up: self.compact-top ? root.peek-net-send-short : root.peek-net-send-text;
+        property <string> s-net-dn: self.compact-top ? root.peek-net-recv-short : root.peek-net-recv-text;
+        property <bool> dot-cm: root.autohide-peek-show-cpu && root.autohide-peek-show-mem && !self.compact-top;
+        property <bool> dot-tr: root.peek-has-cm && root.autohide-peek-show-traffic && !self.compact-top;
+        property <bool> dot-net: (root.peek-has-cm || root.autohide-peek-show-traffic) && root.autohide-peek-show-net && !self.compact-top;
+
+        // C26 + C36: 量测单行/双行自然宽度，放不下时平滑缩字而不出现省略号或裁断
+        top-1r-measure := Text {
+            y: -40px;
+            color: transparent;
+            font-size: parent.base-1r-size;
+            font-weight: 700;
+            text: parent.s-cpu
+                + (parent.dot-cm ? " · " : (root.autohide-peek-show-cpu && root.autohide-peek-show-mem ? " " : ""))
+                + parent.s-mem
+                + (parent.dot-tr ? " · " : (root.peek-has-cm && root.autohide-peek-show-traffic ? " " : ""))
+                + (root.autohide-peek-show-traffic ? ("↑" + root.peek-traffic-up-text + " ↓" + root.peek-traffic-down-text) : "")
+                + (parent.dot-net ? " · " : ((root.peek-has-cm || root.autohide-peek-show-traffic) && root.autohide-peek-show-net ? " " : ""))
+                + (root.autohide-peek-show-net ? ("↑" + parent.s-net-up + " ↓" + parent.s-net-dn) : "");
+        }
+
+        top-2r-r1-measure := Text {
+            y: -40px;
+            color: transparent;
+            font-size: parent.base-2r-size;
+            font-weight: 700;
+            text: (root.autohide-peek-show-cpu
+                ? ("C " + root.cpu-value + root.cpu-unit + " · ")
+                : ("M " + root.mem-value + root.mem-unit + " · "))
+                + "↑" + root.peek-traffic-up-text + " · ↑" + root.peek-net-send-text;
+        }
+
+        top-2r-r2-measure := Text {
+            y: -40px;
+            color: transparent;
+            font-size: parent.base-2r-size;
+            font-weight: 700;
+            text: (root.autohide-peek-show-cpu && root.autohide-peek-show-mem
+                ? ("M " + root.mem-value + root.mem-unit + " · ")
+                : "")
+                + "↓" + root.peek-traffic-down-text + " · ↓" + root.peek-net-recv-text;
+        }
+
+        property <length> pad-x: self.compact-top ? 5px : 7px;
+        property <length> natural-w: root.peek-top-two-row
+            ? (max(top-2r-r1-measure.preferred-width, top-2r-r2-measure.preferred-width) + 12px)
+            : (top-1r-measure.preferred-width + (root.peek-groups >= 2 ? 10px : 4px));
+        out property <float> fit:
+            self.width > self.pad-x * 2 && self.natural-w > 0px
+                ? min(1.0, max(0.60, (self.width - self.pad-x * 2) / self.natural-w))
+                : 1.0;
+
+        if !root.peek-top-two-row : HorizontalLayout {
+            padding-left: top-peek-pill.pad-x;
+            padding-right: top-peek-pill.pad-x;
+            spacing: top-peek-pill.compact-top ? 3px : (root.peek-groups >= 2 ? 4px : 6px);
             alignment: center;
 
-            Text {
-                text: "C " + root.cpu-value + root.cpu-unit;
+            if root.autohide-peek-show-cpu : Text {
+                text: top-peek-pill.s-cpu;
                 color: root.cpu-color;
-                font-size: 11px;
+                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
                 font-weight: 700;
                 vertical-alignment: center;
             }
 
-            Text {
+            if top-peek-pill.dot-cm : Text {
                 text: "·";
                 color: root.label-color;
-                font-size: 11px;
+                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
                 vertical-alignment: center;
             }
 
-            Text {
-                text: "M " + root.mem-value + root.mem-unit;
+            if root.autohide-peek-show-mem : Text {
+                text: top-peek-pill.s-mem;
                 color: root.mem-color;
-                font-size: 11px;
+                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
                 font-weight: 700;
                 vertical-alignment: center;
+            }
+
+            if top-peek-pill.dot-tr : Text {
+                text: "·";
+                color: root.label-color;
+                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                vertical-alignment: center;
+            }
+
+            if root.autohide-peek-show-traffic : HorizontalLayout {
+                spacing: top-peek-pill.compact-top ? 2px : 4px;
+                alignment: center;
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.uplink-arrow-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.peek-traffic-up-text;
+                        color: root.net-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.downlink-arrow-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.peek-traffic-down-text;
+                        color: root.net-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if top-peek-pill.dot-net : Text {
+                text: "·";
+                color: root.label-color;
+                font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                vertical-alignment: center;
+            }
+
+            if root.autohide-peek-show-net : HorizontalLayout {
+                spacing: top-peek-pill.compact-top ? 2px : 4px;
+                alignment: center;
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.net-send-arrow-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: top-peek-pill.s-net-up;
+                        color: root.net-send-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.net-recv-arrow-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: top-peek-pill.s-net-dn;
+                        color: root.net-recv-color;
+                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if root.peek-top-two-row : VerticalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            padding-top: root.single-row ? 1px : 2px;
+            padding-bottom: root.single-row ? 1px : 2px;
+            spacing: 0px;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                Text {
+                    text: root.autohide-peek-show-cpu
+                        ? ("C " + root.cpu-value + root.cpu-unit)
+                        : ("M " + root.mem-value + root.mem-unit);
+                    color: root.autohide-peek-show-cpu ? root.cpu-color : root.mem-color;
+                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "·";
+                    color: root.label-color;
+                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.uplink-arrow-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.peek-traffic-up-text;
+                        color: root.net-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "·";
+                    color: root.label-color;
+                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.net-send-arrow-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.peek-net-send-text;
+                        color: root.net-send-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: "M " + root.mem-value + root.mem-unit;
+                    color: root.mem-color;
+                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: "·";
+                    color: root.label-color;
+                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.downlink-arrow-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.peek-traffic-down-text;
+                        color: root.net-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "·";
+                    color: root.label-color;
+                    font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.net-recv-arrow-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.peek-net-recv-text;
+                        color: root.net-recv-color;
+                        font-size: top-peek-pill.base-2r-size * top-peek-pill.fit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
             }
         }
     }
@@ -977,11 +1345,20 @@ export component Overlay inherits Window {
         background: root.autohide-alert-glow ? root.flash-border : root.uplink-arrow-color.with-alpha(0.72);
     }
 
-    if root.autohide-collapsed && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3) && root.autohide-style == 1 : Rectangle {
-        x: root.autohide-dock-edge == 2 ? (parent.width - 34px) : 0px;
-        y: root.top-cap-height;
-        width: 34px;
-        height: max(22px, parent.height - root.top-cap-height);
+    side-peek-pill := Rectangle {
+        visible: root.autohide-collapsed && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3) && root.autohide-style == 1;
+        property <bool> slim-use-normal-h: root.peek-is-slim && root.peek-groups == 1 && root.peek-has-cm;
+        property <length> pill-h: root.peek-is-slim
+            ? (self.slim-use-normal-h
+                ? max(22px, root.normal-height - root.top-cap-height)
+                : min(parent.height, root.slim-side-h))
+            : max(22px, root.normal-height - root.top-cap-height);
+        x: root.autohide-dock-edge == 2 ? (parent.width - root.peek-side-w) : 0px;
+        y: (root.peek-is-slim && !self.slim-use-normal-h)
+            ? max(0px, (parent.height - self.pill-h) / 2)
+            : root.top-cap-height;
+        width: root.peek-side-w;
+        height: self.pill-h;
         border-radius: 8px;
         border-width: 1px;
         border-color: root.autohide-alert-glow ? root.flash-border : (root.outer-border-width > 0px ? root.outer-border-color : root.skin-border-color);
@@ -989,26 +1366,352 @@ export component Overlay inherits Window {
             ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
             : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
 
-        VerticalLayout {
-            padding-top: root.single-row ? 1px : 2px;
-            padding-bottom: root.single-row ? 1px : 2px;
+        property <length> base-fs: root.peek-is-slim
+            ? ((self.slim-use-normal-h && root.single-row) ? 8.5px : 9.5px)
+            : (root.single-row ? 8.5px : (root.peek-groups > 1 ? 9.5px : 10px));
+        property <length> pad-x: (root.peek-groups == 1 && root.peek-has-cm) ? 2px : 3px;
+
+        // C26 + C36: 测量各启用列/行自然宽度，保证两种排布形态均不裁断
+        side-cm1-m := Text { y: -40px; color: transparent; font-size: parent.base-fs; font-weight: 700; text: root.cpu-value + root.cpu-unit; }
+        side-cm2-m := Text { y: -40px; color: transparent; font-size: parent.base-fs; font-weight: 700; text: root.mem-value + root.mem-unit; }
+        side-tr1-m := Text { y: -40px; color: transparent; font-size: parent.base-fs; font-weight: 700; text: "↑" + root.peek-traffic-up-text; }
+        side-tr2-m := Text { y: -40px; color: transparent; font-size: parent.base-fs; font-weight: 700; text: "↓" + root.peek-traffic-down-text; }
+        side-net1-m := Text { y: -40px; color: transparent; font-size: parent.base-fs; font-weight: 700; text: "↑" + root.peek-net-send-text; }
+        side-net2-m := Text { y: -40px; color: transparent; font-size: parent.base-fs; font-weight: 700; text: "↓" + root.peek-net-recv-text; }
+
+        property <length> cm-nat: root.peek-has-cm ? max(side-cm1-m.preferred-width, side-cm2-m.preferred-width) : 0px;
+        property <length> tr-nat: root.autohide-peek-show-traffic ? max(side-tr1-m.preferred-width, side-tr2-m.preferred-width) : 0px;
+        property <length> net-nat: root.autohide-peek-show-net ? max(side-net1-m.preferred-width, side-net2-m.preferred-width) : 0px;
+        property <length> div-total: root.peek-groups > 1 ? 5px * (root.peek-groups - 1) : 0px;
+        property <length> nat-total: root.peek-is-slim
+            ? (max(self.cm-nat, max(self.tr-nat, self.net-nat)) + 2px)
+            : (self.cm-nat + self.tr-nat + self.net-nat + self.div-total + 2px);
+        out property <float> fit:
+            self.width > self.pad-x * 2 && self.nat-total > 0px
+                ? min(1.0, max(0.65, (self.width - self.pad-x * 2) / self.nat-total))
+                : 1.0;
+
+        // C36: 细长条形态（左/右边纵向排布，窄宽紧贴屏边，组间以细横线分隔）
+        if root.peek-is-slim : VerticalLayout {
+            padding-left: side-peek-pill.pad-x;
+            padding-right: side-peek-pill.pad-x;
+            padding-top: (side-peek-pill.slim-use-normal-h && root.single-row) ? 1px : 3px;
+            padding-bottom: (side-peek-pill.slim-use-normal-h && root.single-row) ? 1px : 3px;
             alignment: center;
             spacing: 0px;
 
-            Text {
-                text: root.cpu-value + root.cpu-unit;
-                color: root.cpu-color;
-                font-size: root.single-row ? 8.5px : 10px;
-                font-weight: 700;
-                horizontal-alignment: center;
+            if root.peek-has-cm : VerticalLayout {
+                alignment: center;
+                spacing: 0px;
+
+                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: root.cpu-value + root.cpu-unit;
+                    color: root.cpu-color;
+                    font-size: (side-peek-pill.slim-use-normal-h && root.single-row ? 8.5px : 10px) * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: root.mem-value + root.mem-unit;
+                    color: root.mem-color;
+                    font-size: (side-peek-pill.slim-use-normal-h && root.single-row ? 8.5px : 10px) * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                if root.autohide-peek-show-cpu && !root.autohide-peek-show-mem : Text {
+                    text: "C";
+                    color: root.label-color;
+                    font-size: 8.5px * side-peek-pill.fit;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                if root.autohide-peek-show-cpu && !root.autohide-peek-show-mem : Text {
+                    text: root.cpu-value + root.cpu-unit;
+                    color: root.cpu-color;
+                    font-size: 10px * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                if !root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: "M";
+                    color: root.label-color;
+                    font-size: 8.5px * side-peek-pill.fit;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                if !root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: root.mem-value + root.mem-unit;
+                    color: root.mem-color;
+                    font-size: 10px * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
             }
 
-            Text {
-                text: root.mem-value + root.mem-unit;
-                color: root.mem-color;
-                font-size: root.single-row ? 8.5px : 10px;
-                font-weight: 700;
-                horizontal-alignment: center;
+            if root.peek-has-cm && (root.autohide-peek-show-traffic || root.autohide-peek-show-net) : Rectangle {
+                height: 6px;
+                background: transparent;
+
+                Rectangle {
+                    x: parent.width * 0.14;
+                    y: 2.5px;
+                    width: parent.width * 0.72;
+                    height: 1px;
+                    background: root.divider-color;
+                }
+            }
+
+            if root.autohide-peek-show-traffic : VerticalLayout {
+                alignment: center;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.uplink-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-traffic-up-text;
+                        color: root.net-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.downlink-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-traffic-down-text;
+                        color: root.net-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+            }
+
+            if root.autohide-peek-show-traffic && root.autohide-peek-show-net : Rectangle {
+                height: 6px;
+                background: transparent;
+
+                Rectangle {
+                    x: parent.width * 0.14;
+                    y: 2.5px;
+                    width: parent.width * 0.72;
+                    height: 1px;
+                    background: root.divider-color;
+                }
+            }
+
+            if root.autohide-peek-show-net : VerticalLayout {
+                alignment: center;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.net-send-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-net-send-text;
+                        color: root.net-send-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.net-recv-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-net-recv-text;
+                        color: root.net-recv-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+            }
+        }
+
+        // C36: 紧凑块形态（左/右边横向分列，保持原窗高度）
+        if !root.peek-is-slim : HorizontalLayout {
+            padding-left: side-peek-pill.pad-x;
+            padding-right: side-peek-pill.pad-x;
+            padding-top: root.single-row ? 1px : 2px;
+            padding-bottom: root.single-row ? 1px : 2px;
+            spacing: 2px;
+
+            if root.peek-has-cm : VerticalLayout {
+                horizontal-stretch: 30;
+                alignment: center;
+                spacing: 0px;
+
+                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: root.cpu-value + root.cpu-unit;
+                    color: root.cpu-color;
+                    font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                if root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: root.mem-value + root.mem-unit;
+                    color: root.mem-color;
+                    font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                if root.autohide-peek-show-cpu && !root.autohide-peek-show-mem : Text {
+                    text: "C";
+                    color: root.label-color;
+                    font-size: side-peek-pill.base-fs * side-peek-pill.fit * 0.85;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                if root.autohide-peek-show-cpu && !root.autohide-peek-show-mem : Text {
+                    text: root.cpu-value + root.cpu-unit;
+                    color: root.cpu-color;
+                    font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                if !root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: "M";
+                    color: root.label-color;
+                    font-size: side-peek-pill.base-fs * side-peek-pill.fit * 0.85;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                if !root.autohide-peek-show-cpu && root.autohide-peek-show-mem : Text {
+                    text: root.mem-value + root.mem-unit;
+                    color: root.mem-color;
+                    font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+            }
+
+            if root.peek-has-cm && (root.autohide-peek-show-traffic || root.autohide-peek-show-net) : VerticalLayout {
+                width: 1px;
+                padding-top: root.single-row ? 2px : 5px;
+                padding-bottom: root.single-row ? 2px : 5px;
+                Rectangle {
+                    width: 1px;
+                    background: root.divider-color;
+                }
+            }
+
+            if root.autohide-peek-show-traffic : VerticalLayout {
+                horizontal-stretch: 44;
+                alignment: center;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.uplink-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-traffic-up-text;
+                        color: root.net-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.downlink-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-traffic-down-text;
+                        color: root.net-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+            }
+
+            if root.autohide-peek-show-traffic && root.autohide-peek-show-net : VerticalLayout {
+                width: 1px;
+                padding-top: root.single-row ? 2px : 5px;
+                padding-bottom: root.single-row ? 2px : 5px;
+                Rectangle {
+                    width: 1px;
+                    background: root.divider-color;
+                }
+            }
+
+            if root.autohide-peek-show-net : VerticalLayout {
+                horizontal-stretch: 52;
+                alignment: center;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↑";
+                        color: root.net-send-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-net-send-text;
+                        color: root.net-send-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    Text {
+                        text: "↓";
+                        color: root.net-recv-arrow-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.peek-net-recv-text;
+                        color: root.net-recv-color;
+                        font-size: side-peek-pill.base-fs * side-peek-pill.fit;
+                        font-weight: 700;
+                    }
+                }
             }
         }
     }
@@ -5926,12 +6629,19 @@ export component Settings inherits Window {
     in-out property <int> overlay-layout: 0;
     in-out property <bool> autohide-enabled: false;
     in-out property <int> autohide-style: 0;
+    in-out property <int> autohide-peek-layout: 0;
+    in-out property <bool> autohide-peek-show-cpu: true;
+    in-out property <bool> autohide-peek-show-mem: true;
+    in-out property <bool> autohide-peek-show-net: false;
+    in-out property <bool> autohide-peek-show-traffic: false;
     in-out property <bool> autohide-peek-on-alert: true;
 
     callback theme-picked(string);
     callback overlay-layout-picked(int);
     callback autohide-enabled-toggled(bool);
     callback autohide-style-picked(int);
+    callback autohide-peek-layout-picked(int);
+    callback autohide-peek-item-toggled(int, bool);
     callback autohide-peek-toggled(bool);
     callback probe-enabled-toggled(bool);
     callback probe-ac-only-toggled(bool);
@@ -6427,7 +7137,7 @@ export component Settings inherits Window {
                                     }
 
                                     Text {
-                                        text: "选择收进边缘后只留细微触发条，还是半露紧凑的 CPU/内存数值";
+                                        text: "选择收进边缘后只留细微触发条，还是半露紧凑的实时数值";
                                         color: #667085;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -6496,6 +7206,182 @@ export component Settings inherits Window {
                                                     vertical-alignment: center;
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            // C36: 半露排布形态（细长条 / 紧凑块）
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "半露排布形态";
+                                        color: (root.autohide-enabled && root.autohide-style == 1) ? #18202c : #98a2b3;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: root.autohide-peek-layout == 0
+                                            ? "细长条：顶边 18px 单行横条、侧边窄宽竖条，最省工作区"
+                                            : "紧凑块：在悬浮窗原宽/高内折行或分列展示多项指标";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 176px;
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: #eef2f6;
+                                        opacity: (root.autohide-enabled && root.autohide-style == 1) ? 1.0 : 0.55;
+
+                                        HorizontalLayout {
+                                            padding: 2px;
+                                            spacing: 2px;
+
+                                            Rectangle {
+                                                border-radius: 4px;
+                                                background: root.autohide-peek-layout == 0 ? #ffffff : transparent;
+
+                                                TouchArea {
+                                                    enabled: root.autohide-enabled && root.autohide-style == 1;
+                                                    mouse-cursor: (root.autohide-enabled && root.autohide-style == 1) ? pointer : default;
+                                                    clicked => {
+                                                        root.autohide-peek-layout = 0;
+                                                        root.autohide-peek-layout-picked(0);
+                                                    }
+                                                }
+
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: "细长条";
+                                                    color: root.autohide-peek-layout == 0 ? #18202c : #667085;
+                                                    font-size: 11.5px;
+                                                    font-weight: root.autohide-peek-layout == 0 ? 700 : 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                border-radius: 4px;
+                                                background: root.autohide-peek-layout == 1 ? #ffffff : transparent;
+
+                                                TouchArea {
+                                                    enabled: root.autohide-enabled && root.autohide-style == 1;
+                                                    mouse-cursor: (root.autohide-enabled && root.autohide-style == 1) ? pointer : default;
+                                                    clicked => {
+                                                        root.autohide-peek-layout = 1;
+                                                        root.autohide-peek-layout-picked(1);
+                                                    }
+                                                }
+
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: "紧凑块";
+                                                    color: root.autohide-peek-layout == 1 ? #18202c : #667085;
+                                                    font-size: 11.5px;
+                                                    font-weight: root.autohide-peek-layout == 1 ? 700 : 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            // C36: 半露数值内容自由多选（CPU / 内存 / 实时网速 / 今日流量，至少保留一项）
+                            VerticalLayout {
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "半露显示内容";
+                                        color: (root.autohide-enabled && root.autohide-style == 1) ? #18202c : #98a2b3;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: "自由勾选收起后半露显示的指标（至少保留一项）";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    opacity: (root.autohide-enabled && root.autohide-style == 1) ? 1.0 : 0.55;
+
+                                    for opt in [
+                                        { id: 0, label: "CPU", on: root.autohide-peek-show-cpu },
+                                        { id: 1, label: "内存", on: root.autohide-peek-show-mem },
+                                        { id: 2, label: "实时网速", on: root.autohide-peek-show-net },
+                                        { id: 3, label: "今日流量", on: root.autohide-peek-show-traffic },
+                                    ] : Rectangle {
+                                        height: 28px;
+                                        horizontal-stretch: 1;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: opt.on ? #1668dc : #e5e9f0;
+                                        background: opt.on ? #e8f2ff : #f8fafc;
+
+                                        TouchArea {
+                                            enabled: root.autohide-enabled && root.autohide-style == 1;
+                                            mouse-cursor: (root.autohide-enabled && root.autohide-style == 1) ? pointer : default;
+                                            clicked => {
+                                                let count = (root.autohide-peek-show-cpu ? 1 : 0)
+                                                    + (root.autohide-peek-show-mem ? 1 : 0)
+                                                    + (root.autohide-peek-show-net ? 1 : 0)
+                                                    + (root.autohide-peek-show-traffic ? 1 : 0);
+                                                if (opt.on && count <= 1) {
+                                                    return;
+                                                }
+                                                let next = !opt.on;
+                                                if (opt.id == 0) { root.autohide-peek-show-cpu = next; }
+                                                if (opt.id == 1) { root.autohide-peek-show-mem = next; }
+                                                if (opt.id == 2) { root.autohide-peek-show-net = next; }
+                                                if (opt.id == 3) { root.autohide-peek-show-traffic = next; }
+                                                root.autohide-peek-item-toggled(opt.id, next);
+                                            }
+                                        }
+
+                                        Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: (opt.on ? "✓ " : "") + opt.label;
+                                            color: opt.on ? #1668dc : #475467;
+                                            font-size: 11.5px;
+                                            font-weight: opt.on ? 700 : 500;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
                                         }
                                     }
                                 }

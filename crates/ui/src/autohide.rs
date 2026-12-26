@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::skin::{AutoHidePrefs, AutoHideStyle};
+use crate::skin::{AutoHidePeekLayout, AutoHidePrefs, AutoHideStyle};
 
 pub const COLLAPSE_DELAY: Duration = Duration::from_millis(450);
 pub const ANIM_DURATION: Duration = Duration::from_millis(130);
@@ -92,8 +92,10 @@ pub struct DockSession {
     pub edge: DockEdge,
     pub work: (i32, i32, i32, i32),
     pub expanded_pos: (i32, i32),
+    pub slide_in_target: (i32, i32),
     pub collapsed_pos: (i32, i32),
     pub size: (i32, i32),
+    pub collapsed_size: (i32, i32),
     pub scale: f32,
     pub phase: AutoHidePhase,
     pub current_pos: (i32, i32),
@@ -105,10 +107,11 @@ pub struct DockSession {
     pub peeking_alerts: AlertFlags,
 }
 
-// C31, C35, C36: 单步状态机输出（坐标更新、收起态视觉、吸附边及定时器开关）
+// C31, C35, C36: 单步状态机输出（坐标/尺寸更新、收起态视觉、吸附边及定时器开关）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepOutput {
     pub move_to: Option<(i32, i32)>,
+    pub resize_to: Option<(i32, i32)>,
     pub collapsed_visual: bool,
     pub dock_edge: Option<DockEdge>,
     pub animating: bool,
@@ -124,14 +127,189 @@ impl StepOutput {
     }
 }
 
-// C36: 不同收起样式在不同边缘露出的逻辑像素厚度（与 overlay.slint 视觉条宽度一致，左右半露 34px 以完整容纳 100%）
-pub fn exposed_logical_px(edge: DockEdge, style: AutoHideStyle) -> f32 {
-    match style {
+// C36: 细长条形态下顶边单行胶囊的逻辑宽度（高度恒定 18px，按勾选指标横向延展）
+pub fn slim_top_logical_width(prefs: AutoHidePrefs) -> f32 {
+    let p = prefs.normalized();
+    if p.peek_show_cpu && p.peek_show_mem && !p.peek_show_traffic && !p.peek_show_net {
+        return 118.0;
+    }
+    let items = (p.peek_show_cpu as usize)
+        + (p.peek_show_mem as usize)
+        + (p.peek_show_traffic as usize)
+        + (p.peek_show_net as usize);
+    let mut w = 16.0;
+    if p.peek_show_cpu {
+        w += 40.0;
+    }
+    if p.peek_show_mem {
+        w += 42.0;
+    }
+    if p.peek_show_traffic {
+        w += 92.0;
+    }
+    if p.peek_show_net {
+        w += 104.0;
+    }
+    if items > 1 {
+        w += 12.0 * (items - 1) as f32;
+    }
+    if items == 1 {
+        if p.peek_show_net {
+            return w.max(124.0);
+        }
+        if p.peek_show_traffic {
+            return w.max(114.0);
+        }
+        return w.max(76.0);
+    }
+    w.max(76.0)
+}
+
+// C36: 细长条形态下左右侧边竖条的露出逻辑宽度（仅 CPU/内存 34px，含流量 48px，含网速 50px）
+pub fn slim_side_logical_width(prefs: AutoHidePrefs) -> f32 {
+    let p = prefs.normalized();
+    if p.peek_show_net {
+        50.0
+    } else if p.peek_show_traffic {
+        48.0
+    } else {
+        34.0
+    }
+}
+
+// C36: 细长条形态下左右侧边竖条的逻辑高度（仅 CPU/内存沿用原窗高，多组纵向延展）
+pub fn slim_side_logical_height(prefs: AutoHidePrefs) -> f32 {
+    let p = prefs.normalized();
+    let groups = p.peek_group_count();
+    if groups >= 3 {
+        122.0
+    } else if groups == 2 {
+        84.0
+    } else if p.peek_has_cpu_or_mem() {
+        0.0
+    } else {
+        46.0
+    }
+}
+
+// C36: 紧凑块形态下左/右外侧边露出的逻辑像素宽度（多组横向分列，仅 CPU/内存时保持 34px）
+pub fn compact_side_logical_width(prefs: AutoHidePrefs) -> f32 {
+    let p = prefs.normalized();
+    let has_cm = p.peek_has_cpu_or_mem();
+    let cols = p.peek_group_count();
+    if cols == 1 && has_cm {
+        return 34.0;
+    }
+    let mut w = 6.0;
+    if has_cm {
+        w += 30.0;
+    }
+    if p.peek_show_traffic {
+        w += 44.0;
+    }
+    if p.peek_show_net {
+        w += 52.0;
+    }
+    if cols > 1 {
+        w += 5.0 * (cols - 1) as f32;
+    }
+    w
+}
+
+// C36: 紧凑块形态下顶边露出的逻辑像素高度（1-2 组单行 18px，三组全选排两行 28px）
+pub fn compact_top_logical_height(prefs: AutoHidePrefs) -> f32 {
+    let p = prefs.normalized();
+    if p.peek_group_count() >= 3 {
+        28.0
+    } else {
+        18.0
+    }
+}
+
+// C36: 不同收起样式与排布形态在不同边缘露出的逻辑像素厚度（与 overlay.slint 视觉条尺寸严格一致）
+pub fn exposed_logical_px(edge: DockEdge, prefs: AutoHidePrefs) -> f32 {
+    match prefs.style {
         AutoHideStyle::ThinEdge => 6.0,
-        AutoHideStyle::PeekMetrics => match edge {
-            DockEdge::Top => 18.0,
-            DockEdge::Left | DockEdge::Right => 34.0,
+        AutoHideStyle::PeekMetrics => match prefs.peek_layout {
+            AutoHidePeekLayout::SlimStrip => match edge {
+                DockEdge::Top => 18.0,
+                DockEdge::Left | DockEdge::Right => slim_side_logical_width(prefs),
+            },
+            AutoHidePeekLayout::CompactBlock => match edge {
+                DockEdge::Top => compact_top_logical_height(prefs),
+                DockEdge::Left | DockEdge::Right => compact_side_logical_width(prefs),
+            },
         },
+    }
+}
+
+// C36: 吸附会话的展开位置、滑入终点（正常尺寸）及收起态最终位置/尺寸
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CollapsedGeometry {
+    expanded_pos: (i32, i32),
+    slide_in_target: (i32, i32),
+    collapsed_pos: (i32, i32),
+    collapsed_size: (i32, i32),
+}
+
+// C35, C36: 窗口位置更新与可选的原子尺寸调整
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub pos: (i32, i32),
+    pub size: Option<(i32, i32)>,
+}
+
+// C36: 计算吸附后的展开位置、滑入终点（正常尺寸）及收起态最终位置/尺寸（细长条沿贴边方向居中延展）
+fn compute_collapsed_geometry(
+    edge: DockEdge,
+    anchor: (i32, i32),
+    normal_size: (i32, i32),
+    work: (i32, i32, i32, i32),
+    prefs: AutoHidePrefs,
+    scale: f32,
+) -> CollapsedGeometry {
+    let s = scale.max(0.5);
+    let exposed = (exposed_logical_px(edge, prefs) * s).round() as i32;
+    let (w, h) = (normal_size.0.max(1), normal_size.1.max(1));
+    let (exp, slide_in) = compute_dock_positions(edge, (anchor.0, anchor.1, w, h), work, exposed);
+
+    if prefs.style == AutoHideStyle::PeekMetrics
+        && prefs.peek_layout == AutoHidePeekLayout::SlimStrip
+    {
+        let (wl, wt, wr, wb) = work;
+        let work_w = (wr - wl).max(1);
+        let work_h = (wb - wt).max(1);
+        match edge {
+            DockEdge::Top => {
+                let target_w = (slim_top_logical_width(prefs) * s).round() as i32;
+                let cw = w.max(target_w).min(work_w);
+                let cx = (exp.0 + (w - cw) / 2).clamp(wl, (wr - cw).max(wl));
+                return CollapsedGeometry {
+                    expanded_pos: exp,
+                    slide_in_target: slide_in,
+                    collapsed_pos: (cx, slide_in.1),
+                    collapsed_size: (cw, h),
+                };
+            }
+            DockEdge::Left | DockEdge::Right => {
+                let target_h = (slim_side_logical_height(prefs) * s).round() as i32;
+                let ch = h.max(target_h).min(work_h);
+                let cy = (exp.1 + (h - ch) / 2).clamp(wt, (wb - ch).max(wt));
+                return CollapsedGeometry {
+                    expanded_pos: exp,
+                    slide_in_target: slide_in,
+                    collapsed_pos: (slide_in.0, cy),
+                    collapsed_size: (w, ch),
+                };
+            }
+        }
+    }
+
+    CollapsedGeometry {
+        expanded_pos: exp,
+        slide_in_target: slide_in,
+        collapsed_pos: slide_in,
+        collapsed_size: (w, h),
     }
 }
 
@@ -376,7 +554,7 @@ pub struct AutoHideEngine {
 impl AutoHideEngine {
     pub fn new(prefs: AutoHidePrefs) -> Self {
         Self {
-            prefs,
+            prefs: prefs.normalized(),
             dock: None,
             dragging: false,
             menu_open: false,
@@ -418,32 +596,45 @@ impl AutoHideEngine {
         }
     }
 
-    pub fn set_menu_open(&mut self, open: bool, now: Instant) -> Option<(i32, i32)> {
+    pub fn set_menu_open(&mut self, open: bool, now: Instant) -> Option<WindowPlacement> {
         self.menu_open = open;
         if open && let Some(dock) = &mut self.dock {
             dock.leave_since = None;
             if dock.phase != AutoHidePhase::Expanded {
+                let was_collapsed = dock.phase == AutoHidePhase::Collapsed;
                 dock.phase = AutoHidePhase::Expanded;
                 dock.current_pos = dock.expanded_pos;
                 dock.anim_start = now;
-                return Some(dock.expanded_pos);
+                let size =
+                    (was_collapsed && dock.collapsed_size != dock.size).then_some(dock.size);
+                return Some(WindowPlacement {
+                    pos: dock.expanded_pos,
+                    size,
+                });
             }
         }
         None
     }
 
-    // C35, C36: 更新偏好（关闭时立即展开并解除吸附；切换样式时同步更新收起与滑动目标坐标）
+    // C35, C36: 更新偏好（关闭时立即展开并解除吸附；切换样式或形态时同步更新收起位置与尺寸）
     pub fn set_prefs(
         &mut self,
         prefs: AutoHidePrefs,
         current_win: Option<(i32, i32, i32, i32)>,
         ctx: &DockContext<'_>,
     ) -> StepOutput {
+        let prefs = prefs.normalized();
         self.prefs = prefs;
         if !prefs.enabled {
-            let move_to = self.dock.take().map(|d| d.expanded_pos);
+            let taken = self.dock.take();
+            let move_to = taken.as_ref().map(|d| d.expanded_pos);
+            let resize_to = taken
+                .as_ref()
+                .filter(|d| d.phase == AutoHidePhase::Collapsed && d.collapsed_size != d.size)
+                .map(|d| d.size);
             return StepOutput {
                 move_to,
+                resize_to,
                 collapsed_visual: false,
                 dock_edge: None,
                 animating: false,
@@ -452,24 +643,29 @@ impl AutoHideEngine {
         }
 
         if let Some(dock) = &mut self.dock {
-            let exposed = (exposed_logical_px(dock.edge, prefs.style) * dock.scale).round() as i32;
-            let (exp, col) = compute_dock_positions(
+            let prev_col_size = dock.collapsed_size;
+            let geom = compute_collapsed_geometry(
                 dock.edge,
-                (dock.expanded_pos.0, dock.expanded_pos.1, dock.size.0, dock.size.1),
+                dock.expanded_pos,
+                dock.size,
                 dock.work,
-                exposed,
+                prefs,
+                dock.scale,
             );
-            dock.expanded_pos = exp;
-            dock.collapsed_pos = col;
+            dock.expanded_pos = geom.expanded_pos;
+            dock.slide_in_target = geom.slide_in_target;
+            dock.collapsed_pos = geom.collapsed_pos;
+            dock.collapsed_size = geom.collapsed_size;
             if dock.phase == AutoHidePhase::SlidingIn {
-                dock.anim_to = col;
+                dock.anim_to = geom.slide_in_target;
             } else if dock.phase == AutoHidePhase::SlidingOut {
-                dock.anim_to = exp;
+                dock.anim_to = geom.expanded_pos;
             }
             if dock.phase == AutoHidePhase::Collapsed {
-                dock.current_pos = col;
+                dock.current_pos = geom.collapsed_pos;
                 return StepOutput {
-                    move_to: Some(col),
+                    move_to: Some(geom.collapsed_pos),
+                    resize_to: (geom.collapsed_size != prev_col_size).then_some(geom.collapsed_size),
                     collapsed_visual: true,
                     dock_edge: Some(dock.edge),
                     animating: false,
@@ -478,6 +674,7 @@ impl AutoHideEngine {
             }
             return StepOutput {
                 move_to: None,
+                resize_to: None,
                 collapsed_visual: false,
                 dock_edge: Some(dock.edge),
                 animating: matches!(
@@ -494,6 +691,7 @@ impl AutoHideEngine {
 
         StepOutput {
             move_to: None,
+            resize_to: None,
             collapsed_visual: false,
             dock_edge: None,
             animating: false,
@@ -512,6 +710,7 @@ impl AutoHideEngine {
             self.dock = None;
             return StepOutput {
                 move_to: None,
+                resize_to: None,
                 collapsed_visual: false,
                 dock_edge: None,
                 animating: false,
@@ -523,6 +722,7 @@ impl AutoHideEngine {
             self.dock = None;
             return StepOutput {
                 move_to: None,
+                resize_to: None,
                 collapsed_visual: false,
                 dock_edge: None,
                 animating: false,
@@ -531,10 +731,17 @@ impl AutoHideEngine {
         };
 
         let s = ctx.scale.max(0.5);
-        let exposed = (exposed_logical_px(edge, self.prefs.style) * s).round() as i32;
-        let (expanded_pos, collapsed_pos) = compute_dock_positions(edge, win, mon.work, exposed);
-        let moved = if expanded_pos != (win.0, win.1) {
-            Some(expanded_pos)
+        let normal_size = (win.2.max(1), win.3.max(1));
+        let geom = compute_collapsed_geometry(
+            edge,
+            (win.0, win.1),
+            normal_size,
+            mon.work,
+            self.prefs,
+            s,
+        );
+        let moved = if geom.expanded_pos != (win.0, win.1) {
+            Some(geom.expanded_pos)
         } else {
             None
         };
@@ -542,15 +749,17 @@ impl AutoHideEngine {
         self.dock = Some(DockSession {
             edge,
             work: mon.work,
-            expanded_pos,
-            collapsed_pos,
-            size: (win.2.max(1), win.3.max(1)),
+            expanded_pos: geom.expanded_pos,
+            slide_in_target: geom.slide_in_target,
+            collapsed_pos: geom.collapsed_pos,
+            size: normal_size,
+            collapsed_size: geom.collapsed_size,
             scale: s,
             phase: AutoHidePhase::Expanded,
-            current_pos: expanded_pos,
+            current_pos: geom.expanded_pos,
             anim_start: ctx.now,
-            anim_from: expanded_pos,
-            anim_to: expanded_pos,
+            anim_from: geom.expanded_pos,
+            anim_to: geom.expanded_pos,
             leave_since: None,
             // C36: 停靠瞬间已存在的旧告警不阻挡首次收起，仅对停靠后新触发的来源自动探头
             last_alerts: ctx.initial_alerts,
@@ -559,6 +768,7 @@ impl AutoHideEngine {
 
         StepOutput {
             move_to: moved,
+            resize_to: None,
             collapsed_visual: false,
             dock_edge: Some(edge),
             animating: false,
@@ -578,8 +788,12 @@ impl AutoHideEngine {
         let (wl, wt, wr, wb) = monitors[target_idx].work;
         let nx = old.expanded_pos.0.clamp(wl, (wr - old.size.0).max(wl));
         let ny = old.expanded_pos.1.clamp(wt, (wb - old.size.1).max(wt));
+        let resize_to =
+            (old.phase == AutoHidePhase::Collapsed && old.collapsed_size != old.size)
+                .then_some(old.size);
         Some(StepOutput {
             move_to: Some((nx, ny)),
+            resize_to,
             collapsed_visual: false,
             dock_edge: None,
             animating: false,
@@ -587,35 +801,47 @@ impl AutoHideEngine {
         })
     }
 
-    // C34 + C35: 布局模式或告警条引起尺寸变化时，同步更新已吸附会话的展开/收起目标坐标
-    pub fn on_size_changed(&mut self, new_w: i32, new_h: i32, scale: f32) -> Option<(i32, i32)> {
+    // C34 + C35: 布局模式或告警条引起正常尺寸变化时，同步更新已吸附会话的展开/收起目标坐标与收起尺寸
+    pub fn on_size_changed(
+        &mut self,
+        new_w: i32,
+        new_h: i32,
+        scale: f32,
+    ) -> Option<WindowPlacement> {
         let dock = self.dock.as_mut()?;
         let s = scale.max(0.5);
+        let prev_col_size = dock.collapsed_size;
         dock.scale = s;
         dock.size = (new_w.max(1), new_h.max(1));
-        let exposed = (exposed_logical_px(dock.edge, self.prefs.style) * s).round() as i32;
-        let (exp, col) = compute_dock_positions(
+        let geom = compute_collapsed_geometry(
             dock.edge,
-            (dock.expanded_pos.0, dock.expanded_pos.1, dock.size.0, dock.size.1),
+            dock.expanded_pos,
+            dock.size,
             dock.work,
-            exposed,
+            self.prefs,
+            s,
         );
-        dock.expanded_pos = exp;
-        dock.collapsed_pos = col;
-        let target = match dock.phase {
-            AutoHidePhase::Collapsed => col,
+        dock.expanded_pos = geom.expanded_pos;
+        dock.slide_in_target = geom.slide_in_target;
+        dock.collapsed_pos = geom.collapsed_pos;
+        dock.collapsed_size = geom.collapsed_size;
+        let (pos, size) = match dock.phase {
+            AutoHidePhase::Collapsed => (
+                geom.collapsed_pos,
+                (geom.collapsed_size != prev_col_size).then_some(geom.collapsed_size),
+            ),
             AutoHidePhase::SlidingIn => {
-                dock.anim_to = col;
+                dock.anim_to = geom.slide_in_target;
                 return None;
             }
             AutoHidePhase::SlidingOut => {
-                dock.anim_to = exp;
+                dock.anim_to = geom.expanded_pos;
                 return None;
             }
-            AutoHidePhase::Expanded => exp,
+            AutoHidePhase::Expanded => (geom.expanded_pos, None),
         };
-        dock.current_pos = target;
-        Some(target)
+        dock.current_pos = pos;
+        Some(WindowPlacement { pos, size })
     }
 
     // C36: 按来源追踪告警（新卡顿、高 CPU/内存、服务异常）：新触发来源立即滑出展示，待对应异常恢复后自动缩回
@@ -640,14 +866,28 @@ impl AutoHideEngine {
 
         if newly_raised.any() {
             dock.leave_since = None;
+            let mut move_to = None;
+            let mut resize_to = None;
             if matches!(dock.phase, AutoHidePhase::Collapsed | AutoHidePhase::SlidingIn) {
+                let was_collapsed = dock.phase == AutoHidePhase::Collapsed;
                 dock.phase = AutoHidePhase::SlidingOut;
                 dock.anim_start = now;
-                dock.anim_from = dock.current_pos;
+                if was_collapsed {
+                    dock.anim_from = dock.slide_in_target;
+                    dock.current_pos = dock.slide_in_target;
+                    if dock.collapsed_size != dock.size || dock.collapsed_pos != dock.slide_in_target
+                    {
+                        move_to = Some(dock.slide_in_target);
+                        resize_to = (dock.collapsed_size != dock.size).then_some(dock.size);
+                    }
+                } else {
+                    dock.anim_from = dock.current_pos;
+                }
                 dock.anim_to = dock.expanded_pos;
             }
             return Some(StepOutput {
-                move_to: None,
+                move_to,
+                resize_to,
                 collapsed_visual: false,
                 dock_edge: Some(dock.edge),
                 animating: dock.phase == AutoHidePhase::SlidingOut,
@@ -662,6 +902,7 @@ impl AutoHideEngine {
         if !self.prefs.enabled || self.suspended {
             return StepOutput {
                 move_to: None,
+                resize_to: None,
                 collapsed_visual: self.is_collapsed_visual(),
                 dock_edge: self.dock_edge(),
                 animating: false,
@@ -672,6 +913,7 @@ impl AutoHideEngine {
         let Some(dock) = &mut self.dock else {
             return StepOutput {
                 move_to: None,
+                resize_to: None,
                 collapsed_visual: false,
                 dock_edge: None,
                 animating: false,
@@ -679,18 +921,23 @@ impl AutoHideEngine {
             };
         };
 
-        let exposed = (exposed_logical_px(dock.edge, self.prefs.style) * dock.scale).round() as i32;
+        let exposed = (exposed_logical_px(dock.edge, self.prefs) * dock.scale).round() as i32;
         let keep_margin = (KEEP_MARGIN_LOGICAL * dock.scale).round() as i32;
         let trigger_margin = (TRIGGER_MARGIN_LOGICAL * dock.scale).round() as i32;
         let peek_holding = self.prefs.peek_on_alert && dock.peeking_alerts.any();
 
         let hold_expanded = self.dragging || self.menu_open || peek_holding;
+        let (trig_origin, trig_size) = if dock.phase == AutoHidePhase::Collapsed {
+            (dock.collapsed_pos, dock.collapsed_size)
+        } else {
+            (dock.expanded_pos, dock.size)
+        };
         let in_trigger = cursor.is_some_and(|c| {
             cursor_hits_trigger(
                 c,
                 dock.edge,
-                dock.expanded_pos,
-                dock.size,
+                trig_origin,
+                trig_size,
                 dock.work,
                 exposed,
                 trigger_margin,
@@ -701,15 +948,22 @@ impl AutoHideEngine {
         });
 
         let mut move_to = None;
+        let mut resize_to = None;
 
         match dock.phase {
             AutoHidePhase::Collapsed => {
                 if hold_expanded || in_trigger {
                     dock.phase = AutoHidePhase::SlidingOut;
                     dock.anim_start = now;
-                    dock.anim_from = dock.current_pos;
+                    dock.anim_from = dock.slide_in_target;
                     dock.anim_to = dock.expanded_pos;
+                    dock.current_pos = dock.slide_in_target;
                     dock.leave_since = None;
+                    if dock.collapsed_size != dock.size || dock.collapsed_pos != dock.slide_in_target
+                    {
+                        move_to = Some(dock.slide_in_target);
+                        resize_to = (dock.collapsed_size != dock.size).then_some(dock.size);
+                    }
                 }
             }
             AutoHidePhase::Expanded => {
@@ -721,7 +975,7 @@ impl AutoHideEngine {
                         dock.phase = AutoHidePhase::SlidingIn;
                         dock.anim_start = now;
                         dock.anim_from = dock.current_pos;
-                        dock.anim_to = dock.collapsed_pos;
+                        dock.anim_to = dock.slide_in_target;
                         dock.leave_since = None;
                     }
                 }
@@ -736,6 +990,13 @@ impl AutoHideEngine {
                 } else {
                     let target = dock.anim_to;
                     move_to = advance_slide(dock, now, target, AutoHidePhase::Collapsed);
+                    if dock.phase == AutoHidePhase::Collapsed {
+                        dock.current_pos = dock.collapsed_pos;
+                        move_to = Some(dock.collapsed_pos);
+                        if dock.collapsed_size != dock.size {
+                            resize_to = Some(dock.collapsed_size);
+                        }
+                    }
                 }
             }
             AutoHidePhase::SlidingOut => {
@@ -746,6 +1007,7 @@ impl AutoHideEngine {
 
         StepOutput {
             move_to,
+            resize_to,
             collapsed_visual: dock.phase == AutoHidePhase::Collapsed,
             dock_edge: Some(dock.edge),
             animating: matches!(
@@ -836,7 +1098,7 @@ mod tests {
         let mut engine = AutoHideEngine::new(AutoHidePrefs {
             enabled: true,
             style: AutoHideStyle::ThinEdge,
-            peek_on_alert: true,
+            ..Default::default()
         });
         let t0 = Instant::now();
 
@@ -900,7 +1162,7 @@ mod tests {
             AutoHidePrefs {
                 enabled: true,
                 style: AutoHideStyle::PeekMetrics,
-                peek_on_alert: true,
+                ..Default::default()
             },
             None,
             &ctx(&mons, 14, t0 + Duration::from_secs(18), AlertFlags::EMPTY),
@@ -910,6 +1172,39 @@ mod tests {
         let out = engine.step(t0 + Duration::from_secs(21), Some((900, 500)));
         assert!(out.collapsed_visual);
         assert_eq!(out.move_to, Some((500, -27)));
+
+        // C36: 顶边三组全选（细长条保持 18px 高度并横向延展至 330px；切到紧凑块变为 28px 高、恢复 184px 宽）
+        let out = engine.set_prefs(
+            AutoHidePrefs {
+                enabled: true,
+                style: AutoHideStyle::PeekMetrics,
+                peek_layout: AutoHidePeekLayout::SlimStrip,
+                peek_show_net: true,
+                peek_show_traffic: true,
+                ..Default::default()
+            },
+            None,
+            &ctx(&mons, 14, t0 + Duration::from_secs(21), AlertFlags::EMPTY),
+        );
+        assert!(out.collapsed_visual);
+        assert_eq!(out.move_to, Some((427, -27)));
+        assert_eq!(out.resize_to, Some((330, 45)));
+
+        let out = engine.set_prefs(
+            AutoHidePrefs {
+                enabled: true,
+                style: AutoHideStyle::PeekMetrics,
+                peek_layout: AutoHidePeekLayout::CompactBlock,
+                peek_show_net: true,
+                peek_show_traffic: true,
+                ..Default::default()
+            },
+            None,
+            &ctx(&mons, 14, t0 + Duration::from_secs(21), AlertFlags::EMPTY),
+        );
+        assert!(out.collapsed_visual);
+        assert_eq!(out.move_to, Some((500, -17)));
+        assert_eq!(out.resize_to, Some((184, 45)));
 
         // C31 + C36: 现代待机挂起时必须停止定时器
         engine.set_suspended(true);
@@ -923,7 +1218,7 @@ mod tests {
             AutoHidePrefs {
                 enabled: false,
                 style: AutoHideStyle::PeekMetrics,
-                peek_on_alert: true,
+                ..Default::default()
             },
             None,
             &ctx(&mons, 14, t0 + Duration::from_secs(23), AlertFlags::EMPTY),
@@ -956,7 +1251,7 @@ mod tests {
         let mut engine = AutoHideEngine::new(AutoHidePrefs {
             enabled: true,
             style: AutoHideStyle::ThinEdge,
-            peek_on_alert: true,
+            ..Default::default()
         });
         let t0 = Instant::now();
         let _ = engine.evaluate_dock_from_rect(
@@ -980,7 +1275,7 @@ mod tests {
         let mut engine = AutoHideEngine::new(AutoHidePrefs {
             enabled: true,
             style: AutoHideStyle::ThinEdge,
-            peek_on_alert: true,
+            ..Default::default()
         });
         let t0 = Instant::now();
 
@@ -1011,5 +1306,89 @@ mod tests {
         let out = engine.step(t0 + Duration::from_secs(2) + Duration::from_millis(200), Some((2500, 500)));
         assert!(!out.collapsed_visual);
         assert_eq!(out.move_to, Some((3640, 400)));
+    }
+
+    // C36: 左右边与顶边半露数值在「细长条」与「紧凑块」两种形态下均精确适配，切换形态/勾选即时更新收起坐标与尺寸
+    #[test]
+    fn c36_side_peek_exposed_width_adapts_to_selected_items() {
+        let mons = dual_monitors_horizontal();
+        let t0 = Instant::now();
+        let slim_base = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            ..Default::default()
+        };
+        let compact_base = AutoHidePrefs {
+            peek_layout: AutoHidePeekLayout::CompactBlock,
+            ..slim_base
+        };
+
+        // 细长条：顶边恒定 18px，侧边保持 34~50px 窄宽并纵向拉高
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_base), 34.0);
+        assert_eq!(exposed_logical_px(DockEdge::Top, slim_base), 18.0);
+        let slim_with_net = AutoHidePrefs { peek_show_net: true, ..slim_base };
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_with_net), 50.0);
+        assert_eq!(slim_side_logical_height(slim_with_net), 84.0);
+        let slim_with_traffic = AutoHidePrefs { peek_show_traffic: true, ..slim_base };
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_with_traffic), 48.0);
+        assert_eq!(slim_side_logical_height(slim_with_traffic), 84.0);
+        let slim_all = AutoHidePrefs { peek_show_net: true, peek_show_traffic: true, ..slim_base };
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_all), 50.0);
+        assert_eq!(exposed_logical_px(DockEdge::Top, slim_all), 18.0);
+        assert_eq!(slim_side_logical_height(slim_all), 122.0);
+        assert_eq!(slim_top_logical_width(slim_all), 330.0);
+
+        // 紧凑块：顶边全选 28px，侧边按分组横向分列
+        let compact_with_net = AutoHidePrefs { peek_show_net: true, ..compact_base };
+        assert_eq!(exposed_logical_px(DockEdge::Right, compact_with_net), 93.0);
+        let compact_with_traffic = AutoHidePrefs { peek_show_traffic: true, ..compact_base };
+        assert_eq!(exposed_logical_px(DockEdge::Right, compact_with_traffic), 85.0);
+        let compact_all = AutoHidePrefs { peek_show_net: true, peek_show_traffic: true, ..compact_base };
+        assert_eq!(exposed_logical_px(DockEdge::Right, compact_all), 142.0);
+        assert_eq!(exposed_logical_px(DockEdge::Top, compact_all), 28.0);
+
+        // 右侧收起态下从默认细长条依次开启网速、全选，再切到紧凑块，收起坐标与尺寸同步切换；悬停展开恢复原尺寸
+        let mut engine = AutoHideEngine::new(slim_base);
+        let _ = engine.evaluate_dock_from_rect(
+            (3740, 400, 200, 48),
+            &ctx(&mons, 16, t0, AlertFlags::EMPTY),
+        );
+        let _ = engine.step(t0 + Duration::from_millis(100), Some((2500, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((2500, 500)));
+        let out = engine.step(t0 + Duration::from_millis(800), Some((2500, 500)));
+        assert!(out.collapsed_visual);
+        assert_eq!(out.move_to, Some((3840 - 34, 400)));
+        assert_eq!(out.resize_to, None);
+
+        let out = engine.set_prefs(
+            slim_all,
+            None,
+            &ctx(&mons, 16, t0 + Duration::from_secs(1), AlertFlags::EMPTY),
+        );
+        assert!(out.collapsed_visual);
+        assert_eq!(out.move_to, Some((3840 - 50, 363)));
+        assert_eq!(out.resize_to, Some((200, 122)));
+
+        // 悬停到纵向拉长的下边缘区域（y=480，位于 363..485 内）也应立即触发滑出并恢复原尺寸 200x48
+        let out = engine.step(t0 + Duration::from_secs(2), Some((3810, 480)));
+        assert!(!out.collapsed_visual);
+        assert!(out.animating);
+        assert_eq!(out.move_to, Some((3840 - 50, 400)));
+        assert_eq!(out.resize_to, Some((200, 48)));
+
+        // 滑出到位后切到紧凑块并再次收起
+        let _ = engine.step(t0 + Duration::from_secs(3), Some((3810, 480)));
+        let _ = engine.set_prefs(
+            compact_all,
+            None,
+            &ctx(&mons, 16, t0 + Duration::from_secs(3), AlertFlags::EMPTY),
+        );
+        let _ = engine.step(t0 + Duration::from_secs(4), Some((2500, 500)));
+        let _ = engine.step(t0 + Duration::from_secs(5), Some((2500, 500)));
+        let out = engine.step(t0 + Duration::from_secs(6), Some((2500, 500)));
+        assert!(out.collapsed_visual);
+        assert_eq!(out.move_to, Some((3840 - 142, 400)));
+        assert_eq!(out.resize_to, None);
     }
 }

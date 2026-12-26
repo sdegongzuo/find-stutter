@@ -160,6 +160,19 @@ impl SettingsWindow {
             .on_autohide_style_picked(move |idx| cb(crate::skin::AutoHideStyle::from_index(idx)));
     }
 
+    pub fn on_autohide_peek_layout_picked(
+        &self,
+        cb: impl Fn(crate::skin::AutoHidePeekLayout) + 'static,
+    ) {
+        self.ui.on_autohide_peek_layout_picked(move |idx| {
+            cb(crate::skin::AutoHidePeekLayout::from_index(idx))
+        });
+    }
+
+    pub fn on_autohide_peek_item_toggled(&self, cb: impl Fn(i32, bool) + 'static) {
+        self.ui.on_autohide_peek_item_toggled(cb);
+    }
+
     pub fn on_autohide_peek_toggled(&self, cb: impl Fn(bool) + 'static) {
         self.ui.on_autohide_peek_toggled(cb);
     }
@@ -271,9 +284,15 @@ pub fn sync_monitor_state(ui: &crate::Settings, monitor: &MonitorSettingsState) 
     ui.set_clean_mode_active(monitor.clean_mode_active);
     ui.set_full_exit_busy(monitor.full_exit_busy);
     ui.set_overlay_layout(monitor.overlay_layout.as_index());
-    ui.set_autohide_enabled(monitor.autohide.enabled);
-    ui.set_autohide_style(monitor.autohide.style.as_index());
-    ui.set_autohide_peek_on_alert(monitor.autohide.peek_on_alert);
+    let ah = monitor.autohide.normalized();
+    ui.set_autohide_enabled(ah.enabled);
+    ui.set_autohide_style(ah.style.as_index());
+    ui.set_autohide_peek_layout(ah.peek_layout.as_index());
+    ui.set_autohide_peek_show_cpu(ah.peek_show_cpu);
+    ui.set_autohide_peek_show_mem(ah.peek_show_mem);
+    ui.set_autohide_peek_show_net(ah.peek_show_net);
+    ui.set_autohide_peek_show_traffic(ah.peek_show_traffic);
+    ui.set_autohide_peek_on_alert(ah.peek_on_alert);
 }
 
 pub fn sync_privacy_state(ui: &crate::Settings, privacy: &PrivacySettingsState) {
@@ -381,6 +400,11 @@ mod tests {
             autohide: crate::skin::AutoHidePrefs {
                 enabled: true,
                 style: crate::skin::AutoHideStyle::PeekMetrics,
+                peek_layout: crate::skin::AutoHidePeekLayout::CompactBlock,
+                peek_show_cpu: true,
+                peek_show_mem: false,
+                peek_show_net: true,
+                peek_show_traffic: true,
                 peek_on_alert: true,
             },
         };
@@ -406,6 +430,11 @@ mod tests {
         assert_eq!(ui.get_overlay_layout(), 1);
         assert!(ui.get_autohide_enabled());
         assert_eq!(ui.get_autohide_style(), 1);
+        assert_eq!(ui.get_autohide_peek_layout(), 1);
+        assert!(ui.get_autohide_peek_show_cpu());
+        assert!(!ui.get_autohide_peek_show_mem());
+        assert!(ui.get_autohide_peek_show_net());
+        assert!(ui.get_autohide_peek_show_traffic());
         assert!(ui.get_autohide_peek_on_alert());
         // C34, C35, C36: 校验悬浮窗设置页（page=4）可正常渲染
         ui.set_page(4);

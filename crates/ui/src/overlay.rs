@@ -620,6 +620,24 @@ pub fn format_bps_parts_compact(bps: u64) -> (String, String) {
     format_scaled_parts(bps as f64, 0, &BPS_SHORT_UNITS, MAX_BPS_DIGIT_CHARS)
 }
 
+// C36: 贴边半露数值条用的超紧凑网速与流量格式（最多 3 字符数字，保证窄窗下清晰不截断）
+const MAX_PEEK_DIGIT_CHARS: usize = 3;
+
+pub fn format_peek_bps(bps: u64) -> String {
+    let (num, unit) = format_scaled_parts(bps as f64, 0, &BPS_SHORT_UNITS, MAX_PEEK_DIGIT_CHARS);
+    format!("{num}{unit}")
+}
+
+pub fn format_peek_bps_short(bps: u64) -> String {
+    let (num, unit) = format_scaled_parts(bps as f64, 0, &BYTE_UNITS, MAX_PEEK_DIGIT_CHARS);
+    format!("{num}{unit}")
+}
+
+pub fn format_peek_bytes(bytes: u64) -> String {
+    let (num, unit) = format_scaled_parts(bytes as f64, 0, &BYTE_UNITS, MAX_PEEK_DIGIT_CHARS);
+    format!("{num}{unit}")
+}
+
 pub fn format_week_traffic_tip(sent: u64, recv: u64) -> String {
     format!(
         "本周累计流量（周一起）：{}\n上传 {} · 下载 {}",
@@ -901,6 +919,10 @@ fn apply_live_metrics(
             ui.set_net_send_unit(SharedString::from(send_unit));
             ui.set_net_recv_value(SharedString::from(recv_num));
             ui.set_net_recv_unit(SharedString::from(recv_unit));
+            ui.set_peek_net_send_text(SharedString::from(format_peek_bps(s.net_sent_bps)));
+            ui.set_peek_net_recv_text(SharedString::from(format_peek_bps(s.net_recv_bps)));
+            ui.set_peek_net_send_short(SharedString::from(format_peek_bps_short(s.net_sent_bps)));
+            ui.set_peek_net_recv_short(SharedString::from(format_peek_bps_short(s.net_recv_bps)));
             ui.set_net_send_color(if s.net_sent_bps > 0 { text_color } else { muted_color });
             ui.set_net_recv_color(if s.net_recv_bps > 0 { text_color } else { muted_color });
             ui.set_net_send_arrow_color(if s.net_sent_bps > 0 {
@@ -930,6 +952,10 @@ fn apply_live_metrics(
             ui.set_net_send_unit(SharedString::from(""));
             ui.set_net_recv_value(SharedString::from("--"));
             ui.set_net_recv_unit(SharedString::from(""));
+            ui.set_peek_net_send_text(SharedString::from("--"));
+            ui.set_peek_net_recv_text(SharedString::from("--"));
+            ui.set_peek_net_send_short(SharedString::from("--"));
+            ui.set_peek_net_recv_short(SharedString::from("--"));
             ui.set_net_send_color(muted_color);
             ui.set_net_recv_color(muted_color);
             ui.set_net_send_arrow_color(muted_color);
@@ -955,6 +981,8 @@ fn apply_live_metrics(
     ui.set_net_today_up_unit(SharedString::from(up_unit));
     ui.set_net_today_down_value(SharedString::from(down_num));
     ui.set_net_today_down_unit(SharedString::from(down_unit));
+    ui.set_peek_traffic_up_text(SharedString::from(format_peek_bytes(state.today_net_bytes.0)));
+    ui.set_peek_traffic_down_text(SharedString::from(format_peek_bytes(state.today_net_bytes.1)));
 
     let (net_up_tip, net_down_tip) = format_traffic_tips(state);
     ui.set_net_up_tip(SharedString::from(net_up_tip));
@@ -1372,6 +1400,84 @@ mod tests {
         assert!(area_of(OverlayLayoutMode::Compact) < area_of(OverlayLayoutMode::Standard) * 0.72);
         assert!(area_of(OverlayLayoutMode::Micro) < area_of(OverlayLayoutMode::Compact));
         assert!(area_of(OverlayLayoutMode::TwoCol) < area_of(OverlayLayoutMode::Compact));
+    }
+
+    // C36: 半露精简数值自由组合（CPU/内存/实时网速/今日流量）在顶边与左右边、全部五种布局下均能清晰适配无严重缩字
+    #[test]
+    fn c36_peek_custom_metrics_fit_all_layouts_and_combinations() {
+        ensure_headless_slint_platform();
+        assert_eq!(format_peek_bps(0), "0B/s");
+        assert_eq!(format_peek_bps(1536), "1.5K/s");
+        assert_eq!(format_peek_bps(38 * 1024), "38K/s");
+        assert_eq!(format_peek_bps(999 * 1024), "999K/s");
+        assert_eq!(format_peek_bps((88.5 * 1024.0 * 1024.0) as u64), "88M/s");
+        assert_eq!(format_peek_bps((89.5 * 1024.0 * 1024.0) as u64), "90M/s");
+        assert_eq!(format_peek_bps_short(38 * 1024), "38K");
+        assert_eq!(format_peek_bytes((1.7 * 1024.0 * 1024.0 * 1024.0) as u64), "1.7G");
+
+        let skin = SkinConfig::load("frost");
+        let ui = crate::Overlay::new().expect("overlay");
+
+        let combos = [
+            (true, true, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+            (true, true, true, true),
+            (false, false, true, false),
+            (false, false, false, true),
+            (false, false, true, true),
+            (true, false, true, false),
+        ];
+
+        for mode in OverlayLayoutMode::ALL {
+            let mut state = OverlayState::new(skin.clone());
+            state.set_layout_mode(mode);
+            state.show_event_badge = false;
+            state.today_net_bytes = (
+                (1.7 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (128.0 * 1024.0 * 1024.0) as u64,
+            );
+            state.last_summary = Some(LatestSampleSummary {
+                timestamp: String::new(),
+                cpu_usage_percent: 99.0,
+                mem_usage_percent: 96.0,
+                mem_available_mb: 512,
+                net_sent_bps: 999 * 1024,
+                net_recv_bps: (88.5 * 1024.0 * 1024.0) as u64,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                gpu_usage_percent: None,
+                cpu_temp_celsius: None,
+            });
+            apply_metrics(&ui, &mut state);
+            ui.set_autohide_collapsed(true);
+            ui.set_autohide_style(1);
+
+            for peek_layout in [0, 1] {
+                ui.set_autohide_peek_layout(peek_layout);
+                for (cpu, mem, net, traffic) in combos {
+                    ui.set_autohide_peek_show_cpu(cpu);
+                    ui.set_autohide_peek_show_mem(mem);
+                    ui.set_autohide_peek_show_net(net);
+                    ui.set_autohide_peek_show_traffic(traffic);
+
+                    ui.set_autohide_dock_edge(1);
+                    let top_fit = ui.get_peek_top_fit();
+                    let min_top = if peek_layout == 0 { 0.88 } else { 0.72 };
+                    assert!(
+                        top_fit >= min_top,
+                        "top peek fit too low: layout={peek_layout} mode={mode:?} combo=({cpu},{mem},{net},{traffic}) fit={top_fit}"
+                    );
+
+                    ui.set_autohide_dock_edge(3);
+                    let side_fit = ui.get_peek_side_fit();
+                    assert!(
+                        side_fit >= 0.75,
+                        "side peek fit too low: layout={peek_layout} mode={mode:?} combo=({cpu},{mem},{net},{traffic}) fit={side_fit}"
+                    );
+                }
+            }
+        }
     }
 
 }
