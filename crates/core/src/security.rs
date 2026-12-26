@@ -655,9 +655,12 @@ mod win {
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         let base = program_data_dir();
         verify_trusted_dir_chain(dir)?;
-        let base_count = base.components().count();
-        let mut cur = base.clone();
-        for comp in dir.components().skip(base_count) {
+        let trusted_root = base
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("无法确定受保护数据目录的上级目录"))?;
+        let start_count = trusted_root.components().count();
+        let mut cur = trusted_root.to_path_buf();
+        for comp in dir.components().skip(start_count) {
             let Component::Normal(part) = comp else {
                 anyhow::bail!("数据库目录包含非法路径片段: {}", dir.display());
             };
@@ -728,12 +731,12 @@ mod win {
             .join("service_owner.sid")
     }
 
-    fn validate_sid_text(sid: &str) -> anyhow::Result<()> {
+    pub(crate) fn validate_sid_text(sid: &str) -> anyhow::Result<()> {
         let t = sid.trim();
         anyhow::ensure!(
             t.starts_with("S-1-")
                 && t.len() <= 184
-                && t.bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+                && t.bytes().skip(1).all(|b| b.is_ascii_digit() || b == b'-'),
             "无效的用户 SID"
         );
         Ok(())
@@ -1007,6 +1010,15 @@ mod tests {
         assert!(validate_service_db_location(&base.join("..").join("..").join("Windows").join("stutter.db")).is_err());
         assert!(validate_service_db_location(&base.parent().unwrap().join("FindStutterX").join("stutter.db")).is_err());
         assert!(validate_service_db_location(&std::env::temp_dir().join("stutter.db")).is_err());
+    }
+
+    #[test]
+    fn validate_sid_text_accepts_valid_sids_only() {
+        assert!(validate_sid_text("S-1-5-18").is_ok());
+        assert!(validate_sid_text("S-1-5-21-1326781838-1725453237-3268527573-1004").is_ok());
+        assert!(validate_sid_text("S-1-5-21-evil").is_err());
+        assert!(validate_sid_text("admin").is_err());
+        assert!(validate_sid_text("").is_err());
     }
 
     #[test]
