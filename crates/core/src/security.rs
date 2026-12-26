@@ -1703,8 +1703,14 @@ mod tests {
         assert_eq!(read_service_owner_sid(&db).unwrap().as_deref(), Some(sid_a));
         assert_eq!(ipc_owner_sid(&db).as_deref(), Some(sid_a));
 
-        // 不同 sid 再调用 ensure / set 不覆盖已有 owner，按已有 owner 重刷 ACL 且返回 Ok
+        // C1: 已可被其他用户写入的内容不得直接接管，拒绝后保留原权限与 owner。
         set_dacl_sddl(&prefs, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GW;;;S-1-5-32-545)").unwrap();
+        let unsafe_acl = dacl_sddl_string(&prefs).unwrap();
+        assert!(ensure_service_owner(&db, sid_b).is_err());
+        assert!(set_service_owner_sid(&db, sid_b).is_err());
+        assert_eq!(dacl_sddl_string(&prefs).unwrap(), unsafe_acl);
+        assert_eq!(read_service_owner_sid(&db).unwrap().as_deref(), Some(sid_a));
+        set_dacl_sddl(&prefs, "D:P(A;;GA;;;SY)(A;;GA;;;BA)").unwrap();
         ensure_service_owner(&db, sid_b).unwrap();
         assert_eq!(read_service_owner_sid(&db).unwrap().as_deref(), Some(sid_a));
         set_service_owner_sid(&db, sid_b).unwrap();

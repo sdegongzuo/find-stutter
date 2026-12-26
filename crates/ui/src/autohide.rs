@@ -1657,16 +1657,16 @@ mod tests {
             let d = engine.dock.as_ref().unwrap();
             assert_eq!(d.expanded_pos, (100, 0));
             assert_eq!(d.size, (200, 48));
-            assert_eq!(d.collapsed_pos, (35, -30));
-            assert_eq!(d.collapsed_size, (330, 48));
+            assert_eq!(d.collapsed_pos, (50, -30));
+            assert_eq!(d.collapsed_size, (300, 48));
         }
 
         let _ = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
         let _ = engine.step(t0 + Duration::from_millis(600), Some((900, 500)));
         assert!(engine.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
 
-        // dot 复现光标位置：x=39 在收起细长条 (35..365) 内，但不在展开保持区 (x>=92) 内
-        let cursor = (39, 2);
+        // C36: 光标 x=54 在收起细长条 (50..350) 内，但不在展开保持区 (x>=92) 内
+        let cursor = (54, 2);
         let mut prev_phase = engine.dock.as_ref().unwrap().phase;
         let mut transitions = 0u32;
         let mut entered_expanded_at = None;
@@ -1705,7 +1705,7 @@ mod tests {
             Some((900, 500)),
         );
         assert!(col.collapsed_visual);
-        assert_eq!(col.move_to, Some((35, -30)));
+        assert_eq!(col.move_to, Some((50, -30)));
     }
 
     // C36: SlidingOut/SlidingIn 动画期间正常尺寸变化立即更新缓存、目标与最终收起几何；DPI 变化同步重算收起跨度
@@ -1743,8 +1743,8 @@ mod tests {
             let d = engine.dock.as_ref().unwrap();
             assert_eq!(d.size, (200, 66));
             assert_eq!(d.slide_in_target, (100, -48));
-            assert_eq!(d.collapsed_pos, (35, -48));
-            assert_eq!(d.collapsed_size, (330, 66));
+            assert_eq!(d.collapsed_pos, (50, -48));
+            assert_eq!(d.collapsed_size, (300, 66));
             assert_eq!(d.anim_to, d.expanded_pos);
         }
         engine.step(t0 + Duration::from_millis(1050), Some((150, 5)));
@@ -1783,22 +1783,22 @@ mod tests {
             assert_eq!(d.size, (200, 70));
             assert_eq!(d.slide_in_target, (100, -52));
             assert_eq!(d.anim_to, d.slide_in_target);
-            assert_eq!(d.collapsed_size, (330, 70));
+            assert_eq!(d.collapsed_size, (300, 70));
         }
         let fin = engine2.step(t0 + Duration::from_millis(2620), Some((900, 500)));
         assert!(fin.collapsed_visual);
-        assert_eq!(fin.move_to, Some((35, -52)));
-        assert_eq!(engine2.dock.as_ref().unwrap().current_pos, (35, -52));
+        assert_eq!(fin.move_to, Some((50, -52)));
+        assert_eq!(engine2.dock.as_ref().unwrap().current_pos, (50, -52));
 
         // DPI/布局刷新回调：Collapsed 下 scale 变为 1.5 时 collapsed_size/collapsed_pos 按新比例重算
         let p = engine2.on_size_changed(300, 105, 1.5).expect("collapsed resize placement");
         let d = engine2.dock.as_ref().unwrap();
         assert_eq!(d.scale, 1.5);
-        // 露出高度 18*1.5=27，slide_in_y = 0 - 105 + 27 = -78；细长条宽 330*1.5=495
-        assert_eq!(d.collapsed_size, (495, 105));
-        assert_eq!(d.collapsed_pos, (3, -78));
+        // 露出高度 18*1.5=27，slide_in_y = 0 - 105 + 27 = -78；细长条宽 300*1.5=450
+        assert_eq!(d.collapsed_size, (450, 105));
+        assert_eq!(d.collapsed_pos, (25, -78));
         assert_eq!(p.pos, d.collapsed_pos);
-        assert_eq!(p.size, Some((495, 105)));
+        assert_eq!(p.size, Some((450, 105)));
     }
 
     // C35: 错位相邻屏只与延长后的细长条重叠时（正常窗跨度仍在外侧边），初始不吸附、拓扑变化后解除吸附并拉回可见区
@@ -1809,11 +1809,11 @@ mod tests {
             work: (0, 200, 1920, 1240),
         };
         let mon_b = MonitorRect {
-            monitor: (1500, -880, 3420, 200),
-            work: (1500, -880, 3420, 200),
+            monitor: (1485, -880, 3405, 200),
+            work: (1485, -880, 3405, 200),
         };
         let mons = vec![mon_a, mon_b];
-        // 正常窗 x=1250..1450 不碰到上方错位屏 B（x>=1500），故仍判定为外侧顶边
+        // 正常窗 x=1250..1450 不碰到上方错位屏 B（x>=1485），故仍判定为外侧顶边
         let det = detect_outer_dock_edge((1250, 195, 200, 48), &mons, 16);
         assert!(matches!(det, Some((DockEdge::Top, m)) if m == mon_a));
 
@@ -1840,15 +1840,15 @@ mod tests {
         assert!(thin.reconcile_monitors(&mons).is_none());
         assert!(thin.is_docked());
 
-        // 宽细长条先在单屏正常吸附收起（细长条 x=1185..1515，越入 B 的 x 范围），B 出现后 reconcile 必须解除吸附
+        // 宽细长条先在单屏正常吸附收起（细长条 x=1200..1500，越入 B 的 x 范围），B 出现后 reconcile 必须解除吸附
         let mut wide = AutoHideEngine::new(wide_slim);
         let _ = wide.evaluate_dock_from_rect((1250, 195, 200, 48), &ctx(&[mon_a], 16, t0, AlertFlags::EMPTY));
         assert!(wide.is_docked());
         let _ = wide.step(t0 + Duration::from_millis(100), Some((600, 600)));
         let _ = wide.step(t0 + Duration::from_millis(600), Some((600, 600)));
         assert!(wide.step(t0 + Duration::from_millis(800), Some((600, 600))).collapsed_visual);
-        assert_eq!(wide.dock.as_ref().unwrap().collapsed_pos, (1185, 170));
-        assert_eq!(wide.dock.as_ref().unwrap().collapsed_size, (330, 48));
+        assert_eq!(wide.dock.as_ref().unwrap().collapsed_pos, (1200, 170));
+        assert_eq!(wide.dock.as_ref().unwrap().collapsed_size, (300, 48));
 
         let rec = wide.reconcile_monitors(&mons).expect("strip cross-monitor topology release");
         assert!(!wide.is_docked());
