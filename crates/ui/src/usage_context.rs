@@ -86,6 +86,11 @@ fn policy_prefs_apply_local(policy: &UsagePolicyState) {
     let _ = skin::save_privacy_prefs(p);
 }
 
+pub(crate) fn title_generation() -> Option<(String, u64)> {
+    let state = load_shared()?;
+    state.policy.titles_allowed().then_some((state.instance_id, state.epoch))
+}
+
 fn get_privacy_state(db_path: &Path, wait_ms: u32) -> Option<CachedServer> {
     let r = send_data_request(db_path, &DataRequest::GetPrivacyState, wait_ms)?;
     if !r.ok {
@@ -340,23 +345,17 @@ fn trim_queue(pending: &mut Vec<PendingUsage>, ready: &mut VecDeque<PendingBatch
     let before = pending.len() + ready.iter().map(|b| b.events.len()).sum::<usize>();
     let fresh = |s: &UsageContextSnapshot| now.saturating_sub(s.ts_ms) <= MAX_PENDING_AGE_MS;
     pending.retain(|p| fresh(&p.snap));
-    ready.retain_mut(|b| {
-        b.events.retain(fresh);
-        !b.events.is_empty()
-    });
+    ready.retain(|b| !b.events.is_empty() && b.events.iter().all(fresh));
     let total = pending.len() + ready.iter().map(|b| b.events.len()).sum::<usize>();
     let mut excess = total.saturating_sub(MAX_PENDING_EVENTS);
     while excess > 0 {
-        let Some(b) = ready.front_mut() else {
+        let Some(b) = ready.pop_front() else {
             pending.drain(..excess);
             break;
         };
-        let n = excess.min(b.events.len());
-        b.events.drain(..n);
-        excess -= n;
-        if b.events.is_empty() { ready.pop_front(); }
+        excess = excess.saturating_sub(b.events.len());
     }
-    before - total.min(MAX_PENDING_EVENTS)
+    before - pending.len() - ready.iter().map(|b| b.events.len()).sum::<usize>()
 }
 
 fn local_recording(p: &skin::PrivacyPrefs) -> bool {
@@ -734,9 +733,9 @@ mod tests {
     fn shared_queue_bound_and_expiry() {
         let (mut ready, _) = build_batches(&[sample_with_title(1, 1), sample_with_title(1, 2)]);
         let mut pending: Vec<_> = (0..511).map(|_| sample_with_title(1, 1)).collect();
-        assert_eq!(trim_queue(&mut pending, &mut ready, 1000), 1);
-        assert_eq!(ready[0].events.len(), 1);
-        assert_eq!(trim_queue(&mut pending, &mut ready, 1001 + MAX_PENDING_AGE_MS), 512);
+        assert_eq!(trim_queue(&mut pending, &mut ready, 1000), 2);
+        assert!(ready.is_empty());
+        assert_eq!(trim_queue(&mut pending, &mut ready, 1001 + MAX_PENDING_AGE_MS), 511);
         assert!(ready.is_empty() && pending.is_empty());
     }
 

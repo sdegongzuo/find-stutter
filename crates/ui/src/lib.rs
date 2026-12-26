@@ -460,12 +460,23 @@ pub fn run() -> anyhow::Result<()> {
         evaluate_overlay_dock(&ui, false);
     }
 
+    let startup_done = Arc::new(auto_start::StartupCompletion::new());
     if auto_start_enabled {
+        let done = Arc::clone(&startup_done);
+        let exiting = Arc::clone(&full_exit_busy);
         let svc_db = auto_start_db_path.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("service-autostart".into())
             .spawn(move || {
+                if exiting.load(Ordering::Acquire) {
+                    let _ = done.set(Ok(()));
+                    return;
+                }
                 let auto = auto_start::ensure_service_running(&svc_db);
+                let _ = done.set(match &auto {
+                    auto_start::AutoStartResult::Unconfirmed(msg) => Err(msg.clone()),
+                    _ => Ok(()),
+                });
                 if auto.is_ok() {
                     log::info!("后台服务: {}", auto.message());
                 } else {
@@ -474,7 +485,10 @@ pub fn run() -> anyhow::Result<()> {
             })
         {
             log::warn!("后台服务自动启动线程创建失败: {e}");
+            let _ = startup_done.set(Ok(()));
         }
+    } else {
+        let _ = startup_done.set(Ok(()));
     }
 
 
@@ -774,14 +788,19 @@ pub fn run() -> anyhow::Result<()> {
                 return;
             }
             sync_settings_monitor();
-            let _ = std::thread::Builder::new()
+            let done = Arc::clone(&startup_done);
+            if let Err(e) = std::thread::Builder::new()
                 .name("full-exit-stop-service".into())
                 .spawn(move || {
-                    let res = crate::auto_start::stop_service_via_elevation();
+                    let res = auto_start::wait_for_startup(&done, std::time::Duration::from_secs(30))
+                        .and_then(|_| auto_start::stop_service_via_elevation());
                     let _ = slint::invoke_from_event_loop(move || {
                         finish_full_exit_on_ui_thread(res);
                     });
-                });
+                })
+            {
+                finish_full_exit_on_ui_thread(Err(format!("无法启动停服线程: {e}")));
+            }
         })
     };
 

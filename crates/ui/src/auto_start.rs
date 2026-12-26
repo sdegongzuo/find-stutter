@@ -33,6 +33,7 @@ pub enum AutoStartResult {
     ExeNotFound,
 
     StartFailed(String),
+    Unconfirmed(String),
 }
 
 impl AutoStartResult {
@@ -51,6 +52,7 @@ impl AutoStartResult {
                 "无法定位主程序自身（current_exe 失败）"
                     .to_string()
             }
+            Self::Unconfirmed(r) => format!("无法确认启动进程已退出: {r}"),
             Self::StartFailed(r) => format!("自动启动服务失败: {}（请手动运行 find-stutter service-start）", r),
         }
     }
@@ -125,17 +127,19 @@ pub fn ensure_service_running_with_exe(
         status_code::RUNNING => {
             let copy_ok = find_stutter_core::elevate::service_copy_matches(&exe);
             // C28/C1: 提权下执行完整进程路径+创建时间+心跳校验；普通用户无法打开 LocalSystem 进程，走 SCM+受保护库心跳验收。
-            let run_ok = match verify_service_real_state(&db_path) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!("服务运行校验未通过: {e}");
-                    false
+            if copy_ok && find_stutter_core::service_check::verify_service_config(&copy, &db_path).is_ok() {
+                match verify_service_real_state(&db_path) {
+                    Ok(()) => AutoStartResult::AlreadyRunning,
+                    Err(_) => {
+                        // C1/C31: 心跳可能暂时不可读或刚从待机恢复，不以此触发提权重装。
+                        std::thread::sleep(Duration::from_secs(2));
+                        match verify_service_real_state(&db_path) {
+                            Ok(()) => AutoStartResult::AlreadyRunning,
+                            Err(e) => AutoStartResult::StartFailed(format!("服务运行中，但无法确认本实例心跳: {e}")),
+                        }
+                    }
                 }
-            };
-            if copy_ok && run_ok {
-                AutoStartResult::AlreadyRunning
             } else {
-                log::warn!("SCM 标记 Running 但副本/运行身份/本实例心跳校验未通过，触发 UAC 升级重装");
                 install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref())
             }
         }
@@ -174,18 +178,21 @@ fn elevation_failure(outcome: ElevateOutcome, denied: AutoStartResult, label: &s
     match outcome {
         ElevateOutcome::Ok(code) => AutoStartResult::StartFailed(format!("{label} 退出码非 0: {code}")),
         ElevateOutcome::UacDenied => denied,
-        ElevateOutcome::ShellFailed(c) => AutoStartResult::StartFailed(format!("提权 ShellExecuteExW 失败 (code={c})")),
-        ElevateOutcome::Timeout => AutoStartResult::StartFailed(format!("{label} 超时未退出（SCM 或服务校验卡住）")),
+        ElevateOutcome::ShellFailed(c) => AutoStartResult::Unconfirmed(format!("提权 ShellExecuteExW 失败 (code={c})")),
+        ElevateOutcome::Timeout => AutoStartResult::Unconfirmed(format!("{label} 超时未退出（SCM 或服务校验卡住）")),
         ElevateOutcome::Unsupported => AutoStartResult::StartFailed("当前 OS 不支持 UAC 提权".into()),
-        ElevateOutcome::Os(e) => AutoStartResult::StartFailed(format!("提权 OS 错误: {e}")),
+        ElevateOutcome::Os(e) => AutoStartResult::Unconfirmed(format!("提权 OS 错误: {e}")),
     }
 }
+
+// C33: 自动启动线程持有提权进程直到退出，彻底退出操作在自己的线程有界等待。
+const WAIT_FOR_CHILD: Duration = Duration::from_millis(u32::MAX as u64);
 
 fn install_and_start_via_elevation(exe: &Path, db_path: &Path, owner_sid: Option<&str>) -> AutoStartResult {
     log::info!("请求 UAC 提权执行 service-install-start（固定库安装与运行校验）");
     let args = elevated_service_args("service-install-start", owner_sid);
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let outcome = elevate::spawn_elevated_and_wait(exe, &refs, ELEVATE_TIMEOUT);
+    let outcome = elevate::spawn_elevated_and_wait(exe, &refs, WAIT_FOR_CHILD);
     log::info!("install-start 提权结果: {}", outcome.message());
     if matches!(outcome, ElevateOutcome::Ok(0)) {
         return verify_after_elevation(exe, db_path, AutoStartResult::InstalledAndStarted, "install-start");
@@ -195,7 +202,7 @@ fn install_and_start_via_elevation(exe: &Path, db_path: &Path, owner_sid: Option
 
 fn start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 已注册但未运行，请求 UAC 提权以执行 start");
-    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-start"], ELEVATE_TIMEOUT);
+    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-start"], WAIT_FOR_CHILD);
     log::info!("start 提权结果: {}", outcome.message());
     if matches!(outcome, ElevateOutcome::Ok(0)) {
         return verify_after_elevation(exe, db_path, AutoStartResult::Started, "start");
@@ -284,6 +291,34 @@ fn query_scm_live_state() -> Result<ScmLiveState, String> {
     }
 }
 
+fn confirm_service_process_gone() -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut buffer = Vec::new();
+    loop {
+        let list = find_stutter_core::win32::process_table_snapshot(&mut buffer);
+        if !list.is_empty() && !list.iter().any(|p| p.name.eq_ignore_ascii_case("find-stutter-service.exe")) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("无法确认后台服务进程已退出，界面保持运行。".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub type StartupCompletion = std::sync::OnceLock<Result<(), String>>;
+
+pub fn wait_for_startup(done: &StartupCompletion, timeout: Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(result) = done.get() { return result.clone(); }
+        if std::time::Instant::now() >= deadline {
+            return Err("后台启动或安装尚未完成，未彻底退出，请稍后重试。".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn wait_until_scm_stopped(max_wait: Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + max_wait;
     loop {
@@ -303,7 +338,8 @@ fn wait_until_scm_stopped(max_wait: Duration) -> Result<(), String> {
 pub fn stop_service_via_elevation() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("无法定位主程序路径：{e}"))?;
-    stop_service_via_elevation_with_exe(&exe)
+    stop_service_via_elevation_with_exe(&exe)?;
+    confirm_service_process_gone()
 }
 
 fn stop_service_via_elevation_with_exe(exe: &Path) -> Result<(), String> {
@@ -332,7 +368,7 @@ fn stop_service_via_elevation_with_exe(exe: &Path) -> Result<(), String> {
             Err(format!("停止后台服务失败（退出码 {code}），后台服务可能仍在运行。"))
         }
         ElevateOutcome::Timeout => {
-            Err("停止后台服务超过 30 秒未完成，请稍后重试或手动停止服务。".into())
+            Err("停止后台服务超过 120 秒未完成，请稍后重试或手动停止服务。".into())
         }
         ElevateOutcome::ShellFailed(c) => {
             Err(format!("无法拉起管理员授权窗口（错误码 {c}），后台服务仍在运行。"))
@@ -345,6 +381,17 @@ fn stop_service_via_elevation_with_exe(exe: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // C33: 未完成时不允许停服判断，超时后仍能等待同一次启动。
+    #[test]
+    fn c33_exit_requires_completed_startup() {
+        let done = StartupCompletion::new();
+        assert!(wait_for_startup(&done, Duration::ZERO).is_err());
+        done.set(Ok(())).unwrap();
+        assert!(wait_for_startup(&done, Duration::ZERO).is_ok());
+        let unknown = StartupCompletion::from(Err("unknown".to_string()));
+        assert!(wait_for_startup(&unknown, Duration::ZERO).is_err());
+    }
 
     // C28：提权安装子命令不再携带自定义 --db 参数，owner SID 正常透传
     #[test]

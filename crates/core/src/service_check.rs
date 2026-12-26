@@ -151,7 +151,7 @@ fn parse_heartbeat_ms(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok()
 }
 
-const HEARTBEAT_MAX_AGE_MS: i64 = 30_000;
+const HEARTBEAT_MAX_AGE_MS: i64 = 90_000;
 
 fn heartbeat_is_fresh_for_pid(
     row_pid: i64,
@@ -166,7 +166,7 @@ fn heartbeat_is_fresh_for_pid(
     }
     let hb_ms = parse_heartbeat_ms(timestamp)?;
     // C28: 心跳不仅要属于当前实例，还要新鲜（服务循环长期卡死时旧心跳不算健康运行）。
-    // 30s 容差远大于正常 1s tick；S0 唤醒后循环立即恢复 touch_heartbeat。
+    // C28: 允许正常 60s 落盘周期和调度延迟。
     if now_ms - hb_ms <= HEARTBEAT_MAX_AGE_MS && hb_ms - now_ms <= HEARTBEAT_CLOCK_TOLERANCE_MS * 120 {
         Some(hb_ms)
     } else {
@@ -234,6 +234,11 @@ pub fn query_service_start_name(_service_name: &str) -> anyhow::Result<Option<St
 
 #[cfg(windows)]
 pub fn query_service_binary_path(service_name: &str) -> anyhow::Result<Option<String>> {
+    Ok(query_service_launch(service_name)?.map(|(path, _)| path))
+}
+
+#[cfg(windows)]
+fn query_service_launch(service_name: &str) -> anyhow::Result<Option<(String, bool)>> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
     use windows::Win32::System::Services::{
@@ -269,14 +274,15 @@ pub fn query_service_binary_path(service_name: &str) -> anyhow::Result<Option<St
         res?;
         let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
         let text = cfg.lpBinaryPathName.to_string()?;
-        Ok(Some(text))
+        Ok(Some((text, cfg.dwStartType != windows::Win32::System::Services::SERVICE_DISABLED)))
     }
 }
 
 #[cfg(windows)]
 pub fn verify_service_config(expected_exe: &Path, db_path: &Path) -> anyhow::Result<String> {
-    let line = query_service_binary_path(SERVICE_NAME)?
+    let (line, enabled) = query_service_launch(SERVICE_NAME)?
         .ok_or_else(|| anyhow::anyhow!("服务未注册"))?;
+    anyhow::ensure!(enabled, "服务已禁用，需要重新安装");
     anyhow::ensure!(
         launch_matches(&line, expected_exe, db_path),
         "SCM 注册路径或启动参数不符（期望 \"{}\" service-scm，实际: {line}）",
@@ -468,7 +474,9 @@ mod tests {
         assert!(heartbeat_matches_instance(1234, "inst", 2, &ts_now, 1234, now - 60_000, now));
         let ts_old = chrono::DateTime::from_timestamp_millis(now - 600_000).unwrap().to_rfc3339();
         assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_old, 1234, now - 3_600_000, now));
-        let ts_stale = chrono::DateTime::from_timestamp_millis(now - 31_000).unwrap().to_rfc3339();
+        let regular = chrono::DateTime::from_timestamp_millis(now - 60_000).unwrap().to_rfc3339();
+        assert!(heartbeat_matches_instance(1234, "inst", 2, &regular, 1234, now - 120_000, now));
+        let ts_stale = chrono::DateTime::from_timestamp_millis(now - 91_000).unwrap().to_rfc3339();
         assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_stale, 1234, now - 3_600_000, now));
         let ts_future = chrono::DateTime::from_timestamp_millis(now + 120_000).unwrap().to_rfc3339();
         assert!(!heartbeat_matches_instance(1234, "inst", 2, &ts_future, 1234, now - 3_600_000, now));

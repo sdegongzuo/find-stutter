@@ -72,6 +72,8 @@ pub struct DesktopActiveState {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesktopProbeSnapshot {
+    #[serde(default)]
+    pub title_generation: Option<(String, u64)>,
     pub heartbeat_ms: i64,
     pub probe_pid: u32,
     pub control: DesktopControlFlags,
@@ -220,7 +222,7 @@ impl DesktopHost {
                             // C1：只按持久化 owner 建管道；无持久化 owner 时不提供任何探针服务。
                             let resolved_owner = match &owner_override {
                                 Some(sid) => Some(sid.clone()),
-                                None => crate::security::ipc_owner_sid(&db_path),
+                                None => crate::security::read_service_owner_sid(&db_path).ok().flatten(),
                             };
                             let Some(owner_sid) = resolved_owner else {
                                 tokio::select! {
@@ -279,7 +281,7 @@ impl DesktopHost {
                                 // 每次收到数据或超时醒来都复核 owner 与对端会话，变化时立即断开旧句柄。
                                 let owner_now = match &owner_override {
                                     Some(s) => Some(s.clone()),
-                                    None => crate::security::ipc_owner_sid(&db_path),
+                                    None => crate::security::read_service_owner_sid(&db_path).ok().flatten(),
                                 };
                                 if owner_now.as_deref() != Some(owner_sid.as_str())
                                     || !peer_session_still_valid(pid, peer_session, &owner_sid)
@@ -452,8 +454,10 @@ impl DesktopClient {
         control: DesktopControlFlags,
         active: &DesktopActiveState,
         incidents: &[DesktopIncident],
+        title_generation: Option<(String, u64)>,
     ) {
         self.0.send_replace(Some(DesktopProbeSnapshot {
+            title_generation,
             heartbeat_ms: Utc::now().timestamp_millis(),
             probe_pid: std::process::id(),
             control,
@@ -577,7 +581,7 @@ mod tests {
             probe_ac_only: false,
             clean_paused: true,
         };
-        client.publish(ctrl, &DesktopActiveState::default(), &[]);
+        client.publish(ctrl, &DesktopActiveState::default(), &[], None);
         let host = DesktopHost::create(&db, |_, _| {}).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1500));
         assert!(host.read().is_none());
@@ -622,7 +626,7 @@ mod tests {
             probe_ac_only: false,
             clean_paused: true,
         };
-        client.publish(ctrl, &active, &incidents);
+        client.publish(ctrl, &active, &incidents, None);
         let (tx, rx) = std::sync::mpsc::channel();
         let host = DesktopHost::create_for_test(&db, owner.clone(), move |ctrl, alive| {
             let _ = tx.send((ctrl, alive));

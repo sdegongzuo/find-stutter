@@ -154,7 +154,7 @@ mod platform {
         pub fn create(db_path: &Path) -> Option<Self> {
             let size = std::mem::size_of::<LiveShmLayout>() as u32;
             // 仅 SYSTEM、Administrators 与持久化 owner 可读；拿不到持久化 owner 不创建。C1
-            let owner_sid = crate::security::ipc_owner_sid(db_path)?;
+            let owner_sid = crate::security::read_service_owner_sid(db_path).ok()??;
             let sddl = wide(&crate::security::owner_shm_sddl(db_path)?);
             let mut sd = PSECURITY_DESCRIPTOR::default();
             let sd_ok = unsafe {
@@ -266,7 +266,7 @@ mod platform {
                 let now_ms = Utc::now().timestamp_millis();
                 if now_ms.saturating_sub(self.last_owner_check_ms) >= 2_000 {
                     self.last_owner_check_ms = now_ms;
-                    if crate::security::ipc_owner_sid(&self.db_path).as_deref()
+                    if crate::security::read_service_owner_sid(&self.db_path).ok().flatten().as_deref()
                         != Some(self.owner_sid.as_str())
                     {
                         self.owner_valid = false;

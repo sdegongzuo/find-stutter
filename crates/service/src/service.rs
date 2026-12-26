@@ -592,7 +592,7 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
         let mut completed_freezes: Vec<ExternalFreezeSignal> = Vec::new();
         let title_epoch = find_stutter_core::service_data::with_title_epoch(|epoch| epoch);
         if let Some(snap) = desktop_host.read() {
-            let allow_title = title_epoch.is_some();
+            let allow_title = title_epoch.is_some() && snap.title_generation == title_epoch;
             let (act, done) = extract_desktop_signals(
                 &snap,
                 now_unix_ms,
@@ -1466,6 +1466,7 @@ mod tests {
     fn c29_c30_extract_desktop_signals_handles_fresh_stale_and_dedup() {
         let now = 1_700_000_100_000i64;
         let snap = DesktopProbeSnapshot {
+            title_generation: None,
             heartbeat_ms: now - 500,
             probe_pid: 1234,
             control: DesktopControlFlags::default(),

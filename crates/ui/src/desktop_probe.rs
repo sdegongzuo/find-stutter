@@ -521,21 +521,24 @@ mod win {
         let mut fg_track: Option<HangTrack> = None;
         let mut prev_loop_end = query_unbiased_interrupt_time_ms();
         let init_ctrl = controller.control_flags();
-        client.publish(init_ctrl, &DesktopActiveState::default(), &incidents);
+        client.publish(init_ctrl, &DesktopActiveState::default(), &incidents, None);
         let mut last_published_ctrl = Some(init_ctrl);
         let gate = Arc::clone(controller.power_gate());
-        let mut titles_enabled = {
-            let p = crate::skin::saved_privacy_prefs();
-            p.record_window_titles && !p.privacy_mode
-        };
-        let mut last_title_pref_check = Instant::now();
+        let mut generation = None;
+        let mut last_title_pref_check = Instant::now() - Duration::from_secs(3);
 
         loop {
             let cur_ctrl = controller.control_flags();
             let should_run = gate.should_run_probe(controller.policy());
-            if last_title_pref_check.elapsed() >= Duration::from_secs(2) {
+            if should_run && last_title_pref_check.elapsed() >= Duration::from_secs(2) {
                 let p = crate::skin::saved_privacy_prefs();
-                titles_enabled = p.record_window_titles && !p.privacy_mode;
+                let next = (p.record_window_titles && !p.privacy_mode)
+                    .then(crate::usage_context::title_generation).flatten();
+                if generation != next {
+                    if let Some(track) = &mut fg_track { track.window_title.clear(); }
+                    for incident in &mut incidents { incident.window_title.clear(); }
+                    generation = next;
+                }
                 last_title_pref_check = Instant::now();
             }
 
@@ -543,7 +546,7 @@ mod win {
                 desktop_track = None;
                 fg_track = None;
                 if last_published_ctrl != Some(cur_ctrl) {
-                    client.publish(cur_ctrl, &DesktopActiveState::default(), &incidents);
+                    client.publish(cur_ctrl, &DesktopActiveState::default(), &incidents, generation.clone());
                     last_published_ctrl = Some(cur_ctrl);
                 }
             }
@@ -655,7 +658,7 @@ mod win {
 
             if desktop_track.is_none() {
                 let t_before_fg = query_unbiased_interrupt_time_ms().unwrap_or(now_unbiased);
-                let outcome = probe_foreground(self_pid, fg_step_ms, titles_enabled);
+                let outcome = probe_foreground(self_pid, fg_step_ms, generation.is_some());
                 if !gate.should_run_probe(controller.policy()) {
                     desktop_track = None;
                     fg_track = None;
@@ -765,7 +768,7 @@ mod win {
                 } else {
                     DesktopActiveState::default()
                 };
-                client.publish(cur_ctrl, &active, &incidents);
+                client.publish(cur_ctrl, &active, &incidents, generation.clone());
                 last_published_ctrl = Some(cur_ctrl);
                 last_publish = Instant::now();
             }

@@ -214,37 +214,35 @@ const POLICY_TABLE_DDL: &str =
     "CREATE TABLE IF NOT EXISTS service_privacy_policy (id INTEGER PRIMARY KEY CHECK(id = 1), policy_json TEXT NOT NULL, epoch INTEGER NOT NULL, initialized INTEGER NOT NULL DEFAULT 0)";
 
 // C1: 策略与 epoch 只从固定库 SQLite 读取（不再信任同目录 usage_policy.json 文件）。
-fn load_persisted_usage_policy(db_path: &Path) -> (UsagePolicyState, bool, u64) {
+fn load_persisted_usage_policy(db_path: &Path) -> anyhow::Result<(UsagePolicyState, bool, u64)> {
+    use rusqlite::OptionalExtension;
     let conn = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    );
-    let Ok(conn) = conn else {
-        return (UsagePolicyState::default(), false, 1);
-    };
+    )?;
+    if !conn.table_exists(None, "service_privacy_policy")? {
+        return Ok((UsagePolicyState::default(), false, 1));
+    }
     let row = conn.query_row(
         "SELECT policy_json, epoch, initialized FROM service_privacy_policy WHERE id = 1",
         [],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-    );
-    if let Ok((json, epoch, init)) = row
-        && let Ok(policy) = serde_json::from_str::<UsagePolicyState>(&json)
-    {
-        return (policy, init != 0, (epoch.max(1)) as u64);
-    }
-    (UsagePolicyState::default(), false, 1)
+    ).optional()?;
+    let Some((json, epoch, init)) = row else {
+        return Ok((UsagePolicyState::default(), false, 1));
+    };
+    anyhow::ensure!(epoch > 0 && matches!(init, 0 | 1), "无效的隐私策略记录");
+    Ok((serde_json::from_str(&json)?, init != 0, epoch as u64))
 }
 
-fn server_privacy() -> &'static Mutex<PrivacyCoordinator> {
-    static COORD: OnceLock<Mutex<PrivacyCoordinator>> = OnceLock::new();
-    COORD.get_or_init(|| {
-        // C28, C37: 只读取固定受保护库中的隐私策略与 epoch。
-        let fixed_db = crate::security::default_db_path();
-        let (policy, initialized, epoch) = load_persisted_usage_policy(&fixed_db);
-        Mutex::new(PrivacyCoordinator::new(new_instance_id(), epoch, policy, initialized))
-    })
+static COORD: OnceLock<Mutex<PrivacyCoordinator>> = OnceLock::new();
+
+fn server_privacy() -> anyhow::Result<&'static Mutex<PrivacyCoordinator>> {
+    if let Some(coord) = COORD.get() { return Ok(coord); }
+    let (policy, initialized, epoch) = load_persisted_usage_policy(&crate::security::default_db_path())?;
+    Ok(COORD.get_or_init(|| Mutex::new(PrivacyCoordinator::new(new_instance_id(), epoch, policy, initialized))))
 }
 
 fn lock_privacy(coord: &Mutex<PrivacyCoordinator>) -> std::sync::MutexGuard<'_, PrivacyCoordinator> {
@@ -252,9 +250,10 @@ fn lock_privacy(coord: &Mutex<PrivacyCoordinator>) -> std::sync::MutexGuard<'_, 
 }
 
 // C1: 服务端落盘前统一检查窗口标题策略（含桌面探针共享内存上报的窗口标题）。
-pub fn with_title_epoch<T>(f: impl FnOnce(Option<u64>) -> T) -> T {
-    let guard = lock_privacy(server_privacy());
-    f((guard.policy_initialized && guard.policy.titles_allowed()).then_some(guard.epoch))
+pub fn with_title_epoch<T>(f: impl FnOnce(Option<(String, u64)>) -> T) -> T {
+    let Some(coord) = COORD.get() else { return f(None); };
+    let guard = lock_privacy(coord);
+    f((guard.policy_initialized && guard.policy.titles_allowed()).then(|| (guard.instance_id.clone(), guard.epoch)))
 }
 
 fn validate_text(value: &Option<String>, field: &str) -> anyhow::Result<()> {
@@ -957,7 +956,10 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
                             session: Some(session_id),
                             elevated,
                         };
-                        handle_request(db_path, req, &auth, server_privacy())
+                        match server_privacy() {
+                            Ok(coord) => handle_request(db_path, req, &auth, coord),
+                            Err(e) => DataResponse { ok: false, message: format!("隐私策略读取失败: {e}"), ..Default::default() },
+                        }
                     }
                 }
                 Err(e) => DataResponse {
@@ -1203,6 +1205,20 @@ mod tests {
 
     // C1: 服务端 epoch/策略串行与幂等 request_id：旧代际拒绝、相同 request_id 重试不重复递增 epoch。
     #[test]
+    fn c1_policy_read_error_is_not_first_run() {
+        let db = std::env::temp_dir().join(format!("privacy-{}.sqlite", new_instance_id()));
+        assert!(load_persisted_usage_policy(&db).is_err());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(POLICY_TABLE_DDL).unwrap();
+        assert!(!load_persisted_usage_policy(&db).unwrap().1);
+        conn.execute("INSERT INTO service_privacy_policy VALUES(1, 'bad', 2, 1)", []).unwrap();
+        assert!(load_persisted_usage_policy(&db).is_err());
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    // C1
+    #[test]
     fn privacy_epoch_rejects_stale_and_replays_request_id() {
         let dir = std::env::temp_dir().join(format!("fs-privacy-epoch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1388,12 +1404,12 @@ mod tests {
             record_window_titles: None, usage_retention_days: Some(7), clear_usage: true,
         }, &auth, &coord);
         assert!(m.ok && m.epoch == 2, "{}", m.message);
-        let (loaded, init, ep) = load_persisted_usage_policy(&db);
+        let (loaded, init, ep) = load_persisted_usage_policy(&db).unwrap();
         assert!(init && ep == 2 && !loaded.usage_context_enabled && loaded.usage_retention_days == 7);
 
         // 伪造 usage_policy.json 不被读取
         std::fs::write(dir.join("usage_policy.json"), b"{\"policy\":{\"usage_context_enabled\":true,\"usage_context_consent\":true,\"privacy_mode\":false,\"record_window_titles\":true,\"usage_retention_days\":999},\"initialized\":true}").unwrap();
-        let (loaded2, init2, ep2) = load_persisted_usage_policy(&db);
+        let (loaded2, init2, ep2) = load_persisted_usage_policy(&db).unwrap();
         assert!(!loaded2.usage_context_enabled && loaded2.usage_retention_days == 7 && ep2 == 2 && init2);
 
         // 先直接往库里放一条基线数据（模拟已有数据），失败事务的 DELETE 也必须一起回滚恢复

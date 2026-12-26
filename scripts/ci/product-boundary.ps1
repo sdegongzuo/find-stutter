@@ -16,6 +16,11 @@ function Test-Elevated {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# C1: 仅在一次性托管测试机上运行。
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'sdegongzuo/find-stutter' -or
+    $env:GITHUB_JOB -ne 'security-identity') { throw '仅允许 GitHub 托管的 security-identity 作业' }
+
 if (-not (Test-Elevated)) {
     throw '需要管理员身份运行（GitHub windows-latest 默认已提权）'
 }
@@ -80,6 +85,8 @@ elif mode == 'deep_row':
 elif mode == 'deep_count_pid':
     row = conn.execute("SELECT COUNT(*) FROM resource_deep_snapshots WHERE phase = 'manual' AND pid = ?", (int(sys.argv[3]),)).fetchone()
     print(row[0])
+elif mode == 'usage_count':
+    print(conn.execute('SELECT COUNT(*) FROM usage_context_events').fetchone()[0])
 elif mode == 'summary':
     ic = conn.execute('PRAGMA integrity_check').fetchone()[0]
     sc = conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0]
@@ -170,8 +177,8 @@ function Remove-FindStutterService {
     Start-Sleep -Milliseconds 500
 }
 
-function Invoke-NativeExe([string[]]$Arguments) {
-    $raw = & $ExePath @Arguments 2>&1
+function Invoke-NativeExe([string[]]$Arguments, [string]$Binary = $ExePath) {
+    $raw = & $Binary @Arguments 2>&1
     $code = $LASTEXITCODE
     $text = ($raw | Out-String)
     return @{ ExitCode = $code; Output = $text }
@@ -243,9 +250,10 @@ function Assert-FixedDbAcl([string]$ExpectedOwnerSid) {
 }
 
 function Invoke-UserCheck([string]$UserName, [string]$UserSid, [string]$Password, [bool]$ExpectOwnerRead, [string]$PipeLeaf) {
-    $uOut = Join-Path $outDir $UserName
+    $uOut = Join-Path $outDir ($UserName + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $uOut | Out-Null
-    & icacls.exe $uOut /grant "${UserSid}:(OI)(CI)F" | Out-Null
+    & icacls.exe $uOut /grant "*${UserSid}:(OI)(CI)F" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) '授权测试输出目录失败'
     $expectText = if ($ExpectOwnerRead) { '$true' } else { '$false' }
     $pipeLit = if ($PipeLeaf) { $PipeLeaf } else { '' }
     $scriptPath = Join-Path $uOut 'check.ps1'
@@ -282,12 +290,20 @@ if ('__PIPE__') {
         $client.Connect(1500)
         $r.pipe_connect = $true
         $client.Dispose()
-    } catch {}
+    } catch { $r.pipe_denied = ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) }
 }
+try {
+    $m = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('Global\FindStutterLiveV1-__SPID__', [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+    $v = $m.CreateViewAccessor(0, 48, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+    $r.live = ($v.ReadUInt32(0) -eq 0x46534C31 -and $v.ReadUInt64(8) -gt 0 -and $v.ReadUInt32(24) -eq __SPID__ -and $v.ReadInt64(40) -gt 0)
+    $v.Dispose()
+    $m.Dispose()
+} catch { $r.live_denied = ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) }
 $r | ConvertTo-Json | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
 '@
     $renamedCopy = Join-Path (Split-Path -Parent $serviceCopy) 'renamed.exe'
-    $body = $template.Replace('__DB__', $fixedDb).Replace('__DIR__', $programDataRoot).Replace('__COPY__', $serviceCopy).Replace('__RENAMED__', $renamedCopy).Replace('__OWNERFILE__', $ownerFile).Replace('__PIPE__', $pipeLit).Replace('__RESULT__', $resultPath)
+    $servicePid = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").ProcessId
+    $body = $template.Replace('__SPID__', [string]$servicePid).Replace('__DB__', $fixedDb).Replace('__DIR__', $programDataRoot).Replace('__COPY__', $serviceCopy).Replace('__RENAMED__', $renamedCopy).Replace('__OWNERFILE__', $ownerFile).Replace('__PIPE__', $pipeLit).Replace('__RESULT__', $resultPath)
     Set-Content -LiteralPath $scriptPath -Value $body -Encoding utf8
     $sec = ConvertTo-SecureString $Password -AsPlainText -Force
     $cred = New-Object System.Management.Automation.PSCredential($UserName, $sec)
@@ -312,8 +328,11 @@ $r | ConvertTo-Json | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
     Assert-True (-not $res.copy_write -and -not $res.copy_delete) "普通用户不能改写/重命名服务副本（$UserName）"
     Assert-True (-not $res.owner_file_read) "普通用户不能读取 service_owner.sid（$UserName）"
     Assert-True ($res.sc_config_exit -ne 0) "普通用户修改 SCM 配置被拒绝（$UserName exit=$($res.sc_config_exit)）"
+    if ($ExpectOwnerRead) { Assert-True ($res.live -eq $true) 'owner 无法读取实时映射' }
+    else { Assert-True ($res.live_denied -eq $true) '非 owner 实时映射未明确拒绝' }
+    if ($PipeLeaf -and $ExpectOwnerRead) { Assert-True ($res.pipe_connect -eq $true) 'owner 无法连接当前管道' }
     if ($PipeLeaf -and -not $ExpectOwnerRead) {
-        Assert-True (-not $res.pipe_connect) "非 owner 连接数据管道必须在 SDDL 层被拒绝"
+        Assert-True ($res.pipe_denied -eq $true -and -not $res.pipe_connect) "非 owner 连接数据管道必须在 SDDL 层被拒绝"
     }
     return $res
 }
@@ -332,7 +351,8 @@ function Invoke-OwnerPipeRequest([string]$TargetPid, [string]$ExpectSuccessLabel
     Start-Sleep -Milliseconds 1700
     $uOut = Join-Path $outDir ('pipe-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force -Path $uOut | Out-Null
-    & icacls.exe $uOut /grant "${script:ownerSid}:(OI)(CI)F" | Out-Null
+    & icacls.exe $uOut /grant "*${script:ownerSid}:(OI)(CI)F" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) '授权测试输出目录失败'
     $scriptPath = Join-Path $uOut 'owner_pipe.ps1'
     $resultPath = Join-Path $uOut 'result.json'
     $template = @'
@@ -371,6 +391,13 @@ function Assert-NoLeftoverBackups([string]$Context) {
     Assert-True ($left.Count -eq 0) "$Context 后 install-backup 不应残留子目录（实际 $($left.Count) 个：$($left.FullName -join ', ')）"
 }
 
+Assert-True (-not (Get-CimInstance Win32_Service -Filter "Name='FindStutter'")) '已有服务，停止测试'
+foreach ($path in @($programDataRoot, (Join-Path $env:ProgramFiles 'FindStutter'), $workDir, $outDir)) {
+    Assert-True (-not (Test-Path -LiteralPath $path)) "已有目录 $path，停止测试"
+}
+foreach ($u in @($ownerUser, $otherUser)) {
+    Assert-True (-not (Get-LocalUser | Where-Object Name -eq $u)) "已有账户 $u，停止测试"
+}
 $script:pyExe = Get-Python
 
 try {
@@ -378,14 +405,6 @@ try {
     $script:dbHelper = Write-DbHelper
     $script:ownerPass = $ownerPass
 
-    # 干净环境：清理服务后移除旧 ProgramData 残留，确保场景 1 是全新安装（一次性 CI runner）。
-    Remove-FindStutterService
-    if (Test-Path -LiteralPath $programDataRoot) {
-        Remove-Item -LiteralPath $programDataRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($u in @($ownerUser, $otherUser)) {
-        if (Get-LocalUser -Name $u -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $u -ErrorAction SilentlyContinue }
-    }
     $sec1 = ConvertTo-SecureString $ownerPass -AsPlainText -Force
     $sec2 = ConvertTo-SecureString $otherPass -AsPlainText -Force
     New-LocalUser -Name $ownerUser -Password $sec1 -FullName 'FS CI Owner' -Description 'CI standard owner' | Out-Null
@@ -398,6 +417,15 @@ try {
 
     # ================= 场景 1：安装与权限隔离（指定 --owner-sid + 传入其它 --db 被忽略） =================
     Write-Host '--- 场景 1：安装与权限隔离 ---'
+    # C1: 预置可写目录必须在接管之前拒绝。
+    New-Item -ItemType Directory -Path $programDataRoot | Out-Null
+    & icacls.exe $programDataRoot /grant "*${otherSid}:(OI)(CI)M" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) '无法构造目录权限'
+    $originalAcl = (Get-Acl $programDataRoot).Sddl
+    $denied = Invoke-NativeExe @('service-install-start', '--owner-sid', $ownerSid)
+    Assert-True ($denied.ExitCode -ne 0 -and (Get-Acl $programDataRoot).Sddl -eq $originalAcl) '接管了不可信目录'
+    Assert-True (-not (Get-CimInstance Win32_Service -Filter "Name='FindStutter'")) '目录拒绝前创建了服务'
+    [IO.Directory]::Delete($programDataRoot, $false)
     $install1 = Invoke-NativeExe @('service-install-start', '--db', $decoyDb, '--owner-sid', $ownerSid)
     Write-Host $install1.Output
     Assert-True ($install1.ExitCode -eq 0) "场景1 service-install-start 退出码非 0: $($install1.Output)"
@@ -437,7 +465,7 @@ try {
         $otherTargetPid = $PID
         $crossCountBefore = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
         $crossRes = Invoke-OwnerPipeRequest -TargetPid $otherTargetPid -ExpectSuccessLabel 'owner跨用户目标'
-        Assert-True ($crossRes.exit_code -ne 0) "owner 操作其它 SID 目标应被拒绝（CLI 非零退出）: $($crossRes.raw)"
+        Assert-True ($crossRes.exit_code -ne 0 -and $crossRes.raw -match '无权诊断其他用户的进程') "owner 操作其它 SID 目标应被拒绝（CLI 非零退出）: $($crossRes.raw)"
         $crossCountAfter = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
         Assert-True ($crossCountAfter -eq $crossCountBefore) '被拒绝的跨用户目标不得在固定库产生新快照'
 
@@ -445,38 +473,90 @@ try {
         # 原始管道发送超限长度前缀帧（> 64KB 上限）必须被服务端直接拒绝关闭、拿不到 ok:true，且后续合法 owner 请求仍正常。
         $uRawOut = Join-Path $outDir 'owner-raw-pipe'
         New-Item -ItemType Directory -Force -Path $uRawOut | Out-Null
-        & icacls.exe $uRawOut /grant "${ownerSid}:(OI)(CI)F" | Out-Null
+        & icacls.exe $uRawOut /grant "*${ownerSid}:(OI)(CI)F" | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) '授权测试输出目录失败'
         $rawScript = Join-Path $uRawOut 'raw_pipe.ps1'
         $rawResult = Join-Path $uRawOut 'result.json'
         $rawTemplate = @'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$gotOk = $false
+# C1: 真实 owner 管道跨代拒绝及清除事务。
+function Invoke-PrivacyFrame($request, $expectedError = '') {
+    Start-Sleep -Milliseconds 120
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', '__PIPE__', [IO.Pipes.PipeDirection]::InOut)
+    try {
+        $pipe.Connect(2500)
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 8 -Compress))
+        $pipe.Write([BitConverter]::GetBytes($bytes.Length), 0, 4)
+        $pipe.Write($bytes, 0, $bytes.Length)
+        $reader = [IO.BinaryReader]::new($pipe)
+        $length = $reader.ReadInt32()
+        if ($length -le 0 -or $length -gt 1048576) { throw "bad response length $length" }
+        $body = $reader.ReadBytes($length)
+        if ($body.Length -ne $length) { throw 'short response' }
+        $reply = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json -ErrorAction Stop
+        if ($reply.ok -ne (-not $expectedError) -or ($expectedError -and $reply.error_kind -ne $expectedError)) {
+            throw "unexpected $($request.op) response $($reply.message) $($reply.error_kind)"
+        }
+        return $reply
+    } finally { $pipe.Dispose() }
+}
+function Set-TestPolicy($state, $enabled, $clear) {
+    Invoke-PrivacyFrame @{op='mutate_usage_policy'; instance_id=$state.instance_id; expected_epoch=$state.epoch;
+        request_id=[guid]::NewGuid().ToString(); usage_context_enabled=$enabled; usage_context_consent=$true;
+        privacy_mode=$false; clear_usage=$clear}
+}
+$ErrorActionPreference = 'Stop'
+$initial = Invoke-PrivacyFrame @{op='get_privacy_state'}
+$on = Set-TestPolicy $initial $true $false
+$batch = @{op='append_usage_batch'; instance_id=$on.instance_id; epoch=$on.epoch; batch_id=[guid]::NewGuid().ToString();
+    events=@(@{ts_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); fg_pid=$PID; fg_exe='ci.exe'; fg_title='ci';
+    fg_minimized=$false; user_idle_ms=0; interaction_state='active'; visible=@(); closed_pids=@()})}
+$null = Invoke-PrivacyFrame $batch
+$off = Set-TestPolicy $on $false $false
+$null = Invoke-PrivacyFrame $batch 'policy_disabled'
+$again = Set-TestPolicy $off $true $false
+$null = Invoke-PrivacyFrame $batch 'epoch_stale'
+$batch.epoch = $again.epoch
+$batch.batch_id = [guid]::NewGuid().ToString()
+$null = Invoke-PrivacyFrame $batch
+$cleared = Set-TestPolicy $again $true $true
+$null = Invoke-PrivacyFrame $batch 'epoch_stale'
+$null = Set-TestPolicy $cleared $false $false
+$connected = $written = $closed = $false
 $detail = ''
 try {
     $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', '__PIPE__', [System.IO.Pipes.PipeDirection]::InOut)
     $c.Connect(2000)
+    $connected = $true
     $len = [BitConverter]::GetBytes(16777216)
     $c.Write($len, 0, 4)
     $c.Flush()
+    $written = $true
     $buf = New-Object byte[] 4096
     $readTask = $c.ReadAsync($buf, 0, $buf.Length)
     if ($readTask.Wait(5000)) {
         $n = $readTask.Result
         $detail = "read=$n"
-        if ($n -gt 0 -and [Text.Encoding]::UTF8.GetString($buf, 0, $n) -match '"ok"\s*:\s*true') { $gotOk = $true }
+        $closed = ($n -eq 0)
     } else {
         $detail = 'read timeout'
     }
     $c.Dispose()
-} catch { $detail = 'exception: ' + $_.Exception.Message }
-@{ got_ok = $gotOk; detail = $detail } | ConvertTo-Json -Compress | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
+} catch {
+    $err = $_.Exception.GetBaseException()
+    $detail = $err.Message
+    $closed = ($err -is [IO.IOException] -and ($err.HResult -band 65535) -in 109,232,233)
+} finally { if ($c) { $c.Dispose() } }
+@{ rejected = ($connected -and $written -and $closed); detail = $detail } | ConvertTo-Json -Compress | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
 '@
         $rawBody = $rawTemplate.Replace('__PIPE__', $pipeLeaf).Replace('__RESULT__', $rawResult)
         Set-Content -LiteralPath $rawScript -Value $rawBody -Encoding utf8
         $pRaw = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $rawScript) -Credential (New-Object System.Management.Automation.PSCredential($ownerUser, (ConvertTo-SecureString $ownerPass -AsPlainText -Force))) -LoadUserProfile -WindowStyle Hidden -PassThru
-        $null = $pRaw.WaitForExit(30000)
+        if (-not $pRaw.WaitForExit(30000)) { $pRaw.Kill(); throw '管道验收超时' }
+        Assert-True ($pRaw.ExitCode -eq 0) '隐私策略及超限帧验收子进程失败'
+        Assert-True ((Invoke-DbQuery 'usage_count') -eq '0') '清除后残留使用记录'
         $rawObj = Get-Content -LiteralPath $rawResult -Raw | ConvertFrom-Json
-        Assert-True (-not $rawObj.got_ok) "超限长度前缀帧不得拿到成功响应: $($rawObj.detail)"
+        Assert-True ($rawObj.rejected -eq $true) "超限长度前缀帧不得拿到成功响应: $($rawObj.detail)"
         $afterRaw = Invoke-OwnerPipeRequest -TargetPid $ownerSleeper.Id -ExpectSuccessLabel '超限帧拒绝后 owner 重试'
         Assert-True ($afterRaw.exit_code -eq 0 -and $afterRaw.ok) "拒绝超限帧后 owner 合法管道请求仍应成功: $($afterRaw.raw)"
     } finally {
@@ -487,7 +567,8 @@ try {
     Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
     $otherOutDir = Join-Path $outDir 'other-pipe-cli'
     New-Item -ItemType Directory -Force -Path $otherOutDir | Out-Null
-    & icacls.exe $otherOutDir /grant "${otherSid}:(OI)(CI)F" | Out-Null
+    & icacls.exe $otherOutDir /grant "*${otherSid}:(OI)(CI)F" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) '授权测试输出目录失败'
     $oScript = Join-Path $otherOutDir 'other_cli.ps1'
     $oResult = Join-Path $otherOutDir 'result.json'
     $oBody = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; `$raw = & '$ExePath' resource-inspect --pid `$PID --save --db '$fixedDb' 2>&1; `$code = `$LASTEXITCODE; @{ exit_code = `$code; raw = (`$raw | Out-String) } | ConvertTo-Json -Compress | Set-Content -LiteralPath '$oResult' -Encoding utf8"
@@ -544,11 +625,20 @@ try {
     $ownerHashBefore = (Get-FileHash -LiteralPath $ownerFile -Algorithm SHA256).Hash
     $scBefore = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").PathName
 
+    $upgrade = Join-Path $workDir 'upgrade.exe'
+    Copy-Item -LiteralPath $ExePath -Destination $upgrade
+    [IO.File]::AppendAllText($upgrade, 'CI distinct PE overlay')
+    Assert-True ((Get-FileHash $upgrade).Hash -ne $hashBefore) '升级夹具与旧版相同'
+    $pidBefore = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").ProcessId
+    Set-Service FindStutter -StartupType Manual
     # 4b-i：升级替换后注入失败 -> 真实回滚恢复旧 EXE/SCM 并验证旧服务 Running 与心跳
     $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
-    $r41 = Invoke-NativeExe @('service-install-start')
+    $r41 = Invoke-NativeExe @('service-install-start') -Binary $upgrade
     Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
     Write-Host $r41.Output
+    Assert-True ($r41.Output -match 'FIND_STUTTER_TEST_FAIL_AFTER_REPLACE' -and $r41.Output -match '已自动回滚') '没有完成故障注入和回滚'
+    $rolled = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
+    Assert-True ($rolled.StartMode -eq 'Manual' -and $rolled.ProcessId -ne $pidBefore) '旧启动类型或运行身份未恢复'
     Assert-True ($r41.ExitCode -ne 0) '注入升级失败时必须返回非零退出码，不得假装成功'
     Assert-True ((Get-FileHash -LiteralPath $serviceCopy -Algorithm SHA256).Hash -eq $hashBefore) '回滚后服务 EXE 必须恢复旧版哈希'
     $scAfter41 = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").PathName
@@ -561,16 +651,19 @@ try {
     # 4b-ii：模拟回滚本身 change_config 失败 -> 非零退出 + 保留备份目录 + 明确报错，绝不报假成功
     $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
     $env:FIND_STUTTER_TEST_FAIL_ROLLBACK = '1'
-    $r42 = Invoke-NativeExe @('service-install-start')
+    $r42 = Invoke-NativeExe @('service-install-start') -Binary $upgrade
     Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
     Remove-Item Env:\FIND_STUTTER_TEST_FAIL_ROLLBACK -ErrorAction SilentlyContinue
     Write-Host $r42.Output
+    $failed = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
+    Assert-True ($failed.StartMode -eq 'Disabled' -and $failed.State -eq 'Stopped' -and $r42.Output -match 'FIND_STUTTER_TEST_FAIL_ROLLBACK') '回滚失败未禁用停服'
     Assert-True ($r42.ExitCode -ne 0) '回滚注入失败时必须返回非零退出码'
     Assert-True ($r42.Output -match '回滚|备份') "回滚失败错误信息必须说明回滚/备份路径: $($r42.Output)"
     $retained = @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)
     Assert-True ($retained.Count -ge 1) '回滚失败时备份目录必须被保留'
     Assert-True (Test-Path -LiteralPath (Join-Path $retained[0].FullName 'stage.txt')) '保留的备份目录必须含阶段标记'
 
+    Assert-True ((Get-FileHash (Join-Path $retained[0].FullName 'find-stutter-service.exe')).Hash -eq $hashBefore) '旧版备份损坏'
     # 下一次正常安装先自动恢复遗留备份（崩溃恢复路径），再完成安装并清理干净
     $rRec = Invoke-NativeExe @('service-install-start')
     Write-Host $rRec.Output
@@ -605,8 +698,46 @@ try {
     Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
     Assert-True ((Get-Content -LiteralPath $ownerFile -Raw).Trim() -eq $ownerSid) "升级传入其它 --owner-sid 不得改变已有 owner（期望 $ownerSid，实际 $(Get-Content -LiteralPath $ownerFile -Raw)）"
     Assert-FixedDbAcl -ExpectedOwnerSid $ownerSid
+    $pipeLeaf = Get-PipeLeaf
+    Assert-True (-not [string]::IsNullOrEmpty($pipeLeaf)) '当前服务未创建管道'
+    Invoke-UserCheck -UserName $ownerUser -UserSid $ownerSid -Password $ownerPass -ExpectOwnerRead $true -PipeLeaf $pipeLeaf | Out-Null
     Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
 
+    # C1: 无安全摘要的旧服务禁止回滚，但允许下一次重新安装并保留故障现场。
+    $proof = Join-Path $programDataRoot 'verified-service-v1.sha256'
+    Move-Item -LiteralPath $proof -Destination (Join-Path $programDataRoot 'ci-previous-proof')
+    $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
+    $legacyFail = Invoke-NativeExe @('service-install-start') -Binary $upgrade
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE
+    $disabled = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
+    Assert-True ($legacyFail.ExitCode -ne 0 -and $legacyFail.Output -match 'FIND_STUTTER_TEST_FAIL_AFTER_REPLACE' -and $disabled.StartMode -eq 'Disabled' -and $disabled.State -eq 'Stopped') '旧服务未被安全隔离'
+    $held = @(Get-ChildItem -LiteralPath $backupRoot -Directory)
+    Assert-True ($held.Count -eq 1) '缺少隔离备份'
+    $marker = Join-Path $held[0].FullName 'stage.txt'
+    Assert-True ((Get-Content $marker -Raw).Trim() -eq 'quarantined') '未持久化隔离状态'
+    $retry = Invoke-NativeExe @('service-install-start')
+    Assert-True ($retry.ExitCode -eq 0) "重试安装失败 $($retry.Output)"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-True ((Get-Content $marker -Raw).Trim() -eq 'quarantined' -and (Get-Content $proof -Raw) -eq $srcHash) '重试未保留现场或重建摘要'
+
+    # C1: 无持久化 owner 时服务仍采集，不能自动认领或开放 IPC。
+    Stop-Service FindStutter -ErrorAction Stop
+    $savedOwner = Join-Path $programDataRoot 'ci-saved-owner.sid'
+    Move-Item -LiteralPath $ownerFile -Destination $savedOwner
+    try {
+        Start-Service FindStutter -ErrorAction Stop
+        Start-Sleep -Seconds 5
+        Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $ownerFile)) '无 owner 时自动认领'
+        foreach ($attempt in 1..5) {
+            $unexpected = @(Get-ChildItem '\\.\pipe\' -ErrorAction Stop | Where-Object Name -Match '^FindStutter(Data|Desktop)V1-')
+            Assert-True ($unexpected.Count -eq 0) '无 owner 时仍存在数据或桌面管道'
+            Start-Sleep -Milliseconds 400
+        }
+    } finally {
+        Stop-Service FindStutter -ErrorAction Stop
+        Move-Item -LiteralPath $savedOwner -Destination $ownerFile
+    }
     Write-Host '================ 全部 4 个真实产品边界场景通过 ================' -ForegroundColor Green
 } catch {
     Write-Host "产品边界验收失败: $($_.Exception.Message)" -ForegroundColor Red
