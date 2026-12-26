@@ -504,6 +504,27 @@ pub fn set_window_rect(win: &slint::Window, x: i32, y: i32, w: i32, h: i32) {
     win.set_size(slint::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
 }
 
+// C35, C36: 仅移动窗口物理坐标而不触碰尺寸，供贴边隐藏平滑滑动使用
+pub fn move_window_pos(win: &slint::Window, x: i32, y: i32) {
+    #[cfg(windows)]
+    if let Some(hwnd) = extract_hwnd_from(win) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
+
+    win.set_position(slint::PhysicalPosition::new(x, y));
+}
+
 
 #[cfg(windows)]
 pub fn native_rect(win: &slint::Window) -> Option<(i32, i32, i32, i32)> {
@@ -577,6 +598,58 @@ pub fn snap_to_work_area(_win: &slint::Window, _threshold_logical: f32) -> bool 
     false
 }
 
+
+#[cfg(windows)]
+pub fn all_monitor_rects() -> Vec<crate::autohide::MonitorRect> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn collect_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = unsafe { &mut *(data.0 as *mut Vec<crate::autohide::MonitorRect>) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+            out.push(crate::autohide::MonitorRect {
+                monitor: (
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                ),
+                work: (
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                ),
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut monitors = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_cb),
+            LPARAM(&raw mut monitors as isize),
+        );
+    }
+    monitors
+}
+
+#[cfg(not(windows))]
+pub fn all_monitor_rects() -> Vec<crate::autohide::MonitorRect> {
+    Vec::new()
+}
 
 #[cfg(windows)]
 pub fn monitor_work_area_for_window(win: &slint::Window) -> Option<(i32, i32, i32, i32)> {
@@ -1107,6 +1180,13 @@ pub enum NativeMenuCmd {
     ToggleEventBadge = 8,
     ToggleCleanMode = 9,
     QuitWithService = 10,
+    TrafficStats = 11,
+    ToggleAutoHide = 12,
+    LayoutStandard = 20,
+    LayoutCompact = 21,
+    LayoutMicro = 22,
+    LayoutTwoCol = 23,
+    LayoutSingleRow = 24,
 }
 
 // C33: 彻底退出停服失败或 UAC 被拒时用原生弹窗明确告知，不得假装已停服退出
@@ -1141,7 +1221,8 @@ pub fn confirm_dialog(title: &str, text: &str) -> bool {
     }
 }
 
-// C27, C33: 悬浮窗右键菜单按「页面导航 / 纯净与显示 / 退出」三组分隔排布，去掉与纯净模式语义重叠的半暂停项
+// C27, C33, C34, C35: 悬浮窗右键菜单按「页面导航 / 外观与贴边 / 退出」三组排布，含五种布局子菜单与贴边隐藏开关
+#[expect(clippy::too_many_arguments)]
 pub fn show_context_menu(
     window: &Overlay,
     x_logical: f32,
@@ -1149,10 +1230,12 @@ pub fn show_context_menu(
     click_through: bool,
     allow_hide: bool,
     show_event_badge: bool,
+    layout_mode: crate::skin::OverlayLayoutMode,
+    autohide_enabled: bool,
 ) -> Option<NativeMenuCmd> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_CHECKED, MF_SEPARATOR,
-        MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_CHECKED, MF_POPUP,
+        MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     };
 
     let hwnd = extract_hwnd(window)?;
@@ -1176,6 +1259,12 @@ pub fn show_context_menu(
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
+            NativeMenuCmd::TrafficStats as usize,
+            &windows::core::HSTRING::from("历史流量统计"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
             NativeMenuCmd::Analysis as usize,
             &windows::core::HSTRING::from("卡顿分析"),
         );
@@ -1188,20 +1277,69 @@ pub fn show_context_menu(
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
 
-        if allow_hide {
+        // C34: 悬浮窗布局尺寸子菜单
+        let layout_submenu = CreatePopupMenu().ok();
+        if let Some(sub) = layout_submenu {
+            let entries = [
+                (
+                    crate::skin::OverlayLayoutMode::Standard,
+                    NativeMenuCmd::LayoutStandard,
+                    "标准（默认三列）",
+                ),
+                (
+                    crate::skin::OverlayLayoutMode::Compact,
+                    NativeMenuCmd::LayoutCompact,
+                    "紧致（零妥协省空间）",
+                ),
+                (
+                    crate::skin::OverlayLayoutMode::Micro,
+                    NativeMenuCmd::LayoutMicro,
+                    "微缩（C/M 极紧凑）",
+                ),
+                (
+                    crate::skin::OverlayLayoutMode::TwoCol,
+                    NativeMenuCmd::LayoutTwoCol,
+                    "两列（常驻负载+网速）",
+                ),
+                (
+                    crate::skin::OverlayLayoutMode::SingleRow,
+                    NativeMenuCmd::LayoutSingleRow,
+                    "单行（顶栏超薄条）",
+                ),
+            ];
+            for (mode, cmd, label) in entries {
+                let flags = if layout_mode == mode {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    sub,
+                    flags,
+                    cmd as usize,
+                    &windows::core::HSTRING::from(label),
+                );
+            }
             let _ = AppendMenuW(
                 hmenu,
-                MF_STRING,
-                NativeMenuCmd::ToggleCleanMode as usize,
-                &windows::core::HSTRING::from("纯净模式（隐藏并暂停）"),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                NativeMenuCmd::HideOverlay as usize,
-                &windows::core::HSTRING::from("隐藏悬浮窗"),
+                MF_POPUP,
+                sub.0 as usize,
+                &windows::core::HSTRING::from("悬浮窗尺寸"),
             );
         }
+
+        let autohide_flags = if autohide_enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            hmenu,
+            autohide_flags,
+            NativeMenuCmd::ToggleAutoHide as usize,
+            &windows::core::HSTRING::from("贴边自动隐藏"),
+        );
+
         let badge_flags = if show_event_badge {
             MF_STRING | MF_CHECKED
         } else {
@@ -1225,6 +1363,22 @@ pub fn show_context_menu(
             &windows::core::HSTRING::from("点击穿透"),
         );
 
+        if allow_hide {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                NativeMenuCmd::ToggleCleanMode as usize,
+                &windows::core::HSTRING::from("纯净模式（隐藏并暂停）"),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                NativeMenuCmd::HideOverlay as usize,
+                &windows::core::HSTRING::from("隐藏悬浮窗"),
+            );
+        }
+
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
 
         let _ = AppendMenuW(
@@ -1241,9 +1395,18 @@ pub fn show_context_menu(
         );
 
 
-        let pos = window.window().position();
-        let screen_x = pos.x + (x_logical * scale) as i32;
-        let screen_y = pos.y + (y_logical * scale) as i32;
+        let (screen_x, screen_y) = cursor_screen_px().unwrap_or_else(|| {
+            let (win_x, win_y) = native_rect(window.window())
+                .map(|(x, y, _, _)| (x, y))
+                .unwrap_or_else(|| {
+                    let pos = window.window().position();
+                    (pos.x, pos.y)
+                });
+            (
+                win_x + (x_logical * scale).round() as i32,
+                win_y + (y_logical * scale).round() as i32,
+            )
+        });
 
         let cmd = TrackPopupMenu(
             hmenu,
@@ -1269,6 +1432,13 @@ pub fn show_context_menu(
             8 => Some(NativeMenuCmd::ToggleEventBadge),
             9 => Some(NativeMenuCmd::ToggleCleanMode),
             10 => Some(NativeMenuCmd::QuitWithService),
+            11 => Some(NativeMenuCmd::TrafficStats),
+            12 => Some(NativeMenuCmd::ToggleAutoHide),
+            20 => Some(NativeMenuCmd::LayoutStandard),
+            21 => Some(NativeMenuCmd::LayoutCompact),
+            22 => Some(NativeMenuCmd::LayoutMicro),
+            23 => Some(NativeMenuCmd::LayoutTwoCol),
+            24 => Some(NativeMenuCmd::LayoutSingleRow),
             _ => None,
         }
     }

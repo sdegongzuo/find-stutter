@@ -371,6 +371,104 @@ impl SkinConfig {
     }
 }
 
+// C34: 悬浮窗五种可选布局模式（标准、零妥协紧致、极致微缩、两列极窄、顶栏单行）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayLayoutMode {
+    #[default]
+    Standard,
+    Compact,
+    Micro,
+    TwoCol,
+    SingleRow,
+}
+
+impl OverlayLayoutMode {
+    pub const ALL: [Self; 5] = [
+        Self::Standard,
+        Self::Compact,
+        Self::Micro,
+        Self::TwoCol,
+        Self::SingleRow,
+    ];
+
+    pub const fn as_index(self) -> i32 {
+        match self {
+            Self::Standard => 0,
+            Self::Compact => 1,
+            Self::Micro => 2,
+            Self::TwoCol => 3,
+            Self::SingleRow => 4,
+        }
+    }
+
+    pub const fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Compact,
+            2 => Self::Micro,
+            3 => Self::TwoCol,
+            4 => Self::SingleRow,
+            _ => Self::Standard,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::Compact => "紧致",
+            Self::Micro => "微缩",
+            Self::TwoCol => "两列",
+            Self::SingleRow => "单行",
+        }
+    }
+}
+
+// C36: 贴边自动隐藏的收起样式（仅露细触发边 / 半露精简数值）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHideStyle {
+    #[default]
+    ThinEdge,
+    PeekMetrics,
+}
+
+impl AutoHideStyle {
+    pub const fn as_index(self) -> i32 {
+        match self {
+            Self::ThinEdge => 0,
+            Self::PeekMetrics => 1,
+        }
+    }
+
+    pub const fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::PeekMetrics,
+            _ => Self::ThinEdge,
+        }
+    }
+}
+
+// C35, C36: 贴边自动隐藏的用户偏好（总开关、收起样式、异常自动探头提醒）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoHidePrefs {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub style: AutoHideStyle,
+    #[serde(default = "default_true")]
+    pub peek_on_alert: bool,
+}
+
+impl Default for AutoHidePrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: AutoHideStyle::ThinEdge,
+            peek_on_alert: true,
+        }
+    }
+}
+
 // 用户在设置页选定的主题单独保存在小 json 里，不重写 config.toml（避免丢掉注释与手工配置）
 const PREF_FILE: &str = "ui_preferences.json";
 
@@ -398,6 +496,12 @@ struct Preferences {
     usage_retention_days: u32,
     #[serde(default = "default_true")]
     export_redact: bool,
+    // C34: 悬浮窗布局模式持久化
+    #[serde(default)]
+    overlay_layout: OverlayLayoutMode,
+    // C35, C36: 贴边自动隐藏偏好持久化
+    #[serde(default)]
+    autohide: AutoHidePrefs,
 }
 
 fn default_show_event_badge() -> bool {
@@ -425,6 +529,8 @@ impl Default for Preferences {
             privacy_mode: false,
             usage_retention_days: 30,
             export_redact: true,
+            overlay_layout: OverlayLayoutMode::Standard,
+            autohide: AutoHidePrefs::default(),
         }
     }
 }
@@ -551,6 +657,28 @@ pub fn save_privacy_prefs(privacy: PrivacyPrefs) -> bool {
     write_preferences(&prefs)
 }
 
+// C34: 读取和持久化悬浮窗布局模式
+pub fn saved_overlay_layout() -> OverlayLayoutMode {
+    read_preferences().overlay_layout
+}
+
+pub fn save_overlay_layout(mode: OverlayLayoutMode) -> bool {
+    let mut prefs = read_preferences();
+    prefs.overlay_layout = mode;
+    write_preferences(&prefs)
+}
+
+// C35, C36: 读取和持久化贴边自动隐藏偏好
+pub fn saved_autohide_prefs() -> AutoHidePrefs {
+    read_preferences().autohide
+}
+
+pub fn save_autohide_prefs(autohide: AutoHidePrefs) -> bool {
+    let mut prefs = read_preferences();
+    prefs.autohide = autohide;
+    write_preferences(&prefs)
+}
+
 // C28: 同时支持磁盘路径与内嵌字节加载 SVG 和位图装饰素材
 pub fn load_skin_image(asset: &SkinAsset) -> Option<slint::Image> {
     match asset {
@@ -620,6 +748,35 @@ mod tests {
         .unwrap();
         assert!(!custom.stutter_probe_enabled);
         assert!(!custom.stutter_probe_ac_only);
+    }
+
+    // C34, C35, C36: 偏好文件缺省时布局默认为标准、贴边隐藏默认关闭；全部选项可序列化持久化回读
+    #[test]
+    fn c34_c35_c36_preferences_default_and_roundtrip_layout_and_autohide() {
+        let legacy: Preferences = serde_json::from_str(r#"{"skin":"frost"}"#).unwrap();
+        assert_eq!(legacy.overlay_layout, OverlayLayoutMode::Standard);
+        assert!(!legacy.autohide.enabled);
+        assert_eq!(legacy.autohide.style, AutoHideStyle::ThinEdge);
+        assert!(legacy.autohide.peek_on_alert);
+
+        for mode in OverlayLayoutMode::ALL {
+            assert_eq!(OverlayLayoutMode::from_index(mode.as_index()), mode);
+            let prefs = Preferences {
+                overlay_layout: mode,
+                autohide: AutoHidePrefs {
+                    enabled: true,
+                    style: AutoHideStyle::PeekMetrics,
+                    peek_on_alert: false,
+                },
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&prefs).unwrap();
+            let decoded: Preferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.overlay_layout, mode);
+            assert!(decoded.autohide.enabled);
+            assert_eq!(decoded.autohide.style, AutoHideStyle::PeekMetrics);
+            assert!(!decoded.autohide.peek_on_alert);
+        }
     }
 
     // C28: 无任何磁盘 skins/ 目录时仍列出全部 12 套内嵌皮肤，装饰素材均可加载为非空图像，且 saved_skin 能识别内嵌皮肤
