@@ -85,6 +85,8 @@ elif mode == 'deep_row':
 elif mode == 'deep_count_pid':
     row = conn.execute("SELECT COUNT(*) FROM resource_deep_snapshots WHERE phase = 'manual' AND pid = ?", (int(sys.argv[3]),)).fetchone()
     print(row[0])
+elif mode == 'usage_count':
+    print(conn.execute('SELECT COUNT(*) FROM usage_context_events').fetchone()[0])
 elif mode == 'summary':
     ic = conn.execute('PRAGMA integrity_check').fetchone()[0]
     sc = conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0]
@@ -477,6 +479,49 @@ try {
         $rawResult = Join-Path $uRawOut 'result.json'
         $rawTemplate = @'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+# C1: 真实 owner 管道跨代拒绝及清除事务。
+function Invoke-PrivacyFrame($request, $expectedError = '') {
+    Start-Sleep -Milliseconds 120
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', '__PIPE__', [IO.Pipes.PipeDirection]::InOut)
+    try {
+        $pipe.Connect(2500)
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 8 -Compress))
+        $pipe.Write([BitConverter]::GetBytes($bytes.Length), 0, 4)
+        $pipe.Write($bytes, 0, $bytes.Length)
+        $reader = [IO.BinaryReader]::new($pipe)
+        $length = $reader.ReadInt32()
+        if ($length -le 0 -or $length -gt 1048576) { throw "bad response length $length" }
+        $body = $reader.ReadBytes($length)
+        if ($body.Length -ne $length) { throw 'short response' }
+        $reply = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json -ErrorAction Stop
+        if ($reply.ok -ne (-not $expectedError) -or ($expectedError -and $reply.error_kind -ne $expectedError)) {
+            throw "unexpected $($request.op) response $($reply.message) $($reply.error_kind)"
+        }
+        return $reply
+    } finally { $pipe.Dispose() }
+}
+function Set-TestPolicy($state, $enabled, $clear) {
+    Invoke-PrivacyFrame @{op='mutate_usage_policy'; instance_id=$state.instance_id; expected_epoch=$state.epoch;
+        request_id=[guid]::NewGuid().ToString(); usage_context_enabled=$enabled; usage_context_consent=$true;
+        privacy_mode=$false; clear_usage=$clear}
+}
+$ErrorActionPreference = 'Stop'
+$initial = Invoke-PrivacyFrame @{op='get_privacy_state'}
+$on = Set-TestPolicy $initial $true $false
+$batch = @{op='append_usage_batch'; instance_id=$on.instance_id; epoch=$on.epoch; batch_id=[guid]::NewGuid().ToString();
+    events=@(@{ts_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); fg_pid=$PID; fg_exe='ci.exe'; fg_title='ci';
+    fg_minimized=$false; user_idle_ms=0; interaction_state='active'; visible=@(); closed_pids=@()})}
+$null = Invoke-PrivacyFrame $batch
+$off = Set-TestPolicy $on $false $false
+$null = Invoke-PrivacyFrame $batch 'policy_disabled'
+$again = Set-TestPolicy $off $true $false
+$null = Invoke-PrivacyFrame $batch 'epoch_stale'
+$batch.epoch = $again.epoch
+$batch.batch_id = [guid]::NewGuid().ToString()
+$null = Invoke-PrivacyFrame $batch
+$cleared = Set-TestPolicy $again $true $true
+$null = Invoke-PrivacyFrame $batch 'epoch_stale'
+$null = Set-TestPolicy $cleared $false $false
 $connected = $written = $closed = $false
 $detail = ''
 try {
@@ -507,7 +552,9 @@ try {
         $rawBody = $rawTemplate.Replace('__PIPE__', $pipeLeaf).Replace('__RESULT__', $rawResult)
         Set-Content -LiteralPath $rawScript -Value $rawBody -Encoding utf8
         $pRaw = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $rawScript) -Credential (New-Object System.Management.Automation.PSCredential($ownerUser, (ConvertTo-SecureString $ownerPass -AsPlainText -Force))) -LoadUserProfile -WindowStyle Hidden -PassThru
-        $null = $pRaw.WaitForExit(30000)
+        if (-not $pRaw.WaitForExit(30000)) { $pRaw.Kill(); throw '管道验收超时' }
+        Assert-True ($pRaw.ExitCode -eq 0) '隐私策略及超限帧验收子进程失败'
+        Assert-True ((Invoke-DbQuery 'usage_count') -eq '0') '清除后残留使用记录'
         $rawObj = Get-Content -LiteralPath $rawResult -Raw | ConvertFrom-Json
         Assert-True ($rawObj.rejected -eq $true) "超限长度前缀帧不得拿到成功响应: $($rawObj.detail)"
         $afterRaw = Invoke-OwnerPipeRequest -TargetPid $ownerSleeper.Id -ExpectSuccessLabel '超限帧拒绝后 owner 重试'
@@ -656,6 +703,24 @@ try {
     Invoke-UserCheck -UserName $ownerUser -UserSid $ownerSid -Password $ownerPass -ExpectOwnerRead $true -PipeLeaf $pipeLeaf | Out-Null
     Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
 
+    # C1: 无持久化 owner 时服务仍采集，不能自动认领或开放 IPC。
+    Stop-Service FindStutter -ErrorAction Stop
+    $savedOwner = Join-Path $programDataRoot 'ci-saved-owner.sid'
+    Move-Item -LiteralPath $ownerFile -Destination $savedOwner
+    try {
+        Start-Service FindStutter -ErrorAction Stop
+        Start-Sleep -Seconds 5
+        Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $ownerFile)) '无 owner 时自动认领'
+        foreach ($attempt in 1..5) {
+            $unexpected = @(Get-ChildItem '\\.\pipe\' -ErrorAction Stop | Where-Object Name -Match '^FindStutter(Data|Desktop)V1-')
+            Assert-True ($unexpected.Count -eq 0) '无 owner 时仍存在数据或桌面管道'
+            Start-Sleep -Milliseconds 400
+        }
+    } finally {
+        Stop-Service FindStutter -ErrorAction Stop
+        Move-Item -LiteralPath $savedOwner -Destination $ownerFile
+    }
     Write-Host '================ 全部 4 个真实产品边界场景通过 ================' -ForegroundColor Green
 } catch {
     Write-Host "产品边界验收失败: $($_.Exception.Message)" -ForegroundColor Red
