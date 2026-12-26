@@ -92,8 +92,14 @@ fn elevated_service_args(sub: &str, owner_sid: Option<&str>) -> Vec<String> {
 
 fn verify_service_real_state(db_path: &Path) -> Result<(), String> {
     let copy = find_stutter_core::elevate::service_copy_path();
-    find_stutter_core::service_check::verify_service_running(&copy, db_path)
-        .map(|_| ())
+    let res = if cfg!(windows)
+        && find_stutter_core::security::process_is_elevated(std::process::id())
+    {
+        find_stutter_core::service_check::verify_service_running(&copy, db_path)
+    } else {
+        find_stutter_core::service_check::verify_service_running_unprivileged(&copy, db_path)
+    };
+    res.map(|_| ())
         .map_err(|e| format!("运行实例校验失败: {e}"))
 }
 
@@ -118,9 +124,14 @@ pub fn ensure_service_running_with_exe(
     match initial_code {
         status_code::RUNNING => {
             let copy_ok = find_stutter_core::elevate::service_copy_matches(&exe);
-            // verify_service_running 已校验 SCM 注册、真实 PID、SYSTEM 身份、进程创建时间与 instance_id/startup_seq>=2 心跳。
-            // DB 不存在、DB 读取失败或缺少本实例心跳都会返回 Err，绝不算 AlreadyRunning。
-            let run_ok = find_stutter_core::service_check::verify_service_running(&copy, &db_path).is_ok();
+            // C28/C1: 提权下执行完整进程路径+创建时间+心跳校验；普通用户无法打开 LocalSystem 进程，走 SCM+受保护库心跳验收。
+            let run_ok = match verify_service_real_state(&db_path) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("服务运行校验未通过: {e}");
+                    false
+                }
+            };
             if copy_ok && run_ok {
                 AutoStartResult::AlreadyRunning
             } else {

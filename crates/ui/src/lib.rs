@@ -166,22 +166,15 @@ pub fn run() -> anyhow::Result<()> {
     }
 
 
-    let auto = if config.ui.auto_start_service
-        && !auto_start::auto_start_disabled()
-    {
-        auto_start::ensure_service_running(std::path::Path::new(&config.storage.db_path))
-    } else {
+    // 服务状态校验与必要的 UAC 提权移到 UI 显示后异步执行，避免阻塞首屏出现
+    let auto_start_enabled = config.ui.auto_start_service && !auto_start::auto_start_disabled();
+    let auto_start_db_path = std::path::PathBuf::from(&config.storage.db_path);
+    if !auto_start_enabled {
         log::info!(
             "服务自动启动已关闭 (auto_start_service={}, FIND_STUTTER_SKIP_SERVICE={:?})",
             config.ui.auto_start_service,
             std::env::var_os("FIND_STUTTER_SKIP_SERVICE")
         );
-        auto_start::AutoStartResult::Skipped
-    };
-    if auto.is_ok() {
-        log::info!("后台服务: {}", auto.message());
-    } else {
-        log::warn!("后台服务: {}", auto.message());
     }
 
 
@@ -465,6 +458,23 @@ pub fn run() -> anyhow::Result<()> {
 
     if initial_autohide.enabled {
         evaluate_overlay_dock(&ui, false);
+    }
+
+    if auto_start_enabled {
+        let svc_db = auto_start_db_path.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("service-autostart".into())
+            .spawn(move || {
+                let auto = auto_start::ensure_service_running(&svc_db);
+                if auto.is_ok() {
+                    log::info!("后台服务: {}", auto.message());
+                } else {
+                    log::warn!("后台服务: {}", auto.message());
+                }
+            })
+        {
+            log::warn!("后台服务自动启动线程创建失败: {e}");
+        }
     }
 
 

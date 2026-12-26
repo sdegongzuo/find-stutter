@@ -153,6 +153,27 @@ fn parse_heartbeat_ms(raw: &str) -> Option<i64> {
 
 const HEARTBEAT_MAX_AGE_MS: i64 = 30_000;
 
+fn heartbeat_is_fresh_for_pid(
+    row_pid: i64,
+    instance_id: &str,
+    startup_seq: i64,
+    timestamp: &str,
+    expected_pid: u32,
+    now_ms: i64,
+) -> Option<i64> {
+    if row_pid != i64::from(expected_pid) || instance_id.is_empty() || startup_seq < 2 {
+        return None;
+    }
+    let hb_ms = parse_heartbeat_ms(timestamp)?;
+    // C28: 心跳不仅要属于当前实例，还要新鲜（服务循环长期卡死时旧心跳不算健康运行）。
+    // 30s 容差远大于正常 1s tick；S0 唤醒后循环立即恢复 touch_heartbeat。
+    if now_ms - hb_ms <= HEARTBEAT_MAX_AGE_MS && hb_ms - now_ms <= HEARTBEAT_CLOCK_TOLERANCE_MS * 120 {
+        Some(hb_ms)
+    } else {
+        None
+    }
+}
+
 fn heartbeat_matches_instance(
     row_pid: i64,
     instance_id: &str,
@@ -162,19 +183,8 @@ fn heartbeat_matches_instance(
     process_created_ms: i64,
     now_ms: i64,
 ) -> bool {
-    if row_pid != i64::from(expected_pid) || instance_id.is_empty() || startup_seq < 2 {
-        return false;
-    }
-    match parse_heartbeat_ms(timestamp) {
-        // C28: 心跳不仅要属于当前实例，还要新鲜（服务循环长期卡死时旧心跳不算健康运行）。
-        // 30s 容差远大于正常 1s tick；S0 唤醒后循环立即恢复 touch_heartbeat。
-        Some(hb_ms) => {
-            hb_ms >= process_created_ms - HEARTBEAT_CLOCK_TOLERANCE_MS
-                && now_ms - hb_ms <= HEARTBEAT_MAX_AGE_MS
-                && hb_ms - now_ms <= HEARTBEAT_CLOCK_TOLERANCE_MS * 120
-        }
-        None => false,
-    }
+    heartbeat_is_fresh_for_pid(row_pid, instance_id, startup_seq, timestamp, expected_pid, now_ms)
+        .is_some_and(|hb_ms| hb_ms >= process_created_ms - HEARTBEAT_CLOCK_TOLERANCE_MS)
 }
 
 // C28: 标准用户不能打开 SYSTEM 进程 token（OpenProcessToken 被拒），改查 SCM 服务账户配置确认运行身份为 LocalSystem。
@@ -346,16 +356,70 @@ fn process_creation_unix_ms(pid: u32) -> anyhow::Result<i64> {
     }
 }
 
-// C28/C1：验收 Running 必须同时满足 SCM 配置、真实 SCM PID、进程创建时间、SYSTEM 身份以及该实例 seq>=2 的心跳。
 #[cfg(windows)]
-pub fn verify_service_running(expected_exe: &Path, _db_path: &Path) -> anyhow::Result<u32> {
+fn verify_scm_and_open_heartbeat(
+    expected_exe: &Path,
+) -> anyhow::Result<(std::path::PathBuf, u32)> {
     let fixed_db = crate::security::default_db_path();
     let _ = verify_service_config(expected_exe, &fixed_db)?;
     let snap = query_service_status(SERVICE_NAME)?
         .ok_or_else(|| anyhow::anyhow!("服务未注册"))?;
     anyhow::ensure!(snap.running, "服务未处于 SCM Running 状态");
     anyhow::ensure!(snap.pid != 0, "服务进程 PID 无效");
-    let Some(actual_exe) = crate::security::process_exe_path(snap.pid) else {
+    // C1: LocalSystem 账户由 SCM 配置直接确认（普通用户查 SCM 无需打开 SYSTEM token；LocalSystem 即 S-1-5-18 高权限）。
+    let start_name = query_service_start_name(SERVICE_NAME)?;
+    let is_system_account = start_name.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("LocalSystem")
+            || s.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM")
+            || s.eq_ignore_ascii_case(".\\LocalSystem")
+    });
+    anyhow::ensure!(is_system_account, "服务账户不是 LocalSystem（实际: {start_name:?}）");
+    Ok((fixed_db, snap.pid))
+}
+
+#[cfg(windows)]
+fn read_heartbeat_row(fixed_db: &Path) -> anyhow::Result<(i64, String, i64, String)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        fixed_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    conn.query_row(
+        "SELECT pid, instance_id, startup_seq, timestamp FROM service_heartbeat WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .map_err(|e| anyhow::anyhow!("读取固定库服务心跳失败: {e}"))
+}
+
+// C28/C1：普通用户无法对 LocalSystem 服务调用 OpenProcess/QueryFullProcessImageNameW/GetProcessTimes；
+// 改用无需提权的 SCM 配置 + 运行态 PID + LocalSystem 账户 + 受保护库新鲜心跳完成验收（提权侧仍须调 verify_service_running）。
+#[cfg(windows)]
+pub fn verify_service_running_unprivileged(expected_exe: &Path, _db_path: &Path) -> anyhow::Result<u32> {
+    let (fixed_db, pid) = verify_scm_and_open_heartbeat(expected_exe)?;
+    let (row_pid, instance_id, startup_seq, timestamp) = read_heartbeat_row(&fixed_db)?;
+    anyhow::ensure!(
+        heartbeat_is_fresh_for_pid(
+            row_pid,
+            &instance_id,
+            startup_seq,
+            &timestamp,
+            pid,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .is_some(),
+        "心跳不属于当前服务实例或已过期（pid={row_pid}/{pid}, instance_id={instance_id:?}, startup_seq={startup_seq}, ts={timestamp}）",
+    );
+    Ok(pid)
+}
+
+// C28/C1：验收 Running 必须同时满足 SCM 配置、真实 SCM PID、进程创建时间、SYSTEM 身份以及该实例 seq>=2 的心跳。
+#[cfg(windows)]
+pub fn verify_service_running(expected_exe: &Path, _db_path: &Path) -> anyhow::Result<u32> {
+    let (fixed_db, pid) = verify_scm_and_open_heartbeat(expected_exe)?;
+    let Some(actual_exe) = crate::security::process_exe_path(pid) else {
         anyhow::bail!("无法查询服务进程可执行路径");
     };
     anyhow::ensure!(
@@ -363,41 +427,21 @@ pub fn verify_service_running(expected_exe: &Path, _db_path: &Path) -> anyhow::R
         "运行中的服务进程路径不符（实际: {}）",
         actual_exe.display()
     );
-    // C1: LocalSystem 账户由 SCM 配置直接确认（普通用户查 SCM 无需打开 SYSTEM token；LocalSystem 即 S-1-5-18 高权限）。
-    let start_name = query_service_start_name(SERVICE_NAME)?;
-    let is_system_account = start_name.as_deref().is_some_and(|s| {
-        s.eq_ignore_ascii_case("LocalSystem") || s.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM") || s.eq_ignore_ascii_case(".\\LocalSystem")
-    });
-    anyhow::ensure!(is_system_account, "服务账户不是 LocalSystem（实际: {start_name:?}）");
-    let created_ms = process_creation_unix_ms(snap.pid)?;
-
-    let conn = rusqlite::Connection::open_with_flags(
-        &fixed_db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    let (row_pid, instance_id, startup_seq, timestamp): (i64, String, i64, String) = conn.query_row(
-        "SELECT pid, instance_id, startup_seq, timestamp FROM service_heartbeat WHERE id = 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )
-    .map_err(|e| anyhow::anyhow!("读取固定库服务心跳失败: {e}"))?;
+    let created_ms = process_creation_unix_ms(pid)?;
+    let (row_pid, instance_id, startup_seq, timestamp) = read_heartbeat_row(&fixed_db)?;
     anyhow::ensure!(
         heartbeat_matches_instance(
             row_pid,
             &instance_id,
             startup_seq,
             &timestamp,
-            snap.pid,
+            pid,
             created_ms,
             chrono::Utc::now().timestamp_millis(),
         ),
-        "心跳不属于当前服务实例或未完成启动确认（pid={row_pid}/{}, instance_id={instance_id:?}, startup_seq={startup_seq}, ts={timestamp}, proc_created_ms={created_ms}）",
-        snap.pid,
+        "心跳不属于当前服务实例或未完成启动确认（pid={row_pid}/{pid}, instance_id={instance_id:?}, startup_seq={startup_seq}, ts={timestamp}, proc_created_ms={created_ms}）",
     );
-    Ok(snap.pid)
+    Ok(pid)
 }
 
 #[cfg(not(windows))]
@@ -408,6 +452,8 @@ pub fn verify_service_config(_expected_exe: &Path, _db_path: &Path) -> anyhow::R
 pub struct ServiceStatusSnapshot { pub running: bool, pub stopped: bool, pub pid: u32 }
 #[cfg(not(windows))]
 pub fn query_service_status(_service_name: &str) -> anyhow::Result<Option<ServiceStatusSnapshot>> { Ok(None) }
+#[cfg(not(windows))]
+pub fn verify_service_running_unprivileged(_expected_exe: &Path, _db_path: &Path) -> anyhow::Result<u32> { anyhow::bail!("非 Windows") }
 #[cfg(not(windows))]
 pub fn verify_service_running(_expected_exe: &Path, _db_path: &Path) -> anyhow::Result<u32> { anyhow::bail!("非 Windows") }
 
