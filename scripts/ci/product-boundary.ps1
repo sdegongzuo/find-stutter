@@ -212,7 +212,8 @@ function Assert-FixedDbAcl([string]$ExpectedOwnerSid) {
     Assert-True (Test-Path -LiteralPath $fixedDb) "固定库不存在: $fixedDb"
     $acl = Get-Acl -LiteralPath $fixedDb
     $allowRules = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' })
-    $writeMask = [int]([System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl -bor [System.Security.AccessControl.FileSystemRights]::Delete)
+    # C1: 纯写/追加/改属性/删除/改 ACL/改所有者位，不能包含 Modify 里的 ReadAttributes(0x80)/ReadEA(0x08) 只读位
+    $writeMask = [int]0x000C0156
     $sids = @()
     foreach ($r in $allowRules) {
         $sid = Get-RuleSid $r
