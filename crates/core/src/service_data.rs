@@ -1059,26 +1059,32 @@ fn verify_data_server(handle: windows::Win32::Foundation::HANDLE) -> bool {
 
 #[cfg(windows)]
 pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Option<DataResponse> {
+    send_data_request_detail(db_path, req, wait_ms).ok()
+}
+
+// C1: 返回具体失败阶段与 Win32 错误码，便于 CLI/UI 准确提示为何未能走通服务管道。
+#[cfg(windows)]
+pub fn send_data_request_detail(
+    db_path: &Path,
+    req: &DataRequest,
+    wait_ms: u32,
+) -> anyhow::Result<DataResponse> {
     use crate::process_control::{
         PIPE_IO_TIMEOUT_MS, PIPE_MAX_PAYLOAD, OverlappedIo, read_frame, wide, write_frame,
     };
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-        OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
     };
-    use windows::Win32::System::Pipes::WaitNamedPipeW;
-
-    let payload = serde_json::to_vec(req).ok()?;
-    if payload.len() > PIPE_MAX_PAYLOAD {
-        return None;
-    }
+    let payload = serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("序列化请求失败: {e}"))?;
+    anyhow::ensure!(payload.len() <= PIPE_MAX_PAYLOAD, "请求帧超过上限 {} 字节", PIPE_MAX_PAYLOAD);
     let pipe_w = wide(&pipe_name(db_path));
+    // C1: 命名管道须按 GENERIC_READ|GENERIC_WRITE 申请访问；文件型 FILE_GENERIC_* 含属性位会 AccessDenied。
     let open = || unsafe {
         CreateFileW(
             PCWSTR(pipe_w.as_ptr()),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            GENERIC_READ.0 | GENERIC_WRITE.0,
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
@@ -1086,19 +1092,20 @@ pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Opt
             None,
         )
     };
-    let handle = match open() {
-        Ok(h) => h,
-        Err(_) => {
-            if wait_ms == 0 {
-                return None;
-            }
-            let waited = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), wait_ms).as_bool() };
-            if !waited {
-                return None;
-            }
-            match open() {
-                Ok(h) => h,
-                Err(_) => return None,
+    // C1: 管道在服务启动或重建实例间隙可能短暂不存在（ERROR_FILE_NOT_FOUND，WaitNamedPipeW 不会等待），
+    // 在 wait_ms 截止时间预算内有限轮询重试，避免客户端误回退本地直写库。
+    let start = std::time::Instant::now();
+    let budget = std::time::Duration::from_millis(u64::from(wait_ms));
+    let handle = loop {
+        match open() {
+            Ok(h) => break h,
+            Err(e) => {
+                let last_err = e.code().0 as u32;
+                if wait_ms == 0 || start.elapsed() >= budget {
+                    anyhow::bail!("连接数据管道失败或超时 (win32 err=0x{last_err:08x})");
+                }
+                let remaining = budget.saturating_sub(start.elapsed()).as_millis().max(1);
+                std::thread::sleep(std::time::Duration::from_millis(remaining.min(50) as u64));
             }
         }
     };
@@ -1106,13 +1113,13 @@ pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Opt
         unsafe {
             let _ = CloseHandle(handle);
         }
-        return None;
+        anyhow::bail!("管道对端不是受信的 FindStutter 服务进程，已拒绝连接");
     }
     let Some(mut io) = OverlappedIo::new() else {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        return None;
+        anyhow::bail!("创建管道重叠 IO 对象失败");
     };
     let ok_write = write_frame(handle, &mut io, &payload, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS);
     let frame = if ok_write {
@@ -1123,7 +1130,8 @@ pub fn send_data_request(db_path: &Path, req: &DataRequest, wait_ms: u32) -> Opt
     unsafe {
         let _ = CloseHandle(handle);
     }
-    serde_json::from_slice::<DataResponse>(&frame?).ok()
+    let frame = frame.ok_or_else(|| anyhow::anyhow!("数据管道读写帧失败或服务端提前断开"))?;
+    serde_json::from_slice::<DataResponse>(&frame).map_err(|e| anyhow::anyhow!("解析服务响应失败: {e}"))
 }
 
 #[cfg(not(windows))]
@@ -1319,5 +1327,91 @@ mod tests {
         assert!(authorize_target_pid(&auth, 0).is_err());
         let elevated = ClientAuth { elevated: true, ..auth };
         assert!(authorize_target_pid(&elevated, pid).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_client_roundtrip_over_local_overlapped_pipe() {
+        use crate::process_control::{
+            PIPE_IO_TIMEOUT_MS, PIPE_MAX_PAYLOAD, OverlappedIo, overlapped_connect, read_frame, wide, write_frame,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+        use windows::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+
+        let sid = crate::security::current_user_sid_string().expect("current sid");
+        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})"));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None,
+            ).unwrap();
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        // 用一个不存在的临时 DB 路径计算管道名（客户端仅按路径哈希算管道名，不会打开该文件）。
+        let fake_db = std::env::temp_dir().join(format!("fs-pipe-roundtrip-{}-{}.db", std::process::id(), now_ms()));
+        let full_name = pipe_name(&fake_db);
+        // pipe_name 返回 \\.\pipe\<leaf>；CreateNamedPipeW 直接接受该全路径。
+        let pipe_w = wide(&full_name);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let sd_addr = sd.0 as usize;
+        let sa_len = sa.nLength;
+        let srv = std::thread::spawn(move || {
+            let sa_local = SECURITY_ATTRIBUTES {
+                nLength: sa_len,
+                lpSecurityDescriptor: sd_addr as *mut std::ffi::c_void,
+                bInheritHandle: false.into(),
+            };
+            let mut io = OverlappedIo::new().unwrap();
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let pipe = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(pipe_w.as_ptr()),
+                        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                        1, 8192, 8192, 0,
+                        Some(&sa_local),
+                    )
+                };
+                assert_ne!(pipe, INVALID_HANDLE_VALUE);
+                assert!(!pipe.is_invalid());
+                assert!(overlapped_connect(pipe, &mut io, 8000), "overlapped_connect failed");
+                let req_bytes = read_frame(pipe, &mut io, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS).expect("read req frame");
+                let req: DataRequest = serde_json::from_slice(&req_bytes).unwrap();
+                let resp = DataResponse { ok: true, message: format!("got {req:?}"), snapshot_id: Some(42), ..Default::default() };
+                let bytes = serde_json::to_vec(&resp).unwrap();
+                assert!(write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS), "write resp failed");
+                unsafe {
+                    let _ = windows::Win32::Storage::FileSystem::FlushFileBuffers(pipe);
+                    let _ = CloseHandle(pipe);
+                }
+                out.push(resp.message);
+                if stop_thread.load(Ordering::Relaxed) { break; }
+            }
+            out
+        });
+        for _ in 0..2 {
+            let r = send_data_request_detail(&fake_db, &DataRequest::GetPrivacyState, 2000).expect("send_data_request_detail failed");
+            assert!(r.ok && r.snapshot_id == Some(42), "unexpected resp: {r:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        unsafe { let _ = LocalFree(Some(HLOCAL(sd.0))); }
+
     }
 }
