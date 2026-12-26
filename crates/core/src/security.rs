@@ -624,9 +624,11 @@ mod tests {
         let dir_acl = dacl_sddl_string(&dir).unwrap();
         assert!(dir_acl.contains("SY"), "{dir_acl}");
         assert!(dir_acl.contains("BA"), "{dir_acl}");
-        // Windows 会把 GRGX/GR 规范化成数值权限位，两种写法都要接受
+        // Windows 会把 GRGX/GR 规范化成数值权限位或 FR/GR 别名，这里只校验存在普通用户只读 ACE 且不含写/删权限
         assert!(
-            dir_acl.contains("GRGX;;;BU") || dir_acl.contains("0x1200a9;;;BU"),
+            dir_acl.contains("GRGX;;;BU")
+                || dir_acl.contains("0x1200a9;;;BU")
+                || dir_acl.contains("FR;;;BU"),
             "{dir_acl}"
         );
         assert!(
@@ -639,7 +641,8 @@ mod tests {
         );
         let file_acl = dacl_sddl_string(&db).unwrap();
         assert!(
-            file_acl.contains("GR;;;BU")
+            file_acl.contains("FR;;;BU")
+                || file_acl.contains("GR;;;BU")
                 || file_acl.contains("0x120089;;;BU")
                 || file_acl.contains("0x1200a9;;;BU"),
             "{file_acl}"
