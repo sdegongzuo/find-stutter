@@ -448,13 +448,48 @@ impl AutoHideStyle {
     }
 }
 
-// C35, C36: 贴边自动隐藏的用户偏好（总开关、收起样式、异常自动探头提醒）
+// C36: 半露精简数值的排布形态（细长条：贴边单行横条/窄宽竖条；紧凑块：原窗宽/高内多行或多列）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHidePeekLayout {
+    #[default]
+    SlimStrip,
+    CompactBlock,
+}
+
+impl AutoHidePeekLayout {
+    pub const fn as_index(self) -> i32 {
+        match self {
+            Self::SlimStrip => 0,
+            Self::CompactBlock => 1,
+        }
+    }
+
+    pub const fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::CompactBlock,
+            _ => Self::SlimStrip,
+        }
+    }
+}
+
+// C35, C36: 贴边自动隐藏的用户偏好（总开关、收起样式、半露排布形态、半露展示项、异常自动探头提醒）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AutoHidePrefs {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub style: AutoHideStyle,
+    #[serde(default)]
+    pub peek_layout: AutoHidePeekLayout,
+    #[serde(default = "default_true")]
+    pub peek_show_cpu: bool,
+    #[serde(default = "default_true")]
+    pub peek_show_mem: bool,
+    #[serde(default)]
+    pub peek_show_net: bool,
+    #[serde(default)]
+    pub peek_show_traffic: bool,
     #[serde(default = "default_true")]
     pub peek_on_alert: bool,
 }
@@ -464,8 +499,38 @@ impl Default for AutoHidePrefs {
         Self {
             enabled: false,
             style: AutoHideStyle::ThinEdge,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_net: false,
+            peek_show_traffic: false,
             peek_on_alert: true,
         }
+    }
+}
+
+impl AutoHidePrefs {
+    // C36: 半露数值至少保留一项，防止全部取消后露出空白条
+    pub const fn normalized(mut self) -> Self {
+        if !self.peek_show_cpu
+            && !self.peek_show_mem
+            && !self.peek_show_net
+            && !self.peek_show_traffic
+        {
+            self.peek_show_cpu = true;
+            self.peek_show_mem = true;
+        }
+        self
+    }
+
+    pub const fn peek_has_cpu_or_mem(self) -> bool {
+        self.peek_show_cpu || self.peek_show_mem
+    }
+
+    pub const fn peek_group_count(self) -> usize {
+        (self.peek_has_cpu_or_mem() as usize)
+            + (self.peek_show_traffic as usize)
+            + (self.peek_show_net as usize)
     }
 }
 
@@ -670,12 +735,12 @@ pub fn save_overlay_layout(mode: OverlayLayoutMode) -> bool {
 
 // C35, C36: 读取和持久化贴边自动隐藏偏好
 pub fn saved_autohide_prefs() -> AutoHidePrefs {
-    read_preferences().autohide
+    read_preferences().autohide.normalized()
 }
 
 pub fn save_autohide_prefs(autohide: AutoHidePrefs) -> bool {
     let mut prefs = read_preferences();
-    prefs.autohide = autohide;
+    prefs.autohide = autohide.normalized();
     write_preferences(&prefs)
 }
 
@@ -757,7 +822,26 @@ mod tests {
         assert_eq!(legacy.overlay_layout, OverlayLayoutMode::Standard);
         assert!(!legacy.autohide.enabled);
         assert_eq!(legacy.autohide.style, AutoHideStyle::ThinEdge);
+        assert_eq!(legacy.autohide.peek_layout, AutoHidePeekLayout::SlimStrip);
+        assert!(legacy.autohide.peek_show_cpu);
+        assert!(legacy.autohide.peek_show_mem);
+        assert!(!legacy.autohide.peek_show_net);
+        assert!(!legacy.autohide.peek_show_traffic);
         assert!(legacy.autohide.peek_on_alert);
+
+        // C36: 全部展示项为 false 时归一化回默认 CPU+内存，保证不出现空条
+        let empty = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::CompactBlock,
+            peek_show_cpu: false,
+            peek_show_mem: false,
+            peek_show_net: false,
+            peek_show_traffic: false,
+            peek_on_alert: true,
+        }
+        .normalized();
+        assert!(empty.peek_show_cpu && empty.peek_show_mem);
 
         for mode in OverlayLayoutMode::ALL {
             assert_eq!(OverlayLayoutMode::from_index(mode.as_index()), mode);
@@ -766,6 +850,11 @@ mod tests {
                 autohide: AutoHidePrefs {
                     enabled: true,
                     style: AutoHideStyle::PeekMetrics,
+                    peek_layout: AutoHidePeekLayout::CompactBlock,
+                    peek_show_cpu: false,
+                    peek_show_mem: true,
+                    peek_show_net: true,
+                    peek_show_traffic: true,
                     peek_on_alert: false,
                 },
                 ..Default::default()
@@ -775,6 +864,11 @@ mod tests {
             assert_eq!(decoded.overlay_layout, mode);
             assert!(decoded.autohide.enabled);
             assert_eq!(decoded.autohide.style, AutoHideStyle::PeekMetrics);
+            assert_eq!(decoded.autohide.peek_layout, AutoHidePeekLayout::CompactBlock);
+            assert!(!decoded.autohide.peek_show_cpu);
+            assert!(decoded.autohide.peek_show_mem);
+            assert!(decoded.autohide.peek_show_net);
+            assert!(decoded.autohide.peek_show_traffic);
             assert!(!decoded.autohide.peek_on_alert);
         }
     }

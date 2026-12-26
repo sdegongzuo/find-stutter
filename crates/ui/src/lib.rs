@@ -238,6 +238,11 @@ pub fn run() -> anyhow::Result<()> {
 
     let ui = Overlay::new()?;
     ui.set_autohide_style(initial_autohide.style.as_index());
+    ui.set_autohide_peek_layout(initial_autohide.peek_layout.as_index());
+    ui.set_autohide_peek_show_cpu(initial_autohide.peek_show_cpu);
+    ui.set_autohide_peek_show_mem(initial_autohide.peek_show_mem);
+    ui.set_autohide_peek_show_net(initial_autohide.peek_show_net);
+    ui.set_autohide_peek_show_traffic(initial_autohide.peek_show_traffic);
 
     // C35, C36: 驱动贴边自动隐藏的定时与平滑滑动（未吸附、隐藏或待机挂起时彻底停表零唤醒）
     type AutoHideDriver = Rc<RefCell<Option<Rc<dyn Fn(bool, bool)>>>>;
@@ -250,8 +255,18 @@ pub fn run() -> anyhow::Result<()> {
             if out.collapsed_visual {
                 ui.invoke_tooltip_hover(false);
             }
-            if let Some((x, y)) = out.move_to {
-                crate::window::move_window_pos(ui.window(), x, y);
+            match (out.move_to, out.resize_to) {
+                (Some((x, y)), Some((w, h))) => {
+                    crate::window::set_window_rect(ui.window(), x, y, w, h);
+                }
+                (Some((x, y)), None) => {
+                    crate::window::move_window_pos(ui.window(), x, y);
+                }
+                (None, Some((w, h))) => {
+                    ui.window()
+                        .set_size(slint::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+                }
+                (None, None) => {}
             }
             if let Some(drive) = driver.borrow().as_ref() {
                 drive(out.keep_timer, out.animating);
@@ -330,11 +345,15 @@ pub fn run() -> anyhow::Result<()> {
             let phys_h = (logical_h * scale).round().max(1.0) as i32;
             let docked = autohide_for_layout.borrow().is_docked();
             if docked {
-                if let Some((nx, ny)) = autohide_for_layout
+                if let Some(p) = autohide_for_layout
                     .borrow_mut()
                     .on_size_changed(phys_w, phys_h, scale)
                 {
-                    crate::window::move_window_pos(ui.window(), nx, ny);
+                    if let Some((rw, rh)) = p.size {
+                        crate::window::set_window_rect(ui.window(), p.pos.0, p.pos.1, rw, rh);
+                    } else {
+                        crate::window::move_window_pos(ui.window(), p.pos.0, p.pos.1);
+                    }
                 }
             } else {
                 crate::window::shift_overlay_for_size(ui.window(), logical_w, logical_h);
@@ -603,6 +622,7 @@ pub fn run() -> anyhow::Result<()> {
         let apply_out = Rc::clone(&apply_autohide_out);
         let sync = Rc::clone(&sync_settings_monitor);
         Rc::new(move |prefs: skin::AutoHidePrefs| {
+            let prefs = prefs.normalized();
             if !skin::save_autohide_prefs(prefs) {
                 log::warn!("保存贴边自动隐藏偏好失败");
             }
@@ -610,6 +630,11 @@ pub fn run() -> anyhow::Result<()> {
             let initial_alerts = state_holder.lock().active_alert_flags(now);
             if let Some(ui) = weak_ui.upgrade() {
                 ui.set_autohide_style(prefs.style.as_index());
+                ui.set_autohide_peek_layout(prefs.peek_layout.as_index());
+                ui.set_autohide_peek_show_cpu(prefs.peek_show_cpu);
+                ui.set_autohide_peek_show_mem(prefs.peek_show_mem);
+                ui.set_autohide_peek_show_net(prefs.peek_show_net);
+                ui.set_autohide_peek_show_traffic(prefs.peek_show_traffic);
                 let rect = crate::window::native_rect(ui.window());
                 let scale = ui.window().scale_factor().max(0.5);
                 let monitors = crate::window::all_monitor_rects();
@@ -857,6 +882,48 @@ pub fn run() -> anyhow::Result<()> {
                             let mut prefs = engine.borrow().prefs();
                             prefs.style = style;
                             log::info!("设置页：贴边收起样式 {:?}", style);
+                            apply_ah(prefs);
+                        });
+                    }
+                    {
+                        let engine = Rc::clone(&autohide_for_set);
+                        let apply_ah = Rc::clone(&apply_autohide_for_set);
+                        window.on_autohide_peek_layout_picked(move |layout| {
+                            let mut prefs = engine.borrow().prefs();
+                            prefs.peek_layout = layout;
+                            log::info!("设置页：半露排布形态 {:?}", layout);
+                            apply_ah(prefs);
+                        });
+                    }
+                    {
+                        let engine = Rc::clone(&autohide_for_set);
+                        let apply_ah = Rc::clone(&apply_autohide_for_set);
+                        window.on_autohide_peek_item_toggled(move |item, on| {
+                            let mut prefs = engine.borrow().prefs();
+                            let prev = prefs;
+                            match item {
+                                0 => prefs.peek_show_cpu = on,
+                                1 => prefs.peek_show_mem = on,
+                                2 => prefs.peek_show_net = on,
+                                3 => prefs.peek_show_traffic = on,
+                                _ => return,
+                            }
+                            if !prefs.peek_show_cpu
+                                && !prefs.peek_show_mem
+                                && !prefs.peek_show_net
+                                && !prefs.peek_show_traffic
+                            {
+                                // C36: 至少保留一项展示，回同步给设置页恢复勾选状态
+                                apply_ah(prev);
+                                return;
+                            }
+                            log::info!(
+                                "设置页：半露显示项更新 cpu={} mem={} net={} traffic={}",
+                                prefs.peek_show_cpu,
+                                prefs.peek_show_mem,
+                                prefs.peek_show_net,
+                                prefs.peek_show_traffic
+                            );
                             apply_ah(prefs);
                         });
                     }
@@ -1247,13 +1314,19 @@ pub fn run() -> anyhow::Result<()> {
         };
         let autohide_enabled = autohide_for_menu.borrow().prefs().enabled;
         if let Some(ui) = weak_ui_for_menu.upgrade() {
-            if let Some((ex, ey)) = autohide_for_menu
+            if let Some(p) = autohide_for_menu
                 .borrow_mut()
                 .set_menu_open(true, std::time::Instant::now())
             {
-                crate::window::move_window_pos(ui.window(), ex, ey);
+                ui.set_autohide_collapsed(false);
+                if let Some((rw, rh)) = p.size {
+                    crate::window::set_window_rect(ui.window(), p.pos.0, p.pos.1, rw, rh);
+                } else {
+                    crate::window::move_window_pos(ui.window(), p.pos.0, p.pos.1);
+                }
+            } else {
+                ui.set_autohide_collapsed(false);
             }
-            ui.set_autohide_collapsed(false);
             let allow_hide = tray_ok_for_menu.load(std::sync::atomic::Ordering::Relaxed);
             let cmd = crate::window::show_context_menu(
                 &ui,
