@@ -112,8 +112,12 @@ pub fn db_path_hash(path: &Path) -> u64 {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::path::PathBuf;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE,
+    };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
@@ -130,10 +134,18 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// 共享内存 owner 只允许 GR（读），任何写/删除/改权限位都不应出现在 owner ACE 中。C1
+    // C1: SECTION_MAP_READ (0x4) 在文件对象上是 FILE_APPEND_DATA，不能复用文件掩码。
+    const SHM_OWNER_FORBIDDEN_MASK: u32 = !(0x8000_0000 | 0x0002_0000 | 0x1 | FILE_MAP_READ.0);
+
     pub struct LiveShmWriter {
         handle: HANDLE,
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         db_hash: u64,
+        db_path: PathBuf,
+        owner_sid: String,
+        last_owner_check_ms: i64,
+        owner_valid: bool,
     }
 
     unsafe impl Send for LiveShmWriter {}
@@ -141,8 +153,9 @@ mod platform {
     impl LiveShmWriter {
         pub fn create(db_path: &Path) -> Option<Self> {
             let size = std::mem::size_of::<LiveShmLayout>() as u32;
-            // 仅 SYSTEM、管理员与当前交互用户可读，不再向所有已认证用户开放
-            let sddl = wide(&crate::security::user_shm_sddl()?);
+            // 仅 SYSTEM、Administrators 与持久化 owner 可读；拿不到持久化 owner 不创建。C1
+            let owner_sid = crate::security::ipc_owner_sid(db_path)?;
+            let sddl = wide(&crate::security::owner_shm_sddl(db_path)?);
             let mut sd = PSECURITY_DESCRIPTOR::default();
             let sd_ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -153,14 +166,18 @@ mod platform {
                 )
                 .is_ok()
             };
+            if !sd_ok || sd.0.is_null() {
+                return None;
+            }
             let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: if sd_ok { sd.0 } else { std::ptr::null_mut() },
+                lpSecurityDescriptor: sd.0,
                 bInheritHandle: false.into(),
             };
-            let handle = [GLOBAL_NAME, LOCAL_NAME].iter().find_map(|name| {
-                let w = wide(name);
-                unsafe {
+            let mut chosen: Option<HANDLE> = None;
+            for name in [GLOBAL_NAME, LOCAL_NAME] {
+                let w = wide(&format!("{name}-{}", std::process::id()));
+                let raw = unsafe {
                     CreateFileMappingW(
                         INVALID_HANDLE_VALUE,
                         Some(&sa),
@@ -169,16 +186,37 @@ mod platform {
                         size,
                         PCWSTR(w.as_ptr()),
                     )
-                    .ok()
-                    .filter(|h| !h.is_invalid())
-                }
-            });
-            if sd_ok && !sd.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(sd.0)));
+                };
+                let last_err = unsafe { GetLastError() };
+                if let Ok(h) = raw {
+                    if h.is_invalid() {
+                        continue;
+                    }
+                    // 已存在同名对象绝不盲目接管写入：避免向伪造对象写数据或共享旧 ACL。
+                    if last_err == ERROR_ALREADY_EXISTS {
+                        unsafe {
+                            let _ = CloseHandle(h);
+                        }
+                        continue;
+                    }
+                    if !crate::security::verify_kernel_object_security(
+                        h,
+                        &owner_sid,
+                        SHM_OWNER_FORBIDDEN_MASK,
+                    ) {
+                        unsafe {
+                            let _ = CloseHandle(h);
+                        }
+                        continue;
+                    }
+                    chosen = Some(h);
+                    break;
                 }
             }
-            let handle = handle?;
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            let handle = chosen?;
             let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
             if view.Value.is_null() {
                 unsafe {
@@ -196,7 +234,20 @@ mod platform {
                 layout.service_pid = std::process::id();
                 layout.seq.store(0, Ordering::Release);
             }
-            Some(Self { handle, view, db_hash })
+            Some(Self {
+                handle,
+                view,
+                db_hash,
+                db_path: db_path.to_path_buf(),
+                owner_sid,
+                last_owner_check_ms: Utc::now().timestamp_millis(),
+                owner_valid: true,
+            })
+        }
+
+        /// C1: 持久化 owner 变更后旧 writer 已作废，供服务主循环判断并重建映射。
+        pub fn is_owner_valid(&self) -> bool {
+            self.owner_valid
         }
 
         #[expect(clippy::too_many_arguments)]
@@ -211,6 +262,24 @@ mod platform {
             proc_net_ts: i64,
             rates: &[NetRate],
         ) {
+            if self.owner_valid {
+                let now_ms = Utc::now().timestamp_millis();
+                if now_ms.saturating_sub(self.last_owner_check_ms) >= 2_000 {
+                    self.last_owner_check_ms = now_ms;
+                    if crate::security::ipc_owner_sid(&self.db_path).as_deref()
+                        != Some(self.owner_sid.as_str())
+                    {
+                        self.owner_valid = false;
+                        // 归属已变更：作废旧映射魔数并停止发布，后续由服务重建映射。
+                        unsafe {
+                            (*(self.view.Value as *mut LiveShmLayout)).magic = 0;
+                        }
+                    }
+                }
+            }
+            if !self.owner_valid {
+                return;
+            }
             let layout = unsafe { &mut *(self.view.Value as *mut LiveShmLayout) };
             let cur = layout.seq.load(Ordering::Relaxed);
             layout.seq.store(cur.wrapping_add(1) | 1, Ordering::Release);
@@ -280,13 +349,31 @@ mod platform {
 
     impl LiveShmReader {
         pub fn open(db_path: &Path) -> Option<Self> {
+            let owner_sid = crate::security::ipc_owner_sid(db_path)?;
             let size = std::mem::size_of::<LiveShmLayout>();
+            let service = crate::service_check::query_service_status("FindStutter").ok()??;
+            if !service.running || service.pid == 0 { return None; }
             let handle = [GLOBAL_NAME, LOCAL_NAME].iter().find_map(|name| {
-                let w = wide(name);
+                let w = wide(&format!("{name}-{}", service.pid));
                 unsafe {
-                    OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(w.as_ptr()))
-                        .ok()
-                        .filter(|h| !h.is_invalid())
+                    // C1: 后续 GetSecurityInfo 读取 owner/DACL 需要 READ_CONTROL，仅 FILE_MAP_READ 会让合法 owner 也校验失败。
+                    let raw = OpenFileMappingW(FILE_MAP_READ.0 | 0x0002_0000, false, PCWSTR(w.as_ptr()));
+                    match raw {
+                        Ok(h) if !h.is_invalid() => {
+                            // 打开后核对对象所有者与 DACL，拒绝伪造或宽松 ACL 的共享内存。
+                            if crate::security::verify_kernel_object_security(
+                                h,
+                                &owner_sid,
+                                SHM_OWNER_FORBIDDEN_MASK,
+                            ) {
+                                Some(h)
+                            } else {
+                                let _ = CloseHandle(h);
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
                 }
             })?;
             let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, size) };
@@ -376,6 +463,33 @@ mod platform {
         }
     }
 
+    // C1: 真实 section 上 GR 展开后的权限应可读，且可查询 DACL。
+    #[test]
+    fn c1_readonly_mapping_passes_owner_check() {
+        let sid = crate::security::current_user_sid_string().unwrap();
+        let name = wide(&format!("Local\\FindStutterAclTest-{}", std::process::id()));
+        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{sid})"));
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None,
+            ).unwrap();
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let writer = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, 0, 4096, PCWSTR(name.as_ptr()));
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            let writer = writer.unwrap();
+            let reader = OpenFileMappingW(FILE_MAP_READ.0 | 0x0002_0000, false, PCWSTR(name.as_ptr())).unwrap();
+            let trusted = crate::security::verify_kernel_object_security(reader, &sid, SHM_OWNER_FORBIDDEN_MASK);
+            let _ = CloseHandle(reader);
+            let _ = CloseHandle(writer);
+            assert!(trusted);
+        }
+    }
+
     impl Drop for LiveShmReader {
         fn drop(&mut self) {
             unsafe {
@@ -395,6 +509,7 @@ mod platform {
         pub fn create(_db_path: &Path) -> Option<Self> {
             None
         }
+        pub fn is_owner_valid(&self) -> bool { false }
         #[allow(clippy::too_many_arguments)]
         pub fn publish(
             &mut self,

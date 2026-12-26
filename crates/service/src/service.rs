@@ -48,9 +48,7 @@ use windows_service::service_dispatcher;
 
 pub const SERVICE_NAME: &str = "FindStutter";
 
-// SCM 拉起时 ServiceMain 参数为空，必须在进入 dispatcher 前保留进程命令行里的 --db
-#[cfg(windows)]
-static SCM_LAUNCH_DB: OnceLock<Option<String>> = OnceLock::new();
+// C28: SCM 服务的固定数据库由 default_db_path() 决定，不保留也不应用外部 --db 覆盖。
 
 pub const SERVICE_DISPLAY_NAME: &str = "Find Stutter Monitor";
 
@@ -221,6 +219,7 @@ fn extract_desktop_signals(
     now_unix_ms: i64,
     last_probe_pid: &mut u32,
     last_seq: &mut u64,
+    allow_title: bool,
 ) -> (Option<ExternalFreezeSignal>, Vec<ExternalFreezeSignal>) {
     if snap.probe_pid != 0 && snap.probe_pid != *last_probe_pid {
         *last_probe_pid = snap.probe_pid;
@@ -236,7 +235,7 @@ fn extract_desktop_signals(
                 snap.active.duration_ms,
                 snap.active.pid,
                 &snap.active.proc_name,
-                &snap.active.window_title,
+                if allow_title { &snap.active.window_title } else { "" },
             )
         })
     } else {
@@ -258,7 +257,7 @@ fn extract_desktop_signals(
             inc.duration_ms,
             inc.pid,
             &inc.proc_name,
-            &inc.window_title,
+            if allow_title { &inc.window_title } else { "" },
         ));
     }
     (active, completed)
@@ -395,6 +394,14 @@ fn start_deep_worker(
 }
 
 pub fn run_foreground(config: Config) -> anyhow::Result<()> {
+    run_foreground_inner(config, None::<fn() -> anyhow::Result<()>>)
+}
+
+fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
+    config: Config,
+    mut on_db_ready: Option<F>,
+) -> anyhow::Result<()> {
+    RUNNING.store(true, Ordering::SeqCst);
     info!(
         "find-stutter-service starting (interval={}ms, db={})",
         config.sampling.interval_ms, config.storage.db_path
@@ -428,6 +435,14 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             return Err(e);
         }
     };
+
+    // C3/C28: SQLite 打开与 schema 初始化成功后，必须先写入属于本实例的 seq=1 心跳，再向 SCM 报 Running。
+    let instance_id = generate_instance_id();
+    logger.write_instance_heartbeat(&instance_id, 1)?;
+    diag_log(&format!("run_foreground: initial seq=1 heartbeat ok, instance_id={instance_id}"));
+    if let Some(cb) = on_db_ready.as_mut() {
+        cb()?;
+    }
 
 
     diag_log("run_foreground: creating StackSampler（按需探测，首个卡顿事件时才启动内核会话）");
@@ -519,12 +534,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let net_status_every = (60_000 / tick_ms).max(1);
 
 
-    if let Err(e) = logger.touch_heartbeat() {
-        warn!("initial touch_heartbeat failed: {}", e);
-        diag_log(&format!("run_foreground: initial touch_heartbeat failed: {}", e));
-    } else {
-        diag_log("run_foreground: initial touch_heartbeat ok");
-    }
+    let mut startup_seq: i64 = 1;
     find_stutter_core::win32::trim_process_memory();
 
     let tick = Duration::from_millis(config.sampling.interval_ms);
@@ -580,12 +590,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
 
         let mut active_freeze: Option<ExternalFreezeSignal> = None;
         let mut completed_freezes: Vec<ExternalFreezeSignal> = Vec::new();
+        let title_epoch = find_stutter_core::service_data::with_title_epoch(|epoch| epoch);
         if let Some(snap) = desktop_host.read() {
+            let allow_title = title_epoch.is_some();
             let (act, done) = extract_desktop_signals(
                 &snap,
                 now_unix_ms,
                 &mut last_desktop_probe_pid,
                 &mut last_desktop_seq,
+                allow_title,
             );
             active_freeze = act;
             completed_freezes.extend(done);
@@ -704,6 +717,16 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
             handle_history.entry(p.pid).or_default().push(p.handle_count.unwrap_or(0));
         }
 
+        // C1: 检测器跨采样缓存原因，只允许当前代际在写库时补回当前信号的标题。
+        let mut titled = Vec::new();
+        for sig in active_freeze.iter_mut().chain(&mut completed_freezes) {
+            if sig.kind == CauseKind::UiFrozen {
+                let plain = format_ui_frozen_detail(sig.proc_name.as_deref().unwrap_or(""), "", sig.duration_ms);
+                if plain != sig.detail {
+                    titled.push((plain.clone(), std::mem::replace(&mut sig.detail, plain)));
+                }
+            }
+        }
         let freeze_input = ExternalFreezeInput {
             active: active_freeze,
             completed: completed_freezes,
@@ -742,7 +765,17 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 merged.severity,
                 merged.causes.join(", ")
             );
-            match logger.write_event(&merged) {
+            let result = find_stutter_core::service_data::with_title_epoch(|epoch| {
+                if epoch.is_some() && epoch == title_epoch {
+                    for cause in &mut merged.causes {
+                        if let Some((_, full)) = titled.iter().find(|(plain, _)| plain == cause) {
+                            cause.clone_from(full);
+                        }
+                    }
+                }
+                logger.write_event(&merged)
+            });
+            match result {
                 Ok(event_id) => {
                     let sampler = std::sync::Arc::clone(&stack_sampler);
                     let db_for_etw = worker_db.clone();
@@ -892,6 +925,26 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 diag_log(&format!("run_foreground: tick={} write_sample failed: {}", count, e));
             }
         }
+
+        // 启动确认第二阶段：第一轮真实采集落库后推进 startup_seq 到 2；不新增常驻定时器，纯净暂停/S0 时不触发。
+        if startup_seq < 2 && !power_gate.in_standby() {
+            match logger
+                .flush()
+                .and_then(|_| logger.write_instance_heartbeat(&instance_id, 2))
+            {
+                Ok(()) => {
+                    startup_seq = 2;
+                    diag_log("run_foreground: startup heartbeat advanced to seq=2");
+                }
+                Err(e) => {
+                    warn!("advance startup heartbeat to seq=2 failed: {}", e);
+                    diag_log(&format!("run_foreground: startup_seq=2 failed: {}", e));
+                }
+            }
+        }
+        if live_shm.as_ref().is_some_and(|writer| !writer.is_owner_valid()) {
+            live_shm = None;
+        }
         if live_shm.is_none() {
             // 登录前无交互用户 SID 时暂不创建共享内存，登录后自动补建
             live_shm = find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(
@@ -1025,18 +1078,26 @@ pub fn request_stop() {
 #[cfg(windows)]
 define_windows_service!(ffi_service_main, scm_service_entry);
 
+fn generate_instance_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{}:{nanos}:{count}:{}", std::process::id(), line!());
+    let mut hasher = find_stutter_core::security::Sha256::new();
+    hasher.update(seed.as_bytes());
+    let digest = hasher.finish();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(windows)]
 fn scm_service_entry(arguments: Vec<OsString>) {
     diag_log("scm_service_entry: entered");
-    // 单 exe 发行:SCM 拉起参数可带 --db <绝对路径> 覆盖 db 位置
-    // (服务进程 cwd=System32,相对 db_path 无法定位用户配置的 db)
-    let db_override = parse_scm_db_override(&arguments)
-        .or_else(|| SCM_LAUNCH_DB.get().cloned().flatten());
-    diag_log(&format!(
-        "scm_service_entry: args={:?} db_override={:?}",
-        arguments, db_override
-    ));
-    if let Err(e) = scm_loop(db_override.as_deref()) {
+    // C28: SCM 进入 ServiceMain 后一律使用固定库 default_db_path()，忽略任何 --db / config.toml db_path 覆盖。
+    diag_log(&format!("scm_service_entry: args={:?}", arguments));
+    if let Err(e) = scm_loop() {
         error!("SCM service entry failed: {}", e);
         diag_log(&format!("scm_service_entry: FAILED: {}", e));
     }
@@ -1057,11 +1118,33 @@ fn parse_scm_db_override(arguments: &[OsString]) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn set_scm_status(
+    handler: &ServiceStatusHandle,
+    state: ServiceState,
+    checkpoint: u32,
+    wait_hint: Duration,
+    exit_code: ServiceExitCode,
+) -> anyhow::Result<()> {
+    handler.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: if state == ServiceState::Running {
+            ServiceControlAccept::STOP
+        } else {
+            ServiceControlAccept::empty()
+        },
+        exit_code,
+        checkpoint,
+        wait_hint,
+        process_id: None,
+    })?;
+    Ok(())
+}
 
 #[cfg(windows)]
-fn scm_loop(db_override: Option<&str>) -> anyhow::Result<()> {
+fn scm_loop() -> anyhow::Result<()> {
     diag_log("scm_loop: entering");
-
 
     let handle_slot: Arc<Mutex<Option<ServiceStatusHandle>>> = Arc::new(Mutex::new(None));
     let handle_slot_for_handler = Arc::clone(&handle_slot);
@@ -1071,8 +1154,6 @@ fn scm_loop(db_override: Option<&str>) -> anyhow::Result<()> {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 info!("SCM Stop/Shutdown received");
-
-
                 if let Some(h) = handle_slot_for_handler.lock().unwrap().as_ref() {
                     let _ = h.set_service_status(ServiceStatus {
                         service_type: ServiceType::OWN_PROCESS,
@@ -1092,55 +1173,65 @@ fn scm_loop(db_override: Option<&str>) -> anyhow::Result<()> {
         }
     })?;
 
-
     *handle_slot.lock().unwrap() = Some(handler);
 
-    handler.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP,
-        exit_code: ServiceExitCode::NO_ERROR,
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
+    // StartPending checkpoint 1：控制处理器已注册，开始加载服务配置。
+    set_scm_status(
+        &handler,
+        ServiceState::StartPending,
+        1,
+        Duration::from_secs(60),
+        ServiceExitCode::NO_ERROR,
+    )?;
 
-    // C28: 服务在 SCM 下 cwd 为 C:\Windows\System32；无 config.toml 或 --db 为相对路径时必须锚定到服务 exe/副本目录
     let exe = std::env::current_exe().ok();
     let copy_dir = crate::service_copy_dir();
-    let config = resolve_scm_config(db_override, exe.as_deref(), Some(copy_dir.as_path()));
-    if db_override.is_some() {
-        log::info!(
-            "scm_loop: db resolved from launch argument: {}",
-            config.storage.db_path
-        );
-    }
+    let config = resolve_scm_service_config(exe.as_deref(), Some(copy_dir.as_path()));
     diag_log(&format!(
-        "scm_loop: config loaded, db={}, interval={}ms",
+        "scm_loop: fixed config loaded, db={}, interval={}ms",
         config.storage.db_path, config.sampling.interval_ms
     ));
 
-    let result = run_foreground(config);
+    // StartPending checkpoint 2：配置已就绪，进入 SQLite/schema 初始化与首次实例心跳写入。
+    set_scm_status(
+        &handler,
+        ServiceState::StartPending,
+        2,
+        Duration::from_secs(60),
+        ServiceExitCode::NO_ERROR,
+    )?;
+
+    let report_running = || -> anyhow::Result<()> {
+        diag_log("scm_loop: db init and seq=1 heartbeat done, reporting SERVICE_RUNNING");
+        set_scm_status(
+            &handler,
+            ServiceState::Running,
+            0,
+            Duration::default(),
+            ServiceExitCode::NO_ERROR,
+        )
+    };
+
+    let result = run_foreground_inner(config, Some(report_running));
     diag_log(&format!("scm_loop: run_foreground returned: {:?}", result));
 
-
-    handler.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: if result.is_ok() {
+    let stop_report = set_scm_status(
+        &handler,
+        ServiceState::Stopped,
+        0,
+        Duration::default(),
+        if result.is_ok() {
             ServiceExitCode::NO_ERROR
         } else {
             ServiceExitCode::ServiceSpecific(1)
         },
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
-
-    result
+    );
+    match (result, stop_report) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(e)) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
-
 
 #[cfg(windows)]
 pub fn run_scm() -> anyhow::Result<()> {
@@ -1154,11 +1245,10 @@ pub fn run_scm() -> anyhow::Result<()> {
     }
 }
 
-/// 带 launch 参数的 SCM 入口(单 exe 发行:参数里可带 --db <绝对路径>)
+/// 带 launch 参数的 SCM 入口：进入 dispatcher 后强制固定库；非 SCM 手动调试才允许 --db 覆盖前台路径。
 #[cfg(windows)]
 pub fn run_scm_with_args(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     let launch_db = parse_scm_db_override(&arguments);
-    let _ = SCM_LAUNCH_DB.set(launch_db.clone());
     match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -1179,6 +1269,17 @@ pub fn run_scm_with_args(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<(
             run_foreground(config)
         }
     }
+}
+// C28: SCM 服务的配置加载后强制固定库路径，config.toml 的 db_path 与历史 --db 均不得改变服务库目标。
+pub(crate) fn resolve_scm_service_config(
+    exe_path: Option<&std::path::Path>,
+    fallback_dir: Option<&std::path::Path>,
+) -> Config {
+    let mut config = resolve_scm_config(None, exe_path, fallback_dir);
+    config.storage.db_path = find_stutter_core::security::default_db_path()
+        .to_string_lossy()
+        .into_owned();
+    config
 }
 
 // C28: 解析 SCM 进程的配置与数据库路径，不依赖进程 cwd（System32），无 config.toml 或相对 --db 时锚定到 exe/服务副本目录
@@ -1296,6 +1397,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn c28_scm_service_config_always_uses_fixed_programdata_db() {
+        let svc_dir = std::env::temp_dir().join("find_stutter_scm_c28_fixed_svc");
+        let svc_exe = svc_dir.join("find-stutter-service.exe");
+        let cfg = resolve_scm_service_config(Some(&svc_exe), Some(&svc_dir));
+        assert_eq!(
+            std::path::PathBuf::from(&cfg.storage.db_path),
+            find_stutter_core::security::default_db_path()
+        );
+    }
+
     // C29, C30: 主动轮询 Windows 系统日志时，只将服务启动后新出现的显卡驱动 TDR / 磁盘 IO 超时转为卡顿信号，不重放历史日志且去重
     #[test]
     fn c29_c30_critical_win_events_filter_and_dedup() {
@@ -1388,19 +1500,29 @@ mod tests {
         };
         let mut last_pid = 0;
         let mut last_seq = 0;
-        let (act, done) = extract_desktop_signals(&snap, now, &mut last_pid, &mut last_seq);
+        let (act, done) = extract_desktop_signals(&snap, now, &mut last_pid, &mut last_seq, true);
         assert!(act.is_some());
         assert_eq!(act.unwrap().kind, CauseKind::UiFrozen);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].kind, CauseKind::SystemFreeze);
         assert_eq!(last_seq, 2);
 
-        let (_, done2) = extract_desktop_signals(&snap, now + 1000, &mut last_pid, &mut last_seq);
+        let (_, done2) = extract_desktop_signals(&snap, now + 1000, &mut last_pid, &mut last_seq, true);
         assert!(done2.is_empty());
 
         let (act_stale, _) =
-            extract_desktop_signals(&snap, now + 20_000, &mut last_pid, &mut last_seq);
+            extract_desktop_signals(&snap, now + 20_000, &mut last_pid, &mut last_seq, true);
         assert!(act_stale.is_none());
+
+        // 关闭完整窗口标题时，detail 不含标题，但归属 pid / 进程名保留。
+        let mut pid_reset = 0;
+        let mut seq_reset = 0;
+        let (act_no_title, _) =
+            extract_desktop_signals(&snap, now, &mut pid_reset, &mut seq_reset, false);
+        let act_no_title = act_no_title.expect("active ui frozen signal");
+        assert!(!act_no_title.detail.contains("main.rs"));
+        assert_eq!(act_no_title.pid, Some(5555));
+        assert_eq!(act_no_title.proc_name.as_deref(), Some("code.exe"));
     }
 
     // C32, C33: 服务同步 GUI 探针偏好与纯净模式开关；GUI 异常退出时自动解除纯净暂停避免服务长期失明

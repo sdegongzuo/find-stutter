@@ -321,6 +321,11 @@ fn spans_overlap(a0: i32, a1: i32, b0: i32, b1: i32) -> bool {
     a0 < b1 && a1 > b0
 }
 
+// C35: 轴对齐矩形相交（半开区间，边缘刚好相接不算重叠）
+fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    spans_overlap(a.0, a.2, b.0, b.2) && spans_overlap(a.1, a.3, b.1, b.3)
+}
+
 fn find_host_monitor(win: (i32, i32, i32, i32), monitors: &[MonitorRect]) -> Option<usize> {
     if monitors.is_empty() {
         return None;
@@ -388,6 +393,28 @@ fn is_outer_edge(
         }
     }
     true
+}
+
+// C35: 收起细长条窗口包围盒（含向屏幕外侧延伸的部分）也不得跨到接缝或相邻显示器区域
+fn is_collapsed_strip_outer_topology(
+    host_idx: usize,
+    edge: DockEdge,
+    geom: &CollapsedGeometry,
+    monitors: &[MonitorRect],
+) -> bool {
+    let col_win = (
+        geom.collapsed_pos.0,
+        geom.collapsed_pos.1,
+        geom.collapsed_size.0,
+        geom.collapsed_size.1,
+    );
+    if !is_outer_edge(host_idx, edge, col_win, monitors) {
+        return false;
+    }
+    !monitors
+        .iter()
+        .enumerate()
+        .any(|(idx, m)| idx != host_idx && rects_overlap(col_win, m.monitor))
 }
 
 // C35: 检测悬浮窗当前是否贴近或越出可隐藏的屏幕外侧边（顶边或最外侧左/右边；双屏接缝边返回 None）
@@ -746,6 +773,21 @@ impl AutoHideEngine {
             None
         };
 
+        // C35: 正常窗在外侧边不代表收起细长条也在外侧——错位相邻屏可能只覆盖延长后的细长条
+        if let Some(host_idx) = find_host_monitor((win.0, win.1, normal_size.0, normal_size.1), ctx.monitors)
+            && !is_collapsed_strip_outer_topology(host_idx, edge, &geom, ctx.monitors)
+        {
+            self.dock = None;
+            return StepOutput {
+                move_to: moved.or(Some(geom.expanded_pos)),
+                resize_to: None,
+                collapsed_visual: false,
+                dock_edge: None,
+                animating: false,
+                keep_timer: false,
+            };
+        }
+
         self.dock = Some(DockSession {
             edge,
             work: mon.work,
@@ -776,12 +818,89 @@ impl AutoHideEngine {
         }
     }
 
-    // C35: 外接显示器热拔插或分辨率变更导致原工作区失效时，安全解除吸附并拉回剩余屏幕可见区
+    // C35: 显示器工作区/分辨率变化但原外侧边仍有效时保留并更新吸附几何；原边失效（拔屏或变成接缝）时安全解除吸附拉回可见区
     pub fn reconcile_monitors(&mut self, monitors: &[MonitorRect]) -> Option<StepOutput> {
-        let dock = self.dock.as_ref()?;
-        if monitors.is_empty() || monitors.iter().any(|m| m.work == dock.work) {
+        let dock_ref = self.dock.as_ref()?;
+        if monitors.is_empty() {
             return None;
         }
+        let win = (
+            dock_ref.expanded_pos.0,
+            dock_ref.expanded_pos.1,
+            dock_ref.size.0,
+            dock_ref.size.1,
+        );
+        let host_idx = find_host_monitor(win, monitors)?;
+        let host_work = monitors[host_idx].work;
+        let scale = dock_ref.scale.max(0.5);
+        let geom = compute_collapsed_geometry(
+            dock_ref.edge,
+            dock_ref.expanded_pos,
+            dock_ref.size,
+            host_work,
+            self.prefs,
+            scale,
+        );
+        // 窗口仍贴着该显示器原外侧边（而非拓扑位移后漂到屏幕中间）且该边仍是最外侧边
+        let near_edge = match dock_ref.edge {
+            DockEdge::Top => (geom.expanded_pos.1 - dock_ref.expanded_pos.1).abs() <= 96,
+            DockEdge::Left | DockEdge::Right => {
+                (geom.expanded_pos.0 - dock_ref.expanded_pos.0).abs() <= 96
+            }
+        };
+        let col_topology_ok =
+            is_collapsed_strip_outer_topology(host_idx, dock_ref.edge, &geom, monitors);
+        if near_edge && col_topology_ok && is_outer_edge(host_idx, dock_ref.edge, win, monitors) {
+            if host_work == dock_ref.work
+                && geom.expanded_pos == dock_ref.expanded_pos
+                && geom.collapsed_pos == dock_ref.collapsed_pos
+                && geom.collapsed_size == dock_ref.collapsed_size
+            {
+                return None;
+            }
+            let dock = self.dock.as_mut()?;
+            let prev_col_size = dock.collapsed_size;
+            dock.work = host_work;
+            dock.expanded_pos = geom.expanded_pos;
+            dock.slide_in_target = geom.slide_in_target;
+            dock.collapsed_pos = geom.collapsed_pos;
+            dock.collapsed_size = geom.collapsed_size;
+            let mut move_to = None;
+            let mut resize_to = None;
+            match dock.phase {
+                AutoHidePhase::Collapsed => {
+                    move_to = (dock.current_pos != geom.collapsed_pos).then_some(geom.collapsed_pos);
+                    dock.current_pos = geom.collapsed_pos;
+                    resize_to =
+                        (geom.collapsed_size != prev_col_size).then_some(geom.collapsed_size);
+                }
+                AutoHidePhase::Expanded => {
+                    move_to = (dock.current_pos != geom.expanded_pos).then_some(geom.expanded_pos);
+                    dock.current_pos = geom.expanded_pos;
+                }
+                AutoHidePhase::SlidingIn => {
+                    dock.anim_from = dock.current_pos;
+                    dock.anim_to = geom.slide_in_target;
+                }
+                AutoHidePhase::SlidingOut => {
+                    dock.anim_from = dock.current_pos;
+                    dock.anim_to = geom.expanded_pos;
+                    resize_to = (prev_col_size != dock.size).then_some(dock.size);
+                }
+            }
+            return Some(StepOutput {
+                move_to,
+                resize_to,
+                collapsed_visual: dock.phase == AutoHidePhase::Collapsed,
+                dock_edge: Some(dock.edge),
+                animating: matches!(
+                    dock.phase,
+                    AutoHidePhase::SlidingIn | AutoHidePhase::SlidingOut
+                ),
+                keep_timer: !self.suspended,
+            });
+        }
+
         let old = self.dock.take()?;
         let win = (old.expanded_pos.0, old.expanded_pos.1, old.size.0, old.size.1);
         let target_idx = find_host_monitor(win, monitors)?;
@@ -810,9 +929,14 @@ impl AutoHideEngine {
     ) -> Option<WindowPlacement> {
         let dock = self.dock.as_mut()?;
         let s = scale.max(0.5);
-        let prev_col_size = dock.collapsed_size;
+        let incoming = (new_w.max(1), new_h.max(1));
         dock.scale = s;
-        dock.size = (new_w.max(1), new_h.max(1));
+        // C36: 收起细长条自身变宽触发的尺寸回调不能覆盖正常窗口尺寸 dock.size，否则悬停展开后尺寸和坐标互相踩踏振荡
+        if incoming == dock.collapsed_size && dock.collapsed_size != dock.size {
+            return None;
+        }
+        let prev_col_size = dock.collapsed_size;
+        dock.size = incoming;
         let geom = compute_collapsed_geometry(
             dock.edge,
             dock.expanded_pos,
@@ -825,23 +949,32 @@ impl AutoHideEngine {
         dock.slide_in_target = geom.slide_in_target;
         dock.collapsed_pos = geom.collapsed_pos;
         dock.collapsed_size = geom.collapsed_size;
-        let (pos, size) = match dock.phase {
-            AutoHidePhase::Collapsed => (
-                geom.collapsed_pos,
-                (geom.collapsed_size != prev_col_size).then_some(geom.collapsed_size),
-            ),
+        match dock.phase {
+            AutoHidePhase::SlidingOut => {
+                // C36: 动画中正常尺寸变化立即更新缓存与当前滑出目标，后续动画帧与完成态均采用最新几何
+                dock.anim_to = geom.expanded_pos;
+                None
+            }
             AutoHidePhase::SlidingIn => {
                 dock.anim_to = geom.slide_in_target;
-                return None;
+                None
             }
-            AutoHidePhase::SlidingOut => {
-                dock.anim_to = geom.expanded_pos;
-                return None;
+            AutoHidePhase::Collapsed => {
+                let size = (geom.collapsed_size != prev_col_size).then_some(geom.collapsed_size);
+                dock.current_pos = geom.collapsed_pos;
+                Some(WindowPlacement {
+                    pos: geom.collapsed_pos,
+                    size,
+                })
             }
-            AutoHidePhase::Expanded => (geom.expanded_pos, None),
-        };
-        dock.current_pos = pos;
-        Some(WindowPlacement { pos, size })
+            AutoHidePhase::Expanded => {
+                dock.current_pos = geom.expanded_pos;
+                Some(WindowPlacement {
+                    pos: geom.expanded_pos,
+                    size: None,
+                })
+            }
+        }
     }
 
     // C36: 按来源追踪告警（新卡顿、高 CPU/内存、服务异常）：新触发来源立即滑出展示，待对应异常恢复后自动缩回
@@ -927,17 +1060,14 @@ impl AutoHideEngine {
         let peek_holding = self.prefs.peek_on_alert && dock.peeking_alerts.any();
 
         let hold_expanded = self.dragging || self.menu_open || peek_holding;
-        let (trig_origin, trig_size) = if dock.phase == AutoHidePhase::Collapsed {
-            (dock.collapsed_pos, dock.collapsed_size)
-        } else {
-            (dock.expanded_pos, dock.size)
-        };
+        // C36: 所有相位统一使用「收起触发区（collapsed_pos/collapsed_size）∪ 展开保持区」作为持有/触发几何，
+        // 防止光标停在仅属于收起触发区的远端时，Expanded 判定离开而 SlidingIn 又判定命中导致的往复振荡
         let in_trigger = cursor.is_some_and(|c| {
             cursor_hits_trigger(
                 c,
                 dock.edge,
-                trig_origin,
-                trig_size,
+                dock.collapsed_pos,
+                dock.collapsed_size,
                 dock.work,
                 exposed,
                 trigger_margin,
@@ -946,28 +1076,26 @@ impl AutoHideEngine {
         let in_keep = cursor.is_some_and(|c| {
             cursor_in_expanded_keep_zone(c, dock.expanded_pos, dock.size, keep_margin)
         });
+        let in_hold_zone = in_trigger || in_keep;
 
         let mut move_to = None;
         let mut resize_to = None;
 
         match dock.phase {
             AutoHidePhase::Collapsed => {
-                if hold_expanded || in_trigger {
+                if hold_expanded || in_hold_zone {
                     dock.phase = AutoHidePhase::SlidingOut;
                     dock.anim_start = now;
-                    dock.anim_from = dock.slide_in_target;
+                    // C36: 从收起条当前坐标平滑滑出，先原地恢复窗口尺寸，不横向跳回 slide_in_target
+                    dock.current_pos = dock.collapsed_pos;
+                    dock.anim_from = dock.collapsed_pos;
                     dock.anim_to = dock.expanded_pos;
-                    dock.current_pos = dock.slide_in_target;
                     dock.leave_since = None;
-                    if dock.collapsed_size != dock.size || dock.collapsed_pos != dock.slide_in_target
-                    {
-                        move_to = Some(dock.slide_in_target);
-                        resize_to = (dock.collapsed_size != dock.size).then_some(dock.size);
-                    }
+                    resize_to = (dock.collapsed_size != dock.size).then_some(dock.size);
                 }
             }
             AutoHidePhase::Expanded => {
-                if hold_expanded || in_keep {
+                if hold_expanded || in_hold_zone {
                     dock.leave_since = None;
                 } else {
                     let since = *dock.leave_since.get_or_insert(now);
@@ -981,7 +1109,7 @@ impl AutoHideEngine {
                 }
             }
             AutoHidePhase::SlidingIn => {
-                if hold_expanded || in_keep || in_trigger {
+                if hold_expanded || in_hold_zone {
                     dock.phase = AutoHidePhase::SlidingOut;
                     dock.anim_start = now;
                     dock.anim_from = dock.current_pos;
@@ -1370,11 +1498,11 @@ mod tests {
         assert_eq!(out.move_to, Some((3840 - 50, 363)));
         assert_eq!(out.resize_to, Some((200, 122)));
 
-        // 悬停到纵向拉长的下边缘区域（y=480，位于 363..485 内）也应立即触发滑出并恢复原尺寸 200x48
+        // 悬停到纵向拉长的下边缘区域（y=480，位于 363..485 内）触发滑出：从当前收起位置连续滑出，不跳变甩开光标，并恢复 200x48
         let out = engine.step(t0 + Duration::from_secs(2), Some((3810, 480)));
         assert!(!out.collapsed_visual);
         assert!(out.animating);
-        assert_eq!(out.move_to, Some((3840 - 50, 400)));
+        assert_eq!(out.move_to, None);
         assert_eq!(out.resize_to, Some((200, 48)));
 
         // 滑出到位后切到紧凑块并再次收起
@@ -1390,5 +1518,352 @@ mod tests {
         assert!(out.collapsed_visual);
         assert_eq!(out.move_to, Some((3840 - 142, 400)));
         assert_eq!(out.resize_to, None);
+    }
+
+    // C36: 顶边细长条横向拉长后，收起态尺寸回调不污染正常尺寸；悬停条远端展开位置连续且不来回振荡
+    #[test]
+    fn c36_slim_top_strip_hover_does_not_oscillate_on_size_callbacks() {
+        let mons = vec![MonitorRect {
+            monitor: (0, 0, 1920, 1080),
+            work: (0, 0, 1920, 1040),
+        }];
+        let t0 = Instant::now();
+        let prefs = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_traffic: true,
+            peek_show_net: true,
+            ..Default::default()
+        };
+        let mut engine = AutoHideEngine::new(prefs);
+        let _ = engine.evaluate_dock_from_rect(
+            (100, -20, 200, 48),
+            &ctx(&mons, 16, t0, AlertFlags::EMPTY),
+        );
+        let expanded_pos = engine.dock.as_ref().unwrap().expanded_pos;
+        let normal_size = (200, 48);
+
+        let _ = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        let col = engine.step(t0 + Duration::from_millis(800), Some((900, 500)));
+        assert!(col.collapsed_visual);
+        let col_pos = col.move_to.unwrap();
+        let col_size = col.resize_to.unwrap_or(normal_size);
+        assert!(col_size.0 > normal_size.0);
+
+        // Slint 把窗口宽度拉长为细长条宽度后触发尺寸回调：不得覆盖正常窗口宽度或挪动窗口
+        assert!(engine.on_size_changed(col_size.0, col_size.1, 1.0).is_none());
+        assert_eq!(engine.dock.as_ref().unwrap().size, normal_size);
+        assert_eq!(engine.dock.as_ref().unwrap().expanded_pos, expanded_pos);
+
+        // 光标放在细长条左端（位于原 expanded_pos.0 之外、collapsed_pos 之内）也应触发展开
+        let cursor_far = (col_pos.0 + 4, 2);
+        assert!(cursor_far.0 < expanded_pos.0);
+        let out1 = engine.step(t0 + Duration::from_millis(900), Some(cursor_far));
+        assert!(!out1.collapsed_visual);
+        assert_eq!(out1.move_to, None, "展开首帧不横向跳位");
+
+        // 模拟展开动画中 Slint 尺寸回调，不能打断或篡改几何
+        assert!(engine.on_size_changed(col_size.0, col_size.1, 1.0).is_none());
+        let out2 = engine.step(t0 + Duration::from_millis(1100), Some(cursor_far));
+        assert!(engine.dock.as_ref().unwrap().phase == AutoHidePhase::Expanded);
+        assert!(out2.move_to.is_none() || out2.move_to == Some(expanded_pos));
+
+        // 光标移入展开后的窗口内部：超过 COLLAPSE_DELAY 也不收回
+        let inside = (expanded_pos.0 + 80, expanded_pos.1 + 24);
+        for step_ms in [1200, 1500, 2000, 2600] {
+            let s = engine.step(t0 + Duration::from_millis(step_ms), Some(inside));
+            assert!(!s.collapsed_visual, "光标在展开窗口内不得误收起");
+        }
+    }
+
+    // C35: 工作区变化但外侧边仍有效时保留吸附并更新几何；该边变成接缝时解除吸附
+    #[test]
+    fn c35_work_area_change_keeps_dock_but_new_seam_releases() {
+        let mons = dual_monitors_horizontal();
+        let t0 = Instant::now();
+        let mut engine = AutoHideEngine::new(AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            ..Default::default()
+        });
+        let _ = engine.evaluate_dock_from_rect(
+            (3740, 400, 200, 48),
+            &ctx(&mons, 16, t0, AlertFlags::EMPTY),
+        );
+        let _ = engine.step(t0 + Duration::from_millis(100), Some((500, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((500, 500)));
+        assert!(engine.step(t0 + Duration::from_millis(800), Some((500, 500))).collapsed_visual);
+
+        // 第二块屏分辨率变窄到 3800、任务栏工作区高度改为 1000：仍吸附在右边并更新工作区与收起位置
+        let resized = vec![
+            mons[0],
+            MonitorRect {
+                monitor: (1920, 0, 3800, 1040),
+                work: (1920, 0, 3800, 1000),
+            },
+        ];
+        let rec = engine.reconcile_monitors(&resized).expect("work area reconcile");
+        assert!(engine.is_docked());
+        assert_eq!(rec.dock_edge, Some(DockEdge::Right));
+        assert!(rec.collapsed_visual);
+        assert_eq!(engine.dock.as_ref().unwrap().work, (1920, 0, 3800, 1000));
+        assert_eq!(rec.move_to, Some((3800 - 34, 400)));
+
+        // 右侧再接一块屏幕使原右边变成双屏接缝：解除吸附且拉回可见区，不停留在接缝收起
+        let triple = vec![
+            resized[0],
+            MonitorRect {
+                monitor: (1920, 0, 3800, 1040),
+                work: (1920, 0, 3800, 1000),
+            },
+            MonitorRect {
+                monitor: (3800, 0, 5720, 1040),
+                work: (3800, 0, 5720, 1000),
+            },
+        ];
+        let rec2 = engine.reconcile_monitors(&triple).expect("seam release");
+        assert!(!engine.is_docked());
+        assert_eq!(rec2.dock_edge, None);
+        assert!(!rec2.collapsed_visual);
+        assert!(!rec2.keep_timer);
+    }
+
+    // C36: 光标固定在收起细长条远端（不在展开保持区）持续 >=2s 不往复振荡，真正离开并集后按防抖收起
+    #[test]
+    fn c36_slim_top_edge_cursor_stays_expanded_no_oscillation() {
+        let mons = vec![MonitorRect {
+            monitor: (0, 0, 1920, 1080),
+            work: (0, 0, 1920, 1040),
+        }];
+        let t0 = Instant::now();
+        let prefs = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_traffic: true,
+            peek_show_net: true,
+            ..Default::default()
+        };
+        let mut engine = AutoHideEngine::new(prefs);
+        let _ = engine.evaluate_dock_from_rect((100, -20, 200, 48), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        {
+            let d = engine.dock.as_ref().unwrap();
+            assert_eq!(d.expanded_pos, (100, 0));
+            assert_eq!(d.size, (200, 48));
+            assert_eq!(d.collapsed_pos, (50, -30));
+            assert_eq!(d.collapsed_size, (300, 48));
+        }
+
+        let _ = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        assert!(engine.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
+
+        // C36: 光标 x=54 在收起细长条 (50..350) 内，但不在展开保持区 (x>=92) 内
+        let cursor = (54, 2);
+        let mut prev_phase = engine.dock.as_ref().unwrap().phase;
+        let mut transitions = 0u32;
+        let mut entered_expanded_at = None;
+        let mut transitions_after_expanded = 0u32;
+        for ms in (1000..=4000).step_by(16) {
+            engine.step(t0 + Duration::from_millis(ms), Some(cursor));
+            let phase = engine.dock.as_ref().unwrap().phase;
+            if phase != prev_phase {
+                transitions += 1;
+                if entered_expanded_at.is_some() {
+                    transitions_after_expanded += 1;
+                }
+                prev_phase = phase;
+            }
+            if phase == AutoHidePhase::Expanded && entered_expanded_at.is_none() {
+                entered_expanded_at = Some(ms);
+            }
+        }
+        assert!(entered_expanded_at.is_some(), "光标在收起触发区必须首次展开");
+        assert_eq!(prev_phase, AutoHidePhase::Expanded, "2 秒后仍保持展开");
+        assert_eq!(transitions_after_expanded, 0, "进入 Expanded 后不得再收起/展开振荡");
+        assert_eq!(transitions, 2, "全过程仅 Collapsed->SlidingOut->Expanded 两次转换，实际 {}", transitions);
+
+        // 光标真正离开「收起触发区 ∪ 展开保持区」后，需经过正常 COLLAPSE_DELAY 防抖才收起
+        let leave_t = 4100u64;
+        engine.step(t0 + Duration::from_millis(leave_t), Some((900, 500)));
+        engine.step(t0 + Duration::from_millis(leave_t + 200), Some((900, 500)));
+        assert_eq!(engine.dock.as_ref().unwrap().phase, AutoHidePhase::Expanded);
+        engine.step(
+            t0 + Duration::from_millis(leave_t) + COLLAPSE_DELAY + Duration::from_millis(16),
+            Some((900, 500)),
+        );
+        assert_eq!(engine.dock.as_ref().unwrap().phase, AutoHidePhase::SlidingIn);
+        let col = engine.step(
+            t0 + Duration::from_millis(leave_t) + COLLAPSE_DELAY + Duration::from_millis(300),
+            Some((900, 500)),
+        );
+        assert!(col.collapsed_visual);
+        assert_eq!(col.move_to, Some((50, -30)));
+    }
+
+    // C36: SlidingOut/SlidingIn 动画期间正常尺寸变化立即更新缓存、目标与最终收起几何；DPI 变化同步重算收起跨度
+    #[test]
+    fn c36_normal_size_change_during_animation_updates_geometry() {
+        let mons = vec![MonitorRect {
+            monitor: (0, 0, 1920, 1080),
+            work: (0, 0, 1920, 1040),
+        }];
+        let t0 = Instant::now();
+        let prefs = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_traffic: true,
+            peek_show_net: true,
+            ..Default::default()
+        };
+        let mut engine = AutoHideEngine::new(prefs);
+        let _ = engine.evaluate_dock_from_rect((100, -20, 200, 48), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        let _ = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        assert!(engine.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
+
+        // SlidingOut 中途告警栏展开使高度 +18px (48 -> 66)
+        let out = engine.step(t0 + Duration::from_millis(900), Some((150, 5)));
+        assert!(out.animating);
+        assert_eq!(engine.dock.as_ref().unwrap().phase, AutoHidePhase::SlidingOut);
+        let _ = engine.step(t0 + Duration::from_millis(932), Some((150, 5)));
+        assert_eq!(engine.dock.as_ref().unwrap().phase, AutoHidePhase::SlidingOut);
+        assert!(engine.on_size_changed(200, 66, 1.0).is_none());
+        {
+            let d = engine.dock.as_ref().unwrap();
+            assert_eq!(d.size, (200, 66));
+            assert_eq!(d.slide_in_target, (100, -48));
+            assert_eq!(d.collapsed_pos, (50, -48));
+            assert_eq!(d.collapsed_size, (300, 66));
+            assert_eq!(d.anim_to, d.expanded_pos);
+        }
+        engine.step(t0 + Duration::from_millis(1050), Some((150, 5)));
+        {
+            let d = engine.dock.as_ref().unwrap();
+            assert_eq!(d.phase, AutoHidePhase::Expanded);
+            assert_eq!(d.current_pos, d.expanded_pos);
+        }
+
+        // 再次收起并滑出展开一次，在 SlidingIn 动画中途改高度
+        let _ = engine.step(t0 + Duration::from_millis(1200), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(1700), Some((900, 500)));
+        assert!(engine.step(t0 + Duration::from_millis(1900), Some((900, 500))).collapsed_visual);
+        assert_eq!(engine.dock.as_ref().unwrap().size, (200, 66));
+        assert_eq!(engine.dock.as_ref().unwrap().phase, AutoHidePhase::Collapsed);
+        let d = engine.dock.as_ref().unwrap();
+        assert_eq!(d.collapsed_pos.1, 0 - 66 + 18);
+
+        // 独立会话在 SlidingIn 中途改高度为 70，验证滑入目标与最终收起几何同步刷新
+        let mut engine2 = AutoHideEngine::new(prefs);
+        let _ = engine2.evaluate_dock_from_rect((100, -20, 200, 48), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        let _ = engine2.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = engine2.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        assert!(engine2.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
+        // 光标 (150, 5) 位于展开保持区，展开后保持展开，再移到远处触发 SlidingIn
+        let _ = engine2.step(t0 + Duration::from_millis(900), Some((150, 5)));
+        assert_eq!(engine2.dock.as_ref().unwrap().phase, AutoHidePhase::SlidingOut);
+        let _ = engine2.step(t0 + Duration::from_millis(1060), Some((150, 5)));
+        assert_eq!(engine2.dock.as_ref().unwrap().phase, AutoHidePhase::Expanded);
+        let _ = engine2.step(t0 + Duration::from_millis(2000), Some((900, 500)));
+        let _ = engine2.step(t0 + Duration::from_millis(2460), Some((900, 500)));
+        assert_eq!(engine2.dock.as_ref().unwrap().phase, AutoHidePhase::SlidingIn);
+        assert!(engine2.on_size_changed(200, 70, 1.0).is_none());
+        {
+            let d = engine2.dock.as_ref().unwrap();
+            assert_eq!(d.size, (200, 70));
+            assert_eq!(d.slide_in_target, (100, -52));
+            assert_eq!(d.anim_to, d.slide_in_target);
+            assert_eq!(d.collapsed_size, (300, 70));
+        }
+        let fin = engine2.step(t0 + Duration::from_millis(2620), Some((900, 500)));
+        assert!(fin.collapsed_visual);
+        assert_eq!(fin.move_to, Some((50, -52)));
+        assert_eq!(engine2.dock.as_ref().unwrap().current_pos, (50, -52));
+
+        // DPI/布局刷新回调：Collapsed 下 scale 变为 1.5 时 collapsed_size/collapsed_pos 按新比例重算
+        let p = engine2.on_size_changed(300, 105, 1.5).expect("collapsed resize placement");
+        let d = engine2.dock.as_ref().unwrap();
+        assert_eq!(d.scale, 1.5);
+        // 露出高度 18*1.5=27，slide_in_y = 0 - 105 + 27 = -78；细长条宽 300*1.5=450
+        assert_eq!(d.collapsed_size, (450, 105));
+        assert_eq!(d.collapsed_pos, (25, -78));
+        assert_eq!(p.pos, d.collapsed_pos);
+        assert_eq!(p.size, Some((450, 105)));
+    }
+
+    // C35: 错位相邻屏只与延长后的细长条重叠时（正常窗跨度仍在外侧边），初始不吸附、拓扑变化后解除吸附并拉回可见区
+    #[test]
+    fn c35_offset_monitor_overlapping_only_slim_strip_topology() {
+        let mon_a = MonitorRect {
+            monitor: (0, 200, 1920, 1280),
+            work: (0, 200, 1920, 1240),
+        };
+        let mon_b = MonitorRect {
+            monitor: (1485, -880, 3405, 200),
+            work: (1485, -880, 3405, 200),
+        };
+        let mons = vec![mon_a, mon_b];
+        // 正常窗 x=1250..1450 不碰到上方错位屏 B（x>=1485），故仍判定为外侧顶边
+        let det = detect_outer_dock_edge((1250, 195, 200, 48), &mons, 16);
+        assert!(matches!(det, Some((DockEdge::Top, m)) if m == mon_a));
+
+        let wide_slim = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_traffic: true,
+            peek_show_net: true,
+            ..Default::default()
+        };
+
+        // 对照组：未横向拉宽的细触发边收起跨度仍在 1250..1450，拓扑保持有效
+        let t0 = Instant::now();
+        let mut thin = AutoHideEngine::new(AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::ThinEdge,
+            ..Default::default()
+        });
+        let _ = thin.evaluate_dock_from_rect((1250, 195, 200, 48), &ctx(&[mon_a], 16, t0, AlertFlags::EMPTY));
+        assert!(thin.is_docked());
+        assert!(thin.reconcile_monitors(&mons).is_none());
+        assert!(thin.is_docked());
+
+        // 宽细长条先在单屏正常吸附收起（细长条 x=1200..1500，越入 B 的 x 范围），B 出现后 reconcile 必须解除吸附
+        let mut wide = AutoHideEngine::new(wide_slim);
+        let _ = wide.evaluate_dock_from_rect((1250, 195, 200, 48), &ctx(&[mon_a], 16, t0, AlertFlags::EMPTY));
+        assert!(wide.is_docked());
+        let _ = wide.step(t0 + Duration::from_millis(100), Some((600, 600)));
+        let _ = wide.step(t0 + Duration::from_millis(600), Some((600, 600)));
+        assert!(wide.step(t0 + Duration::from_millis(800), Some((600, 600))).collapsed_visual);
+        assert_eq!(wide.dock.as_ref().unwrap().collapsed_pos, (1200, 170));
+        assert_eq!(wide.dock.as_ref().unwrap().collapsed_size, (300, 48));
+
+        let rec = wide.reconcile_monitors(&mons).expect("strip cross-monitor topology release");
+        assert!(!wide.is_docked());
+        assert_eq!(rec.dock_edge, None);
+        assert!(!rec.collapsed_visual);
+        assert!(!rec.keep_timer);
+        assert_eq!(rec.resize_to, Some((200, 48)));
+        let (nx, ny) = rec.move_to.expect("pull back to visible pos");
+        assert!(nx >= 0 && nx + 200 <= 1920 && ny >= 200, "拉回位置在工作区内: {:?}", (nx, ny));
+
+        // 初始就在含错位 B 的双屏环境下评估停靠：宽细长条不得吸附到跨屏顶边
+        let mut fresh = AutoHideEngine::new(wide_slim);
+        let out = fresh.evaluate_dock_from_rect((1250, 195, 200, 48), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        assert!(!fresh.is_docked());
+        assert_eq!(out.dock_edge, None);
+        assert!(!out.keep_timer);
     }
 }
