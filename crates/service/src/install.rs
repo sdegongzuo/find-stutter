@@ -52,146 +52,290 @@ fn ensure_failure_recovery(service: &windows_service::service::Service) {
     }
 }
 
-pub(crate) fn install_with(launch_args: &[&str]) -> ScmResult<Option<std::path::PathBuf>> {
-    let exe_path = &crate::service_copy_path();
-    let refresh =
-        || crate::refresh_service_copy().map_err(|e| ScmError::Io(std::io::Error::other(e)));
+pub(crate) fn install_with(
+    launch_args: &[&str],
+    owner_sid: Option<&str>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let exe_path = crate::service_copy_path();
+    let refresh = || crate::refresh_service_copy();
     #[cfg(windows)]
     {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
         use windows_service::service::{
             ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState,
         };
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+        let target_db = launch_args
+            .windows(2)
+            .find_map(|w| (w[0] == "--db").then(|| std::path::PathBuf::from(w[1])))
+            .ok_or_else(|| anyhow::anyhow!("服务启动参数缺少 --db"))?;
+        find_stutter_core::security::validate_service_db_location(&target_db)?;
 
         let manager = ServiceManager::local_computer(
             None::<&str>,
             ServiceManagerAccess::CREATE_SERVICE | ServiceManagerAccess::CONNECT,
         )?;
 
-        let info = ServiceInfo {
-            name: SERVICE_NAME.into(),
-            display_name: SERVICE_DISPLAY_NAME.into(),
-            service_type: windows_service::service::ServiceType::OWN_PROCESS,
-            start_type: ServiceStartType::AutoStart,
-            error_control: ServiceErrorControl::Normal,
-            executable_path: exe_path.to_path_buf(),
-            launch_arguments: launch_args.iter().map(std::ffi::OsString::from).collect(),
-            dependencies: vec![],
-            account_name: None,
-            account_password: None,
+        let existing = match manager.open_service(
+            SERVICE_NAME,
+            ServiceAccess::CHANGE_CONFIG
+                | ServiceAccess::QUERY_CONFIG
+                | ServiceAccess::QUERY_STATUS
+                | ServiceAccess::START
+                | ServiceAccess::STOP,
+        ) {
+            Ok(s) => Some(s),
+            Err(e) if is_service_missing_error(&e) => None,
+            Err(e) => return Err(e.into()),
         };
+        let previous_path = existing
+            .as_ref()
+            .and_then(|s| s.query_config().ok().map(|c| c.executable_path));
+        let old_line = find_stutter_core::service_check::query_service_binary_path(SERVICE_NAME)
+            .ok()
+            .flatten();
 
-        let prepared = !exe_path.try_exists()?;
-        if prepared {
-            refresh()?;
-        }
-        match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
-            Ok(service) => {
-                if !prepared {
-                    refresh()?;
+        let mut state = existing
+            .as_ref()
+            .map(|s| s.query_status().map(|v| v.current_state))
+            .transpose()?;
+        if matches!(state, Some(ServiceState::StartPending)) {
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(250));
+                state = existing.as_ref().map(|s| s.query_status().map(|v| v.current_state)).transpose()?;
+                if matches!(state, Some(ServiceState::Running | ServiceState::Stopped)) {
+                    break;
                 }
-                log::info!(
-                    "service 已首次注册: {} (path={})",
-                    SERVICE_NAME,
-                    exe_path.display()
-                );
+            }
+        }
+        let was_active = matches!(
+            state,
+            Some(ServiceState::Running | ServiceState::Paused | ServiceState::StopPending)
+        );
+        if let Some(svc) = existing.as_ref() {
+            if matches!(state, Some(ServiceState::Running | ServiceState::Paused)) {
+                log::info!("service 在跑或已暂停，先停再升级");
+                let _ = svc.stop();
+            }
+            if was_active {
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let s = svc.query_status()?;
+                    state = Some(s.current_state);
+                    if matches!(state, Some(ServiceState::Stopped)) {
+                        break;
+                    }
+                }
+            }
+            anyhow::ensure!(
+                state == Some(ServiceState::Stopped),
+                "旧服务未停止，无法安全升级数据库与副本"
+            );
+        }
 
-                ensure_failure_recovery(&service);
+        let backup_path = exe_path.with_file_name("find-stutter-service.exe.bak");
+        if exe_path.exists() {
+            let _ = std::fs::remove_file(&backup_path);
+            std::fs::copy(&exe_path, &backup_path)?;
+        }
 
-                let start_handle = manager.open_service(SERVICE_NAME, ServiceAccess::START)?;
-                start_handle.start(&[] as &[&str])?;
-                log::info!("service 已启动");
-                Ok(None)
+        let mut prepared: Option<find_stutter_core::migration::PreparedMigration> = None;
+        let outcome: anyhow::Result<Option<std::path::PathBuf>> = (|| {
+            // 先验证并加固受保护目录；迁移前已停止旧服务，保证源数据库一致
+            find_stutter_core::security::secure_service_db_path(&target_db)?;
+            if let Some(sid) = owner_sid.filter(|s| !s.trim().is_empty()) {
+                find_stutter_core::security::set_service_owner_sid(&target_db, sid)?;
+            }
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_default();
+            if let Some(legacy) = find_stutter_core::migration::find_legacy_db(&exe_dir, &target_db) {
+                prepared = find_stutter_core::migration::prepare_legacy_migration(&target_db, &legacy)?;
+            }
+            // 迁移产生的新文件重新校验身份并施加 ACL
+            find_stutter_core::security::secure_service_db_path(&target_db)?;
+
+            let info = ServiceInfo {
+                name: SERVICE_NAME.into(),
+                display_name: SERVICE_DISPLAY_NAME.into(),
+                service_type: windows_service::service::ServiceType::OWN_PROCESS,
+                start_type: ServiceStartType::AutoStart,
+                error_control: ServiceErrorControl::Normal,
+                executable_path: exe_path.clone(),
+                launch_arguments: launch_args.iter().map(std::ffi::OsString::from).collect(),
+                dependencies: vec![],
+                account_name: None,
+                account_password: None,
+            };
+            refresh()?;
+            if let Some(svc) = existing.as_ref() {
+                svc.change_config(&info).map_err(|e| {
+                    anyhow::anyhow!("change_config 失败: {e}")
+                })?;
+                ensure_failure_recovery(svc);
+                svc.start(&[] as &[&str])?;
+            } else {
+                let svc = match manager.create_service(
+                    &info,
+                    ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+                ) {
+                    Ok(s) => s,
+                    Err(e) if is_service_exists_error(&e) => {
+                        let s = manager.open_service(
+                            SERVICE_NAME,
+                            ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+                        )?;
+                        s.change_config(&info)?;
+                        s
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                ensure_failure_recovery(&svc);
+                svc.start(&[] as &[&str])?;
+            }
+            // 启动后验证 SCM 注册路径、运行进程身份及目标数据库写入/历史记录
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut last_err: String;
+            loop {
+                let verify = find_stutter_core::service_check::verify_service_running(&exe_path, &target_db)
+                    .and_then(|_| {
+                        find_stutter_core::migration::verify_service_database(
+                            &target_db,
+                            prepared.as_ref().map(|p| p.expected_counts.as_slice()),
+                        )
+                    });
+                match verify {
+                    Ok(()) => break,
+                    Err(e) => last_err = e.to_string(),
+                }
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "服务启动后校验失败: {}",
+                        last_err
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Ok(previous_path.clone())
+        })();
+
+        match outcome {
+            Ok(prev) => {
+                if let Some(m) = prepared.take() {
+                    m.finalize();
+                }
+                let _ = std::fs::remove_file(&backup_path);
+                Ok(prev)
             }
             Err(e) => {
-                if !is_service_exists_error(&e) {
-                    return Err(ScmError::Io(std::io::Error::other(format!(
-                        "create_service 失败(exe={}): {e}",
-                        exe_path.display()
-                    ))));
+                if let Err(re) = rollback_install(
+                    &manager,
+                    existing.as_ref(),
+                    old_line.as_deref(),
+                    was_active,
+                    &backup_path,
+                    &exe_path,
+                    prepared.take(),
+                ) {
+                    log::error!("升级回滚失败: {re}");
                 }
-
-                let existing = manager
-                    .open_service(
-                        SERVICE_NAME,
-                        ServiceAccess::CHANGE_CONFIG
-                            | ServiceAccess::QUERY_CONFIG
-                            | ServiceAccess::QUERY_STATUS
-                            | ServiceAccess::START
-                            | ServiceAccess::STOP,
-                    )
-                    .map_err(|e| {
-                        ScmError::Io(std::io::Error::other(format!("open_service 失败: {e}")))
-                    })?;
-
-                let current_cfg = existing.query_config()?;
-                let current_path = current_cfg.executable_path.clone();
-                // 总是 change_config(幂等):crate 的 query_config 不回传启动参数,
-                // 只对比路径会漏掉参数变化(如首次加 service-scm 前缀)
-                log::info!(
-                    "service binary 需升级: {} → {}",
-                    current_path.display(),
-                    exe_path.display()
-                );
-                let mut state = existing.query_status()?.current_state;
-                if matches!(state, ServiceState::StartPending) {
-                    for _ in 0..40 {
-                        std::thread::sleep(Duration::from_millis(250));
-                        state = existing.query_status()?.current_state;
-                        if matches!(state, ServiceState::Running | ServiceState::Stopped) {
-                            break;
-                        }
-                    }
-                }
-                let was_active = matches!(
-                    state,
-                    ServiceState::Running
-                        | ServiceState::Paused
-                        | ServiceState::StopPending
-                );
-                if matches!(state, ServiceState::Running | ServiceState::Paused) {
-                    log::info!("service 在跑或已暂停，先停再换 binary");
-                    let _ = existing.stop();
-                }
-                if was_active {
-                    for _ in 0..40 {
-                        std::thread::sleep(Duration::from_millis(250));
-                        let s = existing.query_status()?;
-                        state = s.current_state;
-                        if matches!(state, ServiceState::Stopped) {
-                            break;
-                        }
-                    }
-                }
-                // 服务已停,副本文件此刻不被锁定,调用方传入的刷新回调可安全替换
-                if existing.query_status()?.current_state != ServiceState::Stopped {
-                    return Err(ScmError::Io(std::io::Error::other("服务未停止")));
-                }
-                if !prepared {
-                    refresh()?;
-                }
-                existing.change_config(&info).map_err(|e| {
-                    ScmError::Io(std::io::Error::other(format!(
-                        "change_config 失败(旧={} 新={}): {e}",
-                        current_path.display(),
-                        exe_path.display()
-                    )))
-                })?;
-                ensure_failure_recovery(&existing);
-
-                existing.start(&[] as &[&str])?;
-                Ok(Some(current_path))
+                Err(e)
             }
         }
     }
     #[cfg(not(windows))]
     {
-        Err(ScmError::NotWindows)
+        let _ = (launch_args, owner_sid, exe_path, refresh);
+        anyhow::bail!("非 Windows 平台")
     }
 }
 
 #[cfg(windows)]
+fn is_service_missing_error(e: &windows_service::Error) -> bool {
+    if let windows_service::Error::Winapi(io_err) = e {
+        matches!(io_err.raw_os_error(), Some(1060))
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn rollback_install(
+    manager: &windows_service::service_manager::ServiceManager,
+    existing: Option<&windows_service::service::Service>,
+    old_line: Option<&str>,
+    was_active: bool,
+    backup_path: &std::path::Path,
+    exe_path: &std::path::Path,
+    migration: Option<find_stutter_core::migration::PreparedMigration>,
+) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    use windows_service::service::{
+        ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState,
+    };
+    if let Ok(svc) = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::STOP
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::CHANGE_CONFIG
+            | ServiceAccess::START
+            | ServiceAccess::DELETE,
+    ) {
+        if let Ok(st) = svc.query_status()
+            && matches!(
+                st.current_state,
+                ServiceState::Running | ServiceState::Paused | ServiceState::StopPending | ServiceState::StartPending
+            )
+        {
+            let _ = svc.stop();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if svc.query_status().is_ok_and(|s| s.current_state == ServiceState::Stopped) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if existing.is_some() {
+            if let Some(line) = old_line {
+                let args = find_stutter_core::service_check::parse_command_line(line);
+                if let Some((old_exe, old_args)) = args.split_first() {
+                    let info = ServiceInfo {
+                        name: SERVICE_NAME.into(),
+                        display_name: SERVICE_DISPLAY_NAME.into(),
+                        service_type: windows_service::service::ServiceType::OWN_PROCESS,
+                        start_type: ServiceStartType::AutoStart,
+                        error_control: ServiceErrorControl::Normal,
+                        executable_path: std::path::PathBuf::from(old_exe),
+                        launch_arguments: old_args.iter().map(std::ffi::OsString::from).collect(),
+                        dependencies: vec![],
+                        account_name: None,
+                        account_password: None,
+                    };
+                    if let Err(e) = svc.change_config(&info) {
+                        log::warn!("回滚服务注册配置失败: {e}");
+                    }
+                    if was_active && old_line.is_some_and(|l| !l.is_empty()) {
+                        let _ = svc.start(&[] as &[&str]);
+                    }
+                }
+            }
+        } else {
+            let _ = svc.delete();
+        }
+    }
+    if backup_path.exists() {
+        let _ = std::fs::copy(backup_path, exe_path);
+        let _ = std::fs::remove_file(backup_path);
+    }
+    if let Some(m) = migration {
+        m.rollback();
+    }
+    Ok(())
+}
+
 fn is_service_exists_error(e: &windows_service::Error) -> bool {
     use windows_service::Error;
     if let Error::Winapi(io_err) = e {

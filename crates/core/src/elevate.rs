@@ -254,7 +254,11 @@ pub fn refresh_service_copy() -> anyhow::Result<()> {
         }
     }
     check_service_path(&dst)?;
-    let tmp = dir.join(format!("service-{}.tmp", std::process::id()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!("service-{}-{nanos}.tmp", std::process::id()));
     check_service_path(&tmp)?;
     let mut output = fs::File::create_new(&tmp)?;
     let result = (|| -> anyhow::Result<()> {
@@ -299,11 +303,16 @@ fn check_service_path(path: &std::path::Path) -> anyhow::Result<()> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     match fs::symlink_metadata(path) {
-        Ok(m) => anyhow::ensure!(
-            m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "拒绝重解析路径 {}",
-            path.display()
-        ),
+        Ok(m) => {
+            anyhow::ensure!(
+                m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                "拒绝重解析路径 {}",
+                path.display()
+            );
+            if m.is_file() {
+                crate::security::ensure_single_hardlink(path)?;
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
@@ -312,12 +321,11 @@ fn check_service_path(path: &std::path::Path) -> anyhow::Result<()> {
 
 pub fn ensure_no_reparse_in_chain(path: &std::path::Path) -> anyhow::Result<()> {
     check_service_path(path)?;
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    check_service_path(std::path::Path::new(&wal))?;
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    check_service_path(std::path::Path::new(&shm))?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        check_service_path(std::path::Path::new(&sidecar))?;
+    }
     for ancestor in path.ancestors().skip(1) {
         if ancestor.as_os_str().is_empty() {
             break;

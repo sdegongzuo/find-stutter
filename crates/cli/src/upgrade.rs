@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::elevate::{self, ElevateOutcome};
 
-const ELEVATE_TIMEOUT: Duration = Duration::from_secs(30);
+const ELEVATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeStep {
@@ -114,9 +114,19 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
                     .ok_or_else(|| anyhow::anyhow!("未找到本次构建产物"))?;
             }
             UpgradeStep::InstallStart => {
+                let mut args: Vec<String> = vec![
+                    "service-install-start".to_string(),
+                    "--db".to_string(),
+                    db.clone(),
+                ];
+                if let Some(sid) = find_stutter_core::security::current_user_sid_string() {
+                    args.push("--owner-sid".to_string());
+                    args.push(sid);
+                }
+                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 let out = elevate::spawn_elevated_and_wait(
                     &exe,
-                    &["service-install-start", "--db", &db],
+                    &refs,
                     ELEVATE_TIMEOUT,
                 );
                 eprintln!("[upgrade] install-start 提权结果: {}", out.message());
@@ -143,6 +153,15 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
                             elevate::service_copy_matches(&exe),
                             "服务副本与构建产物不一致"
                         );
+                        let expected = elevate::service_copy_path();
+                        find_stutter_core::service_check::verify_service_running(
+                            &expected,
+                            std::path::Path::new(&db),
+                        )?;
+                        find_stutter_core::migration::verify_service_database(
+                            std::path::Path::new(&db),
+                            None,
+                        )?;
                         eprintln!("[upgrade] 校验通过：服务 Running");
                         return Ok(true);
                     }

@@ -1008,6 +1008,9 @@ pub fn run() -> anyhow::Result<()> {
                             let _ = std::thread::Builder::new()
                                 .name("usage-clear".into())
                                 .spawn(move || {
+                                    // 先递增代际丢弃采集线程内存缓存，再与 AppendUsage 串行执行数据库清除
+                                    let _epoch = crate::usage_context::begin_clear_epoch();
+                                    let _guard = crate::usage_context::lock_usage_io();
                                     let resp = find_stutter_core::service_data::send_data_request(
                                         &db,
                                         &find_stutter_core::service_data::DataRequest::ClearUsage,

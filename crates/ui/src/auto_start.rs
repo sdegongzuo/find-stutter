@@ -64,33 +64,45 @@ impl AutoStartResult {
     }
 }
 
-const ELEVATE_TIMEOUT: Duration = Duration::from_secs(30);
-
-
+const ELEVATE_TIMEOUT: Duration = Duration::from_secs(120);
 const POST_START_POLL: Duration = Duration::from_millis(1500);
-
 
 pub fn auto_start_disabled() -> bool {
     std::env::var_os("FIND_STUTTER_SKIP_SERVICE").is_some()
 }
-
 
 pub fn ensure_service_running(db_path: &Path) -> AutoStartResult {
     if auto_start_disabled() {
         log::info!("服务自动启动已关闭（环境变量/配置），跳过");
         return AutoStartResult::Skipped;
     }
-
-    // 单 exe 发行:提权目标就是主 exe 自身,服务子命令前缀 service-
     let exe = std::env::current_exe().ok();
     ensure_service_running_with_exe(exe, db_path)
 }
-
 
 // C28: 防御性兜底——传给提权子进程/SCM 的 --db 必须是绝对路径，避免服务进程在 System32 工作目录下写偏数据库
 pub(crate) fn resolve_service_db_path(exe: &Path, db_path: &Path) -> PathBuf {
     let cwd = std::env::current_dir().ok();
     find_stutter_core::Config::resolve_db_path_for_exe(db_path, Some(exe), cwd.as_deref())
+}
+
+fn elevated_service_args(sub: &str, db_arg: &str, owner_sid: Option<&str>) -> Vec<String> {
+    let mut args = vec![sub.to_string(), "--db".to_string(), db_arg.to_string()];
+    if let Some(sid) = owner_sid.filter(|s| !s.trim().is_empty()) {
+        args.push("--owner-sid".to_string());
+        args.push(sid.to_string());
+    }
+    args
+}
+
+fn verify_service_real_state(db_path: &Path) -> Result<(), String> {
+    let copy = find_stutter_core::elevate::service_copy_path();
+    find_stutter_core::service_check::verify_service_running(&copy, db_path)
+        .map_err(|e| format!("运行实例校验失败: {e}"))?;
+    match read_heartbeat_status(db_path) {
+        HeartbeatStatus::Present => Ok(()),
+        _ => Err("数据库中缺少服务心跳".to_string()),
+    }
 }
 
 pub fn ensure_service_running_with_exe(
@@ -101,133 +113,111 @@ pub fn ensure_service_running_with_exe(
         return AutoStartResult::ExeNotFound;
     };
     let db_path = resolve_service_db_path(&exe, db_path);
-
+    let owner_sid = find_stutter_core::security::current_user_sid_string();
+    let copy = find_stutter_core::elevate::service_copy_path();
 
     let initial_code = match run_service_cmd(&exe, &["service-status"]) {
         Ok(c) => c,
         Err(e) => return AutoStartResult::StartFailed(format!("status 调用失败: {}", e)),
     };
 
-    if matches!(initial_code,status_code::RUNNING|status_code::STOPPED)
-        && !find_stutter_core::elevate::service_copy_matches(&exe) {
-        return install_and_start_via_elevation(&exe,&db_path);
-    }
     match initial_code {
         status_code::RUNNING => {
-
-
+            let copy_ok = find_stutter_core::elevate::service_copy_matches(&exe);
+            let run_ok = find_stutter_core::service_check::verify_service_running(&copy, &db_path).is_ok();
+            if !copy_ok || !run_ok {
+                log::warn!("SCM 标记 Running 但副本/注册路径/运行身份校验不一致，触发 UAC 升级重装");
+                return install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref());
+            }
             match read_heartbeat_status(&db_path) {
                 HeartbeatStatus::Present => AutoStartResult::AlreadyRunning,
                 HeartbeatStatus::Missing => {
-                    log::warn!(
-                        "SCM 标记 Running 但 db {} 缺 service_heartbeat，疑似旧版本 service，主动 stop + start 升级",
-                        db_path.display()
-                    );
-                    restart_via_elevation(&exe, &db_path)
+                    log::warn!("SCM 标记 Running 但数据库缺少心跳，触发 UAC 升级迁移");
+                    install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref())
                 }
-                HeartbeatStatus::NoDb | HeartbeatStatus::DbError => {
-
-
-                    AutoStartResult::AlreadyRunning
-                }
+                HeartbeatStatus::NoDb | HeartbeatStatus::DbError => AutoStartResult::AlreadyRunning,
             }
         }
-        status_code::NOT_FOUND => install_and_start_via_elevation(&exe, &db_path),
-        status_code::STOPPED => start_via_elevation(&exe, &db_path),
-        _ => AutoStartResult::StartFailed(format!(
-            "service status 退出码 {} (非预期状态)",
-            initial_code
-        )),
+        status_code::NOT_FOUND => install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref()),
+        status_code::STOPPED => {
+            let config_ok = find_stutter_core::elevate::service_copy_matches(&exe)
+                && find_stutter_core::service_check::verify_service_config(&copy, &db_path).is_ok();
+            if config_ok {
+                start_via_elevation(&exe, &db_path)
+            } else {
+                log::warn!("已注册服务路径/参数与当前版本不一致，触发 UAC 升级重装");
+                install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref())
+            }
+        }
+        _ => AutoStartResult::StartFailed(format!("service status 退出码 {} (非预期状态)", initial_code)),
     }
 }
-
 
 #[derive(Debug)]
 enum HeartbeatStatus {
-
     Present,
-
     Missing,
-
     NoDb,
-
     DbError,
 }
 
-
-fn restart_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
-    let db_arg = resolve_service_db_path(exe, db_path)
-        .to_string_lossy()
-        .into_owned();
-    let outcome =
-        elevate::spawn_elevated_and_wait(exe, &["service-install", "--db", &db_arg], ELEVATE_TIMEOUT);
-    log::info!("install (升级) 提权结果: {}", outcome.message());
-
-    match outcome {
-        ElevateOutcome::Ok(0) => {
-            std::thread::sleep(POST_START_POLL);
-            match run_service_cmd(exe, &["service-status"]) {
-                Ok(0) => {
-
-
-                    AutoStartResult::InstalledAndStarted
-                }
-                Ok(c) => AutoStartResult::StartFailed(format!(
-                    "install 升级后 status 非 0 (code={})",
-                    c
-                )),
-                Err(e) => AutoStartResult::StartFailed(format!("install 升级后 status 失败: {}", e)),
-            }
-        }
-        ElevateOutcome::UacDenied => AutoStartResult::StartFailed(
-            "UAC 提权被拒绝（无法升级 service binary）".into(),
-        ),
-        ElevateOutcome::Ok(code) => AutoStartResult::StartFailed(format!(
-            "install 退出码非 0: {}",
-            code
-        )),
-        ElevateOutcome::ShellFailed(c) => AutoStartResult::StartFailed(format!(
-            "提权 ShellExecuteExW 失败 (code={})",
-            c
-        )),
-        ElevateOutcome::Timeout => AutoStartResult::StartFailed(
-            "install 30s 内未退出".into(),
-        ),
-        ElevateOutcome::Unsupported => AutoStartResult::StartFailed(
-            "当前 OS 不支持 UAC 提权".into(),
-        ),
-        ElevateOutcome::Os(e) => AutoStartResult::StartFailed(format!("提权 OS 错误: {}", e)),
+fn verify_after_elevation(exe: &Path, db_path: &Path, success: AutoStartResult, label: &str) -> AutoStartResult {
+    std::thread::sleep(POST_START_POLL);
+    match run_service_cmd(exe, &["service-status"]) {
+        Ok(0) => match verify_service_real_state(db_path) {
+            Ok(()) => success,
+            Err(e) => AutoStartResult::StartFailed(format!("{label} 后{e}")),
+        },
+        Ok(c) => AutoStartResult::StartFailed(format!("{label} 后 status 仍非 0 (code={c})")),
+        Err(e) => AutoStartResult::StartFailed(format!("{label} 后 status 失败: {e}")),
     }
 }
 
+fn elevation_failure(outcome: ElevateOutcome, denied: AutoStartResult, label: &str) -> AutoStartResult {
+    match outcome {
+        ElevateOutcome::Ok(code) => AutoStartResult::StartFailed(format!("{label} 退出码非 0: {code}")),
+        ElevateOutcome::UacDenied => denied,
+        ElevateOutcome::ShellFailed(c) => AutoStartResult::StartFailed(format!("提权 ShellExecuteExW 失败 (code={c})")),
+        ElevateOutcome::Timeout => AutoStartResult::StartFailed(format!("{label} 超时未退出（SCM 或迁移卡住）")),
+        ElevateOutcome::Unsupported => AutoStartResult::StartFailed("当前 OS 不支持 UAC 提权".into()),
+        ElevateOutcome::Os(e) => AutoStartResult::StartFailed(format!("提权 OS 错误: {e}")),
+    }
+}
+
+fn install_and_start_via_elevation(exe: &Path, db_path: &Path, owner_sid: Option<&str>) -> AutoStartResult {
+    log::info!("请求 UAC 提权执行 service-install-start（含旧库迁移与运行校验）");
+    let db_arg = resolve_service_db_path(exe, db_path).to_string_lossy().into_owned();
+    let args = elevated_service_args("service-install-start", &db_arg, owner_sid);
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let outcome = elevate::spawn_elevated_and_wait(exe, &refs, ELEVATE_TIMEOUT);
+    log::info!("install-start 提权结果: {}", outcome.message());
+    if matches!(outcome, ElevateOutcome::Ok(0)) {
+        return verify_after_elevation(exe, db_path, AutoStartResult::InstalledAndStarted, "install-start");
+    }
+    elevation_failure(outcome, AutoStartResult::NotRegistered, "install-start")
+}
 
 fn read_heartbeat_status(db_path: &Path) -> HeartbeatStatus {
     use rusqlite::OpenFlags;
-
     if !db_path.exists() {
         return HeartbeatStatus::NoDb;
     }
-
     let conn = match rusqlite::Connection::open_with_flags(
         db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ) {
         Ok(c) => c,
         Err(_e) => return HeartbeatStatus::DbError,
     };
-
-
     let count: Result<i64, _> = conn.query_row(
         "SELECT COUNT(*) FROM service_heartbeat",
         [],
         |r| r.get(0),
     );
-
     match count {
         Ok(n) if n > 0 => HeartbeatStatus::Present,
         Ok(_) => HeartbeatStatus::Missing,
         Err(e) => {
-
             if e.to_string().contains("no such table") {
                 HeartbeatStatus::Missing
             } else {
@@ -237,91 +227,24 @@ fn read_heartbeat_status(db_path: &Path) -> HeartbeatStatus {
     }
 }
 
-
-fn install_and_start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
-    log::info!("service 未注册，请求 UAC 提权以执行 install-start");
-    let db_arg = resolve_service_db_path(exe, db_path)
-        .to_string_lossy()
-        .into_owned();
-    let outcome = elevate::spawn_elevated_and_wait(
-        exe,
-        &["service-install-start", "--db", &db_arg],
-        ELEVATE_TIMEOUT,
-    );
-    log::info!("install-start 提权结果: {}", outcome.message());
-
-    match outcome {
-        ElevateOutcome::Ok(0) => {
-            std::thread::sleep(POST_START_POLL);
-            match run_service_cmd(exe, &["service-status"]) {
-                Ok(0) => AutoStartResult::InstalledAndStarted,
-                Ok(c) => AutoStartResult::StartFailed(format!(
-                    "install-start 退出 0 但 status 仍非 0 (code={})",
-                    c
-                )),
-                Err(e) => AutoStartResult::StartFailed(format!("install-start 后 status 失败: {}", e)),
-            }
-        }
-        ElevateOutcome::UacDenied => AutoStartResult::NotRegistered,
-        ElevateOutcome::Ok(code) => AutoStartResult::StartFailed(format!(
-            "install-start 退出码非 0: {}",
-            code
-        )),
-        ElevateOutcome::ShellFailed(c) => AutoStartResult::StartFailed(format!(
-            "提权 ShellExecuteExW 失败 (code={})",
-            c
-        )),
-        ElevateOutcome::Timeout => AutoStartResult::StartFailed(
-            "install-start 30s 内未退出（SCM 可能卡住）".into(),
-        ),
-        ElevateOutcome::Unsupported => AutoStartResult::StartFailed(
-            "当前 OS 不支持 UAC 提权（请手动管理员运行 install）".into(),
-        ),
-        ElevateOutcome::Os(e) => AutoStartResult::StartFailed(format!("提权 OS 错误: {}", e)),
-    }
-}
-
-
 fn start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 已注册但未运行，请求 UAC 提权以执行 start");
-    let db_arg = resolve_service_db_path(exe, db_path)
-        .to_string_lossy()
-        .into_owned();
-    let outcome =
-        elevate::spawn_elevated_and_wait(exe, &["service-start", "--db", &db_arg], ELEVATE_TIMEOUT);
+    let db_arg = resolve_service_db_path(exe, db_path).to_string_lossy().into_owned();
+    let outcome = elevate::spawn_elevated_and_wait(
+        exe,
+        &["service-start", "--db", &db_arg],
+        ELEVATE_TIMEOUT,
+    );
     log::info!("start 提权结果: {}", outcome.message());
-
-    match outcome {
-        ElevateOutcome::Ok(0) => {
-            std::thread::sleep(POST_START_POLL);
-            match run_service_cmd(exe, &["service-status"]) {
-                Ok(0) => AutoStartResult::Started,
-                Ok(c) => AutoStartResult::StartFailed(format!(
-                    "start 退出 0 但 status 仍非 0 (code={})",
-                    c
-                )),
-                Err(e) => AutoStartResult::StartFailed(format!("start 后 status 失败: {}", e)),
-            }
-        }
-        ElevateOutcome::UacDenied => AutoStartResult::StartFailed(
-            "UAC 提权被拒绝（服务已注册但未运行）".into(),
-        ),
-        ElevateOutcome::Ok(code) => AutoStartResult::StartFailed(format!(
-            "start 退出码非 0: {}",
-            code
-        )),
-        ElevateOutcome::ShellFailed(c) => AutoStartResult::StartFailed(format!(
-            "提权 ShellExecuteExW 失败 (code={})",
-            c
-        )),
-        ElevateOutcome::Timeout => AutoStartResult::StartFailed("start 30s 内未退出".into()),
-        ElevateOutcome::Unsupported => AutoStartResult::StartFailed(
-            "当前 OS 不支持 UAC 提权".into(),
-        ),
-        ElevateOutcome::Os(e) => AutoStartResult::StartFailed(format!("提权 OS 错误: {}", e)),
+    if matches!(outcome, ElevateOutcome::Ok(0)) {
+        return verify_after_elevation(exe, db_path, AutoStartResult::Started, "start");
     }
+    elevation_failure(
+        outcome,
+        AutoStartResult::StartFailed("UAC 提权被拒绝（服务已注册但未运行）".into()),
+        "start",
+    )
 }
-
 
 fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[allow(unused_mut)]

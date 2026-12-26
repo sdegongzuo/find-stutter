@@ -366,7 +366,7 @@ mod tests {
         }));
 
         let ui = crate::Settings::new().expect("Settings 实例化失败");
-        ui.set_version_text(slint::SharedString::from("find-stutter v0.4.0"));
+        ui.set_version_text(slint::SharedString::from("find-stutter v0.4.1"));
         ui.set_themes(slint::ModelRc::new(slint::VecModel::from(Vec::<crate::ThemeOption>::new())));
         // C27, C32, C33: 同步校验监控/纯净模式页（page=2）属性注入与渲染无异常
         let monitor = super::MonitorSettingsState {

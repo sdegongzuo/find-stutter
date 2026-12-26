@@ -526,7 +526,7 @@ mod win {
         }
     }
 
-    fn ensure_single_hardlink(path: &Path) -> anyhow::Result<()> {
+    pub(crate) fn ensure_single_hardlink(path: &Path) -> anyhow::Result<()> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -564,31 +564,420 @@ mod win {
         matches!(sid, "S-1-5-18" | "S-1-5-32-544")
     }
 
-    /// 服务启动前加固数据库目录与文件：受保护 ACL、所有者校验、重解析点与硬链接校验。
-    pub fn secure_service_db_path(db_path: &Path) -> anyhow::Result<()> {
+    fn file_is_reparse(path: &Path) -> anyhow::Result<bool> {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Ok(m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn validate_service_db_location(db_path: &Path) -> anyhow::Result<PathBuf> {
+        use std::path::Component;
+        anyhow::ensure!(db_path.is_absolute(), "数据库路径必须是绝对路径");
+        for comp in db_path.components() {
+            anyhow::ensure!(
+                !matches!(comp, Component::ParentDir | Component::CurDir),
+                "数据库路径不得包含相对跳转片段: {}",
+                db_path.display()
+            );
+        }
+        let base = program_data_dir();
+        let base_comps: Vec<String> = base
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let path_comps: Vec<String> = db_path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        anyhow::ensure!(
+            path_comps.len() > base_comps.len() && path_comps[..base_comps.len()] == base_comps[..],
+            "服务数据库必须位于受保护目录 {} 内，拒绝越界路径 {}",
+            base.display(),
+            db_path.display()
+        );
+        Ok(db_path.to_path_buf())
+    }
+
+    fn verify_trusted_dir_chain(dir: &Path) -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let base = program_data_dir();
+        let trusted_root = base
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("无法确定受保护数据目录的上级目录"))?;
+        let mut chain = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            chain.push(p.to_path_buf());
+            if paths_eq_ci(p, trusted_root) {
+                break;
+            }
+            cur = p.parent();
+        }
+        anyhow::ensure!(
+            chain.last().is_some_and(|p| paths_eq_ci(p, trusted_root)),
+            "数据库目录不在可信目录链下: {}",
+            dir.display()
+        );
+        for p in chain.iter().rev() {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) => {
+                    anyhow::ensure!(
+                        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                        "拒绝重解析目录 {}",
+                        p.display()
+                    );
+                    anyhow::ensure!(m.is_dir(), "路径不是目录: {}", p.display());
+                    let owner = owner_sid_string(p)?;
+                    anyhow::ensure!(
+                        is_privileged_owner(&owner),
+                        "目录所有者不是 SYSTEM/管理员（{}: {owner}），拒绝使用",
+                        p.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_trusted_dir_created(dir: &Path) -> anyhow::Result<()> {
+        use std::path::Component;
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let base = program_data_dir();
+        verify_trusted_dir_chain(dir)?;
+        let base_count = base.components().count();
+        let mut cur = base.clone();
+        for comp in dir.components().skip(base_count) {
+            let Component::Normal(part) = comp else {
+                anyhow::bail!("数据库目录包含非法路径片段: {}", dir.display());
+            };
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) => {
+                    anyhow::ensure!(
+                        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                        "拒绝重解析目录 {}",
+                        cur.display()
+                    );
+                    anyhow::ensure!(m.is_dir(), "路径不是目录: {}", cur.display());
+                    let owner = owner_sid_string(&cur)?;
+                    anyhow::ensure!(
+                        is_privileged_owner(&owner),
+                        "目录所有者不是 SYSTEM/管理员（{}: {owner}），拒绝使用",
+                        cur.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&cur)?;
+                    let owner = owner_sid_string(&cur)?;
+                    anyhow::ensure!(
+                        is_privileged_owner(&owner),
+                        "新建目录所有者不可信（{}: {owner}），拒绝使用",
+                        cur.display()
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        verify_trusted_dir_chain(dir)
+    }
+
+    fn verify_trusted_file_for_acl(path: &Path) -> anyhow::Result<()> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(meta.is_file(), "路径不是普通文件: {}", path.display());
+        anyhow::ensure!(!file_is_reparse(path)?, "文件是重解析点，拒绝处理: {}", path.display());
+        ensure_single_hardlink(path)?;
+        let owner = owner_sid_string(path)?;
+        anyhow::ensure!(
+            is_privileged_owner(&owner),
+            "文件所有者不是 SYSTEM/管理员（{}: {owner}），拒绝处理",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn db_sidecars(db_path: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut s = db_path.as_os_str().to_os_string();
+            s.push(suffix);
+            out.push(PathBuf::from(s));
+        }
+        out
+    }
+
+    pub fn service_owner_file_path(db_path: &Path) -> PathBuf {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("service_owner.sid")
+    }
+
+    fn validate_sid_text(sid: &str) -> anyhow::Result<()> {
+        let t = sid.trim();
+        anyhow::ensure!(
+            t.starts_with("S-1-")
+                && t.len() <= 184
+                && t.bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+            "无效的用户 SID"
+        );
+        Ok(())
+    }
+
+    fn replace_file_atomic(src: &Path, dst: &Path) -> anyhow::Result<()> {
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::HSTRING;
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(src),
+                &HSTRING::from(dst),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 读取已记录的数据所有者 SID；文件必须受保护、单硬链接且非重解析点
+    pub fn read_service_owner_sid(db_path: &Path) -> anyhow::Result<Option<String>> {
+        let path = service_owner_file_path(db_path);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        verify_trusted_file_for_acl(&path)?;
+        let raw = std::fs::read_to_string(&path)?;
+        let sid = raw.trim().to_string();
+        validate_sid_text(&sid)?;
+        Ok(Some(sid))
+    }
+
+    fn write_service_owner_sid(db_path: &Path, sid: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        validate_sid_text(sid)?;
         let dir = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
-        std::fs::create_dir_all(dir)?;
-        crate::elevate::ensure_no_reparse_in_chain(dir)?;
+        let path = service_owner_file_path(db_path);
+        if path.exists() {
+            verify_trusted_file_for_acl(&path)?;
+        }
+        let tmp = dir.join(format!("service_owner-{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(sid.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            set_dacl_sddl(&tmp, "D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
+            verify_trusted_file_for_acl(&tmp)?;
+            replace_file_atomic(&tmp, &path)?;
+            set_dacl_sddl(&path, "D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn apply_secure_acls(db_path: &Path, owner_sid: Option<&str>) -> anyhow::Result<()> {
+        let dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
+        let mut dir_sddl = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)".to_string();
+        if let Some(sid) = owner_sid {
+            dir_sddl.push_str(&format!("(A;OICI;GRGX;;;{sid})"));
+        }
+        set_dacl_sddl(dir, &dir_sddl)?;
+        let mut file_sddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string();
+        if let Some(sid) = owner_sid {
+            file_sddl.push_str(&format!("(A;;GR;;;{sid})"));
+        }
+        if db_path.exists() {
+            set_dacl_sddl(db_path, &file_sddl)?;
+        }
+        for sidecar in db_sidecars(db_path) {
+            if sidecar.exists() {
+                set_dacl_sddl(&sidecar, &file_sddl)?;
+            }
+        }
+        let prefs = dir.join("service_prefs.json");
+        if prefs.exists() {
+            let mut prefs_sddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string();
+            if let Some(sid) = owner_sid {
+                prefs_sddl.push_str(&format!("(A;;GR;;;{sid})"));
+            }
+            set_dacl_sddl(&prefs, &prefs_sddl)?;
+        }
+        Ok(())
+    }
+
+    /// 为受保护的数据库记录唯一授权用户（SID）：已有其他所有者时拒绝
+    pub fn ensure_service_owner(db_path: &Path, sid: &str) -> anyhow::Result<()> {
+        use std::path::Component;
+        validate_sid_text(sid)?;
+        let db = validate_service_db_location(db_path)?;
+        let dir = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
+        for comp in dir.components() {
+            anyhow::ensure!(!matches!(comp, Component::ParentDir), "数据库目录含非法路径");
+        }
+        verify_trusted_dir_chain(dir)?;
+        for file in std::iter::once(db.as_path()).chain(db_sidecars(&db).iter().map(|p| p.as_path())) {
+            verify_trusted_file_for_acl(file)?;
+        }
+        match read_service_owner_sid(&db)? {
+            Some(existing) if existing == sid => {
+                apply_secure_acls(&db, Some(sid))?;
+                Ok(())
+            }
+            Some(existing) => anyhow::bail!("数据目录已属于其他用户（{existing}），拒绝授权 {sid}"),
+            None => {
+                enable_privilege("SeTakeOwnershipPrivilege");
+                enable_privilege("SeRestorePrivilege");
+                write_service_owner_sid(&db, sid)?;
+                apply_secure_acls(&db, Some(sid))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 安装程序在管理员上下文写入指定交互用户的 SID（支持标准用户经 UAC 由管理员账户提权安装的场景）。
+    pub fn set_service_owner_sid(db_path: &Path, sid: &str) -> anyhow::Result<()> {
+        validate_sid_text(sid)?;
+        anyhow::ensure!(
+            process_is_elevated(std::process::id()),
+            "设置数据所有者需要管理员身份"
+        );
+        let db = validate_service_db_location(db_path)?;
+        let dir = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
+        verify_trusted_dir_chain(dir)?;
+        if read_service_owner_sid(&db)?.is_some() {
+            verify_trusted_file_for_acl(&service_owner_file_path(&db))?;
+        }
+        for file in std::iter::once(db.as_path()).chain(db_sidecars(&db).iter().map(|p| p.as_path())) {
+            verify_trusted_file_for_acl(file)?;
+        }
         enable_privilege("SeTakeOwnershipPrivilege");
         enable_privilege("SeRestorePrivilege");
-        set_dacl_sddl(dir, "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;BU)")?;
-        let dir_owner = owner_sid_string(dir)?;
+        write_service_owner_sid(&db, sid)?;
+        apply_secure_acls(&db, Some(sid))?;
+        Ok(())
+    }
+
+    /// 在受保护的数据库目录内原子写入服务附属文件：独占创建随机临时文件、拒绝重解析点与多硬链接。
+    pub fn write_service_data_file(db_path: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        use std::io::Write;
         anyhow::ensure!(
-            is_privileged_owner(&dir_owner),
-            "数据库目录所有者不是 SYSTEM/管理员（{dir_owner}），拒绝使用"
+            !name.is_empty()
+                && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+                && name != "."
+                && name != "..",
+            "非法服务文件名"
         );
-        if db_path.exists() {
-            crate::elevate::ensure_no_reparse_in_chain(db_path)?;
-            ensure_single_hardlink(db_path)?;
-            set_dacl_sddl(db_path, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;BU)")?;
-            let owner = owner_sid_string(db_path)?;
-            anyhow::ensure!(
-                is_privileged_owner(&owner),
-                "数据库文件所有者不是 SYSTEM/管理员（{owner}），拒绝使用"
-            );
+        let db = validate_service_db_location(db_path)?;
+        let dir = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
+        ensure_trusted_dir_created(dir)?;
+        let target = dir.join(name);
+        if target.exists() {
+            verify_trusted_file_for_acl(&target)?;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            anyhow::ensure!(!file_is_reparse(&tmp)?, "临时文件是重解析点");
+            ensure_single_hardlink(&tmp)?;
+            verify_trusted_file_for_acl(&tmp)?;
+            replace_file_atomic(&tmp, &target)?;
+            verify_trusted_file_for_acl(&target)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    pub fn secure_service_db_path(db_path: &Path) -> anyhow::Result<()> {
+        let db = validate_service_db_location(db_path)?;
+        let dir = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
+        enable_privilege("SeTakeOwnershipPrivilege");
+        enable_privilege("SeRestorePrivilege");
+        // 在创建任何目录或修改 ACL 之前，先验证现有目录链所有者与重解析点
+        let base = program_data_dir();
+        let trusted_root = base
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("无法确定受保护数据目录的上级目录"))?;
+        verify_trusted_dir_chain(trusted_root)?;
+        let existing_owner = read_service_owner_sid(&db)?;
+        // 把 owner file 所在目录也纳入尚未创建时的验证；存在时才读取 owner
+        ensure_trusted_dir_created(dir)?;
+        let owner_sid = existing_owner.clone().or_else(interactive_user_sid_string);
+        // 先验证所有将被修改 ACL 的对象身份，任何一项不可信都直接拒绝且不改 ACL
+        if db.exists() {
+            verify_trusted_file_for_acl(&db)?;
+        }
+        for sidecar in db_sidecars(&db) {
+            if sidecar.exists() {
+                verify_trusted_file_for_acl(&sidecar)?;
+            }
+        }
+        let prefs = dir.join("service_prefs.json");
+        if prefs.exists() {
+            verify_trusted_file_for_acl(&prefs)?;
+        }
+        if let Some(sid) = owner_sid.as_deref() {
+            validate_sid_text(sid)?;
+        }
+        apply_secure_acls(&db, owner_sid.as_deref())?;
+        if existing_owner.is_none()
+            && let Some(sid) = owner_sid.as_deref()
+        {
+            write_service_owner_sid(&db, sid)?;
         }
         Ok(())
     }
@@ -607,60 +996,85 @@ pub use win::*;
 mod tests {
     use super::*;
 
-    // 验收 1：受保护数据库目录与文件只允许 SYSTEM/管理员写入，普通用户只能读取
     #[test]
-    fn secure_service_db_path_keeps_users_read_only() {
+    fn validate_service_db_location_enforces_programdata_boundary() {
+        let base = program_data_dir();
+        assert!(validate_service_db_location(&default_db_path()).is_ok());
+        assert!(validate_service_db_location(&base.join("stutter.db")).is_ok());
+        assert!(validate_service_db_location(Path::new("stutter.db")).is_err());
+        assert!(validate_service_db_location(&base).is_err());
+        assert!(validate_service_db_location(&base.join("..").join("stutter.db")).is_err());
+        assert!(validate_service_db_location(&base.join("..").join("..").join("Windows").join("stutter.db")).is_err());
+        assert!(validate_service_db_location(&base.parent().unwrap().join("FindStutterX").join("stutter.db")).is_err());
+        assert!(validate_service_db_location(&std::env::temp_dir().join("stutter.db")).is_err());
+    }
+
+    #[test]
+    fn write_service_data_file_rejects_unsafe_names_and_paths() {
+        let db = default_db_path();
+        for name in ["", ".", "..", "a/b", "a\\b", "C:evil", "a:b"] {
+            assert!(write_service_data_file(&db, name, b"x").is_err(), "name={name}");
+        }
+        assert!(write_service_data_file(Path::new("stutter.db"), "service_prefs.json", b"x").is_err());
+    }
+
+    // 验收 1：受保护数据库目录与文件仅 SYSTEM/管理员可写，唯一授权用户只读；附属文件与所有者记录同样受保护
+    #[test]
+    fn secure_service_db_path_restricts_to_owner_sid() {
         if !process_is_elevated(std::process::id()) {
             eprintln!("跳过：需要管理员/提权身份才能设置受保护目录 ACL");
             return;
         }
-        let base = std::env::temp_dir().join(format!("fs_sec_acl_{}", std::process::id()));
-        let dir = base.join("FindStutter");
+        let base = program_data_dir().join(format!("unit-test-acl-{}", std::process::id()));
+        let dir = base.clone();
         let db = dir.join("stutter.db");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&db, b"x").unwrap();
+        let sidecar = dir.join("stutter.db-journal");
+        std::fs::write(&sidecar, b"j").unwrap();
+        let expected_sid = interactive_user_sid_string().expect("interactive user sid");
         secure_service_db_path(&db).unwrap();
+        assert_eq!(
+            read_service_owner_sid(&db).unwrap().as_deref(),
+            Some(expected_sid.as_str())
+        );
+
         let dir_acl = dacl_sddl_string(&dir).unwrap();
         assert!(dir_acl.contains("SY"), "{dir_acl}");
         assert!(dir_acl.contains("BA"), "{dir_acl}");
-        // Windows 会把 GRGX/GR 规范化成数值权限位或 FR/GR 别名，这里只校验存在普通用户只读 ACE 且不含写/删权限
-        assert!(
-            dir_acl.contains("GRGX;;;BU")
-                || dir_acl.contains("0x1200a9;;;BU")
-                || dir_acl.contains("FR;;;BU"),
-            "{dir_acl}"
-        );
-        assert!(
-            !dir_acl.contains("GA;;;BU")
-                && !dir_acl.contains("FA;;;BU")
-                && !dir_acl.contains("GW;;;BU")
-                && !dir_acl.contains("D;;;BU")
-                && !dir_acl.contains("0x1f01ff;;;BU"),
-            "{dir_acl}"
-        );
-        let file_acl = dacl_sddl_string(&db).unwrap();
-        assert!(
-            file_acl.contains("FR;;;BU")
-                || file_acl.contains("GR;;;BU")
-                || file_acl.contains("0x120089;;;BU")
-                || file_acl.contains("0x1200a9;;;BU"),
-            "{file_acl}"
-        );
-        assert!(
-            !file_acl.contains("GA;;;BU")
-                && !file_acl.contains("FA;;;BU")
-                && !file_acl.contains("GW;;;BU")
-                && !file_acl.contains("D;;;BU")
-                && !file_acl.contains("0x1f01ff;;;BU"),
-            "{file_acl}"
-        );
-        // 数据库文件出现多硬链接时必须拒绝使用，防止被普通用户挂到自己的路径上
-        let other = base.join("alias.db");
-        let _ = std::fs::copy(&db, &other).ok();
+        assert!(dir_acl.contains(&expected_sid), "{dir_acl}");
+        assert!(!dir_acl.contains(";;;BU"), "不得再授权整个 Users 组: {dir_acl}");
+        assert!(!dir_acl.contains("S-1-5-32-545"), "{dir_acl}");
+
+        for path in [&db, &sidecar] {
+            let file_acl = dacl_sddl_string(path).unwrap();
+            assert!(file_acl.contains("SY") && file_acl.contains("BA"), "{file_acl}");
+            assert!(file_acl.contains(&expected_sid), "{file_acl}");
+            assert!(!file_acl.contains(";;;BU"), "{file_acl}");
+            assert!(!file_acl.contains("S-1-5-32-545"), "{file_acl}");
+        }
+
+        let owner_file = service_owner_file_path(&db);
+        let owner_acl = dacl_sddl_string(&owner_file).unwrap();
+        assert!(owner_acl.contains("SY") && owner_acl.contains("BA"), "{owner_acl}");
+        assert!(!owner_acl.contains(&expected_sid), "所有者记录不得开放给普通用户: {owner_acl}");
+        assert!(!owner_acl.contains(";;;BU"), "{owner_acl}");
+
+        write_service_data_file(&db, "service_prefs.json", b"{}").unwrap();
+        let prefs = dir.join("service_prefs.json");
+        let prefs_acl = dacl_sddl_string(&prefs).unwrap();
+        assert!(prefs_acl.contains("SY") && prefs_acl.contains("BA"), "{prefs_acl}");
+        assert!(prefs_acl.contains(&expected_sid), "{prefs_acl}");
+        assert!(!prefs_acl.contains(";;;BU"), "{prefs_acl}");
+        write_service_data_file(&db, "service_prefs.json", b"{\"ok\":1}").unwrap();
+        assert_eq!(std::fs::read(&prefs).unwrap(), b"{\"ok\":1}");
+
+        let other = program_data_dir().join(format!("unit-test-alias-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&other);
         std::fs::hard_link(&db, &other).unwrap();
-        assert!(secure_service_db_path(&db).is_err());
+        assert!(secure_service_db_path(&db).is_err(), "多硬链接文件必须拒绝");
+        let _ = std::fs::remove_file(&other);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

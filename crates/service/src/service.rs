@@ -406,15 +406,6 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     diag_log("run_foreground: Collector created");
     let mut detector = Detector::new(&config.detection);
     diag_log("run_foreground: Detector created");
-    if let Err(e) = find_stutter_core::elevate::ensure_no_reparse_in_chain(std::path::Path::new(
-        &config.storage.db_path,
-    )) {
-        diag_log(&format!(
-            "run_foreground: refuse db path with reparse point: {} ({e})",
-            config.storage.db_path
-        ));
-        return Err(e);
-    }
     if let Err(e) = find_stutter_core::security::secure_service_db_path(std::path::Path::new(
         &config.storage.db_path,
     )) {
@@ -1290,6 +1281,10 @@ mod tests {
             Some(&svc_dir),
         );
         assert_eq!(std::path::PathBuf::from(&abs_arg.storage.db_path), abs_target);
+        assert!(
+            find_stutter_core::security::validate_service_db_location(&abs_target).is_err(),
+            "受保护目录之外的绝对数据库路径必须被拒绝"
+        );
     }
 
     // C29, C30: 主动轮询 Windows 系统日志时，只将服务启动后新出现的显卡驱动 TDR / 磁盘 IO 超时转为卡顿信号，不重放历史日志且去重
