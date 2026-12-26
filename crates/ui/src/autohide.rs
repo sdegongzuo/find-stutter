@@ -11,7 +11,30 @@ pub const ANIM_TICK_INTERVAL: Duration = Duration::from_millis(16);
 
 const EDGE_SEAM_PROBE_PX: i32 = 4;
 const KEEP_MARGIN_LOGICAL: f32 = 8.0;
-const TRIGGER_MARGIN_LOGICAL: f32 = 3.0;
+
+// C36: 收起态实际可见 UI 胶囊/细边的圆角矩形（物理像素）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundedRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+}
+
+impl RoundedRect {
+    pub fn offset(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.w > 0.0 && self.h > 0.0
+    }
+}
 
 // C35: 显示器完整矩形与工作区物理矩形 (left, top, right, bottom)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +128,7 @@ pub struct DockSession {
     pub leave_since: Option<Instant>,
     pub last_alerts: AlertFlags,
     pub peeking_alerts: AlertFlags,
+    collapsed_local_ui_rect: Option<RoundedRect>,
 }
 
 // C31, C35, C36: 单步状态机输出（坐标/尺寸更新、收起态视觉、吸附边及定时器开关）
@@ -520,6 +544,144 @@ pub fn cursor_hits_trigger(
     }
 }
 
+// C36: 判断光标物理像素中心是否严格落在可见圆角矩形 UI 内（零外扩缓冲）
+pub fn point_in_rounded_rect(cursor: (i32, i32), rect: RoundedRect) -> bool {
+    if !rect.is_valid() {
+        return false;
+    }
+    let px = cursor.0 as f32 + 0.5;
+    let py = cursor.1 as f32 + 0.5;
+    if px < rect.x || px >= rect.x + rect.w || py < rect.y || py >= rect.y + rect.h {
+        return false;
+    }
+    let r = rect.r.max(0.0).min(rect.w * 0.5).min(rect.h * 0.5);
+    if r <= 0.0 {
+        return true;
+    }
+    let rx = rect.x + r;
+    let ry = rect.y + r;
+    let rr = rect.x + rect.w - r;
+    let rb = rect.y + rect.h - r;
+    let cx = if px < rx {
+        rx
+    } else if px > rr {
+        rr
+    } else {
+        return true;
+    };
+    let cy = if py < ry {
+        ry
+    } else if py > rb {
+        rb
+    } else {
+        return true;
+    };
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+// C36: 计算与 overlay.slint 1:1 对应的收起态可见 UI 胶囊/细边（相对窗口左上角，物理像素）
+pub fn collapsed_local_ui_rect(
+    edge: DockEdge,
+    normal_size: (i32, i32),
+    collapsed_size: (i32, i32),
+    prefs: AutoHidePrefs,
+    scale: f32,
+    top_cap_height_logical: f32,
+) -> RoundedRect {
+    let p = prefs.normalized();
+    let s = scale.max(0.5);
+    let win_w = collapsed_size.0.max(1) as f32 / s;
+    let win_h = collapsed_size.1.max(1) as f32 / s;
+    let normal_h = normal_size.1.max(1) as f32 / s;
+    let top_cap = top_cap_height_logical.max(0.0);
+
+    let (lx, ly, lw, lh, lr) = match (edge, p.style) {
+        (DockEdge::Top, AutoHideStyle::ThinEdge) => {
+            let x = (win_w * 0.14).max(12.0);
+            let w = (win_w * 0.72).max(48.0).min((win_w - x).max(1.0));
+            (x, win_h - 6.0, w, 5.0, 2.5)
+        }
+        (DockEdge::Top, AutoHideStyle::PeekMetrics) => {
+            let groups = p.peek_group_count();
+            let is_slim = p.peek_layout == AutoHidePeekLayout::SlimStrip;
+            let two_row = !is_slim && groups >= 3;
+            let h = normal_h.min(if two_row { 28.0 } else { 18.0 });
+            let (x, w) = if is_slim {
+                let w = win_w.min(slim_top_logical_width(p));
+                (((win_w - w) * 0.5).max(0.0), w)
+            } else {
+                let target_w = if two_row {
+                    (win_w - 4.0).min(198.0)
+                } else if !p.peek_show_traffic && !p.peek_show_net {
+                    if p.peek_show_cpu && p.peek_show_mem {
+                        (win_w - 16.0).min(118.0)
+                    } else {
+                        (win_w - 16.0).min(76.0)
+                    }
+                } else if groups == 1 {
+                    (win_w - 12.0).min(132.0)
+                } else {
+                    (win_w - 4.0).min(226.0)
+                };
+                let w = target_w.max(48.0).min(win_w);
+                (((win_w - w) * 0.5).max(2.0), w)
+            };
+            let r = if two_row { 9.0 } else { 8.0 };
+            (x, win_h - h, w, h, r)
+        }
+        (side @ (DockEdge::Left | DockEdge::Right), AutoHideStyle::ThinEdge) => {
+            let x = if side == DockEdge::Left {
+                win_w - 6.0
+            } else {
+                1.0
+            };
+            let h = (win_h - top_cap - 8.0).max(16.0);
+            (x, top_cap + 4.0, 5.0, h, 2.5)
+        }
+        (side @ (DockEdge::Left | DockEdge::Right), AutoHideStyle::PeekMetrics) => {
+            let groups = p.peek_group_count();
+            let has_cm = p.peek_has_cpu_or_mem();
+            let is_slim = p.peek_layout == AutoHidePeekLayout::SlimStrip;
+            let slim_use_normal_h = is_slim && groups == 1 && has_cm;
+            let w = win_w.min(if is_slim {
+                slim_side_logical_width(p)
+            } else {
+                compact_side_logical_width(p)
+            });
+            let h = if is_slim {
+                if slim_use_normal_h {
+                    (normal_h - top_cap).max(22.0)
+                } else {
+                    win_h.min(slim_side_logical_height(p))
+                }
+            } else {
+                (normal_h - top_cap).max(22.0)
+            };
+            let x = if side == DockEdge::Left {
+                win_w - w
+            } else {
+                0.0
+            };
+            let y = if is_slim && !slim_use_normal_h {
+                ((win_h - h) * 0.5).max(0.0)
+            } else {
+                top_cap
+            };
+            (x, y, w, h, 8.0)
+        }
+    };
+
+    RoundedRect {
+        x: lx * s,
+        y: ly * s,
+        w: lw * s,
+        h: lh * s,
+        r: lr * s,
+    }
+}
+
 pub fn cursor_in_expanded_keep_zone(
     cursor: (i32, i32),
     expanded: (i32, i32),
@@ -576,6 +738,7 @@ pub struct AutoHideEngine {
     dragging: bool,
     menu_open: bool,
     suspended: bool,
+    top_cap_height_logical: f32,
 }
 
 impl AutoHideEngine {
@@ -586,6 +749,17 @@ impl AutoHideEngine {
             dragging: false,
             menu_open: false,
             suspended: false,
+            top_cap_height_logical: 0.0,
+        }
+    }
+
+    pub fn set_top_cap_height(&mut self, logical_px: f32) {
+        let clamped = logical_px.max(0.0);
+        if (self.top_cap_height_logical - clamped).abs() > f32::EPSILON {
+            self.top_cap_height_logical = clamped;
+            if let Some(dock) = &mut self.dock {
+                dock.collapsed_local_ui_rect = None;
+            }
         }
     }
 
@@ -683,6 +857,7 @@ impl AutoHideEngine {
             dock.slide_in_target = geom.slide_in_target;
             dock.collapsed_pos = geom.collapsed_pos;
             dock.collapsed_size = geom.collapsed_size;
+            dock.collapsed_local_ui_rect = None;
             if dock.phase == AutoHidePhase::SlidingIn {
                 dock.anim_to = geom.slide_in_target;
             } else if dock.phase == AutoHidePhase::SlidingOut {
@@ -806,6 +981,7 @@ impl AutoHideEngine {
             // C36: 停靠瞬间已存在的旧告警不阻挡首次收起，仅对停靠后新触发的来源自动探头
             last_alerts: ctx.initial_alerts,
             peeking_alerts: AlertFlags::EMPTY,
+            collapsed_local_ui_rect: None,
         });
 
         StepOutput {
@@ -865,6 +1041,7 @@ impl AutoHideEngine {
             dock.slide_in_target = geom.slide_in_target;
             dock.collapsed_pos = geom.collapsed_pos;
             dock.collapsed_size = geom.collapsed_size;
+            dock.collapsed_local_ui_rect = None;
             let mut move_to = None;
             let mut resize_to = None;
             match dock.phase {
@@ -949,6 +1126,7 @@ impl AutoHideEngine {
         dock.slide_in_target = geom.slide_in_target;
         dock.collapsed_pos = geom.collapsed_pos;
         dock.collapsed_size = geom.collapsed_size;
+        dock.collapsed_local_ui_rect = None;
         match dock.phase {
             AutoHidePhase::SlidingOut => {
                 // C36: 动画中正常尺寸变化立即更新缓存与当前滑出目标，后续动画帧与完成态均采用最新几何
@@ -1030,8 +1208,17 @@ impl AutoHideEngine {
         None
     }
 
-    // C36: 单步推进悬停检测与平滑滑动动画
+    // C36: 单步推进悬停检测与平滑滑动动画（收起态严格按可见 UI 胶囊/细边命中，不含隐形展开区与外扩缓冲）
     pub fn step(&mut self, now: Instant, cursor: Option<(i32, i32)>) -> StepOutput {
+        self.step_with_ui_rect(now, cursor, None)
+    }
+
+    pub fn step_with_ui_rect(
+        &mut self,
+        now: Instant,
+        cursor: Option<(i32, i32)>,
+        collapsed_local_ui_rect_override: Option<RoundedRect>,
+    ) -> StepOutput {
         if !self.prefs.enabled || self.suspended {
             return StepOutput {
                 move_to: None,
@@ -1054,36 +1241,41 @@ impl AutoHideEngine {
             };
         };
 
-        let exposed = (exposed_logical_px(dock.edge, self.prefs) * dock.scale).round() as i32;
+        if dock.phase == AutoHidePhase::Collapsed
+            && let Some(r) = collapsed_local_ui_rect_override.filter(|r| r.is_valid())
+        {
+            dock.collapsed_local_ui_rect = Some(r);
+        }
+
         let keep_margin = (KEEP_MARGIN_LOGICAL * dock.scale).round() as i32;
-        let trigger_margin = (TRIGGER_MARGIN_LOGICAL * dock.scale).round() as i32;
         let peek_holding = self.prefs.peek_on_alert && dock.peeking_alerts.any();
 
         let hold_expanded = self.dragging || self.menu_open || peek_holding;
-        // C36: 所有相位统一使用「收起触发区（collapsed_pos/collapsed_size）∪ 展开保持区」作为持有/触发几何，
-        // 防止光标停在仅属于收起触发区的远端时，Expanded 判定离开而 SlidingIn 又判定命中导致的往复振荡
-        let in_trigger = cursor.is_some_and(|c| {
-            cursor_hits_trigger(
-                c,
+        let local_ui_rect = dock.collapsed_local_ui_rect.unwrap_or_else(|| {
+            collapsed_local_ui_rect(
                 dock.edge,
-                dock.collapsed_pos,
+                dock.size,
                 dock.collapsed_size,
-                dock.work,
-                exposed,
-                trigger_margin,
+                self.prefs,
+                dock.scale,
+                self.top_cap_height_logical,
             )
         });
+        let screen_ui_rect =
+            local_ui_rect.offset(dock.collapsed_pos.0 as f32, dock.collapsed_pos.1 as f32);
+        let in_collapsed_ui = cursor.is_some_and(|c| point_in_rounded_rect(c, screen_ui_rect));
         let in_keep = cursor.is_some_and(|c| {
             cursor_in_expanded_keep_zone(c, dock.expanded_pos, dock.size, keep_margin)
         });
-        let in_hold_zone = in_trigger || in_keep;
+        // C36: 展开/滑入态沿用「可见 UI ∪ 展开保持区」防两端悬停振荡；收起态仅认可见 UI 本身
+        let in_hold_zone = in_collapsed_ui || in_keep;
 
         let mut move_to = None;
         let mut resize_to = None;
 
         match dock.phase {
             AutoHidePhase::Collapsed => {
-                if hold_expanded || in_hold_zone {
+                if hold_expanded || in_collapsed_ui {
                     dock.phase = AutoHidePhase::SlidingOut;
                     dock.anim_start = now;
                     // C36: 从收起条当前坐标平滑滑出，先原地恢复窗口尺寸，不横向跳回 slide_in_target
@@ -1865,5 +2057,97 @@ mod tests {
         assert!(!fresh.is_docked());
         assert_eq!(out.dock_edge, None);
         assert!(!out.keep_timer);
+    }
+
+    // C36: 收起态仅在光标真正碰到可见胶囊/细边 UI 本身时弹出；底下隐形展开区、外扩边缘、窄胶囊两侧透明空隙及圆角外都不误弹
+    #[test]
+    fn c36_collapsed_only_triggers_when_cursor_touches_visible_ui() {
+        let mons = vec![MonitorRect {
+            monitor: (0, 0, 1920, 1080),
+            work: (0, 0, 1920, 1040),
+        }];
+        let t0 = Instant::now();
+
+        // 1) 顶边细长条全选（宽 300px，高 18px，圆角 8px；展开窗口 200x48 位于 x=100..300, y=0..48）
+        let slim_all = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_traffic: true,
+            peek_show_net: true,
+            ..Default::default()
+        };
+        let mut engine = AutoHideEngine::new(slim_all);
+        let _ = engine.evaluate_dock_from_rect((100, -20, 200, 48), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        let _ = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = engine.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        assert!(engine.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
+
+        // 底下隐形展开区 (y=24/40/50)、胶囊正下方 1px (y=18)、左右外侧 (x=49 / x=350)、圆角外三角 (x=50,y=0 / x=349,y=0) 均不触发
+        for (idx, miss) in [
+            (200, 18),
+            (200, 24),
+            (200, 40),
+            (200, 50),
+            (49, 9),
+            (350, 9),
+            (50, 0),
+            (349, 0),
+            (50, 17),
+            (349, 17),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = engine.step(t0 + Duration::from_millis(900 + idx as u64 * 16), Some(miss));
+            assert!(out.collapsed_visual, "未碰到可见 UI {:?} 时不得弹出", miss);
+            assert!(!out.animating, "未碰到可见 UI {:?} 时不得启动展开动画", miss);
+        }
+
+        // 真正碰到胶囊可见区域（顶边中段、内部、圆角弧内侧）立刻弹出
+        let hit = engine.step(t0 + Duration::from_millis(1200), Some((200, 0)));
+        assert!(hit.animating);
+        assert!(!hit.collapsed_visual);
+        assert_eq!(engine.dock.as_ref().unwrap().phase, AutoHidePhase::SlidingOut);
+
+        // 2) 窄胶囊居中于宽窗口内（CPU+内存 92px 宽，窗口 240px 宽 -> 胶囊 x=174..266）：左侧透明空隙 (120, 9) 不触发，胶囊内部 (200, 9) 触发
+        let slim_cm = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::PeekMetrics,
+            peek_layout: AutoHidePeekLayout::SlimStrip,
+            peek_show_cpu: true,
+            peek_show_mem: true,
+            peek_show_traffic: false,
+            peek_show_net: false,
+            ..Default::default()
+        };
+        let mut narrow = AutoHideEngine::new(slim_cm);
+        let _ = narrow.evaluate_dock_from_rect((100, -10, 240, 48), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        let _ = narrow.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = narrow.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        assert!(narrow.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
+        assert!(narrow.step(t0 + Duration::from_millis(900), Some((120, 9))).collapsed_visual);
+        assert!(narrow.step(t0 + Duration::from_millis(920), Some((310, 9))).collapsed_visual);
+        assert!(narrow.step(t0 + Duration::from_millis(940), Some((200, 9))).animating);
+
+        // 3) 细触发边（顶边高 5px，y=0..5）：y=5 与 y=20 不触发，y=2 触发；且 Slint 传入的 live rect 优先于回退计算
+        let thin = AutoHidePrefs {
+            enabled: true,
+            style: AutoHideStyle::ThinEdge,
+            ..Default::default()
+        };
+        let mut thin_eng = AutoHideEngine::new(thin);
+        let _ = thin_eng.evaluate_dock_from_rect((500, 0, 184, 45), &ctx(&mons, 16, t0, AlertFlags::EMPTY));
+        let _ = thin_eng.step(t0 + Duration::from_millis(100), Some((900, 500)));
+        let _ = thin_eng.step(t0 + Duration::from_millis(600), Some((900, 500)));
+        assert!(thin_eng.step(t0 + Duration::from_millis(800), Some((900, 500))).collapsed_visual);
+        assert!(thin_eng.step(t0 + Duration::from_millis(900), Some((540, 5))).collapsed_visual);
+        assert!(thin_eng.step(t0 + Duration::from_millis(920), Some((540, 20))).collapsed_visual);
+        assert!(thin_eng.step(t0 + Duration::from_millis(940), Some((505, 2))).collapsed_visual);
+        let custom = RoundedRect { x: 20.0, y: 39.0, w: 40.0, h: 5.0, r: 2.0 };
+        assert!(thin_eng.step_with_ui_rect(t0 + Duration::from_millis(960), Some((590, 41)), Some(custom)).collapsed_visual);
+        assert!(thin_eng.step_with_ui_rect(t0 + Duration::from_millis(980), Some((540, 2)), Some(custom)).animating);
     }
 }

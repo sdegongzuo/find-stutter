@@ -192,6 +192,27 @@ export component Overlay inherits Window {
         root.autohide-collapsed && root.autohide-style == 1 && root.peek-is-slim && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3);
     out property <float> peek-top-fit: top-peek-pill.fit;
     out property <float> peek-side-fit: side-peek-pill.fit;
+    // C36: 收起态实际可见 UI 胶囊/细边（相对窗口左上角），供悬停触发精确命中
+    out property <length> collapsed-hit-x:
+        root.autohide-dock-edge == 1
+            ? (root.autohide-style == 0 ? top-thin-bar.x : top-peek-pill.x)
+            : (root.autohide-style == 0 ? side-thin-bar.x : side-peek-pill.x);
+    out property <length> collapsed-hit-y:
+        root.autohide-dock-edge == 1
+            ? (root.autohide-style == 0 ? top-thin-bar.y : top-peek-pill.y)
+            : (root.autohide-style == 0 ? side-thin-bar.y : side-peek-pill.y);
+    out property <length> collapsed-hit-w:
+        root.autohide-dock-edge == 1
+            ? (root.autohide-style == 0 ? top-thin-bar.width : top-peek-pill.width)
+            : (root.autohide-style == 0 ? side-thin-bar.width : side-peek-pill.width);
+    out property <length> collapsed-hit-h:
+        root.autohide-dock-edge == 1
+            ? (root.autohide-style == 0 ? top-thin-bar.height : top-peek-pill.height)
+            : (root.autohide-style == 0 ? side-thin-bar.height : side-peek-pill.height);
+    out property <length> collapsed-hit-r:
+        root.autohide-dock-edge == 1
+            ? (root.autohide-style == 0 ? top-thin-bar.border-radius : top-peek-pill.border-radius)
+            : (root.autohide-style == 0 ? side-thin-bar.border-radius : side-peek-pill.border-radius);
 
     property <length> badge-font-size: root.single-row
         ? (root.event-count-num >= 100 ? 10px : 11.5px)
@@ -974,7 +995,8 @@ export component Overlay inherits Window {
     }
 
     // C36: 贴边收起态专属触发条 / 半露精简数值条（贴合露出边缘，支持自由勾选 CPU/内存/实时网速/今日流量）
-    if root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 0 : Rectangle {
+    top-thin-bar := Rectangle {
+        visible: root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 0;
         x: max(12px, parent.width * 0.14);
         y: parent.height - 6px;
         width: max(48px, parent.width * 0.72);
@@ -1398,7 +1420,8 @@ export component Overlay inherits Window {
     }
 
     // C36: 左外侧边（edge==2，窗口右沿露出）与右外侧边（edge==3，窗口左沿露出）共用收起条定义
-    if root.autohide-collapsed && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3) && root.autohide-style == 0 : Rectangle {
+    side-thin-bar := Rectangle {
+        visible: root.autohide-collapsed && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3) && root.autohide-style == 0;
         x: root.autohide-dock-edge == 2 ? (parent.width - 6px) : 1px;
         y: root.top-cap-height + 4px;
         width: 5px;

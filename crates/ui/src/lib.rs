@@ -318,9 +318,22 @@ pub fn run() -> anyhow::Result<()> {
                     return;
                 }
                 let cursor = crate::window::cursor_screen_px();
-                let out = engine_tick
-                    .borrow_mut()
-                    .step(std::time::Instant::now(), cursor);
+                let ui_scale = ui.window().scale_factor().max(0.5);
+                let live_ui_rect = (ui.get_autohide_collapsed()
+                    && Some(ui.get_autohide_dock_edge())
+                        == engine_tick.borrow().dock_edge().map(|e| e.as_slint_code()))
+                .then(|| autohide::RoundedRect {
+                    x: ui.get_collapsed_hit_x() * ui_scale,
+                    y: ui.get_collapsed_hit_y() * ui_scale,
+                    w: ui.get_collapsed_hit_w() * ui_scale,
+                    h: ui.get_collapsed_hit_h() * ui_scale,
+                    r: ui.get_collapsed_hit_r() * ui_scale,
+                });
+                let out = {
+                    let mut eng = engine_tick.borrow_mut();
+                    eng.set_top_cap_height(ui.get_top_cap_height());
+                    eng.step_with_ui_rect(std::time::Instant::now(), cursor, live_ui_rect)
+                };
                 apply_tick(&ui, out);
             });
         });
