@@ -624,11 +624,34 @@ mod tests {
         let dir_acl = dacl_sddl_string(&dir).unwrap();
         assert!(dir_acl.contains("SY"), "{dir_acl}");
         assert!(dir_acl.contains("BA"), "{dir_acl}");
-        assert!(dir_acl.contains("GRGX;;;BU"), "{dir_acl}");
-        assert!(!dir_acl.contains("GA;;;BU") && !dir_acl.contains("GW;;;BU") && !dir_acl.contains("D;;;BU"), "{dir_acl}");
+        // Windows 会把 GRGX/GR 规范化成数值权限位，两种写法都要接受
+        assert!(
+            dir_acl.contains("GRGX;;;BU") || dir_acl.contains("0x1200a9;;;BU"),
+            "{dir_acl}"
+        );
+        assert!(
+            !dir_acl.contains("GA;;;BU")
+                && !dir_acl.contains("FA;;;BU")
+                && !dir_acl.contains("GW;;;BU")
+                && !dir_acl.contains("D;;;BU")
+                && !dir_acl.contains("0x1f01ff;;;BU"),
+            "{dir_acl}"
+        );
         let file_acl = dacl_sddl_string(&db).unwrap();
-        assert!(file_acl.contains("GR;;;BU"), "{file_acl}");
-        assert!(!file_acl.contains("GA;;;BU") && !file_acl.contains("GW;;;BU") && !file_acl.contains("D;;;BU"), "{file_acl}");
+        assert!(
+            file_acl.contains("GR;;;BU")
+                || file_acl.contains("0x120089;;;BU")
+                || file_acl.contains("0x1200a9;;;BU"),
+            "{file_acl}"
+        );
+        assert!(
+            !file_acl.contains("GA;;;BU")
+                && !file_acl.contains("FA;;;BU")
+                && !file_acl.contains("GW;;;BU")
+                && !file_acl.contains("D;;;BU")
+                && !file_acl.contains("0x1f01ff;;;BU"),
+            "{file_acl}"
+        );
         // 数据库文件出现多硬链接时必须拒绝使用，防止被普通用户挂到自己的路径上
         let other = base.join("alias.db");
         let _ = std::fs::copy(&db, &other).ok();
