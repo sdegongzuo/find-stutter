@@ -1,4 +1,5 @@
-# 真实产品边界验收：用构建出的单文件 exe 安装并运行 FindStutter 服务，验证 SCM 注册、运行身份、数据库 ACL、历史库迁移与数据管道隔离。
+# 真实产品边界验收（C1/C3/C28/C37）：在全新管理员 runner 的固定库上验收安装权限隔离、数据管道授权、C37 不迁移与回滚/防 owner 转移。
+# 注意：本脚本会真实安装/启停 FindStutter Windows 服务，只允许在 CI 一次性管理员 runner 上执行。
 param(
     [Parameter(Mandatory = $true)][string]$ExePath
 )
@@ -19,305 +20,605 @@ if (-not (Test-Elevated)) {
     throw '需要管理员身份运行（GitHub windows-latest 默认已提权）'
 }
 
-$ExePath = (Resolve-Path $ExePath).Path
-if (-not (Test-Path -LiteralPath $ExePath)) { throw "找不到待测 exe: $ExePath" }
-$exeDir = Split-Path -Parent $ExePath
+$ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $serviceCopy = Join-Path $env:ProgramFiles 'FindStutter\bin\find-stutter-service.exe'
 $programDataRoot = Join-Path $env:ProgramData 'FindStutter'
+$fixedDb = Join-Path $programDataRoot 'stutter.db'
+$ownerFile = Join-Path $programDataRoot 'service_owner.sid'
+$backupRoot = Join-Path $programDataRoot 'install-backup'
 $diagLog = Join-Path (Split-Path -Parent $serviceCopy) 'find-stutter-service.diag.log'
-$dbOwner = Join-Path $programDataRoot 'ci-owner\stutter.db'
-$dbPipe = Join-Path $programDataRoot 'ci-pipe\stutter.db'
-$dbMigrate = Join-Path $programDataRoot 'ci-migrate\stutter.db'
-$dbRollback = Join-Path $programDataRoot 'ci-rollback\stutter.db'
-$legacyPath = Join-Path $exeDir 'stutter.db'
 $ownerUser = 'fs_ci_prod_owner'
 $otherUser = 'fs_ci_prod_other'
 $workDir = 'C:\Temp\fs_ci_product'
 $outDir = 'C:\Temp\fs_ci_product_out'
+$decoyDb = Join-Path $workDir 'custom-decoy\decoy.db'
 $ownerPass = 'Fs!' + [guid]::NewGuid().ToString('N').Substring(0, 18) + 'aA1'
 $otherPass = 'Fs!' + [guid]::NewGuid().ToString('N').Substring(0, 18) + 'bB2'
 $createdUsers = New-Object System.Collections.Generic.List[string]
 $ownerSid = $null
 $otherSid = $null
-
-function Remove-FindStutterService {
-    $svc = Get-Service -Name FindStutter -ErrorAction SilentlyContinue
-    if (-not $svc) { return }
-    if ($svc.Status -ne 'Stopped') {
-        try { Stop-Service -Name FindStutter -Force -ErrorAction SilentlyContinue } catch {}
-        $deadline = (Get-Date).AddSeconds(20)
-        while ((Get-Service -Name FindStutter -ErrorAction SilentlyContinue) -and (Get-Service -Name FindStutter).Status -ne 'Stopped' -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 250
-        }
-    }
-    & $ExePath service-uninstall *> $null
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Service -Name FindStutter -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 250
-    }
-    Assert-True (-not (Get-Service -Name FindStutter -ErrorAction SilentlyContinue)) '服务卸载后仍存在'
-}
+$srcHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
+$fakeLegacyDb = Join-Path (Split-Path -Parent $serviceCopy) 'stutter.db'
+$fakeLegacyCfg = Join-Path (Split-Path -Parent $serviceCopy) 'config.toml'
+$fakeOtherDb = Join-Path $workDir 'fake-config-target\stutter.db'
+$pwshExe = (Get-Process -Id $PID).Path
+$pyExe = $null
 
 function Get-Python {
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $cmd = Get-Command py -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source + ' -3' }
-    throw '找不到 Python（需要用于创建/校验 SQLite 测试库）'
+    foreach ($candidate in @('python', 'python3')) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    throw '找不到 Python（读取 SQLite 验收需要 python）'
+}
+
+function Write-DbHelper {
+    $helper = Join-Path $workDir 'db_inspect.py'
+    $code = @'
+import sqlite3, sys, pathlib, json
+
+mode = sys.argv[1]
+if mode == 'make_fake_legacy':
+    c2 = sqlite3.connect(sys.argv[2])
+    c2.execute('CREATE TABLE legacy_marker(v TEXT)')
+    c2.execute('INSERT INTO legacy_marker VALUES(?)', (sys.argv[3],))
+    c2.commit()
+    c2.close()
+    print('ok')
+    sys.exit(0)
+db = sys.argv[2]
+uri = pathlib.Path(db).resolve().as_uri() + '?mode=ro'
+conn = sqlite3.connect(uri, uri=True, timeout=10)
+conn.execute('PRAGMA query_only = ON')
+
+if mode == 'heartbeat':
+    row = conn.execute('SELECT pid, instance_id, startup_seq, timestamp FROM service_heartbeat WHERE id = 1').fetchone()
+    print('NONE' if row is None else '|'.join(str(x) for x in row))
+elif mode == 'deep_row':
+    row = conn.execute('SELECT id, pid, phase, ts_ms FROM resource_deep_snapshots WHERE id = ?', (int(sys.argv[3]),)).fetchone()
+    print('NONE' if row is None else '|'.join(str(x) for x in row))
+elif mode == 'deep_count_pid':
+    row = conn.execute("SELECT COUNT(*) FROM resource_deep_snapshots WHERE phase = 'manual' AND pid = ?", (int(sys.argv[3]),)).fetchone()
+    print(row[0])
+elif mode == 'summary':
+    ic = conn.execute('PRAGMA integrity_check').fetchone()[0]
+    sc = conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0]
+    dc = conn.execute('SELECT COUNT(*) FROM resource_deep_snapshots').fetchone()[0]
+    print(f'{ic}|{sc}|{dc}')
+elif mode != 'make_fake_legacy':
+    raise SystemExit('unknown mode ' + mode)
+    raise SystemExit('unknown mode ' + mode)
+'@
+    Set-Content -LiteralPath $helper -Value $code -Encoding utf8
+    return $helper
+}
+
+$script:dbHelper = $null
+
+function Invoke-DbQuery([string]$mode, [string]$extra = '') {
+    if ($extra) {
+        $out = & $pyExe $script:dbHelper $mode $fixedDb $extra 2>&1
+    } else {
+        $out = & $pyExe $script:dbHelper $mode $fixedDb 2>&1
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Python DB 查询失败($mode): $out" }
+    return (($out | Out-String).Trim())
+}
+
+function Get-RuleSid($rule) {
+    try { return $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { return $rule.IdentityReference.Value }
 }
 
 function Show-Install-Diagnostics {
+    Write-Host '================ FindStutter 安装/服务诊断 ================' -ForegroundColor Yellow
+    try {
+        $out = & sc.exe queryex FindStutter 2>&1
+        Write-Host "sc queryex FindStutter:`n$out"
+    } catch { Write-Host "sc queryex 失败: $($_.Exception.Message)" }
+    try {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='FindStutter'" -ErrorAction SilentlyContinue
+        if ($svc) {
+            Write-Host "Win32_Service: State=$($svc.State) ProcessId=$($svc.ProcessId) StartName=$($svc.StartName) PathName=$($svc.PathName)"
+            if ($svc.ProcessId -gt 0) {
+                $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($svc.ProcessId)" -ErrorAction SilentlyContinue
+                if ($p) {
+                    $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner
+                    Write-Host "服务进程: Exe=$($p.ExecutablePath) Owner=$($owner.Domain)\$($owner.User) CreationDate=$($p.CreationDate)"
+                }
+            }
+        } else {
+            Write-Host 'Win32_Service: FindStutter 未注册'
+        }
+    } catch { Write-Host "Win32_Service 诊断失败: $($_.Exception.Message)" }
     if (Test-Path -LiteralPath $diagLog) {
-        Write-Host '--- find-stutter-service.diag.log ---'
-        Get-Content -LiteralPath $diagLog -Tail 60 | ForEach-Object { Write-Host $_ }
+        Write-Host "diag.log 位置: $diagLog 最后 60 行:"
+        Get-Content -LiteralPath $diagLog -Tail 60 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
     } else {
-        Write-Host '--- 诊断日志不存在 ---'
+        Write-Host "diag.log 不存在: $diagLog"
     }
-    if (Test-Path -LiteralPath $programDataRoot) {
-        Write-Host '--- ProgramData 目录 ---'
-        Get-ChildItem -LiteralPath $programDataRoot -Force -Recurse -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | ForEach-Object { Write-Host $_ }
-    }
-    $s = Get-Service -Name FindStutter -ErrorAction SilentlyContinue
-    if ($s) { Write-Host ('service state: ' + $s.Status) }
+    try {
+        Get-ChildItem -LiteralPath $programDataRoot -Force -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "ProgramData 项: $($_.FullName)" }
+        if (Test-Path -LiteralPath $backupRoot) {
+            Get-ChildItem -LiteralPath $backupRoot -Force -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "install-backup: $($_.FullName)" }
+            $stages = Get-ChildItem -LiteralPath $backupRoot -Filter 'stage.txt' -Recurse -ErrorAction SilentlyContinue
+            foreach ($s in $stages) { Write-Host "遗留 stage $($s.FullName): $(Get-Content -LiteralPath $s.FullName -Raw)" }
+        }
+    } catch {}
+    Write-Host '===========================================================' -ForegroundColor Yellow
 }
 
-function Invoke-Python([string]$python, [string]$code) {
-    if ($python -like '* -3') {
-        $file = $python -replace ' -3$', ''
-        $out = & $file -3 -c $code 2>&1
-    } else {
-        $out = & $python -c $code 2>&1
+function Remove-FindStutterService {
+    $svc = Get-Service -Name FindStutter -ErrorAction SilentlyContinue
+    if ($svc) {
+        if ($svc.Status -ne 'Stopped') {
+            try { Stop-Service -Name FindStutter -Force -ErrorAction SilentlyContinue } catch {}
+            $deadline = (Get-Date).AddSeconds(25)
+            while ((Get-Date) -lt $deadline) {
+                $svc.Refresh()
+                if ($svc.Status -eq 'Stopped') { break }
+                Start-Sleep -Milliseconds 300
+            }
+        }
+        try { & $ExePath service-uninstall 2>&1 | Out-Null } catch {}
     }
-    if ($LASTEXITCODE -ne 0) { throw "Python 失败: $out" }
-    return ($out | Out-String).Trim()
+    $deadline = (Get-Date).AddSeconds(25)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-CimInstance Win32_Service -Filter "Name='FindStutter'" -ErrorAction SilentlyContinue)) { break }
+        try { & sc.exe delete FindStutter 2>&1 | Out-Null } catch {}
+        Start-Sleep -Milliseconds 300
+    }
+    Start-Sleep -Milliseconds 500
 }
 
-$checkTemplate = @'
-$ErrorActionPreference = 'Continue'
-$res = [ordered]@{}
-function Try-ReadBytes([string]$path) {
-    try {
-        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $buf = New-Object byte[] 16
-        $n = $fs.Read($buf, 0, 16)
-        $fs.Close()
-        return ($n -gt 0)
-    } catch { return $false }
+function Invoke-NativeExe([string[]]$Arguments) {
+    $raw = & $ExePath @Arguments 2>&1
+    $code = $LASTEXITCODE
+    $text = ($raw | Out-String)
+    return @{ ExitCode = $code; Output = $text }
 }
-function Try-OpenWrite([string]$path) {
-    try {
-        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-        $fs.Close()
-        return $true
-    } catch { return $false }
+
+function Assert-ServiceHealthy([string]$ExpectedExe = '', [string]$ExpectedHash = '') {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
+    Assert-True ($null -ne $svc) '服务未在 SCM 注册'
+    Assert-True ($svc.State -eq 'Running') "服务 SCM 状态非 Running: $($svc.State)"
+    Assert-True ($svc.StartName -eq 'LocalSystem') "服务账号非 LocalSystem: $($svc.StartName)"
+    Assert-True ($svc.PathName -match 'service-scm') "SCM PathName 缺少 service-scm: $($svc.PathName)"
+    Assert-True ($svc.PathName -notmatch '--db') "SCM PathName 不应携带 --db: $($svc.PathName)"
+    Assert-True ($svc.PathName.ToLowerInvariant().Contains('find-stutter-service.exe')) "SCM 二进制路径不是服务副本: $($svc.PathName)"
+    if ($ExpectedExe) {
+        $expLine = ('"' + $ExpectedExe + '" service-scm')
+        Assert-True ($svc.PathName -ieq $expLine) "SCM PathName 与期望命令行不一致（期望 $expLine，实际 $($svc.PathName)）"
+    }
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($svc.ProcessId)" -ErrorAction SilentlyContinue
+    Assert-True ($null -ne $proc) '找不到服务 SCM 对应的真实进程'
+    $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+    Assert-True ($owner.User -eq 'SYSTEM') "服务进程 Owner 非 SYSTEM: $($owner.User)"
+    $expectedPath = if ($ExpectedExe) { $ExpectedExe } else { $serviceCopy }
+    Assert-True ($proc.ExecutablePath -ieq $expectedPath) "进程 EXE 路径与期望不一致: $($proc.ExecutablePath) vs $expectedPath"
+    if ($ExpectedHash) {
+        $h = (Get-FileHash -LiteralPath $serviceCopy -Algorithm SHA256).Hash
+        Assert-True ($h -eq $ExpectedHash) "服务副本哈希不符（期望 $ExpectedHash，实际 $h）"
+    }
+    $hb = Invoke-DbQuery 'heartbeat'
+    $parts = $hb.Split('|')
+    Assert-True ($parts.Count -ge 4) "心跳行字段异常: $hb"
+    Assert-True ([int]$parts[0] -eq [int]$svc.ProcessId) "心跳 pid 不等于 SCM 真实 PID（$($parts[0]) vs $($svc.ProcessId)）"
+    Assert-True ($parts[1].Length -ge 8) "心跳 instance_id 为空或过短: $hb"
+    Assert-True ([int]$parts[2] -ge 2) "心跳 startup_seq 未达到 2: $hb"
+    return $svc
 }
-$res.db_read = Try-ReadBytes '__DB__'
-$res.db_write = Try-OpenWrite '__DB__'
-try { Remove-Item -LiteralPath '__DB__' -Force -ErrorAction Stop; $res.db_delete = $true } catch { $res.db_delete = $false }
+
+function Assert-FixedDbAcl([string]$ExpectedOwnerSid) {
+    Assert-True (Test-Path -LiteralPath $fixedDb) "固定库不存在: $fixedDb"
+    $acl = Get-Acl -LiteralPath $fixedDb
+    $allowRules = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' })
+    $writeMask = [int]([System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl -bor [System.Security.AccessControl.FileSystemRights]::Delete)
+    $sids = @()
+    foreach ($r in $allowRules) {
+        $sid = Get-RuleSid $r
+        $sids += $sid
+        Assert-True ($sid -in @('S-1-5-18', 'S-1-5-32-544', $ExpectedOwnerSid)) "固定库 ACL 出现非预期主体 $sid（权限 $($r.FileSystemRights)）"
+        if ($sid -eq $ExpectedOwnerSid) {
+            Assert-True (([int]$r.FileSystemRights -band $writeMask) -eq 0) "owner 对固定库不应有写权限（实际 $($r.FileSystemRights)）"
+        }
+    }
+    Assert-True ($sids -contains 'S-1-5-18') '固定库 ACL 缺少 SYSTEM'
+    Assert-True ($sids -contains 'S-1-5-32-544') '固定库 ACL 缺少 Administrators'
+    Assert-True ($sids -contains $ExpectedOwnerSid) '固定库 ACL 缺少 owner GR'
+
+    $ownAcl = Get-Acl -LiteralPath $ownerFile
+    foreach ($r in @($ownAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' })) {
+        $sid = Get-RuleSid $r
+        Assert-True ($sid -in @('S-1-5-18', 'S-1-5-32-544')) "service_owner.sid ACL 非 SY/BA 主体可访问: $sid ($($r.FileSystemRights))"
+    }
+
+    $dirAcl = Get-Acl -LiteralPath $programDataRoot
+    foreach ($r in @($dirAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' })) {
+        $sid = Get-RuleSid $r
+        if ($sid -notin @('S-1-5-18', 'S-1-5-32-544', $ExpectedOwnerSid)) {
+            Assert-True (([int]$r.FileSystemRights -band $writeMask) -eq 0) "ProgramData 目录非授权主体有写权限: $sid"
+        }
+    }
+}
+
+function Invoke-UserCheck([string]$UserName, [string]$UserSid, [string]$Password, [bool]$ExpectOwnerRead, [string]$PipeLeaf) {
+    $uOut = Join-Path $outDir $UserName
+    New-Item -ItemType Directory -Force -Path $uOut | Out-Null
+    & icacls.exe $uOut /grant "${UserSid}:(OI)(CI)F" | Out-Null
+    $expectText = if ($ExpectOwnerRead) { '$true' } else { '$false' }
+    $pipeLit = if ($PipeLeaf) { $PipeLeaf } else { '' }
+    $scriptPath = Join-Path $uOut 'check.ps1'
+    $resultPath = Join-Path $uOut 'result.json'
+    $template = @'
+$r = [ordered]@{ db_read=$false; db_write=$false; db_delete=$false; dir_write=$false; prefs_write=$false; copy_read=$false; copy_write=$false; copy_delete=$false; owner_file_read=$false; sc_config_exit=-1; pipe_connect=$false }
+try { $c = Get-Content -LiteralPath '__DB__' -Raw -ErrorAction Stop; $r.db_read = ($null -ne $c) -or (Test-Path -LiteralPath '__DB__') } catch {}
+try { $fs = [IO.File]::Open('__DB__', 'Open', 'Write'); $fs.Close(); $r.db_write = $true } catch {}
+try { Remove-Item -LiteralPath '__DB__' -Force -ErrorAction Stop; $r.db_delete = $true } catch {}
+try { $t = '__DIR__\user-write-probe.txt'; [IO.File]::WriteAllText($t, 'x'); $r.dir_write = $true; Remove-Item $t -Force -ErrorAction SilentlyContinue } catch {}
+try { $pf = '__DIR__\service_prefs.json'; $fs = [IO.File]::Open($pf, 'OpenOrCreate', 'Write'); $fs.Close(); $r.prefs_write = $true } catch {}
+try { $s = Get-Content -LiteralPath '__COPY__' -TotalCount 1 -ErrorAction Stop; $r.copy_read = ($null -ne $s) } catch {}
+try { $fs = [IO.File]::Open('__COPY__', 'Open', 'Write'); $fs.Close(); $r.copy_write = $true } catch {}
+try { Rename-Item -LiteralPath '__COPY__' -NewName 'renamed.exe' -ErrorAction Stop; $r.copy_delete = $true; Rename-Item -LiteralPath '__RENAMED__' -NewName 'find-stutter-service.exe' -ErrorAction SilentlyContinue } catch {}
+try { $of = Get-Content -LiteralPath '__OWNERFILE__' -Raw -ErrorAction Stop; $r.owner_file_read = ($null -ne $of) } catch {}
 try {
-    [System.IO.File]::WriteAllText((Join-Path (Split-Path -Parent '__DB__') 'evil.txt'), 'evil')
-    $res.dir_write = $true
-} catch { $res.dir_write = $false }
-$res.copy_read = Try-ReadBytes '__COPY__'
-$res.copy_write = Try-OpenWrite '__COPY__'
-try { Remove-Item -LiteralPath '__COPY__' -Force -ErrorAction Stop; $res.copy_delete = $true } catch { $res.copy_delete = $false }
-$res.owner_file_read = Try-ReadBytes '__OWNER_FILE__'
-$res.pipe_connect = $false
-if ('__PIPE__' -ne '') {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'sc.exe'
+    $psi.Arguments = 'config FindStutter start= demand'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardOutput = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $null = $p.StandardOutput.ReadToEnd()
+    $null = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    $r.sc_config_exit = $p.ExitCode
+} catch {}
+if ('__PIPE__') {
     try {
-        $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', '__PIPE__', [System.IO.Pipes.PipeDirection]::InOut)
-        $c.Connect(1500)
-        $c.Dispose()
-        $res.pipe_connect = $true
-    } catch { $res.pipe_connect = $false }
+        $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', '__PIPE__', [System.IO.Pipes.PipeDirection]::InOut)
+        $client.Connect(1500)
+        $r.pipe_connect = $true
+        $client.Dispose()
+    } catch {}
 }
-try {
-    $p = Start-Process -FilePath 'sc.exe' -ArgumentList 'config', 'FindStutter', 'start=', 'demand' -Wait -PassThru -WindowStyle Hidden
-    $res.sc_config_denied = ($p.ExitCode -ne 0)
-} catch { $res.sc_config_denied = $true }
-$res | ConvertTo-Json | Set-Content -Path '__RESULT__' -Encoding utf8
+$r | ConvertTo-Json | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
 '@
-
-function Invoke-UserCheck {
-    param([string]$User, [string]$Pass, [string]$Tag, [string]$Db, [string]$Pipe = '', [bool]$ExpectOwnerRead)
-    $scriptPath = Join-Path $workDir ($Tag + '.ps1')
-    $resultPath = Join-Path $outDir ($Tag + '.json')
-    $body = $checkTemplate.Replace('__DB__', $Db).Replace('__COPY__', $serviceCopy).Replace('__OWNER_FILE__', (Join-Path (Split-Path -Parent $Db) 'service_owner.sid')).Replace('__PIPE__', $Pipe).Replace('__RESULT__', $resultPath)
-    Set-Content -Path $scriptPath -Value $body -Encoding utf8
-    & icacls $scriptPath /grant '*S-1-5-32-545:R' | Out-Null
-    $secure = ConvertTo-SecureString $Pass -AsPlainText -Force
-    $cred = New-Object System.Management.Automation.PSCredential($User, $secure)
-    $pwsh = (Get-Process -Id $PID).Path
-    $proc = Start-Process -FilePath $pwsh -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath -Credential $cred -LoadUserProfile -PassThru -WindowStyle Hidden
-    if (-not $proc.WaitForExit(90000)) {
+    $renamedCopy = Join-Path (Split-Path -Parent $serviceCopy) 'renamed.exe'
+    $body = $template.Replace('__DB__', $fixedDb).Replace('__DIR__', $programDataRoot).Replace('__COPY__', $serviceCopy).Replace('__RENAMED__', $renamedCopy).Replace('__OWNERFILE__', $ownerFile).Replace('__PIPE__', $pipeLit).Replace('__RESULT__', $resultPath)
+    Set-Content -LiteralPath $scriptPath -Value $body -Encoding utf8
+    $sec = ConvertTo-SecureString $Password -AsPlainText -Force
+    $cred = New-Object System.Management.Automation.PSCredential($UserName, $sec)
+    $proc = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath) -Credential $cred -LoadUserProfile -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $uOut 'stdout.log') -RedirectStandardError (Join-Path $uOut 'stderr.log')
+    if (-not $proc.WaitForExit(120000)) {
         try { $proc.Kill() } catch {}
-        throw "用户检查脚本超时: $Tag"
+        throw "普通用户验证脚本超时（$UserName）"
     }
-    if (-not (Test-Path -LiteralPath $resultPath)) {
-        throw "用户检查脚本没有产出结果: $Tag (exit=$($proc.ExitCode))"
-    }
+    Assert-True (Test-Path -LiteralPath $resultPath) "普通用户验证未产出结果（$UserName exit=$($proc.ExitCode)）"
     $res = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
-    Write-Host ($Tag + ': ' + ($res | ConvertTo-Json -Compress))
     if ($ExpectOwnerRead) {
-        Assert-True ($res.db_read -eq $true) "$Tag 应能只读打开数据库"
+        Assert-True $res.db_read "owner 应能读取固定库（$UserName）"
+        # 服务副本目录 ACL 给 Authenticated Users GRGX（可读可执行但不可写），重点验收不可写/不可改名
     } else {
-        Assert-True ($res.db_read -eq $false) "$Tag 不应能读取数据库"
+        Assert-True (-not $res.db_read) "非 owner 不能读取固定库（$UserName）"
+        Assert-True (-not $res.copy_write -and -not $res.copy_delete) "非 owner 不能修改/替换服务副本（$UserName）"
     }
-    Assert-True ($res.db_write -eq $false) "$Tag 不应能写入数据库"
-    Assert-True ($res.db_delete -eq $false) "$Tag 不应能删除数据库"
-    Assert-True ($res.dir_write -eq $false) "$Tag 不应能在数据目录创建文件"
-    Assert-True ($res.copy_read -eq $true) "$Tag 应能读取服务副本"
-    Assert-True ($res.copy_write -eq $false) "$Tag 不应能写入服务副本"
-    Assert-True ($res.copy_delete -eq $false) "$Tag 不应能删除服务副本"
-    Assert-True ($res.owner_file_read -eq $false) "$Tag 不应能读取数据所有者记录"
-    Assert-True ($res.pipe_connect -eq $false) "$Tag 不应能连接数据管道"
-    Assert-True ($res.sc_config_denied -eq $true) "$Tag 不应能修改服务注册配置"
+    Assert-True (-not $res.db_write) "普通用户不能写固定库（$UserName）"
+    Assert-True (-not $res.db_delete) "普通用户不能删除固定库（$UserName）"
+    Assert-True (-not $res.dir_write) "普通用户不能在 ProgramData 目录创建文件（$UserName）"
+    Assert-True (-not $res.prefs_write) "普通用户不能写/创建 service_prefs.json（$UserName）"
+    Assert-True (-not $res.copy_write -and -not $res.copy_delete) "普通用户不能改写/重命名服务副本（$UserName）"
+    Assert-True (-not $res.owner_file_read) "普通用户不能读取 service_owner.sid（$UserName）"
+    Assert-True ($res.sc_config_exit -ne 0) "普通用户修改 SCM 配置被拒绝（$UserName exit=$($res.sc_config_exit)）"
+    if ($PipeLeaf -and -not $ExpectOwnerRead) {
+        Assert-True (-not $res.pipe_connect) "非 owner 连接数据管道必须在 SDDL 层被拒绝"
+    }
     return $res
 }
 
+function Get-PipeLeaf {
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $pipe = Get-ChildItem '\\.\pipe\' -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'FindStutterDataV1-*' } | Select-Object -First 1
+        if ($pipe) { return $pipe.Name }
+        Start-Sleep -Milliseconds 500
+    }
+    return ''
+}
+
+function Invoke-OwnerPipeRequest([string]$TargetPid, [string]$ExpectSuccessLabel) {
+    Start-Sleep -Milliseconds 1700
+    $uOut = Join-Path $outDir ('pipe-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $uOut | Out-Null
+    & icacls.exe $uOut /grant "${script:ownerSid}:(OI)(CI)F" | Out-Null
+    $scriptPath = Join-Path $uOut 'owner_pipe.ps1'
+    $resultPath = Join-Path $uOut 'result.json'
+    $template = @'
+$raw = & '__EXE__' resource-inspect --pid __TPID__ --save --db '__FIXEDDB__' 2>&1
+$code = $LASTEXITCODE
+$text = ($raw | Out-String)
+$snapId = $null
+$okFlag = $false
 try {
-    Remove-FindStutterService
-    if (Test-Path -LiteralPath $legacyPath) { Remove-Item -LiteralPath $legacyPath -Force }
+    $i = $text.IndexOf('{')
+    $j = $text.LastIndexOf('}')
+    if ($i -ge 0 -and $j -gt $i) {
+        $obj = $text.Substring($i, $j - $i + 1) | ConvertFrom-Json
+        $snapId = $obj.snapshot_id
+        $okFlag = [bool]$obj.ok
+    }
+} catch {}
+@{ exit_code = $code; snapshot_id = $snapId; ok = $okFlag; raw = $text } | ConvertTo-Json -Compress | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
+'@
+    $body = $template.Replace('__EXE__', $ExePath).Replace('__TPID__', [string]$TargetPid).Replace('__FIXEDDB__', $fixedDb).Replace('__RESULT__', $resultPath)
+    Set-Content -LiteralPath $scriptPath -Value $body -Encoding utf8
+    $sec = ConvertTo-SecureString $script:ownerPass -AsPlainText -Force
+    $cred = New-Object System.Management.Automation.PSCredential($script:ownerUser, $sec)
+    $proc = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath) -Credential $cred -LoadUserProfile -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $uOut 'stdout.log') -RedirectStandardError (Join-Path $uOut 'stderr.log')
+    if (-not $proc.WaitForExit(120000)) { try { $proc.Kill() } catch {}; throw "owner 管道测试超时 ($ExpectSuccessLabel)" }
+    Assert-True (Test-Path -LiteralPath $resultPath) "owner 管道测试未产出结果 ($ExpectSuccessLabel exit=$($proc.ExitCode))"
+    return (Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json)
+}
 
+function Assert-NoLeftoverBackups([string]$Context) {
+    $left = @()
+    if (Test-Path -LiteralPath $backupRoot) {
+        $left = @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)
+    }
+    Assert-True ($left.Count -eq 0) "$Context 后 install-backup 不应残留子目录（实际 $($left.Count) 个：$($left.FullName -join ', ')）"
+}
+
+$script:pyExe = Get-Python
+
+try {
+    New-Item -ItemType Directory -Force -Path $workDir, $outDir | Out-Null
+    $script:dbHelper = Write-DbHelper
+    $script:ownerPass = $ownerPass
+
+    # 干净环境：清理服务后移除旧 ProgramData 残留，确保场景 1 是全新安装（一次性 CI runner）。
+    Remove-FindStutterService
+    if (Test-Path -LiteralPath $programDataRoot) {
+        Remove-Item -LiteralPath $programDataRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
     foreach ($u in @($ownerUser, $otherUser)) {
-        if (Get-LocalUser -Name $u -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $u }
+        if (Get-LocalUser -Name $u -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $u -ErrorAction SilentlyContinue }
     }
-    New-LocalUser -Name $ownerUser -Password (ConvertTo-SecureString $ownerPass -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires | Out-Null
+    $sec1 = ConvertTo-SecureString $ownerPass -AsPlainText -Force
+    $sec2 = ConvertTo-SecureString $otherPass -AsPlainText -Force
+    New-LocalUser -Name $ownerUser -Password $sec1 -FullName 'FS CI Owner' -Description 'CI standard owner' | Out-Null
+    New-LocalUser -Name $otherUser -Password $sec2 -FullName 'FS CI Other' -Description 'CI standard other' | Out-Null
     $createdUsers.Add($ownerUser)
-    New-LocalUser -Name $otherUser -Password (ConvertTo-SecureString $otherPass -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires | Out-Null
     $createdUsers.Add($otherUser)
-    Add-LocalGroupMember -Group 'Users' -Member $ownerUser
-    Add-LocalGroupMember -Group 'Users' -Member $otherUser
-    $ownerSid = (New-Object System.Security.Principal.NTAccount($ownerUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    $otherSid = (New-Object System.Security.Principal.NTAccount($otherUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    Write-Host "owner=$ownerUser ($ownerSid) other=$otherUser ($otherSid)"
+    $ownerSid = (Get-LocalUser -Name $ownerUser).SID.Value
+    $otherSid = (Get-LocalUser -Name $otherUser).SID.Value
+    $script:ownerSid = $ownerSid
 
-    Remove-Item $workDir, $outDir -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force $workDir, $outDir | Out-Null
-    & icacls $workDir /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-    & icacls $outDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    # ================= 场景 1：安装与权限隔离（指定 --owner-sid + 传入其它 --db 被忽略） =================
+    Write-Host '--- 场景 1：安装与权限隔离 ---'
+    $install1 = Invoke-NativeExe @('service-install-start', '--db', $decoyDb, '--owner-sid', $ownerSid)
+    Write-Host $install1.Output
+    Assert-True ($install1.ExitCode -eq 0) "场景1 service-install-start 退出码非 0: $($install1.Output)"
+    Assert-True (-not (Test-Path -LiteralPath $decoyDb)) 'install 传入其它 --db 不得在该路径创建/切换数据库'
+    $svc1 = Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash
+    Assert-FixedDbAcl -ExpectedOwnerSid $ownerSid
+    $sidInFile = (Get-Content -LiteralPath $ownerFile -Raw).Trim()
+    Assert-True ($sidInFile -eq $ownerSid) "service_owner.sid 内容($sidInFile)应为指定 owner($ownerSid)"
 
-    $python = Get-Python
-    $srcHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
+    Invoke-UserCheck -UserName $ownerUser -UserSid $ownerSid -Password $ownerPass -ExpectOwnerRead $true -PipeLeaf '' | Out-Null
+    Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf '' | Out-Null
+    $svcAfterAcl = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
+    Assert-True ($svcAfterAcl.PathName -eq $svc1.PathName) '普通用户尝试 sc config 后 SCM 二进制路径应保持不变'
+    Assert-True ($svcAfterAcl.StartType -eq $svc1.StartType) '普通用户尝试 sc config 后 SCM 启动类型不应改变'
 
-    # 场景 1：指定普通用户为数据所有者，验证 SCM 注册、SYSTEM 运行身份与文件 ACL 行为
-    $dbOwnerDir = Split-Path -Parent $dbOwner
-    Remove-Item $dbOwnerDir -Recurse -Force -ErrorAction SilentlyContinue
-    & $ExePath service-install-start --db $dbOwner --owner-sid $ownerSid 2>&1 | ForEach-Object { Write-Host $_ }
-    $installExit = $LASTEXITCODE
-    if ($installExit -ne 0) { Show-Install-Diagnostics }
-    Assert-True ($installExit -eq 0) "service-install-start 失败 (exit=$installExit)"
-    & $ExePath service-status *> $null
-    Assert-True ($LASTEXITCODE -eq 0) 'service-status 应返回 0（Running）'
-    $svc = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
-    Assert-True ($null -ne $svc) '未查询到 FindStutter 服务'
-    Assert-True ($svc.State -eq 'Running') "服务状态应为 Running，实际 $($svc.State)"
-    Assert-True ($svc.StartName -ieq 'LocalSystem') "服务账户应为 LocalSystem，实际 $($svc.StartName)"
-    Assert-True ($svc.PathName -like '*find-stutter-service.exe*service-scm --db*' -and $svc.PathName -like "*$dbOwner*") "SCM 注册路径不符合预期: $($svc.PathName)"
-    Assert-True (Test-Path -LiteralPath $serviceCopy) '服务副本不存在'
-    Assert-True ((Get-FileHash -LiteralPath $serviceCopy -Algorithm SHA256).Hash -eq $srcHash) '服务副本与构建产物不一致'
-    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($svc.ProcessId)"
-    Assert-True ($null -ne $proc) '运行中的服务进程不存在'
-    Assert-True ($proc.ExecutablePath -ieq $serviceCopy) "运行服务进程路径不匹配: $($proc.ExecutablePath)"
-    $procOwner = (Invoke-CimMethod -InputObject $proc -MethodName GetOwner)
-    Assert-True ($procOwner.User -ieq 'SYSTEM') "运行服务进程用户应为 SYSTEM，实际 $($procOwner.Domain)\$($procOwner.User)"
-    Assert-True (Test-Path -LiteralPath $dbOwner) '数据库文件未创建'
-    Assert-True ((Get-Item -LiteralPath $dbOwner).Length -gt 0) '数据库文件为空'
-    $dbAcl = (Get-Acl -LiteralPath $dbOwner).Sddl
-    $dirAcl = (Get-Acl -LiteralPath $dbOwnerDir).Sddl
-    Write-Host "db sddl: $dbAcl"
-    foreach ($aclText in @($dbAcl, $dirAcl)) {
-        Assert-True ($aclText -notmatch 'S-1-5-32-545') "ACL 不应授权整个 Users 组: $aclText"
-        Assert-True ($aclText -notmatch ';BU\)') "ACL 不应包含 BU 别名: $aclText"
-        Assert-True ($aclText -match 'S-1-5-18|;SY\)') "ACL 缺少 SYSTEM: $aclText"
-        Assert-True ($aclText -match 'S-1-5-32-544|;BA\)') "ACL 缺少 Administrators: $aclText"
-        Assert-True ($aclText.Contains($ownerSid)) ("ACL 缺少所有者 SID " + $ownerSid + ': ' + $aclText)
-    }
-    $hb = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$dbOwner'); print(c.execute('SELECT COUNT(*) FROM service_heartbeat').fetchone()[0])"
-    Assert-True ([int]$hb -gt 0) "运行服务未写入数据库心跳: $hb"
+    # ================= 场景 2：数据管道授权与非 owner / 跨目标隔离 =================
+    Write-Host '--- 场景 2：数据管道授权与隔离 ---'
+    $pipeLeaf = Get-PipeLeaf
+    Assert-True ($pipeLeaf -ne '') '服务运行后未找到 FindStutterDataV1-* 数据管道'
 
-    Invoke-UserCheck -User $ownerUser -Pass $ownerPass -Tag 'owner' -Db $dbOwner -ExpectOwnerRead $true | Out-Null
-    Invoke-UserCheck -User $otherUser -Pass $otherPass -Tag 'other' -Db $dbOwner -ExpectOwnerRead $false | Out-Null
-    Write-Host '场景 1 通过：SCM 注册、SYSTEM 运行身份、单一授权用户只读与不可篡改边界均正确。'
-
-    # 场景 2：不指定所有者（当前交互管理员用户），验证数据管道仅授权所有者的创建与连接隔离
-    Remove-FindStutterService
-    $dbPipeDir = Split-Path -Parent $dbPipe
-    Remove-Item $dbPipeDir -Recurse -Force -ErrorAction SilentlyContinue
-    & $ExePath service-install-start --db $dbPipe 2>&1 | ForEach-Object { Write-Host $_ }
-    $installExit = $LASTEXITCODE
-    if ($installExit -ne 0) { Show-Install-Diagnostics }
-    Assert-True ($installExit -eq 0) "场景 2 service-install-start 失败 (exit=$installExit)"
-    $pipeLeaf = $null
-    $deadline = (Get-Date).AddSeconds(20)
-    while (-not $pipeLeaf -and (Get-Date) -lt $deadline) {
-        $pipesFound = [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*\FindStutterDataV1-*' } | Select-Object -First 1
-        if ($pipesFound) { $pipeLeaf = Split-Path -Leaf $pipesFound }
-        if (-not $pipeLeaf) { Start-Sleep -Milliseconds 250 }
-    }
-    Assert-True ($null -ne $pipeLeaf) '数据管道未在 20 秒内创建（当前交互用户与服务所有者不一致？）'
-    Write-Host "data pipe: $pipeLeaf"
-    $adminConnect = $false
+    # owner 对自己进程发合法管道请求成功，并由服务写入固定库
+    $ownerScriptSelfPid = 0
+    # 先起一个属于 owner 用户的常驻进程作为明确的目标 PID
+    $ownerSleeper = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120') -Credential (New-Object System.Management.Automation.PSCredential($ownerUser, (ConvertTo-SecureString $ownerPass -AsPlainText -Force))) -WindowStyle Hidden -PassThru
+    Start-Sleep -Seconds 2
     try {
-        $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeLeaf, [System.IO.Pipes.PipeDirection]::InOut)
-        $c.Connect(2000)
-        $c.Dispose()
-        $adminConnect = $true
-    } catch { $adminConnect = $false }
-    Assert-True $adminConnect '授权用户应能连接数据管道'
-    Invoke-UserCheck -User $ownerUser -Pass $ownerPass -Tag 'pipe-owner-user' -Db $dbPipe -Pipe $pipeLeaf -ExpectOwnerRead $false | Out-Null
-    Invoke-UserCheck -User $otherUser -Pass $otherPass -Tag 'pipe-other-user' -Db $dbPipe -Pipe $pipeLeaf -ExpectOwnerRead $false | Out-Null
-    Write-Host '场景 2 通过：数据管道只对授权用户开放，其他用户无法读取数据库或连接管道。'
+        $selfCountBefore = [int](Invoke-DbQuery 'deep_count_pid' ([string]$ownerSleeper.Id))
+        $okRes = Invoke-OwnerPipeRequest -TargetPid $ownerSleeper.Id -ExpectSuccessLabel 'owner合法请求'
+        Assert-True ($okRes.exit_code -eq 0 -and $okRes.ok) "owner 合法管道请求应成功: $($okRes.raw)"
+        Assert-True ($null -ne $okRes.snapshot_id) "owner 管道请求应返回服务分配的 snapshot_id: $($okRes | ConvertTo-Json -Compress)"
+        $selfCountAfter = [int](Invoke-DbQuery 'deep_count_pid' ([string]$ownerSleeper.Id))
+        Assert-True ($selfCountAfter -gt $selfCountBefore) 'owner 管道请求应由服务写入固定库（manual 快照行数增加）'
+        $sentinelRowText = Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)
+        Assert-True ($sentinelRowText -ne 'NONE') "固定库应能读回服务写入的哨兵行 id=$($okRes.snapshot_id)"
 
-    # 场景 3：旧版便携数据库迁移（带备份与行数校验，成功后清理旧库并保留备份）
+        # owner 请求其它用户/SID 目标被拒绝（非提权 owner 无权诊断其它 SID）
+        $otherTargetPid = $PID
+        $crossCountBefore = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
+        $crossRes = Invoke-OwnerPipeRequest -TargetPid $otherTargetPid -ExpectSuccessLabel 'owner跨用户目标'
+        Assert-True ($crossRes.exit_code -ne 0) "owner 操作其它 SID 目标应被拒绝（CLI 非零退出）: $($crossRes.raw)"
+        $crossCountAfter = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
+        Assert-True ($crossCountAfter -eq $crossCountBefore) '被拒绝的跨用户目标不得在固定库产生新快照'
+
+        # owner 账户下非服务副本 EXE（pwsh.exe）走原始连接也会被服务端客户端身份校验断开，超限/伪造帧同样拿不到成功响应
+        $uRawOut = Join-Path $outDir 'owner-raw-pipe'
+        New-Item -ItemType Directory -Force -Path $uRawOut | Out-Null
+        & icacls.exe $uRawOut /grant "${ownerSid}:(OI)(CI)F" | Out-Null
+        $rawScript = Join-Path $uRawOut 'raw_pipe.ps1'
+        $rawResult = Join-Path $uRawOut 'result.json'
+        $rawTemplate = @'
+$gotOk = $false
+$detail = ''
+try {
+    $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', '__PIPE__', [System.IO.Pipes.PipeDirection]::InOut)
+    $c.Connect(2000)
+    $payload = [Text.Encoding]::UTF8.GetBytes('{"SetProbePrefs":{"enabled":true,"ac_only":false}}')
+    $len = [BitConverter]::GetBytes([int]$payload.Length)
+    $c.Write($len, 0, 4)
+    $c.Write($payload, 0, $payload.Length)
+    $c.Flush()
+    $buf = New-Object byte[] 65536
+    $readTask = $c.ReadAsync($buf, 0, $buf.Length)
+    if ($readTask.Wait(3000)) {
+        $n = $readTask.Result
+        if ($n -gt 0) { $detail = [Text.Encoding]::UTF8.GetString($buf, 0, [Math]::Min($n, 200)) }
+    } else {
+        $detail = 'read timeout'
+    }
+    if ($detail -match '"ok"\s*:\s*true') { $gotOk = $true }
+    $c.Dispose()
+} catch { $detail = 'exception: ' + $_.Exception.Message }
+@{ got_ok = $gotOk; detail = $detail } | ConvertTo-Json -Compress | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
+'@
+        $rawBody = $rawTemplate.Replace('__PIPE__', $pipeLeaf).Replace('__RESULT__', $rawResult)
+        Set-Content -LiteralPath $rawScript -Value $rawBody -Encoding utf8
+        $pRaw = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $rawScript) -Credential (New-Object System.Management.Automation.PSCredential($ownerUser, (ConvertTo-SecureString $ownerPass -AsPlainText -Force))) -LoadUserProfile -WindowStyle Hidden -PassThru
+        $null = $pRaw.WaitForExit(30000)
+        $rawObj = Get-Content -LiteralPath $rawResult -Raw | ConvertFrom-Json
+        Assert-True (-not $rawObj.got_ok) "非服务 EXE 客户端在 owner 账户下也不得拿到成功管道响应: $($rawObj.detail)"
+    } finally {
+        try { Stop-Process -Id $ownerSleeper.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+
+    # 非 owner 标准用户：管道 SDDL 层 Connect 拒绝、数据管道请求 CLI 非零失败
+    Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
+    $otherOutDir = Join-Path $outDir 'other-pipe-cli'
+    New-Item -ItemType Directory -Force -Path $otherOutDir | Out-Null
+    & icacls.exe $otherOutDir /grant "${otherSid}:(OI)(CI)F" | Out-Null
+    $oScript = Join-Path $otherOutDir 'other_cli.ps1'
+    $oResult = Join-Path $otherOutDir 'result.json'
+    $oBody = "`$raw = & '$ExePath' resource-inspect --pid `$PID --save --db '$fixedDb' 2>&1; `$code = `$LASTEXITCODE; @{ exit_code = `$code; raw = (`$raw | Out-String) } | ConvertTo-Json -Compress | Set-Content -LiteralPath '$oResult' -Encoding utf8"
+    Set-Content -LiteralPath $oScript -Value $oBody -Encoding utf8
+    $otherCountBeforeTotal = [int]((Invoke-DbQuery 'summary').Split('|')[2])
+    $pOther = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $oScript) -Credential (New-Object System.Management.Automation.PSCredential($otherUser, (ConvertTo-SecureString $otherPass -AsPlainText -Force))) -WindowStyle Hidden -PassThru
+    $null = $pOther.WaitForExit(60000)
+    $oRes = Get-Content -LiteralPath $oResult -Raw | ConvertFrom-Json
+    Assert-True ($oRes.exit_code -ne 0) "非 owner 标准用户通过 CLI 请求数据管道/写库必须失败: $($oRes.raw)"
+    $otherCountAfterTotal = [int]((Invoke-DbQuery 'summary').Split('|')[2])
+    Assert-True ($otherCountAfterTotal -eq $otherCountBeforeTotal) '非 owner 失败后固定库 manual 快照数不得增加'
+    Assert-FixedDbAcl -ExpectedOwnerSid $ownerSid
+
+    # ================= 场景 3：C37 固定库与不迁移 =================
+    Write-Host '--- 场景 3：C37 固定库与不迁移 ---'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fakeOtherDb) | Out-Null
+    $null = & $pyExe $script:dbHelper 'make_fake_legacy' $fakeLegacyDb 'LEGACY-SVC-DIR-MARKER-12345' 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) '创建服务目录伪造旧库失败'
+    $null = & $pyExe $script:dbHelper 'make_fake_legacy' $fakeOtherDb 'LEGACY-CONFIG-DB-MARKER-67890' 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) '创建 config 伪造旧库失败'
+    $cfgToml = "[storage]`ndb_path = '" + $fakeOtherDb.Replace('\', '\\') + "'`n"
+    Set-Content -LiteralPath $fakeLegacyCfg -Value $cfgToml -Encoding utf8
+    $fakeDbHash1 = (Get-FileHash -LiteralPath $fakeLegacyDb -Algorithm SHA256).Hash
+    $fakeCfgHash1 = (Get-FileHash -LiteralPath $fakeLegacyCfg -Algorithm SHA256).Hash
+    $fakeOtherHash1 = (Get-FileHash -LiteralPath $fakeOtherDb -Algorithm SHA256).Hash
+    $sentinelBeforeUpgrade = Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)
+    $summaryBeforeUpgrade = Invoke-DbQuery 'summary'
+
+    # 触发升级/重启，同时故意再传一个自定义 --db 验证 SCM 服务固定库不可被改变
+    $up3 = Invoke-NativeExe @('service-install-start', '--db', $decoyDb)
+    Write-Host $up3.Output
+    Assert-True ($up3.ExitCode -eq 0) "场景3 升级 service-install-start 失败: $($up3.Output)"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-True (Test-Path -LiteralPath $fakeLegacyDb) '伪造旧库（服务 EXE 目录）不得被删除'
+    Assert-True ((Get-FileHash -LiteralPath $fakeLegacyDb -Algorithm SHA256).Hash -eq $fakeDbHash1) '伪造旧库内容哈希不得改变（不搜索/不拷贝/不清库）'
+    Assert-True (Test-Path -LiteralPath $fakeLegacyCfg) '伪造 config.toml 不得被删除'
+    Assert-True ((Get-FileHash -LiteralPath $fakeLegacyCfg -Algorithm SHA256).Hash -eq $fakeCfgHash1) 'config.toml 不得被修改'
+    Assert-True ((Get-FileHash -LiteralPath $fakeOtherDb -Algorithm SHA256).Hash -eq $fakeOtherHash1) 'config 指向的伪造旧库内容不得改变'
+    Assert-True (-not (Test-Path -LiteralPath $decoyDb)) '传入自定义 --db 也不得生成自定义库'
+    $sentinelAfterUpgrade = Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)
+    Assert-True ($sentinelAfterUpgrade -eq $sentinelBeforeUpgrade) "固定库哨兵记录升级前后不一致（$sentinelBeforeUpgrade vs $sentinelAfterUpgrade）"
+    $sumAfter = (Invoke-DbQuery 'summary').Split('|')
+    Assert-True ($sumAfter[0] -eq 'ok') '升级后固定库 integrity_check 非 ok'
+    Assert-True ([int]$sumAfter[2] -ge [int]($summaryBeforeUpgrade.Split('|')[2])) '升级后固定库行数不得减少'
+    Assert-FixedDbAcl -ExpectedOwnerSid $ownerSid
+    Assert-NoLeftoverBackups '场景3成功升级'
+
+    # 移除伪造 config.toml / 旧库（仅清理测试布置的文件）
+    Remove-Item -LiteralPath $fakeLegacyDb, $fakeLegacyCfg, $fakeOtherDb -Force -ErrorAction SilentlyContinue
+
+    # ================= 场景 4：回滚真实有效 + 防安全降级 + owner 不转移 =================
+    Write-Host '--- 场景 4：回滚真实有效与 owner 不转移 ---'
+    $hashBefore = (Get-FileHash -LiteralPath $serviceCopy -Algorithm SHA256).Hash
+    $ownerHashBefore = (Get-FileHash -LiteralPath $ownerFile -Algorithm SHA256).Hash
+    $scBefore = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").PathName
+
+    # 4b-i：升级替换后注入失败 -> 真实回滚恢复旧 EXE/SCM 并验证旧服务 Running 与心跳
+    $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
+    $r41 = Invoke-NativeExe @('service-install-start')
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
+    Write-Host $r41.Output
+    Assert-True ($r41.ExitCode -ne 0) '注入升级失败时必须返回非零退出码，不得假装成功'
+    Assert-True ((Get-FileHash -LiteralPath $serviceCopy -Algorithm SHA256).Hash -eq $hashBefore) '回滚后服务 EXE 必须恢复旧版哈希'
+    $scAfter41 = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").PathName
+    Assert-True ($scAfter41 -eq $scBefore) "回滚后 SCM PathName 必须恢复一致（$scBefore vs $scAfter41）"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-True ((Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)) -eq $sentinelBeforeUpgrade) '回滚后固定库哨兵数据仍在'
+    Assert-True ((Get-FileHash -LiteralPath $ownerFile -Algorithm SHA256).Hash -eq $ownerHashBefore) '回滚不得改变 owner SID'
+    Assert-NoLeftoverBackups '4b-i 成功回滚'
+
+    # 4b-ii：模拟回滚本身 change_config 失败 -> 非零退出 + 保留备份目录 + 明确报错，绝不报假成功
+    $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
+    $env:FIND_STUTTER_TEST_FAIL_ROLLBACK = '1'
+    $r42 = Invoke-NativeExe @('service-install-start')
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_ROLLBACK -ErrorAction SilentlyContinue
+    Write-Host $r42.Output
+    Assert-True ($r42.ExitCode -ne 0) '回滚注入失败时必须返回非零退出码'
+    Assert-True ($r42.Output -match '回滚|备份') "回滚失败错误信息必须说明回滚/备份路径: $($r42.Output)"
+    $retained = @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue)
+    Assert-True ($retained.Count -ge 1) '回滚失败时备份目录必须被保留'
+    Assert-True (Test-Path -LiteralPath (Join-Path $retained[0].FullName 'stage.txt')) '保留的备份目录必须含阶段标记'
+
+    # 下一次正常安装先自动恢复遗留备份（崩溃恢复路径），再完成安装并清理干净
+    $rRec = Invoke-NativeExe @('service-install-start')
+    Write-Host $rRec.Output
+    Assert-True ($rRec.ExitCode -eq 0) "遗留备份自动恢复后重新安装应成功: $($rRec.Output)"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-NoLeftoverBackups '遗留备份恢复后安装'
+
+    # 4c：首次安装（升级前无旧服务注册）注入失败 -> 清理服务注册和进程，固定库不误删
     Remove-FindStutterService
-    $dbMigrateDir = Split-Path -Parent $dbMigrate
-    Remove-Item $dbMigrateDir -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $legacyPath) { Remove-Item -LiteralPath $legacyPath -Force }
-    $null = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$legacyPath'); c.execute('CREATE TABLE legacy_sentinel(id INTEGER PRIMARY KEY, note TEXT)'); c.executemany('INSERT INTO legacy_sentinel(note) VALUES(?)', [('a',),('b',),('c',)]); c.commit(); c.close()"
-    & $ExePath service-install-start --db $dbMigrate 2>&1 | ForEach-Object { Write-Host $_ }
-    $installExit = $LASTEXITCODE
-    if ($installExit -ne 0) { Show-Install-Diagnostics }
-    Assert-True ($installExit -eq 0) "场景 3 迁移安装失败 (exit=$installExit)"
-    Assert-True (Test-Path -LiteralPath $dbMigrate) '迁移后目标数据库不存在'
-    Assert-True (-not (Test-Path -LiteralPath $legacyPath)) '迁移成功后旧位置数据库应被清理'
-    $migTarget = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$dbMigrate'); print(c.execute('SELECT COUNT(*) FROM legacy_sentinel').fetchone()[0])"
-    Assert-True ([int]$migTarget -eq 3) "迁移后目标库历史行数不正确: $migTarget"
-    $migHb = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$dbMigrate'); print(c.execute('SELECT COUNT(*) FROM service_heartbeat').fetchone()[0])"
-    Assert-True ([int]$migHb -gt 0) '迁移后服务心跳为空'
-    $backupDirs = @(Get-ChildItem -LiteralPath (Join-Path $dbMigrateDir 'backups') -Directory -Filter 'migration-*' -ErrorAction SilentlyContinue)
-    Assert-True ($backupDirs.Count -ge 1) '迁移备份目录不存在'
-    $backupDb = Join-Path $backupDirs[0].FullName 'stutter.db'
-    Assert-True (Test-Path -LiteralPath $backupDb) '迁移备份数据库不存在'
-    $migBackup = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$backupDb'); print(c.execute('SELECT COUNT(*) FROM legacy_sentinel').fetchone()[0])"
-    Assert-True ([int]$migBackup -eq 3) "迁移备份行数不正确: $migBackup"
-    Write-Host '场景 3 通过：旧库迁移保留历史行数与备份，校验后清理旧库。'
+    Assert-True (-not (Get-CimInstance Win32_Service -Filter "Name='FindStutter'" -ErrorAction SilentlyContinue)) '前置条件：无旧服务注册'
+    $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
+    $r43 = Invoke-NativeExe @('service-install-start')
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
+    Write-Host $r43.Output
+    Assert-True ($r43.ExitCode -ne 0) '首次安装注入失败必须返回非零退出码'
+    Assert-True (-not (Get-CimInstance Win32_Service -Filter "Name='FindStutter'" -ErrorAction SilentlyContinue)) '首次安装失败后服务注册必须清理干净'
+    $leftProc = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $serviceCopy })
+    Assert-True ($leftProc.Count -eq 0) '首次安装失败后不得残留服务运行进程'
+    Assert-True (Test-Path -LiteralPath $fixedDb) '首次安装失败不得删除已存在的固定库'
+    $sum4c = (Invoke-DbQuery 'summary').Split('|')
+    Assert-True ($sum4c[0] -eq 'ok') '首次安装失败后固定库完整性必须 ok'
+    Assert-True ((Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)) -eq $sentinelBeforeUpgrade) '首次安装失败固定库哨兵数据不得丢失'
 
-    # 场景 4：损坏旧库迁移失败时回滚，旧库原位保留且不残留目标库/服务
-    Remove-FindStutterService
-    $dbRollbackDir = Split-Path -Parent $dbRollback
-    Remove-Item $dbRollbackDir -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $legacyPath) { Remove-Item -LiteralPath $legacyPath -Force }
-    Set-Content -LiteralPath $legacyPath -Value 'not a sqlite database' -Encoding ascii
-    & $ExePath service-install-start --db $dbRollback 2>&1 | ForEach-Object { Write-Host $_ }
-    $failedExit = $LASTEXITCODE
-    Assert-True ($failedExit -ne 0) '损坏旧库的安装应失败'
-    Assert-True (Test-Path -LiteralPath $legacyPath) '迁移失败后旧库必须原位保留'
-    Assert-True ((Get-Content -LiteralPath $legacyPath -Raw).Trim() -eq 'not a sqlite database') '迁移失败后旧库内容被改动'
-    Assert-True (-not (Test-Path -LiteralPath $dbRollback)) '迁移失败后目标数据库不得残留'
-    Assert-True ($null -eq (Get-Service -Name FindStutter -ErrorAction SilentlyContinue)) '迁移失败后不应残留已注册服务'
-    Write-Host '场景 4 通过：损坏旧库迁移失败回滚，旧库保留且不残留目标库或服务。'
+    # 4d：已有 owner 的固定库再次以不同 --owner-sid 升级 -> owner 不转移
+    $r44a = Invoke-NativeExe @('service-install-start', '--owner-sid', $ownerSid)
+    Assert-True ($r44a.ExitCode -eq 0) "4d 首次恢复安装失败: $($r44a.Output)"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-True ((Get-Content -LiteralPath $ownerFile -Raw).Trim() -eq $ownerSid) 'owner 文件记录正确 owner'
 
-    Write-Host '真实产品边界验收全部通过。'
+    $r44b = Invoke-NativeExe @('service-install-start', '--owner-sid', $otherSid)
+    Assert-True ($r44b.ExitCode -eq 0) "4d 以其它 owner-sid 升级失败: $($r44b.Output)"
+    Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
+    Assert-True ((Get-Content -LiteralPath $ownerFile -Raw).Trim() -eq $ownerSid) "升级传入其它 --owner-sid 不得改变已有 owner（期望 $ownerSid，实际 $(Get-Content -LiteralPath $ownerFile -Raw)）"
+    Assert-FixedDbAcl -ExpectedOwnerSid $ownerSid
+    Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
+
+    Write-Host '================ 全部 4 个真实产品边界场景通过 ================' -ForegroundColor Green
+} catch {
+    Write-Host "产品边界验收失败: $($_.Exception.Message)" -ForegroundColor Red
+    Show-Install-Diagnostics
+    throw
 } finally {
-    try { Remove-FindStutterService } catch { Write-Warning "清理服务失败: $_" }
-    if (Test-Path -LiteralPath $legacyPath) { Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue }
-    foreach ($dir in @($dbOwner, $dbPipe, $dbMigrate, $dbRollback)) {
-        try { Remove-Item (Split-Path -Parent $dir) -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
+    Remove-Item Env:\FIND_STUTTER_TEST_FAIL_ROLLBACK -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $fakeLegacyDb, $fakeLegacyCfg, $fakeOtherDb -Force -ErrorAction SilentlyContinue
+    try { Remove-FindStutterService } catch {}
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $serviceCopy })) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
     }
     foreach ($u in $createdUsers) {
         try { Remove-LocalUser -Name $u -ErrorAction SilentlyContinue } catch {}
     }
-    try { Remove-Item $workDir, $outDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+    Remove-Item $workDir, $outDir -Recurse -Force -ErrorAction SilentlyContinue
 }
+
 exit 0

@@ -7,12 +7,12 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> anyhow::Result<()> {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    // 单 exe 发行:SCM 以无参数拉起本 exe 的服务副本 → 进 SCM dispatcher;
+    // 单 exe 发行:SCM 以 service-scm 拉起本 exe 的服务副本 → 进 SCM dispatcher（固定库，不带 --db）;
     // 服务子命令(install/start/stop/status/...) → 服务管理模式
     if let Some(first) = raw_args.first() {
         let f = first.to_string_lossy();
         if f == "service-scm" {
-            // SCM dispatcher 入口(SCM launch_arguments 带 --db <绝对路径> 继续传给 service_main)
+            // SCM dispatcher 入口(SCM launch_arguments 固定为 service-scm，服务内部强制 default_db_path())
             let rest: Vec<std::ffi::OsString> = raw_args[1..].to_vec();
             return find_stutter_service::service_scm_dispatch(rest);
         }

@@ -18,6 +18,8 @@ pub struct Logger {
 
 
     last_heartbeat: Option<Instant>,
+    heartbeat_instance_id: String,
+    heartbeat_startup_seq: i64,
 
     net_buffer: Vec<(i64, ProcessNetRow)>,
     daily_process_net: HashMap<(NaiveDate, String), (u64, u64)>,
@@ -26,6 +28,10 @@ pub struct Logger {
 
 
 pub const PROCESS_NET_RETENTION_SECS: i64 = 180;
+
+// 固定库 schema 版本上限（PRAGMA user_version）：1 表示含 instance_id/startup_seq 心跳列的结构。
+// 纯增量的新表不提升该版本；更高 user_version 的库拒绝被本版本打开或升级覆盖。
+pub const SCHEMA_VERSION: i64 = 1;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,11 +301,31 @@ pub fn shrink_sqlite_memory(conn: &Connection) {
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
 }
 
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    Ok(())
+}
+
 impl Logger {
     pub fn new(config: &StorageConfig) -> anyhow::Result<Self> {
         // 受保护数据库统一使用回滚日志模式（DELETE），普通用户只读连接无需写 -shm 即可读取；
         // SQLITE_OPEN_NOFOLLOW 阻止打开时跟随符号链接/重解析点。
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &config.db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                 | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
@@ -313,7 +339,15 @@ impl Logger {
             "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; \
              PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=524288;",
         );
-        conn.execute_batch(
+        let current_user_version: i64 =
+            conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        anyhow::ensure!(
+            current_user_version <= SCHEMA_VERSION,
+            "数据库 schema 版本 user_version={current_user_version} 高于本程序支持的 {SCHEMA_VERSION}，拒绝打开以避免不兼容写入"
+        );
+        // schema 建表/补列在同一事务内提交；不重置已有数据。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS samples (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp TEXT NOT NULL,
@@ -367,7 +401,9 @@ impl Logger {
             CREATE TABLE IF NOT EXISTS service_heartbeat (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 timestamp TEXT NOT NULL,
-                pid INTEGER NOT NULL
+                pid INTEGER NOT NULL,
+                instance_id TEXT NOT NULL DEFAULT '',
+                startup_seq INTEGER NOT NULL DEFAULT 0
             );
             -- F-RC14-b：进程已加载模块快照（卡顿事件生成时 snap，随事件级联清理）。
             -- FK ON DELETE CASCADE：stutter_events 清理时子表自动删除，无孤儿行（PRD §3.4.6）。
@@ -456,67 +492,84 @@ impl Logger {
         )?;
 
 
-        let _ = conn.execute_batch(
+        let _ = tx.execute_batch(
             "ALTER TABLE net_tracer_status ADD COLUMN session_id INTEGER NOT NULL DEFAULT 0;",
         );
 
 
-        let _ = conn.execute_batch(
+        let _ = tx.execute_batch(
             "ALTER TABLE stutter_events ADD COLUMN culprits TEXT NOT NULL DEFAULT '[]';",
         );
 
 
-        let _ = conn.execute_batch(
+        let _ = tx.execute_batch(
             "ALTER TABLE stutter_events ADD COLUMN cause_kinds TEXT NOT NULL DEFAULT '[]';",
         );
-        let _ = conn.execute_batch("ALTER TABLE stutter_events ADD COLUMN primary_cause TEXT;");
-        let _ = conn
+        let _ = tx.execute_batch("ALTER TABLE stutter_events ADD COLUMN primary_cause TEXT;");
+        let _ = tx
             .execute_batch("ALTER TABLE stutter_events ADD COLUMN cause_first_touch TEXT NOT NULL DEFAULT '{}';");
-        let _ = conn.execute_batch("ALTER TABLE stutter_events ADD COLUMN onset_ts INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE stutter_events ADD COLUMN onset_ts INTEGER;");
 
-        let _ = conn.execute_batch(
+        let _ = tx.execute_batch(
             "ALTER TABLE stutter_events ADD COLUMN build_induced INTEGER NOT NULL DEFAULT 0;",
         );
 
 
         // C2: 卡顿事件窗口内峰值（EventPeaks JSON），旧库补列后 Agent 才能读「当时最坏」
-        let _ = conn.execute_batch("ALTER TABLE stutter_events ADD COLUMN peaks TEXT;");
+        let _ = tx.execute_batch("ALTER TABLE stutter_events ADD COLUMN peaks TEXT;");
         // C2: 事件距开机秒数，旧库自动补列，Agent 才能区分启动风暴期与日常卡顿
-        let _ = conn.execute_batch("ALTER TABLE stutter_events ADD COLUMN since_boot_secs INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE stutter_events ADD COLUMN since_boot_secs INTEGER;");
 
 
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN commit_bytes INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN commit_limit INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN page_reads_per_sec REAL;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN commit_bytes INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN commit_limit INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN page_reads_per_sec REAL;");
 
 
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN disk_busy_percent REAL;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN disk_avg_io_ms REAL;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN dpc_percent REAL;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN interrupt_percent REAL;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN context_switches_per_sec INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN disk_busy_percent REAL;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN disk_avg_io_ms REAL;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN dpc_percent REAL;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN interrupt_percent REAL;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN context_switches_per_sec INTEGER;");
         // C2: 旧库补上内核池与句柄列，Agent 才能按时间回看当时的系统资源
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN kernel_paged_bytes INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN kernel_nonpaged_bytes INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN handle_count INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN kernel_paged_bytes INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN kernel_nonpaged_bytes INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN handle_count INTEGER;");
 
 
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN net_sent_bytes INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE samples ADD COLUMN net_recv_bytes INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN net_sent_bytes INTEGER;");
+        let _ = tx.execute_batch("ALTER TABLE samples ADD COLUMN net_recv_bytes INTEGER;");
 
 
-        let _ = conn.execute_batch(
+        let _ = tx.execute_batch(
             "ALTER TABLE process_net ADD COLUMN session_id INTEGER NOT NULL DEFAULT 0;",
         );
-        let _ = conn.execute_batch(
+        let _ = tx.execute_batch(
             "ALTER TABLE process_net ADD COLUMN pid_start INTEGER NOT NULL DEFAULT 0;",
         );
 
+        add_column_if_missing(
+            &tx,
+            "service_heartbeat",
+            "instance_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &tx,
+            "service_heartbeat",
+            "startup_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
 
-        conn.execute_batch(
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(timestamp); \
              CREATE INDEX IF NOT EXISTS idx_events_ts ON stutter_events(timestamp);",
         )?;
+        if current_user_version < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
+
         ensure_sample_history_revision(&conn)?;
         // C2: 资源异常表与旧库并存，缺表时补上，不改 samples / stutter_events
         if let Err(err) = crate::resource_store::ensure_schema(&conn) {
@@ -534,6 +587,8 @@ impl Logger {
             config: config.clone(),
             last_flush: Instant::now(),
             last_heartbeat: None,
+            heartbeat_instance_id: String::new(),
+            heartbeat_startup_seq: 0,
             net_buffer: Vec::new(),
             daily_process_net: HashMap::new(),
             daily_local_net: HashMap::new(),
@@ -746,7 +801,11 @@ impl Logger {
 
         let cutoff = Utc::now().timestamp() - PROCESS_NET_RETENTION_SECS;
         tx.execute("DELETE FROM process_net WHERE ts < ?1", params![cutoff])?;
-        Self::write_heartbeat(&tx)?;
+        Self::write_heartbeat(
+            &tx,
+            &self.heartbeat_instance_id,
+            self.heartbeat_startup_seq,
+        )?;
         tx.commit()?;
         shrink_sqlite_memory(&self.conn);
         self.buffer.clear();
@@ -1099,17 +1158,46 @@ impl Logger {
 
     pub fn touch_heartbeat(&mut self) -> anyhow::Result<()> {
         if self.last_heartbeat.is_none_or(|last| last.elapsed() >= HEARTBEAT_FALLBACK_INTERVAL) {
-            Self::write_heartbeat(&self.conn)?;
+            Self::write_heartbeat(
+                &self.conn,
+                &self.heartbeat_instance_id,
+                self.heartbeat_startup_seq,
+            )?;
             self.last_heartbeat = Some(Instant::now());
         }
         Ok(())
     }
 
-    fn write_heartbeat(conn: &Connection) -> rusqlite::Result<()> {
+    // 立即写入属于指定服务实例的心跳并更新进程内实例上下文（启动 seq=1、首轮真实采集后 seq=2）。
+    pub fn write_instance_heartbeat(
+        &mut self,
+        instance_id: &str,
+        startup_seq: i64,
+    ) -> anyhow::Result<()> {
+        Self::write_heartbeat(&self.conn, instance_id, startup_seq)?;
+        self.heartbeat_instance_id = instance_id.to_owned();
+        self.heartbeat_startup_seq = startup_seq;
+        self.last_heartbeat = Some(Instant::now());
+        Ok(())
+    }
+
+    fn write_heartbeat(
+        conn: &Connection,
+        instance_id: &str,
+        startup_seq: i64,
+    ) -> rusqlite::Result<()> {
         conn.execute(
-            "INSERT INTO service_heartbeat (id, timestamp, pid) VALUES (1, ?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, pid = excluded.pid",
-            params![Utc::now().to_rfc3339(), std::process::id() as i64],
+            "INSERT INTO service_heartbeat (id, timestamp, pid, instance_id, startup_seq) \
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, \
+             pid = excluded.pid, instance_id = excluded.instance_id, \
+             startup_seq = excluded.startup_seq",
+            params![
+                Utc::now().to_rfc3339(),
+                std::process::id() as i64,
+                instance_id,
+                startup_seq
+            ],
         )?;
         Ok(())
     }
@@ -1895,6 +1983,79 @@ mod heartbeat_tests {
         logger.flush().unwrap();
         assert_ne!(logger.latest_heartbeat().unwrap().as_deref(), Some(original.as_str()));
         assert!(logger.latest_sample_summary().unwrap().is_some());
+    }
+
+    #[test]
+    fn c28_instance_heartbeat_records_seq_and_schema_version() {
+        let config = StorageConfig {
+            db_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let mut logger = Logger::new(&config).unwrap();
+        let uv: i64 = logger
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA_VERSION);
+
+        logger.write_instance_heartbeat("inst-test-1", 1).unwrap();
+        let (iid, seq): (String, i64) = logger
+            .conn
+            .query_row("SELECT instance_id, startup_seq FROM service_heartbeat WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((iid.as_str(), seq), ("inst-test-1", 1));
+
+        logger.write_instance_heartbeat("inst-test-1", 2).unwrap();
+        let seq: i64 = logger
+            .conn
+            .query_row("SELECT startup_seq FROM service_heartbeat WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seq, 2);
+        // 常规 touch_heartbeat 不得把已推进的 startup_seq 回退。
+        logger.last_heartbeat = None;
+        logger.touch_heartbeat().unwrap();
+        let seq: i64 = logger
+            .conn
+            .query_row("SELECT startup_seq FROM service_heartbeat WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seq, 2);
+    }
+
+    #[test]
+    fn c28_existing_heartbeat_rows_keep_defaults_and_higher_version_rejected() {
+        let dir = std::env::temp_dir().join(format!("fs_hb_mig_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("old.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE service_heartbeat (id INTEGER PRIMARY KEY CHECK (id = 1), timestamp TEXT NOT NULL, pid INTEGER NOT NULL);
+                 INSERT INTO service_heartbeat VALUES (1, '2026-01-01T00:00:00+00:00', 123);",
+            )
+            .unwrap();
+        }
+        let config = StorageConfig {
+            db_path: db.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let logger = Logger::new(&config).unwrap();
+        let (iid, seq, pid): (String, i64, i64) = logger
+            .conn
+            .query_row("SELECT instance_id, startup_seq, pid FROM service_heartbeat WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((iid.as_str(), seq, pid), ("", 0, 123));
+        drop(logger);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        assert!(Logger::new(&config).is_err(), "更高 user_version 必须拒绝打开");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

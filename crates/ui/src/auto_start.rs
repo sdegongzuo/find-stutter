@@ -65,7 +65,7 @@ impl AutoStartResult {
 }
 
 const ELEVATE_TIMEOUT: Duration = Duration::from_secs(120);
-const POST_START_POLL: Duration = Duration::from_millis(1500);
+const POST_START_VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub fn auto_start_disabled() -> bool {
     std::env::var_os("FIND_STUTTER_SKIP_SERVICE").is_some()
@@ -80,14 +80,9 @@ pub fn ensure_service_running(db_path: &Path) -> AutoStartResult {
     ensure_service_running_with_exe(exe, db_path)
 }
 
-// C28: 防御性兜底——传给提权子进程/SCM 的 --db 必须是绝对路径，避免服务进程在 System32 工作目录下写偏数据库
-pub(crate) fn resolve_service_db_path(exe: &Path, db_path: &Path) -> PathBuf {
-    let cwd = std::env::current_dir().ok();
-    find_stutter_core::Config::resolve_db_path_for_exe(db_path, Some(exe), cwd.as_deref())
-}
-
-fn elevated_service_args(sub: &str, db_arg: &str, owner_sid: Option<&str>) -> Vec<String> {
-    let mut args = vec![sub.to_string(), "--db".to_string(), db_arg.to_string()];
+// C28：SCM 注册参数固定为 service-scm（不带 --db）；提权子命令也不再用自定义 --db 改变服务库。
+fn elevated_service_args(sub: &str, owner_sid: Option<&str>) -> Vec<String> {
+    let mut args = vec![sub.to_string()];
     if let Some(sid) = owner_sid.filter(|s| !s.trim().is_empty()) {
         args.push("--owner-sid".to_string());
         args.push(sid.to_string());
@@ -98,21 +93,20 @@ fn elevated_service_args(sub: &str, db_arg: &str, owner_sid: Option<&str>) -> Ve
 fn verify_service_real_state(db_path: &Path) -> Result<(), String> {
     let copy = find_stutter_core::elevate::service_copy_path();
     find_stutter_core::service_check::verify_service_running(&copy, db_path)
-        .map_err(|e| format!("运行实例校验失败: {e}"))?;
-    match read_heartbeat_status(db_path) {
-        HeartbeatStatus::Present => Ok(()),
-        _ => Err("数据库中缺少服务心跳".to_string()),
-    }
+        .map(|_| ())
+        .map_err(|e| format!("运行实例校验失败: {e}"))
 }
 
 pub fn ensure_service_running_with_exe(
     exe: Option<PathBuf>,
-    db_path: &Path,
+    _db_path: &Path,
 ) -> AutoStartResult {
     let Some(exe) = exe else {
         return AutoStartResult::ExeNotFound;
     };
-    let db_path = resolve_service_db_path(&exe, db_path);
+    // C28：SCM 服务固定使用 default_db_path()，外部传入的自定义 db_path 不改变服务或验收目标。
+    let db_path = find_stutter_core::security::default_db_path();
+
     let owner_sid = find_stutter_core::security::current_user_sid_string();
     let copy = find_stutter_core::elevate::service_copy_path();
 
@@ -124,18 +118,14 @@ pub fn ensure_service_running_with_exe(
     match initial_code {
         status_code::RUNNING => {
             let copy_ok = find_stutter_core::elevate::service_copy_matches(&exe);
+            // verify_service_running 已校验 SCM 注册、真实 PID、SYSTEM 身份、进程创建时间与 instance_id/startup_seq>=2 心跳。
+            // DB 不存在、DB 读取失败或缺少本实例心跳都会返回 Err，绝不算 AlreadyRunning。
             let run_ok = find_stutter_core::service_check::verify_service_running(&copy, &db_path).is_ok();
-            if !copy_ok || !run_ok {
-                log::warn!("SCM 标记 Running 但副本/注册路径/运行身份校验不一致，触发 UAC 升级重装");
-                return install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref());
-            }
-            match read_heartbeat_status(&db_path) {
-                HeartbeatStatus::Present => AutoStartResult::AlreadyRunning,
-                HeartbeatStatus::Missing => {
-                    log::warn!("SCM 标记 Running 但数据库缺少心跳，触发 UAC 升级迁移");
-                    install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref())
-                }
-                HeartbeatStatus::NoDb | HeartbeatStatus::DbError => AutoStartResult::AlreadyRunning,
+            if copy_ok && run_ok {
+                AutoStartResult::AlreadyRunning
+            } else {
+                log::warn!("SCM 标记 Running 但副本/运行身份/本实例心跳校验未通过，触发 UAC 升级重装");
+                install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref())
             }
         }
         status_code::NOT_FOUND => install_and_start_via_elevation(&exe, &db_path, owner_sid.as_deref()),
@@ -153,23 +143,19 @@ pub fn ensure_service_running_with_exe(
     }
 }
 
-#[derive(Debug)]
-enum HeartbeatStatus {
-    Present,
-    Missing,
-    NoDb,
-    DbError,
-}
-
-fn verify_after_elevation(exe: &Path, db_path: &Path, success: AutoStartResult, label: &str) -> AutoStartResult {
-    std::thread::sleep(POST_START_POLL);
-    match run_service_cmd(exe, &["service-status"]) {
-        Ok(0) => match verify_service_real_state(db_path) {
-            Ok(()) => success,
-            Err(e) => AutoStartResult::StartFailed(format!("{label} 后{e}")),
-        },
-        Ok(c) => AutoStartResult::StartFailed(format!("{label} 后 status 仍非 0 (code={c})")),
-        Err(e) => AutoStartResult::StartFailed(format!("{label} 后 status 失败: {e}")),
+fn verify_after_elevation(_exe: &Path, db_path: &Path, success: AutoStartResult, label: &str) -> AutoStartResult {
+    std::thread::sleep(Duration::from_millis(500));
+    let deadline = std::time::Instant::now() + POST_START_VERIFY_TIMEOUT;
+    loop {
+        match verify_service_real_state(db_path) {
+            Ok(()) => return success,
+            Err(e) => {
+                if std::time::Instant::now() >= deadline {
+                    return AutoStartResult::StartFailed(format!("{label} 后运行实例未通过真实校验: {e}"));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -178,16 +164,15 @@ fn elevation_failure(outcome: ElevateOutcome, denied: AutoStartResult, label: &s
         ElevateOutcome::Ok(code) => AutoStartResult::StartFailed(format!("{label} 退出码非 0: {code}")),
         ElevateOutcome::UacDenied => denied,
         ElevateOutcome::ShellFailed(c) => AutoStartResult::StartFailed(format!("提权 ShellExecuteExW 失败 (code={c})")),
-        ElevateOutcome::Timeout => AutoStartResult::StartFailed(format!("{label} 超时未退出（SCM 或迁移卡住）")),
+        ElevateOutcome::Timeout => AutoStartResult::StartFailed(format!("{label} 超时未退出（SCM 或服务校验卡住）")),
         ElevateOutcome::Unsupported => AutoStartResult::StartFailed("当前 OS 不支持 UAC 提权".into()),
         ElevateOutcome::Os(e) => AutoStartResult::StartFailed(format!("提权 OS 错误: {e}")),
     }
 }
 
 fn install_and_start_via_elevation(exe: &Path, db_path: &Path, owner_sid: Option<&str>) -> AutoStartResult {
-    log::info!("请求 UAC 提权执行 service-install-start（含旧库迁移与运行校验）");
-    let db_arg = resolve_service_db_path(exe, db_path).to_string_lossy().into_owned();
-    let args = elevated_service_args("service-install-start", &db_arg, owner_sid);
+    log::info!("请求 UAC 提权执行 service-install-start（固定库安装与运行校验）");
+    let args = elevated_service_args("service-install-start", owner_sid);
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let outcome = elevate::spawn_elevated_and_wait(exe, &refs, ELEVATE_TIMEOUT);
     log::info!("install-start 提权结果: {}", outcome.message());
@@ -197,44 +182,9 @@ fn install_and_start_via_elevation(exe: &Path, db_path: &Path, owner_sid: Option
     elevation_failure(outcome, AutoStartResult::NotRegistered, "install-start")
 }
 
-fn read_heartbeat_status(db_path: &Path) -> HeartbeatStatus {
-    use rusqlite::OpenFlags;
-    if !db_path.exists() {
-        return HeartbeatStatus::NoDb;
-    }
-    let conn = match rusqlite::Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
-        Ok(c) => c,
-        Err(_e) => return HeartbeatStatus::DbError,
-    };
-    let count: Result<i64, _> = conn.query_row(
-        "SELECT COUNT(*) FROM service_heartbeat",
-        [],
-        |r| r.get(0),
-    );
-    match count {
-        Ok(n) if n > 0 => HeartbeatStatus::Present,
-        Ok(_) => HeartbeatStatus::Missing,
-        Err(e) => {
-            if e.to_string().contains("no such table") {
-                HeartbeatStatus::Missing
-            } else {
-                HeartbeatStatus::DbError
-            }
-        }
-    }
-}
-
 fn start_via_elevation(exe: &Path, db_path: &Path) -> AutoStartResult {
     log::info!("service 已注册但未运行，请求 UAC 提权以执行 start");
-    let db_arg = resolve_service_db_path(exe, db_path).to_string_lossy().into_owned();
-    let outcome = elevate::spawn_elevated_and_wait(
-        exe,
-        &["service-start", "--db", &db_arg],
-        ELEVATE_TIMEOUT,
-    );
+    let outcome = elevate::spawn_elevated_and_wait(exe, &["service-start"], ELEVATE_TIMEOUT);
     log::info!("start 提权结果: {}", outcome.message());
     if matches!(outcome, ElevateOutcome::Ok(0)) {
         return verify_after_elevation(exe, db_path, AutoStartResult::Started, "start");
@@ -385,17 +335,11 @@ fn stop_service_via_elevation_with_exe(exe: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    // 安全边界：auto_start 传给服务安装/启动命令的 --db 不会保留相对路径，并锚定到受保护的 ProgramData 目录
+    // C28：提权安装子命令不再携带自定义 --db 参数，owner SID 正常透传
     #[test]
-    fn c28_resolve_service_db_path_absolutizes_relative_db_to_exe_dir() {
-        let exe = std::env::temp_dir()
-            .join("find_stutter_auto_start_dir")
-            .join("find-stutter.exe");
-        let resolved = resolve_service_db_path(&exe, Path::new("stutter.db"));
-        assert!(resolved.is_absolute());
-        assert_eq!(resolved, find_stutter_core::security::default_db_path());
-
-        let explicit = std::env::temp_dir().join("custom_dir").join("my.db");
-        assert_eq!(resolve_service_db_path(&exe, &explicit), explicit);
+    fn c28_elevated_install_args_do_not_override_service_db() {
+        let args = elevated_service_args("service-install-start", Some("S-1-5-21-1-2-3-4"));
+        assert_eq!(args, vec!["service-install-start", "--owner-sid", "S-1-5-21-1-2-3-4"]);
+        assert!(!args.contains(&"--db".to_string()));
     }
 }
