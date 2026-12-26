@@ -1468,6 +1468,31 @@ mod tests {
                         top_fit >= min_top,
                         "top peek fit too low: layout={peek_layout} mode={mode:?} combo=({cpu},{mem},{net},{traffic}) fit={top_fit}"
                     );
+                    // C26 / C36: 实时数值大幅跳动时，顶边半露条 fit 必须恒定，避免字号与相邻槽位抖动
+                    let saved_bytes = state.today_net_bytes;
+                    let saved_summary = state.last_summary.clone();
+                    state.today_net_bytes = (0, 0);
+                    state.last_summary = Some(LatestSampleSummary {
+                        timestamp: String::new(),
+                        cpu_usage_percent: 1.0,
+                        mem_usage_percent: 9.0,
+                        mem_available_mb: 8192,
+                        net_sent_bps: 0,
+                        net_recv_bps: 12,
+                        disk_read_bps: 0,
+                        disk_write_bps: 0,
+                        gpu_usage_percent: None,
+                        cpu_temp_celsius: None,
+                    });
+                    apply_metrics(&ui, &mut state);
+                    let top_fit_low = ui.get_peek_top_fit();
+                    assert_eq!(
+                        top_fit_low, top_fit,
+                        "top peek fit changed on value update: layout={peek_layout} mode={mode:?} combo=({cpu},{mem},{net},{traffic}) {top_fit} != {top_fit_low}"
+                    );
+                    state.today_net_bytes = saved_bytes;
+                    state.last_summary = saved_summary;
+                    apply_metrics(&ui, &mut state);
 
                     ui.set_autohide_dock_edge(3);
                     let side_fit = ui.get_peek_side_fit();
