@@ -24,6 +24,7 @@ if (-not (Test-Path -LiteralPath $ExePath)) { throw "找不到待测 exe: $ExePa
 $exeDir = Split-Path -Parent $ExePath
 $serviceCopy = Join-Path $env:ProgramFiles 'FindStutter\bin\find-stutter-service.exe'
 $programDataRoot = Join-Path $env:ProgramData 'FindStutter'
+$diagLog = Join-Path (Split-Path -Parent $serviceCopy) 'find-stutter-service.diag.log'
 $dbOwner = Join-Path $programDataRoot 'ci-owner\stutter.db'
 $dbPipe = Join-Path $programDataRoot 'ci-pipe\stutter.db'
 $dbMigrate = Join-Path $programDataRoot 'ci-migrate\stutter.db'
@@ -63,6 +64,21 @@ function Get-Python {
     $cmd = Get-Command py -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source + ' -3' }
     throw '找不到 Python（需要用于创建/校验 SQLite 测试库）'
+}
+
+function Show-Install-Diagnostics {
+    if (Test-Path -LiteralPath $diagLog) {
+        Write-Host '--- find-stutter-service.diag.log ---'
+        Get-Content -LiteralPath $diagLog -Tail 60 | ForEach-Object { Write-Host $_ }
+    } else {
+        Write-Host '--- 诊断日志不存在 ---'
+    }
+    if (Test-Path -LiteralPath $programDataRoot) {
+        Write-Host '--- ProgramData 目录 ---'
+        Get-ChildItem -LiteralPath $programDataRoot -Force -Recurse -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | ForEach-Object { Write-Host $_ }
+    }
+    $s = Get-Service -Name FindStutter -ErrorAction SilentlyContinue
+    if ($s) { Write-Host ('service state: ' + $s.Status) }
 }
 
 function Invoke-Python([string]$python, [string]$code) {
@@ -188,7 +204,9 @@ try {
     $dbOwnerDir = Split-Path -Parent $dbOwner
     Remove-Item $dbOwnerDir -Recurse -Force -ErrorAction SilentlyContinue
     & $ExePath service-install-start --db $dbOwner --owner-sid $ownerSid 2>&1 | ForEach-Object { Write-Host $_ }
-    Assert-True ($LASTEXITCODE -eq 0) "service-install-start 失败 (exit=$LASTEXITCODE)"
+    $installExit = $LASTEXITCODE
+    if ($installExit -ne 0) { Show-Install-Diagnostics }
+    Assert-True ($installExit -eq 0) "service-install-start 失败 (exit=$installExit)"
     & $ExePath service-status *> $null
     Assert-True ($LASTEXITCODE -eq 0) 'service-status 应返回 0（Running）'
     $svc = Get-CimInstance Win32_Service -Filter "Name='FindStutter'"
@@ -227,7 +245,9 @@ try {
     $dbPipeDir = Split-Path -Parent $dbPipe
     Remove-Item $dbPipeDir -Recurse -Force -ErrorAction SilentlyContinue
     & $ExePath service-install-start --db $dbPipe 2>&1 | ForEach-Object { Write-Host $_ }
-    Assert-True ($LASTEXITCODE -eq 0) "场景 2 service-install-start 失败 (exit=$LASTEXITCODE)"
+    $installExit = $LASTEXITCODE
+    if ($installExit -ne 0) { Show-Install-Diagnostics }
+    Assert-True ($installExit -eq 0) "场景 2 service-install-start 失败 (exit=$installExit)"
     $pipeLeaf = $null
     $deadline = (Get-Date).AddSeconds(20)
     while (-not $pipeLeaf -and (Get-Date) -lt $deadline) {
@@ -256,7 +276,9 @@ try {
     if (Test-Path -LiteralPath $legacyPath) { Remove-Item -LiteralPath $legacyPath -Force }
     $null = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$legacyPath'); c.execute('CREATE TABLE legacy_sentinel(id INTEGER PRIMARY KEY, note TEXT)'); c.executemany('INSERT INTO legacy_sentinel(note) VALUES(?)', [('a',),('b',),('c',)]); c.commit(); c.close()"
     & $ExePath service-install-start --db $dbMigrate 2>&1 | ForEach-Object { Write-Host $_ }
-    Assert-True ($LASTEXITCODE -eq 0) "场景 3 迁移安装失败 (exit=$LASTEXITCODE)"
+    $installExit = $LASTEXITCODE
+    if ($installExit -ne 0) { Show-Install-Diagnostics }
+    Assert-True ($installExit -eq 0) "场景 3 迁移安装失败 (exit=$installExit)"
     Assert-True (Test-Path -LiteralPath $dbMigrate) '迁移后目标数据库不存在'
     Assert-True (-not (Test-Path -LiteralPath $legacyPath)) '迁移成功后旧位置数据库应被清理'
     $migTarget = Invoke-Python $python "import sqlite3; c=sqlite3.connect(r'$dbMigrate'); print(c.execute('SELECT COUNT(*) FROM legacy_sentinel').fetchone()[0])"

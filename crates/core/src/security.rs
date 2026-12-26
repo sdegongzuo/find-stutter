@@ -1053,16 +1053,20 @@ mod tests {
         );
 
         let dir_acl = dacl_sddl_string(&dir).unwrap();
+        let has_owner = |sddl: &str| {
+            sddl.contains(&expected_sid)
+                || (expected_sid.ends_with("-500") && sddl.contains(";;;LA)"))
+        };
         assert!(dir_acl.contains("SY"), "{dir_acl}");
         assert!(dir_acl.contains("BA"), "{dir_acl}");
-        assert!(dir_acl.contains(&expected_sid), "{dir_acl}");
+        assert!(has_owner(&dir_acl), "{dir_acl}");
         assert!(!dir_acl.contains(";;;BU"), "不得再授权整个 Users 组: {dir_acl}");
         assert!(!dir_acl.contains("S-1-5-32-545"), "{dir_acl}");
 
         for path in [&db, &sidecar] {
             let file_acl = dacl_sddl_string(path).unwrap();
             assert!(file_acl.contains("SY") && file_acl.contains("BA"), "{file_acl}");
-            assert!(file_acl.contains(&expected_sid), "{file_acl}");
+            assert!(has_owner(&file_acl), "{file_acl}");
             assert!(!file_acl.contains(";;;BU"), "{file_acl}");
             assert!(!file_acl.contains("S-1-5-32-545"), "{file_acl}");
         }
@@ -1077,7 +1081,7 @@ mod tests {
         let prefs = dir.join("service_prefs.json");
         let prefs_acl = dacl_sddl_string(&prefs).unwrap();
         assert!(prefs_acl.contains("SY") && prefs_acl.contains("BA"), "{prefs_acl}");
-        assert!(prefs_acl.contains(&expected_sid), "{prefs_acl}");
+        assert!(has_owner(&prefs_acl), "{prefs_acl}");
         assert!(!prefs_acl.contains(";;;BU"), "{prefs_acl}");
         write_service_data_file(&db, "service_prefs.json", b"{\"ok\":1}").unwrap();
         assert_eq!(std::fs::read(&prefs).unwrap(), b"{\"ok\":1}");
