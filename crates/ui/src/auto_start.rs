@@ -462,7 +462,7 @@ fn stop_service_via_elevation_with_exe(exe: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    // C28: auto_start 传给服务安装/启动命令的 --db 不会保留相对路径 "stutter.db"
+    // 安全边界：auto_start 传给服务安装/启动命令的 --db 不会保留相对路径，并锚定到受保护的 ProgramData 目录
     #[test]
     fn c28_resolve_service_db_path_absolutizes_relative_db_to_exe_dir() {
         let exe = std::env::temp_dir()
@@ -470,7 +470,7 @@ mod tests {
             .join("find-stutter.exe");
         let resolved = resolve_service_db_path(&exe, Path::new("stutter.db"));
         assert!(resolved.is_absolute());
-        assert_eq!(resolved, exe.parent().unwrap().join("stutter.db"));
+        assert_eq!(resolved, find_stutter_core::security::default_db_path());
 
         let explicit = std::env::temp_dir().join("custom_dir").join("my.db");
         assert_eq!(resolve_service_db_path(&exe, &explicit), explicit);

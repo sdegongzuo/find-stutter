@@ -17,6 +17,16 @@ pub struct MonitorSettingsState {
     pub full_exit_busy: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PrivacySettingsState {
+    pub record_window_titles: bool,
+    pub usage_context_enabled: bool,
+    pub privacy_mode: bool,
+    pub usage_retention_days: i32,
+    pub export_redact: bool,
+    pub privacy_status_text: String,
+}
+
 pub struct SettingsWindow {
     ui: crate::Settings,
     on_closed: crate::CloseCallback,
@@ -150,6 +160,30 @@ impl SettingsWindow {
         self.ui.on_clean_mode_toggled(cb);
     }
 
+    pub fn on_record_window_titles_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_record_window_titles_toggled(cb);
+    }
+
+    pub fn on_usage_context_enabled_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_usage_context_enabled_toggled(cb);
+    }
+
+    pub fn on_privacy_mode_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_privacy_mode_toggled(cb);
+    }
+
+    pub fn on_usage_retention_picked(&self, cb: impl Fn(i32) + 'static) {
+        self.ui.on_usage_retention_picked(cb);
+    }
+
+    pub fn on_clear_usage_requested(&self, cb: impl Fn() + 'static) {
+        self.ui.on_clear_usage_requested(cb);
+    }
+
+    pub fn on_export_redact_toggled(&self, cb: impl Fn(bool) + 'static) {
+        self.ui.on_export_redact_toggled(cb);
+    }
+
     pub fn on_quit_with_service_requested(&self, cb: impl Fn() + 'static) {
         self.ui.on_quit_with_service_requested(cb);
     }
@@ -158,8 +192,17 @@ impl SettingsWindow {
         sync_monitor_state(&self.ui, monitor);
     }
 
+    pub fn sync_privacy(&self, privacy: &PrivacySettingsState) {
+        sync_privacy_state(&self.ui, privacy);
+    }
+
+    pub fn set_privacy_status(&self, text: &str) {
+        self.ui.set_privacy_status_text(SharedString::from(text));
+    }
+
     // C32, C33: 允许从卡顿分析页直接跳转到「设置 → 监控」页签
     pub const PAGE_MONITOR: i32 = 2;
+    pub const PAGE_PRIVACY: i32 = 3;
 
     pub fn select_page(&self, page: i32) {
         self.ui.set_page(page);
@@ -207,6 +250,15 @@ pub fn sync_monitor_state(ui: &crate::Settings, monitor: &MonitorSettingsState) 
     ui.set_show_event_badge(monitor.show_event_badge);
     ui.set_clean_mode_active(monitor.clean_mode_active);
     ui.set_full_exit_busy(monitor.full_exit_busy);
+}
+
+pub fn sync_privacy_state(ui: &crate::Settings, privacy: &PrivacySettingsState) {
+    ui.set_record_window_titles(privacy.record_window_titles);
+    ui.set_usage_context_enabled(privacy.usage_context_enabled);
+    ui.set_privacy_mode(privacy.privacy_mode);
+    ui.set_usage_retention_days(privacy.usage_retention_days);
+    ui.set_export_redact(privacy.export_redact);
+    ui.set_privacy_status_text(SharedString::from(privacy.privacy_status_text.as_str()));
 }
 
 fn index_of(ui: &crate::Settings, id: &str) -> Option<i32> {
@@ -290,7 +342,7 @@ mod tests {
         }));
 
         let ui = crate::Settings::new().expect("Settings 实例化失败");
-        ui.set_version_text(slint::SharedString::from("find-stutter v0.3.0"));
+        ui.set_version_text(slint::SharedString::from("find-stutter v0.4.0"));
         ui.set_themes(slint::ModelRc::new(slint::VecModel::from(Vec::<crate::ThemeOption>::new())));
         // C27, C32, C33: 同步校验监控/纯净模式页（page=2）属性注入与渲染无异常
         let monitor = super::MonitorSettingsState {
@@ -307,12 +359,33 @@ mod tests {
         assert!(ui.get_probe_ac_only());
         assert_eq!(ui.get_probe_status_level(), 0);
         assert!(ui.get_show_event_badge());
+        // 隐私页：同步默认关闭的采集开关与保留期限，并验证隐私页可渲染
+        let privacy = super::PrivacySettingsState {
+            record_window_titles: false,
+            usage_context_enabled: false,
+            privacy_mode: false,
+            usage_retention_days: 30,
+            export_redact: true,
+            privacy_status_text: "".into(),
+        };
+        super::sync_privacy_state(&ui, &privacy);
+        assert!(!ui.get_record_window_titles());
+        assert!(!ui.get_usage_context_enabled());
+        assert!(ui.get_export_redact());
+        assert_eq!(ui.get_usage_retention_days(), 30);
         ui.set_page(2);
         let _ = ui.show();
         sw_window.draw_if_needed(|renderer| {
             let mut buf = vec![slint::Rgb8Pixel::default(); 520 * 300];
             renderer.render(&mut buf, 520);
             assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "监控页渲染为空");
+        });
+        ui.set_page(3);
+        let _ = ui.show();
+        sw_window.draw_if_needed(|renderer| {
+            let mut buf = vec![slint::Rgb8Pixel::default(); 520 * 300];
+            renderer.render(&mut buf, 520);
+            assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "隐私页渲染为空");
         });
         ui.set_page(1); // 切到关于页，验证 AboutSlint 署名真的渲染出来
         let _ = ui.show(); // 无头平台下 show 允许失败，set_page 已触发重绘标记

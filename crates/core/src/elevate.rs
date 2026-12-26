@@ -258,7 +258,9 @@ pub fn refresh_service_copy() -> anyhow::Result<()> {
     check_service_path(&tmp)?;
     let mut output = fs::File::create_new(&tmp)?;
     let result = (|| -> anyhow::Result<()> {
-        let mut input = fs::File::open(std::env::current_exe()?)?;
+        let source = std::env::current_exe()?;
+        let expected_hash = crate::security::sha256_file(&source)?;
+        let mut input = fs::File::open(&source)?;
         std::io::copy(&mut input, &mut output)?;
         output.set_modified(input.metadata()?.modified()?)?;
         output.sync_all()?;
@@ -270,6 +272,10 @@ pub fn refresh_service_copy() -> anyhow::Result<()> {
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )?;
         }
+        anyhow::ensure!(
+            crate::security::sha256_file(&dst)? == expected_hash,
+            "服务副本内容校验失败"
+        );
         Ok(())
     })();
     if result.is_err() {
@@ -279,12 +285,14 @@ pub fn refresh_service_copy() -> anyhow::Result<()> {
 }
 
 pub fn service_copy_matches(exe: &std::path::Path) -> bool {
-    std::fs::metadata(exe)
-        .and_then(|src| {
-            let dst = std::fs::metadata(service_copy_path())?;
-            Ok(src.len() == dst.len() && src.modified()? == dst.modified()?)
-        })
-        .unwrap_or(false)
+    let dst = service_copy_path();
+    match (
+        crate::security::sha256_file(exe),
+        crate::security::sha256_file(&dst),
+    ) {
+        (Ok(src), Ok(dst)) => src == dst,
+        _ => false,
+    }
 }
 fn check_service_path(path: &std::path::Path) -> anyhow::Result<()> {
     use std::fs;

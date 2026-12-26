@@ -1307,37 +1307,22 @@ impl Config {
 
     // C28: 把默认 stutter.db 解析到主程序所在目录（不可用时退回 cwd）
     pub fn resolve_default_db_path_for_exe(
-        exe_path: Option<&std::path::Path>,
-        fallback_cwd: Option<&std::path::Path>,
+        _exe_path: Option<&std::path::Path>,
+        _fallback_cwd: Option<&std::path::Path>,
     ) -> std::path::PathBuf {
-        Self::resolve_db_path_for_exe(std::path::Path::new("stutter.db"), exe_path, fallback_cwd)
+        crate::security::default_db_path()
     }
 
-    // C28: 将相对 db_path 锚定到主程序所在目录（仅当无法获取主程序路径时退回 cwd），绝对路径保持不变
+    // 安全边界：相对 db_path 一律锚定到受保护的 ProgramData 目录，绝对路径保持不变（服务启动时再校验 ACL/所有者）
     pub fn resolve_db_path_for_exe(
         db_path: &std::path::Path,
-        exe_path: Option<&std::path::Path>,
-        fallback_cwd: Option<&std::path::Path>,
+        _exe_path: Option<&std::path::Path>,
+        _fallback_cwd: Option<&std::path::Path>,
     ) -> std::path::PathBuf {
         if db_path.is_absolute() {
             return db_path.to_path_buf();
         }
-        if let Some(dir) = exe_path
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            if dir.is_absolute() {
-                return dir.join(db_path);
-            }
-            if let Some(cwd) = fallback_cwd {
-                return cwd.join(dir).join(db_path);
-            }
-            return dir.join(db_path);
-        }
-        match fallback_cwd {
-            Some(cwd) => cwd.join(db_path),
-            None => db_path.to_path_buf(),
-        }
+        crate::security::program_data_dir().join(db_path)
     }
 
     // C28: 显式传入 exe/cwd 的加载与回退入口，供服务侧与单元测试复用
@@ -1430,15 +1415,8 @@ impl Config {
         let mut config: Config = toml::from_str(content)?;
         let p = std::path::Path::new(&config.storage.db_path);
         if p.is_relative() {
-            let base_abs = if base.is_absolute() {
-                base.to_path_buf()
-            } else {
-                cwd.map(|c| c.to_path_buf())
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join(base)
-            };
-            let abs = base_abs.join(p);
+            let _ = (base, cwd);
+            let abs = crate::security::program_data_dir().join(p);
             config.storage.db_path = abs.to_string_lossy().to_string();
             log::info!("db_path 解析为绝对路径: {}", config.storage.db_path);
         }
@@ -1469,7 +1447,7 @@ mod config_path_tests {
         dir
     }
 
-    // C28: 无 config.toml 时默认 db_path 必须解析为基于 exe 目录的绝对路径，不受当前工作目录影响
+    // 安全边界：无 config.toml 时默认 db_path 必须锚定到受保护的 ProgramData 目录，不受 exe 位置与 cwd 影响
     #[test]
     fn c28_missing_config_anchors_default_db_to_exe_dir() {
         let root = temp_test_dir("no_cfg");
@@ -1480,18 +1458,18 @@ mod config_path_tests {
         let exe = exe_dir.join("find-stutter.exe");
 
         let cfg = Config::load_or_default_with("config.toml", Some(&exe), Some(&other_cwd));
-        let expected = exe_dir.join("stutter.db");
+        let expected = crate::security::default_db_path();
         assert_eq!(std::path::PathBuf::from(&cfg.storage.db_path), expected);
         assert!(std::path::Path::new(&cfg.storage.db_path).is_absolute());
 
-        // 无法获取 exe 路径时才退回 cwd/stutter.db
+        // 无法获取 exe 路径时同样锚定到受保护目录
         let fallback = Config::resolve_default_db_path_for_exe(None, Some(&other_cwd));
-        assert_eq!(fallback, other_cwd.join("stutter.db"));
+        assert_eq!(fallback, crate::security::default_db_path());
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // C28: 存在 config.toml 时保持按 config.toml 所在目录解析（含开发期从 exe 上级目录找到仓库 config.toml）
+    // 安全边界：存在 config.toml 时相对 db_path 也解析到受保护的 ProgramData 目录
     #[test]
     fn c28_existing_config_resolves_db_relative_to_config_dir() {
         let root = temp_test_dir("with_cfg");
@@ -1510,7 +1488,7 @@ mod config_path_tests {
         let loaded = Config::load_or_default_with("config.toml", Some(&exe), Some(&other_cwd));
         assert_eq!(
             std::path::PathBuf::from(&loaded.storage.db_path),
-            root.join("data/custom.db")
+            crate::security::program_data_dir().join("data/custom.db")
         );
 
         let _ = std::fs::remove_dir_all(&root);

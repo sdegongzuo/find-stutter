@@ -385,6 +385,19 @@ struct Preferences {
     stutter_probe_enabled: bool,
     #[serde(default = "default_true")]
     stutter_probe_ac_only: bool,
+    // 隐私开关：默认不记录完整窗口标题、默认不采集使用场景
+    #[serde(default)]
+    record_window_titles: bool,
+    #[serde(default)]
+    usage_context_enabled: bool,
+    #[serde(default)]
+    usage_context_consent: bool,
+    #[serde(default)]
+    privacy_mode: bool,
+    #[serde(default = "default_usage_retention_days")]
+    usage_retention_days: u32,
+    #[serde(default = "default_true")]
+    export_redact: bool,
 }
 
 fn default_show_event_badge() -> bool {
@@ -395,6 +408,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_usage_retention_days() -> u32 {
+    30
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -402,6 +419,12 @@ impl Default for Preferences {
             show_event_badge: false,
             stutter_probe_enabled: true,
             stutter_probe_ac_only: true,
+            record_window_titles: false,
+            usage_context_enabled: false,
+            usage_context_consent: false,
+            privacy_mode: false,
+            usage_retention_days: 30,
+            export_redact: true,
         }
     }
 }
@@ -479,6 +502,52 @@ pub fn save_stutter_probe_prefs(probe: find_stutter_core::power::ProbePrefs) -> 
     let mut prefs = read_preferences();
     prefs.stutter_probe_enabled = probe.enabled;
     prefs.stutter_probe_ac_only = probe.ac_only;
+    write_preferences(&prefs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivacyPrefs {
+    pub record_window_titles: bool,
+    pub usage_context_enabled: bool,
+    pub usage_context_consent: bool,
+    pub privacy_mode: bool,
+    pub usage_retention_days: u32,
+    pub export_redact: bool,
+}
+
+impl Default for PrivacyPrefs {
+    fn default() -> Self {
+        Self {
+            record_window_titles: false,
+            usage_context_enabled: false,
+            usage_context_consent: false,
+            privacy_mode: false,
+            usage_retention_days: 30,
+            export_redact: true,
+        }
+    }
+}
+
+pub fn saved_privacy_prefs() -> PrivacyPrefs {
+    let prefs = read_preferences();
+    PrivacyPrefs {
+        record_window_titles: prefs.record_window_titles,
+        usage_context_enabled: prefs.usage_context_enabled,
+        usage_context_consent: prefs.usage_context_consent,
+        privacy_mode: prefs.privacy_mode,
+        usage_retention_days: prefs.usage_retention_days.clamp(1, 3650),
+        export_redact: prefs.export_redact,
+    }
+}
+
+pub fn save_privacy_prefs(privacy: PrivacyPrefs) -> bool {
+    let mut prefs = read_preferences();
+    prefs.record_window_titles = privacy.record_window_titles;
+    prefs.usage_context_enabled = privacy.usage_context_enabled;
+    prefs.usage_context_consent = privacy.usage_context_consent;
+    prefs.privacy_mode = privacy.privacy_mode;
+    prefs.usage_retention_days = privacy.usage_retention_days.clamp(1, 3650);
+    prefs.export_redact = privacy.export_redact;
     write_preferences(&prefs)
 }
 

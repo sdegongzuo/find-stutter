@@ -163,25 +163,42 @@ pub fn inspect(pid: u32, handles: bool, save: bool, db: Option<&str>) -> anyhow:
     let ts_ms = Utc::now().timestamp_millis();
     let mut snapshot_id = None;
     if save {
-        let conn = open_writable(db)?;
-        let row = find_stutter_core::resource_store::DeepSnapshotWrite {
-            track_key: None,
-            event_id: None,
-            instance_id: None,
-            pid,
-            created_at: None,
-            generation: None,
-            ts_ms,
-            phase: "manual".into(),
-            mem_breakdown_json: snap.memory.to_json_string(),
-            handle_types_json: snap.handles.as_ref().map(|row| row.to_json_string()),
-            gui_objects_json: snap.gui.to_json_string(),
-            hot_threads_json: find_stutter_core::win32::hot_threads_json_string(&snap.hot_threads),
-        };
-        match resource_store::apply_deep_snapshot(&conn, &row)? {
-            resource_store::DeepApply::Stored(id) => snapshot_id = Some(id),
-            resource_store::DeepApply::WaitingForEvent => {
-                anyhow::bail!("manual snapshot was not stored");
+        let db_path = db
+            .map(|s| s.to_string())
+            .unwrap_or_else(query::db_path_from_config);
+        // 受保护数据库只能由后台服务写入；先走服务数据管道，只有未被保护的本地开发库才允许直接写入
+        let via_service = find_stutter_core::service_data::send_data_request(
+            std::path::Path::new(&db_path),
+            &find_stutter_core::service_data::DataRequest::InspectManual { pid, handles },
+            1000,
+        );
+        match via_service {
+            Some(resp) if resp.ok => snapshot_id = resp.snapshot_id,
+            Some(resp) => anyhow::bail!("{}", resp.message),
+            None => {
+                let conn = open_writable(db).map_err(|err| {
+                    anyhow::anyhow!("无法连接后台服务，且没有数据库写权限：{err}")
+                })?;
+                let row = find_stutter_core::resource_store::DeepSnapshotWrite {
+                    track_key: None,
+                    event_id: None,
+                    instance_id: None,
+                    pid,
+                    created_at: None,
+                    generation: None,
+                    ts_ms,
+                    phase: "manual".into(),
+                    mem_breakdown_json: snap.memory.to_json_string(),
+                    handle_types_json: snap.handles.as_ref().map(|row| row.to_json_string()),
+                    gui_objects_json: snap.gui.to_json_string(),
+                    hot_threads_json: find_stutter_core::win32::hot_threads_json_string(&snap.hot_threads),
+                };
+                match resource_store::apply_deep_snapshot(&conn, &row)? {
+                    resource_store::DeepApply::Stored(id) => snapshot_id = Some(id),
+                    resource_store::DeepApply::WaitingForEvent => {
+                        anyhow::bail!("manual snapshot was not stored");
+                    }
+                }
             }
         }
     }
@@ -248,9 +265,15 @@ fn open_writable(db: Option<&str>) -> anyhow::Result<Connection> {
     let path = db
         .map(|s| s.to_string())
         .unwrap_or_else(query::db_path_from_config);
-    let conn = Connection::open(path)?;
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     conn.busy_timeout(std::time::Duration::from_secs(3))?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
     Ok(conn)
 }
 

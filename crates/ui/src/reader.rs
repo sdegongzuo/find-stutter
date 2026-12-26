@@ -276,10 +276,11 @@ impl DbReader {
             match Connection::open_with_flags(
                 &self.db_path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             ) {
                 Ok(c) => {
-                    let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
+                    let _ = c.busy_timeout(Duration::from_millis(800));
                     find_stutter_core::logger::tune_sqlite_memory(&c);
                     let columns = find_stutter_core::analytics::event_columns(&c);
                     *guard = Some(LiveConn {

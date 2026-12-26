@@ -25,6 +25,8 @@ pub mod compare;
 
 pub mod elevate;
 pub mod process_control;
+pub mod security;
+pub mod service_data;
 
 pub use types::*;
 pub use logger::Logger;

@@ -328,7 +328,7 @@ mod win {
         },
     }
 
-    fn build_fg_timeout(hwnd: HWND, pid: u32, via_hung_api: bool) -> FgProbeOutcome {
+    fn build_fg_timeout(hwnd: HWND, pid: u32, via_hung_api: bool, include_titles: bool) -> FgProbeOutcome {
         let proc_name = proc_name_for_pid(pid);
         if IGNORED_PROCS
             .iter()
@@ -340,12 +340,12 @@ mod win {
             hwnd: hwnd.0 as isize,
             pid,
             proc_name,
-            window_title: window_title(hwnd),
+            window_title: if include_titles { window_title(hwnd) } else { String::new() },
             via_hung_api,
         }
     }
 
-    fn probe_foreground(self_pid: u32, timeout_ms: u32) -> FgProbeOutcome {
+    fn probe_foreground(self_pid: u32, timeout_ms: u32, include_titles: bool) -> FgProbeOutcome {
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null()
@@ -379,7 +379,7 @@ mod win {
 
             if in_modal_ui {
                 return if IsHungAppWindow(hwnd).as_bool() {
-                    build_fg_timeout(hwnd, pid, true)
+                    build_fg_timeout(hwnd, pid, true, include_titles)
                 } else {
                     FgProbeOutcome::Responsive
                 };
@@ -414,7 +414,7 @@ mod win {
             if !hung {
                 return FgProbeOutcome::Responsive;
             }
-            build_fg_timeout(hwnd, pid, via_hung_api)
+            build_fg_timeout(hwnd, pid, via_hung_api, include_titles)
         }
     }
 
@@ -524,10 +524,20 @@ mod win {
         client.publish(init_ctrl, &DesktopActiveState::default(), &incidents);
         let mut last_published_ctrl = Some(init_ctrl);
         let gate = Arc::clone(controller.power_gate());
+        let mut titles_enabled = {
+            let p = crate::skin::saved_privacy_prefs();
+            p.record_window_titles && !p.privacy_mode
+        };
+        let mut last_title_pref_check = Instant::now();
 
         loop {
             let cur_ctrl = controller.control_flags();
             let should_run = gate.should_run_probe(controller.policy());
+            if last_title_pref_check.elapsed() >= Duration::from_secs(2) {
+                let p = crate::skin::saved_privacy_prefs();
+                titles_enabled = p.record_window_titles && !p.privacy_mode;
+                last_title_pref_check = Instant::now();
+            }
 
             if !should_run {
                 desktop_track = None;
@@ -645,7 +655,7 @@ mod win {
 
             if desktop_track.is_none() {
                 let t_before_fg = query_unbiased_interrupt_time_ms().unwrap_or(now_unbiased);
-                let outcome = probe_foreground(self_pid, fg_step_ms);
+                let outcome = probe_foreground(self_pid, fg_step_ms, titles_enabled);
                 if !gate.should_run_probe(controller.policy()) {
                     desktop_track = None;
                     fg_track = None;

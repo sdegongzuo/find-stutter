@@ -21,12 +21,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      # 供应链：所有第三方 Action 固定到 commit SHA，避免浮动标签被劫持
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       # edition 2024 需要 Rust >= 1.85。
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry
@@ -50,10 +51,32 @@ jobs:
 
       - name: 失败时上传日志
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-test-logs
           path: |
             target/**/*.log
             target/**/stdout*
           if-no-files-found: ignore
+
+  audit:
+    # 依赖安全门禁：Cargo.lock 中已知漏洞直接阻止合并
+    name: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  security-identity:
+    # Windows 双身份测试：管理员准备受保护目录与高权限进程，普通用户验证只读/不可替换/不可结束
+    name: security-identity
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: 普通用户与管理员双身份安全边界
+        shell: pwsh
+        run: ./scripts/ci/security-identity.ps1

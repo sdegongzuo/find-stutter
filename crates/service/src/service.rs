@@ -415,6 +415,15 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
         ));
         return Err(e);
     }
+    if let Err(e) = find_stutter_core::security::secure_service_db_path(std::path::Path::new(
+        &config.storage.db_path,
+    )) {
+        diag_log(&format!(
+            "run_foreground: refuse unprotected db path: {} ({e})",
+            config.storage.db_path
+        ));
+        return Err(e);
+    }
     let mut logger = match Logger::new(&config.storage) {
         Ok(l) => {
             diag_log(&format!("run_foreground: Logger created, db={}", config.storage.db_path));
@@ -432,22 +441,6 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     diag_log(&format!("run_foreground: StackSampler created, enabled={}", stack_sampler.enabled()));
     let worker_db = config.storage.db_path.clone();
 
-    // C3: 启动 LocalSystem 进程终止控制管道，使 UI 结束高权限进程免重复 UAC
-    let ctrl_stop = std::sync::Arc::new(AtomicBool::new(false));
-    #[cfg(windows)]
-    {
-        let stop_flag = ctrl_stop.clone();
-        let _ = std::thread::Builder::new()
-            .name("service-control-pipe".into())
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                find_stutter_core::process_control::serve_control_pipe(
-                    find_stutter_core::process_control::SERVICE_CONTROL_PIPE,
-                    None,
-                    stop_flag,
-                );
-            });
-    }
 
 
     let next_net_session = find_stutter_core::net_tracer::NetSession::with_id(logger.next_net_session_id());
@@ -466,6 +459,17 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     let mut latest_net_ts: i64 = 0;
     let mut live_shm =
         find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(&config.storage.db_path));
+    // 界面写入使用记录/偏好通过服务端数据管道落库，界面自身只读数据库
+    let data_pipe_stop = std::sync::Arc::new(AtomicBool::new(false));
+    {
+        let db = config.storage.db_path.clone();
+        let stop = data_pipe_stop.clone();
+        let _ = std::thread::Builder::new()
+            .name("service-data-pipe".into())
+            .spawn(move || {
+                find_stutter_core::service_data::serve_data_pipe(&db, stop);
+            });
+    }
     // C31, C32: 注册现代待机（S0）与插电/电池状态监听，确保待机零唤醒且电池模式自动停高频探针
     let (power_gate, _power_guard) = PowerGate::start_monitor();
     *active_power_gate_slot().lock().unwrap() = Some(Arc::clone(&power_gate));
@@ -894,6 +898,12 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
                 diag_log(&format!("run_foreground: tick={} write_sample failed: {}", count, e));
             }
         }
+        if live_shm.is_none() {
+            // 登录前无交互用户 SID 时暂不创建共享内存，登录后自动补建
+            live_shm = find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(
+                &config.storage.db_path,
+            ));
+        }
         if let Some(shm) = live_shm.as_mut() {
             let (ymd, u_sent, u_recv) = logger.unflushed_today_traffic();
             shm.publish(
@@ -948,7 +958,7 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     diag_log(&format!("run_foreground: exiting main loop, count={}", count));
     power_gate.stop();
     *active_power_gate_slot().lock().unwrap() = None;
-    ctrl_stop.store(true, Ordering::SeqCst);
+    data_pipe_stop.store(true, Ordering::SeqCst);
 
 
     if track_enabled {
@@ -1253,7 +1263,7 @@ mod tests {
         assert_eq!(filter_net_rows(1122, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
     }
 
-    // C28: SCM 服务在无 config.toml 且未带 --db 或带相对 --db 时，绝不落到相对路径/System32
+    // 安全边界：SCM 服务在无 config.toml 且未带 --db 或带相对 --db 时，绝不落到相对路径/System32，统一锚定到 ProgramData
     #[test]
     fn c28_resolve_scm_config_anchors_missing_and_relative_db_to_service_dir() {
         let svc_dir = std::env::temp_dir().join("find_stutter_scm_c28_copy");
@@ -1263,14 +1273,14 @@ mod tests {
         assert!(std::path::Path::new(&no_arg.storage.db_path).is_absolute());
         assert_eq!(
             std::path::PathBuf::from(&no_arg.storage.db_path),
-            svc_dir.join("stutter.db")
+            find_stutter_core::security::default_db_path()
         );
 
         let rel_arg = resolve_scm_config(Some("stutter.db"), Some(&svc_exe), Some(&svc_dir));
         assert!(std::path::Path::new(&rel_arg.storage.db_path).is_absolute());
         assert_eq!(
             std::path::PathBuf::from(&rel_arg.storage.db_path),
-            svc_dir.join("stutter.db")
+            find_stutter_core::security::default_db_path()
         );
 
         let abs_target = std::env::temp_dir().join("find_stutter_user_dir").join("stutter.db");

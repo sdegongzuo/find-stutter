@@ -1917,117 +1917,17 @@ fn can_inspect_subject(actors: Option<&Vec<Value>>, instance: Option<i64>) -> bo
 }
 
 fn inspect_live(db: &Path, event_id: i64, instance: Option<i64>) -> Result<(), String> {
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|err| format!("打不开记录：{err}"))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(800));
-    let _ = conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0;");
-    let detail = resource_store::event_detail_json(&conn, event_id).map_err(|err| format!("读异常失败：{err}"))?;
-    let actors = detail.get("actors").and_then(|item| item.as_array()).cloned().unwrap_or_default();
-    let actor = pick_subject(&actors, instance)?;
-    if flag(actor, "exited") {
-        return Err("主体进程已经退出，无法补采深层快照。".into());
-    }
-    let pid = actor.pointer("/identity/pid").and_then(|item| item.as_i64()).unwrap_or(0);
-    if pid <= 0 || pid > u32::MAX as i64 {
-        return Err("主体进程没有记下 PID，无法现场深查。".into());
-    }
-    let pid = pid as u32;
-    match process_state(pid) {
-        ProcState::Gone => return Err("主体进程已经退出，无法补采深层快照。".into()),
-        ProcState::Denied => return Err("没有权限读取这个进程，现场深查没有写入。".into()),
-        ProcState::Alive => {}
-    }
-    let snap = find_stutter_core::win32::collect_deep_snapshot(pid, true);
-    if let Some(err) = snapshot_failure(&snap) {
-        return Err(format!("现场深查没有采到可用数据：{err}"));
-    }
-    let instance_id = actor.pointer("/identity/instance_id").and_then(|item| item.as_i64());
-    let created = actor.pointer("/identity/created_at_100ns").and_then(|item| item.as_i64()).filter(|value| *value >= 0);
-    let generation = actor.pointer("/identity/generation").and_then(|item| item.as_i64()).filter(|value| *value >= 0);
-    let write = resource_store::DeepSnapshotWrite {
-        track_key: None,
-        event_id: Some(event_id),
-        instance_id,
-        pid,
-        created_at: created.map(|value| value as u64),
-        generation: generation.map(|value| value as u32),
-        ts_ms: chrono::Utc::now().timestamp_millis(),
-        phase: "inspect".into(),
-        mem_breakdown_json: snap.memory.to_json_string(),
-        handle_types_json: snap.handles.as_ref().map(|row| row.to_json_string()),
-        gui_objects_json: snap.gui.to_json_string(),
-        hot_threads_json: find_stutter_core::win32::hot_threads_json_string(&snap.hot_threads),
+    use find_stutter_core::service_data::{send_data_request, DataRequest};
+    // 普通权限界面不得直接写受保护数据库：现场深查交由后台服务校验进程身份后代写
+    let req = DataRequest::InspectLive {
+        event_id,
+        instance_id: instance,
     };
-    match resource_store::apply_deep_snapshot(&conn, &write).map_err(|err| format!("深层快照没有写入：{err}"))? {
-        resource_store::DeepApply::Stored(_) => Ok(()),
-        resource_store::DeepApply::WaitingForEvent => Err("异常记录还没落库，深层快照没有写入。".into()),
+    match send_data_request(db, &req, 1000) {
+        Some(resp) if resp.ok => Ok(()),
+        Some(resp) => Err(resp.message),
+        None => Err("无法连接后台服务，现场深查没有写入。".into()),
     }
-}
-
-fn pick_subject(actors: &[Value], instance: Option<i64>) -> Result<&Value, String> {
-    if let Some(id) = instance {
-        let Some(actor) = actors.iter().find(|actor| actor.pointer("/identity/instance_id").and_then(|item| item.as_i64()) == Some(id)) else {
-            return Err("没有找到选中的进程。".into());
-        };
-        if !flag(actor, "subject") {
-            return Err("现场深查只采样这次异常的主体进程。".into());
-        }
-        return Ok(actor);
-    }
-    let mut subjects = actors.iter().filter(|actor| flag(actor, "subject"));
-    let Some(first) = subjects.next() else {
-        return Err("这次异常没有记下主体进程，无法现场深查。".into());
-    };
-    if subjects.next().is_some() {
-        return Err("这次异常有多个主体。点下面某一行后再现场深查。".into());
-    }
-    Ok(first)
-}
-
-enum ProcState {
-    Alive,
-    Gone,
-    Denied,
-}
-
-fn process_state(pid: u32) -> ProcState {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    const STILL_ACTIVE: u32 = 259;
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => {
-            let mut code = 0u32;
-            let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
-            let _ = unsafe { CloseHandle(handle) };
-            if !ok {
-                ProcState::Denied
-            } else if code == STILL_ACTIVE {
-                ProcState::Alive
-            } else {
-                ProcState::Gone
-            }
-        }
-        Err(err) => {
-            let code = err.code().0 & 0xFFFF;
-            if code == 5 { ProcState::Denied } else { ProcState::Gone }
-        }
-    }
-}
-
-fn snapshot_failure(snap: &find_stutter_core::win32::DeepSnapshot) -> Option<String> {
-    let memory_ok = snap.memory.error.is_none();
-    let handles_ok = snap.handles.as_ref().is_some_and(|row| row.error.is_none() && !row.types.is_empty());
-    let gui_ok = snap.gui.error.is_none();
-    let threads_ok = !snap.hot_threads.is_empty();
-    if memory_ok || handles_ok || gui_ok || threads_ok {
-        return None;
-    }
-    snap.memory
-        .error
-        .clone()
-        .or_else(|| snap.handles.as_ref().and_then(|row| row.error.clone()))
-        .or_else(|| snap.gui.error.clone())
-        .or_else(|| Some("empty".into()))
 }
 
 fn open_read(path: &Path) -> anyhow::Result<Connection> {

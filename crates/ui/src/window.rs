@@ -1125,6 +1125,22 @@ pub fn show_error_dialog(title: &str, text: &str) {
     }
 }
 
+// 首次开启使用场景采集前的明确确认框：用户点「是」才视为同意采集范围
+pub fn confirm_dialog(title: &str, text: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_YESNO, MB_TOPMOST};
+    let w_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(w_text.as_ptr()),
+            PCWSTR(w_title.as_ptr()),
+            MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST,
+        ) == IDYES
+    }
+}
+
 // C27, C33: 悬浮窗右键菜单按「页面导航 / 纯净与显示 / 退出」三组分隔排布，去掉与纯净模式语义重叠的半暂停项
 pub fn show_context_menu(
     window: &Overlay,

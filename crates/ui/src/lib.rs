@@ -49,6 +49,7 @@ thread_local! {
     static UI_TRAY_DISPATCH: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
     static UI_POWER_SYNC: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
     static UI_FULL_EXIT_DONE: RefCell<Option<ExitCallback>> = RefCell::new(None);
+    static UI_PRIVACY_STATUS: RefCell<Option<slint::Weak<crate::Settings>>> = const { RefCell::new(None) };
 }
 
 fn dispatch_tray_on_ui_thread() {
@@ -72,6 +73,15 @@ fn finish_full_exit_on_ui_thread(res: Result<(), String>) {
     }
 }
 
+// 后台清除/清理线程完成后回到界面线程更新隐私页状态提示
+fn set_privacy_status_on_ui_thread(msg: String) {
+    UI_PRIVACY_STATUS.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+            ui.set_privacy_status_text(msg.into());
+        }
+    });
+}
+
 fn build_monitor_settings_state(
     probe_ctrl: &desktop_probe::DesktopProbeController,
     full_exit_busy: &AtomicBool,
@@ -85,6 +95,18 @@ fn build_monitor_settings_state(
         show_event_badge,
         clean_mode_active: probe_ctrl.is_clean_paused(),
         full_exit_busy: full_exit_busy.load(Ordering::Acquire),
+    }
+}
+
+fn build_privacy_settings_state(status: String) -> settings::PrivacySettingsState {
+    let prefs = skin::saved_privacy_prefs();
+    settings::PrivacySettingsState {
+        record_window_titles: prefs.record_window_titles,
+        usage_context_enabled: prefs.usage_context_enabled,
+        privacy_mode: prefs.privacy_mode,
+        usage_retention_days: prefs.usage_retention_days as i32,
+        export_redact: prefs.export_redact,
+        privacy_status_text: status,
     }
 }
 
@@ -127,20 +149,14 @@ pub fn run() -> anyhow::Result<()> {
     );
 
 
-    // C28: 无论是否存在 config.toml，db_path 都已是绝对路径；切工作目录到其所在目录以保证 ui_preferences.json 等状态文件留在主程序同级目录
-    if let Some(dir) = std::path::Path::new(&config.storage.db_path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        let same = std::env::current_dir()
-            .map(|c| c == dir)
-            .unwrap_or(false);
-        if !same {
-            match std::env::set_current_dir(dir) {
-                Ok(()) => log::info!("工作目录已切到数据目录: {}", dir.display()),
-                Err(e) => log::warn!("切换工作目录失败 ({}): {}", dir.display(), e),
-            }
-        }
+    // 数据库位于受保护的 ProgramData 目录（普通用户只读）；界面状态文件切到用户级状态目录
+    let state_dir = find_stutter_core::security::app_state_dir();
+    if let Err(e) = std::fs::create_dir_all(&state_dir) {
+        log::warn!("创建界面状态目录失败 ({}): {}", state_dir.display(), e);
+    }
+    match std::env::set_current_dir(&state_dir) {
+        Ok(()) => log::info!("工作目录已切到用户状态目录: {}", state_dir.display()),
+        Err(e) => log::warn!("切换工作目录失败 ({}): {}", state_dir.display(), e),
     }
 
 
@@ -526,6 +542,7 @@ pub fn run() -> anyhow::Result<()> {
         let toggle_clean_mode = Rc::clone(&toggle_clean_mode);
         let quit_with_service = Rc::clone(&quit_with_service);
         let sync_settings_monitor = Rc::clone(&sync_settings_monitor);
+        let db_path_for_privacy = std::path::PathBuf::from(&config.storage.db_path);
         // 当前主题由调用方带进来，避免在这里抢 OverlayState 的锁与调用方互相等待
         Rc::new(move |active: String| {
             let anchor_ui = anchor.upgrade();
@@ -537,11 +554,17 @@ pub fn run() -> anyhow::Result<()> {
             if let Some(window) = slot.as_ref() {
                 window.set_current(&active);
                 window.sync_monitor(&monitor);
+                window.sync_privacy(&build_privacy_settings_state(String::new()));
                 window.focus_with_anchor(anchor_win);
                 return;
             }
             match crate::settings::SettingsWindow::show(anchor_win, &active, &monitor) {
                 Ok(window) => {
+                    window.sync_privacy(&build_privacy_settings_state(String::new()));
+                    let privacy_weak = window.ui_weak();
+                    UI_PRIVACY_STATUS.with(|slot| {
+                        *slot.borrow_mut() = Some(privacy_weak.clone());
+                    });
                     let state_for_pick = state_holder.clone();
                     let weak_ui = anchor.clone();
                     let win_for_pick = window.ui_weak();
@@ -616,6 +639,111 @@ pub fn run() -> anyhow::Result<()> {
                     {
                         let quit_all = Rc::clone(&quit_with_service);
                         window.on_quit_with_service_requested(move || quit_all());
+                    }
+                    {
+                        window.on_record_window_titles_toggled(move |on| {
+                            let mut p = skin::saved_privacy_prefs();
+                            p.record_window_titles = on;
+                            if !skin::save_privacy_prefs(p) {
+                                log::warn!("保存窗口标题采集偏好失败");
+                            }
+                            log::info!("设置页：记录完整窗口标题 {}", if on { "开启" } else { "关闭" });
+                        });
+                    }
+                    {
+                        let settings_weak = privacy_weak.clone();
+                        window.on_usage_context_enabled_toggled(move |on| {
+                            let mut p = skin::saved_privacy_prefs();
+                            if on && !p.usage_context_consent {
+                                let confirmed = crate::window::confirm_dialog(
+                                    "开启使用场景采集",
+                                    "开启后将记录：\n• 前台程序的进程名与窗口标题（仅在「记录完整窗口标题」开启时保存标题）\n• 可见窗口所属程序与最小化状态\n• 活跃/空闲状态与停留时长\n\n记录只保存在本机受保护的数据库，不会上传；可随时关闭、清除使用记录或开启隐私模式。\n\n确定开启使用场景采集吗？",
+                                );
+                                if !confirmed {
+                                    if let Some(ui) = settings_weak.upgrade() {
+                                        ui.set_usage_context_enabled(false);
+                                    }
+                                    return;
+                                }
+                                p.usage_context_consent = true;
+                            }
+                            p.usage_context_enabled = on;
+                            if !skin::save_privacy_prefs(p) {
+                                log::warn!("保存使用场景采集偏好失败");
+                            }
+                            log::info!("设置页：使用场景采集 {}", if on { "开启" } else { "关闭" });
+                        });
+                    }
+                    {
+                        window.on_privacy_mode_toggled(move |on| {
+                            let mut p = skin::saved_privacy_prefs();
+                            p.privacy_mode = on;
+                            if !skin::save_privacy_prefs(p) {
+                                log::warn!("保存隐私模式偏好失败");
+                            }
+                            log::info!("设置页：隐私模式 {}", if on { "开启" } else { "关闭" });
+                        });
+                    }
+                    {
+                        let db = db_path_for_privacy.clone();
+                        window.on_usage_retention_picked(move |days| {
+                            let days = days.clamp(1, 3650) as u32;
+                            let mut p = skin::saved_privacy_prefs();
+                            p.usage_retention_days = days;
+                            if !skin::save_privacy_prefs(p) {
+                                log::warn!("保存使用场景保留期限失败");
+                            }
+                            let db = db.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("usage-purge".into())
+                                .spawn(move || {
+                                    let _ = find_stutter_core::service_data::send_data_request(
+                                        &db,
+                                        &find_stutter_core::service_data::DataRequest::PurgeUsage {
+                                            retention_days: days,
+                                        },
+                                        800,
+                                    );
+                                });
+                            log::info!("设置页：使用场景保留期限改为 {} 天", days);
+                        });
+                    }
+                    {
+                        let db = db_path_for_privacy.clone();
+                        let settings_weak = privacy_weak.clone();
+                        window.on_clear_usage_requested(move || {
+                            if let Some(ui) = settings_weak.upgrade() {
+                                ui.set_privacy_status_text("正在清除使用记录…".into());
+                            }
+                            let db = db.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("usage-clear".into())
+                                .spawn(move || {
+                                    let resp = find_stutter_core::service_data::send_data_request(
+                                        &db,
+                                        &find_stutter_core::service_data::DataRequest::ClearUsage,
+                                        800,
+                                    );
+                                    let msg = match resp {
+                                        Some(r) if r.ok => r.message,
+                                        Some(r) => format!("清除失败：{}", r.message),
+                                        None => "清除失败：无法连接后台服务".to_string(),
+                                    };
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        set_privacy_status_on_ui_thread(msg);
+                                    });
+                                });
+                        });
+                    }
+                    {
+                        window.on_export_redact_toggled(move |on| {
+                            let mut p = skin::saved_privacy_prefs();
+                            p.export_redact = on;
+                            if !skin::save_privacy_prefs(p) {
+                                log::warn!("保存导出脱敏偏好失败");
+                            }
+                            log::info!("设置页：导出脱敏 {}", if on { "开启" } else { "关闭" });
+                        });
                     }
                     log::info!("设置窗口已打开");
                     let window_arc = std::rc::Rc::new(window);
@@ -722,29 +850,6 @@ pub fn run() -> anyhow::Result<()> {
     )));
     let traffic_history_for_event = traffic_history.clone();
 
-    // C2: 旧库首次升级时在后台一次性回填每日流量汇总，打开历史流量时不再冷扫全部原始样本；
-    // 线程只做回填，结束后连接随之关闭，不在常驻悬浮窗里保留额外内存。
-    {
-        let db_path = config.storage.db_path.clone();
-        match std::thread::Builder::new()
-            .name("traffic-agg-init".into())
-            .spawn(move || {
-                let started = std::time::Instant::now();
-                match crate::analytics::open_report_writer(std::path::Path::new(&db_path)) {
-                    Ok(conn) => match find_stutter_core::logger::ensure_traffic_day_agg(&conn) {
-                        Ok(()) => log::info!(
-                            "每日流量汇总已就绪（{} ms）",
-                            started.elapsed().as_millis()
-                        ),
-                        Err(e) => log::warn!("每日流量汇总初始化失败：{e}"),
-                    },
-                    Err(e) => log::warn!("每日流量汇总：打开数据库失败：{e}"),
-                }
-            }) {
-            Ok(_) => {}
-            Err(e) => log::warn!("每日流量汇总初始化线程启动失败：{e}"),
-        }
-    }
 
     let open_process_for_res = open_process.clone();
     ui.on_resource_clicked(move |kind: slint::SharedString| {

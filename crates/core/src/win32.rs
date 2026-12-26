@@ -1432,14 +1432,14 @@ fn safe_token(raw: &str) -> Option<&str> {
 }
 
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VisiblePid {
     pub pid: u32,
     pub minimized: bool,
     pub title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsageContextSnapshot {
     pub ts_ms: i64,
     pub fg_pid: Option<u32>,
@@ -1481,7 +1481,7 @@ pub fn usage_context_should_record(
         || !next.closed_pids.is_empty()
 }
 
-pub fn sample_usage_context(prev_visible: &HashSet<u32>) -> UsageContextSnapshot {
+pub fn sample_usage_context(prev_visible: &HashSet<u32>, include_titles: bool) -> UsageContextSnapshot {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1490,14 +1490,20 @@ pub fn sample_usage_context(prev_visible: &HashSet<u32>) -> UsageContextSnapshot
 
     struct EnumGather {
         rows: Vec<(u32, bool, String)>,
+        include_titles: bool,
     }
 
     unsafe extern "system" fn gather_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             let ctx = &mut *(lparam.0 as *mut EnumGather);
             if IsWindowVisible(hwnd).as_bool() {
-                let title = window_title(hwnd);
-                if !title.is_empty() {
+                let include_titles = ctx.include_titles;
+                let title = if include_titles {
+                    window_title(hwnd)
+                } else {
+                    String::new()
+                };
+                if !include_titles || !title.is_empty() {
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
                     if pid != 0 {
@@ -1509,7 +1515,10 @@ pub fn sample_usage_context(prev_visible: &HashSet<u32>) -> UsageContextSnapshot
         }
     }
 
-    let mut ctx = EnumGather { rows: Vec::new() };
+    let mut ctx = EnumGather {
+        rows: Vec::new(),
+        include_titles,
+    };
     let _ = unsafe { EnumWindows(Some(gather_windows), LPARAM(&mut ctx as *mut EnumGather as isize)) };
     let mut by_pid: HashMap<u32, (bool, String)> = HashMap::new();
     for (pid, minimized, title) in ctx.rows {
@@ -1534,7 +1543,11 @@ pub fn sample_usage_context(prev_visible: &HashSet<u32>) -> UsageContextSnapshot
     } else {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-        let title = blank_to_none(window_title(fg));
+        let title = if include_titles {
+            blank_to_none(window_title(fg))
+        } else {
+            None
+        };
         let minimized = unsafe { IsIconic(fg) }.as_bool();
         let pid = (pid != 0).then_some(pid);
         if let Some(pid) = pid
@@ -2164,7 +2177,7 @@ mod context_and_deep_tests {
     fn c2_sample_usage_context_reports_closed_pid() {
         let mut prev = HashSet::new();
         prev.insert(u32::MAX);
-        let snap = sample_usage_context(&prev);
+        let snap = sample_usage_context(&prev, true);
         assert!(matches!(snap.interaction_state.as_str(), "active" | "idle_short" | "idle_away"));
         assert!(snap.closed_pids.contains(&u32::MAX));
         let mut pids: Vec<u32> = snap.visible.iter().map(|row| row.pid).collect();

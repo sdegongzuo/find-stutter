@@ -39,6 +39,11 @@ fn mb(pages: i64, page_size: i64) -> f64 {
 
 
 pub fn run(skip_vacuum: bool) -> anyhow::Result<()> {
+    // 受保护数据库只允许 SYSTEM/管理员写入：普通权限的查询/导出保持只读，维护需显式以管理员运行
+    anyhow::ensure!(
+        find_stutter_core::security::process_is_elevated(std::process::id()),
+        "维护命令需要管理员权限（受保护的数据库只允许后台服务和管理员写入），请以管理员身份运行"
+    );
     let config = Config::load_or_default("config.toml");
     let hot_days = config.storage.hot_retention_days as i64;
     let db_path = config.storage.db_path.clone();

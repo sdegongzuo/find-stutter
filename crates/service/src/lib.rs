@@ -118,7 +118,7 @@ pub(crate) fn build_scm_launch_args(
 mod tests {
     use super::*;
 
-    // C28: service-install / service-install-start 绝不会把相对 "stutter.db" 原样注册到 SCM
+    // 安全边界：service-install / service-install-start 绝不会把相对路径原样注册到 SCM，统一锚定到 ProgramData
     #[test]
     fn c28_build_scm_launch_args_never_passes_relative_db_path() {
         let exe_dir = std::env::temp_dir().join("find_stutter_svc_c28_portable");
@@ -131,7 +131,7 @@ mod tests {
         assert!(std::path::Path::new(&with_rel[2]).is_absolute());
         assert_eq!(
             std::path::PathBuf::from(&with_rel[2]),
-            exe_dir.join("stutter.db")
+            find_stutter_core::security::default_db_path()
         );
 
         let without_arg = build_scm_launch_args(None, Some(&exe), Some(&other_cwd));
@@ -140,7 +140,7 @@ mod tests {
         assert!(std::path::Path::new(&without_arg[2]).is_absolute());
         assert_eq!(
             std::path::PathBuf::from(&without_arg[2]),
-            exe_dir.join("stutter.db")
+            find_stutter_core::security::default_db_path()
         );
     }
 }

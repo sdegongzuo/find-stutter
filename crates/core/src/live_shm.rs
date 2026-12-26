@@ -141,7 +141,8 @@ mod platform {
     impl LiveShmWriter {
         pub fn create(db_path: &Path) -> Option<Self> {
             let size = std::mem::size_of::<LiveShmLayout>() as u32;
-            let sddl = wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)");
+            // 仅 SYSTEM、管理员与当前交互用户可读，不再向所有已认证用户开放
+            let sddl = wide(&crate::security::user_shm_sddl()?);
             let mut sd = PSECURITY_DESCRIPTOR::default();
             let sd_ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(

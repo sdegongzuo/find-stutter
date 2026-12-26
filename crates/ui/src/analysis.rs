@@ -1161,7 +1161,8 @@ fn export_current_range(db_path: &std::path::Path, range: &TimeRange) -> anyhow:
 
     let conn = analytics::open_readonly(db_path)?;
     analytics::ensure_indexes(&conn).ok();
-    let count = analytics::export_real_events_csv(&conn, range, &path)?;
+    let redact = crate::skin::saved_privacy_prefs().export_redact;
+    let count = analytics::export_real_events_csv_with_redaction(&conn, range, &path, redact)?;
     Ok((path.to_string_lossy().to_string(), count))
 }
 

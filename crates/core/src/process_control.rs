@@ -4,16 +4,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-// C3: LocalSystem 后台服务控制管道，供普通权限 UI 免重复 UAC 结束高权限进程
-pub const SERVICE_CONTROL_PIPE: &str = r"\\.\pipe\find-stutter-service-ctrl";
-
-// C3: 当后台服务不可用时，单次 UAC 拉起的会话级常驻提权助手标识参数
+// C3: 单次 UAC 拉起的会话级短生命周期提权助手标识参数（上限 15 分钟，随界面退出即失效）
 pub const ELEVATED_HELPER_ARG: &str = "--elevated-kill-helper";
+
+// C3: 提权助手授权有效期
+pub const HELPER_TTL: Duration = Duration::from_secs(15 * 60);
+// 管道单次读写超时：阻塞/异常客户端不得长期占用助手
+pub(crate) const PIPE_IO_TIMEOUT_MS: u32 = 3000;
+pub(crate) const PIPE_CONNECT_POLL_MS: u32 = 300;
+pub(crate) const PIPE_MAX_PAYLOAD: usize = 65536;
+
+// C3: 目标进程身份 = PID + 创建时间，防止 PID 复用后误结束新进程
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KillTarget {
+    pub pid: u32,
+    #[serde(default)]
+    pub created_at: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct KillRequest {
     #[serde(default)]
-    pub pids: Vec<u32>,
+    pub targets: Vec<KillTarget>,
     #[serde(default)]
     pub tree: bool,
     // C7: 支持通过同一提权控制通道一键重启指定 Windows 后台服务
@@ -55,7 +67,7 @@ enum SingleKillErr {
 }
 
 #[cfg(windows)]
-fn hresult_to_win32(hr: i32) -> u32 {
+pub(crate) fn hresult_to_win32(hr: i32) -> u32 {
     let u = hr as u32;
     if u >> 16 == 0x8007 {
         u & 0xFFFF
@@ -139,39 +151,57 @@ fn snapshot_parent_map() -> HashMap<u32, Vec<u32>> {
 }
 
 #[cfg(windows)]
-fn expand_targets(roots: &[u32], tree: bool) -> Vec<u32> {
+fn fill_target_created_at(targets: &mut [KillTarget]) {
+    for t in targets {
+        if t.created_at == 0 && t.pid > 0 {
+            t.created_at = crate::security::process_creation_time_ticks(t.pid).unwrap_or(0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn expand_targets(roots: &[KillTarget], tree: bool) -> Vec<KillTarget> {
     let mut seen: HashSet<u32> = HashSet::new();
-    let mut ordered: Vec<(u32, u32)> = Vec::new();
+    let mut ordered: Vec<(KillTarget, u32)> = Vec::new();
     if !tree {
-        for &pid in roots {
-            if pid > 0 && seen.insert(pid) {
-                ordered.push((pid, 0));
+        for &target in roots {
+            if target.pid > 0 && seen.insert(target.pid) {
+                ordered.push((target, 0));
             }
         }
-        return ordered.into_iter().map(|(pid, _)| pid).collect();
+        let mut out: Vec<KillTarget> = ordered.into_iter().map(|(t, _)| t).collect();
+        fill_target_created_at(&mut out);
+        return out;
     }
 
     let children_map = snapshot_parent_map();
-    let mut stack: Vec<(u32, u32)> = Vec::new();
-    for &pid in roots {
-        if pid > 0 && seen.insert(pid) {
-            ordered.push((pid, 0));
-            stack.push((pid, 0));
+    let mut stack: Vec<(KillTarget, u32)> = Vec::new();
+    for &target in roots {
+        if target.pid > 0 && seen.insert(target.pid) {
+            ordered.push((target, 0));
+            stack.push((target, 0));
         }
     }
-    while let Some((pid, depth)) = stack.pop() {
-        if let Some(kids) = children_map.get(&pid) {
+    while let Some((parent, depth)) = stack.pop() {
+        if let Some(kids) = children_map.get(&parent.pid) {
             for &kid in kids {
                 if kid > 0 && seen.insert(kid) {
-                    ordered.push((kid, depth + 1));
-                    stack.push((kid, depth + 1));
+                    let target = KillTarget {
+                        pid: kid,
+                        created_at: crate::security::process_creation_time_ticks(kid).unwrap_or(0),
+                    };
+                    ordered.push((target, depth + 1));
+                    stack.push((target, depth + 1));
                 }
             }
         }
     }
     ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
-    ordered.into_iter().map(|(pid, _)| pid).collect()
+    let mut out: Vec<KillTarget> = ordered.into_iter().map(|(t, _)| t).collect();
+    fill_target_created_at(&mut out);
+    out
 }
+
 
 #[cfg(windows)]
 fn snapshot_alive_pids() -> HashSet<u32> {
@@ -250,7 +280,7 @@ fn wait_for_exits(pids: &[u32], max_wait: Duration) -> Vec<u32> {
 }
 
 #[cfg(windows)]
-fn terminate_single_pid(pid: u32, wait_ms: u32) -> Result<(), SingleKillErr> {
+fn terminate_single_pid(target: KillTarget, wait_ms: u32) -> Result<(), SingleKillErr> {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, STILL_ACTIVE,
     };
@@ -259,9 +289,14 @@ fn terminate_single_pid(pid: u32, wait_ms: u32) -> Result<(), SingleKillErr> {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
 
+    let pid = target.pid;
     unsafe {
-        let handle = match OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
-            .or_else(|_| OpenProcess(PROCESS_TERMINATE, false, pid))
+        let handle = match OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+        .or_else(|_| OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
         {
             Ok(h) => h,
             Err(e) => {
@@ -284,6 +319,15 @@ fn terminate_single_pid(pid: u32, wait_ms: u32) -> Result<(), SingleKillErr> {
             }
         };
 
+        // C3: PID 复用防护：请求记录的创建时间与当前进程不一致时拒绝结束
+        if target.created_at != 0 {
+            let actual = crate::security::handle_creation_time_ticks(handle);
+            if actual != Some(target.created_at) {
+                let _ = CloseHandle(handle);
+                return Err(SingleKillErr::NotFound);
+            }
+        }
+
         let res = TerminateProcess(handle, 1);
         if res.is_ok() {
             if wait_ms > 0 {
@@ -303,7 +347,7 @@ fn terminate_single_pid(pid: u32, wait_ms: u32) -> Result<(), SingleKillErr> {
                 let ok = GetExitCodeProcess(qh, &mut ec).is_ok();
                 let _ = CloseHandle(qh);
                 if ok && ec != STILL_ACTIVE.0 as u32 {
-                    return Ok(());
+                    return Err(SingleKillErr::NotFound);
                 }
             }
             Err(SingleKillErr::AccessDenied)
@@ -314,9 +358,10 @@ fn terminate_single_pid(pid: u32, wait_ms: u32) -> Result<(), SingleKillErr> {
 }
 
 #[cfg(windows)]
+#[cfg(windows)]
 pub fn execute_kill_privileged(req: &KillRequest) -> KillResponse {
     enable_debug_privilege();
-    let targets = expand_targets(&req.pids, req.tree);
+    let targets = expand_targets(&req.targets, req.tree);
     if targets.is_empty() {
         return KillResponse {
             status: KillStatus::NotFound,
@@ -332,12 +377,12 @@ pub fn execute_kill_privileged(req: &KillRequest) -> KillResponse {
     let mut protected = Vec::new();
     let mut errors = Vec::new();
 
-    for &pid in &targets {
-        match terminate_single_pid(pid, 200) {
+    for target in &targets {
+        match terminate_single_pid(*target, 200) {
             Ok(()) => killed += 1,
             Err(SingleKillErr::NotFound) => not_found += 1,
-            Err(SingleKillErr::AccessDenied) => protected.push(pid),
-            Err(SingleKillErr::Other(_)) => errors.push(pid),
+            Err(SingleKillErr::AccessDenied) => protected.push(target.pid),
+            Err(SingleKillErr::Other(_)) => errors.push(target.pid),
         }
     }
 
@@ -435,7 +480,7 @@ fn summarize_kill_result(
 }
 
 #[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -455,28 +500,195 @@ fn parent_alive(parent_pid: u32) -> bool {
         alive
     }
 }
+#[cfg(windows)]
+pub(crate) struct OverlappedIo {
+    pub(crate) event: windows::Win32::Foundation::HANDLE,
+    pub(crate) ov: Box<windows::Win32::System::IO::OVERLAPPED>,
+}
 
 #[cfg(windows)]
-pub fn serve_control_pipe(
-    pipe_name: &str,
-    parent_pid: Option<u32>,
-    stop: Arc<AtomicBool>,
-) {
+impl OverlappedIo {
+    pub(crate) fn new() -> Option<Self> {
+        use windows::Win32::System::IO::OVERLAPPED;
+        use windows::Win32::System::Threading::CreateEventW;
+        let event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let mut ov = Box::new(OVERLAPPED::default());
+        ov.hEvent = event;
+        Some(Self { event, ov })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        use windows::Win32::System::IO::OVERLAPPED;
+        use windows::Win32::System::Threading::ResetEvent;
+        unsafe {
+            let _ = ResetEvent(self.event);
+        }
+        let event = self.event;
+        *self.ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn wait(&mut self, handle: windows::Win32::Foundation::HANDLE, timeout_ms: u32) -> Option<u32> {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let w = unsafe { WaitForSingleObject(self.event, timeout_ms) };
+        if w == WAIT_OBJECT_0 {
+            let mut n = 0u32;
+            if unsafe { GetOverlappedResult(handle, &*self.ov, &mut n, false) }.is_ok() {
+                return Some(n);
+            }
+            return None;
+        }
+        unsafe {
+            let _ = CancelIoEx(handle, Some(&*self.ov));
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OverlappedIo {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.event);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn overlapped_read(
+    pipe: windows::Win32::Foundation::HANDLE,
+    io: &mut OverlappedIo,
+    buf: &mut [u8],
+    timeout_ms: u32,
+) -> Option<u32> {
+    use windows::Win32::Foundation::ERROR_IO_PENDING;
+    use windows::Win32::Storage::FileSystem::ReadFile;
+    io.reset();
+    let mut n = 0u32;
+    match unsafe { ReadFile(pipe, Some(buf), Some(&mut n), Some(&mut *io.ov)) } {
+        Ok(()) => Some(n),
+        Err(e) => {
+            let code = hresult_to_win32(e.code().0);
+            if code == ERROR_IO_PENDING.0 {
+                io.wait(pipe, timeout_ms)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn overlapped_write(
+    pipe: windows::Win32::Foundation::HANDLE,
+    io: &mut OverlappedIo,
+    data: &[u8],
+    timeout_ms: u32,
+) -> Option<u32> {
+    use windows::Win32::Foundation::ERROR_IO_PENDING;
+    use windows::Win32::Storage::FileSystem::WriteFile;
+    io.reset();
+    let mut n = 0u32;
+    match unsafe { WriteFile(pipe, Some(data), Some(&mut n), Some(&mut *io.ov)) } {
+        Ok(()) => Some(n),
+        Err(e) => {
+            let code = hresult_to_win32(e.code().0);
+            if code == ERROR_IO_PENDING.0 {
+                io.wait(pipe, timeout_ms)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ExpectedClient {
+    pid: u32,
+    created_at: u64,
+    exe_path: std::path::PathBuf,
+    exe_hash: [u8; 32],
+    session_id: u32,
+    user_sid: String,
+}
+
+#[cfg(windows)]
+fn capture_expected_client(parent_pid: u32) -> Option<ExpectedClient> {
+    let created_at = crate::security::process_creation_time_ticks(parent_pid)?;
+    let exe_path = crate::security::process_exe_path(parent_pid)?;
+    let exe_hash = crate::security::sha256_file(&exe_path).ok()?;
+    let session_id = crate::security::process_session_id(parent_pid)?;
+    let user_sid = crate::security::process_user_sid_string(parent_pid)?;
+    Some(ExpectedClient {
+        pid: parent_pid,
+        created_at,
+        exe_path,
+        exe_hash,
+        session_id,
+        user_sid,
+    })
+}
+
+#[cfg(windows)]
+fn verify_helper_client(
+    pipe: windows::Win32::Foundation::HANDLE,
+    expected: Option<&ExpectedClient>,
+) -> bool {
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.is_err() || pid == 0 {
+        return false;
+    }
+    let Some(expected) = expected else {
+        // 仅测试路径（无父进程绑定）：至少要求同一用户
+        return crate::security::process_user_sid_string(pid)
+            == crate::security::current_user_sid_string();
+    };
+    if pid != expected.pid {
+        return false;
+    }
+    if crate::security::process_creation_time_ticks(pid) != Some(expected.created_at) {
+        return false;
+    }
+    let Some(path) = crate::security::process_exe_path(pid) else {
+        return false;
+    };
+    if !crate::security::paths_eq_ci(&path, &expected.exe_path) {
+        return false;
+    }
+    if crate::security::sha256_file(&path).ok() != Some(expected.exe_hash) {
+        return false;
+    }
+    crate::security::process_session_id(pid) == Some(expected.session_id)
+        && crate::security::process_user_sid_string(pid).as_deref()
+            == Some(expected.user_sid.as_str())
+}
+
+// C3: 会话级短生命周期提权助手管道：首实例、仅当前用户可连、对端身份校验、带超时的 overlapped I/O
+#[cfg(windows)]
+pub fn serve_helper_pipe(pipe_name: &str, parent_pid: Option<u32>, stop: Arc<AtomicBool>) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HLOCAL, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HLOCAL, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
-        FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::WaitForSingleObject;
 
     enable_debug_privilege();
 
@@ -497,9 +709,8 @@ pub fn serve_control_pipe(
             });
     }
 
-    let pipe_w = wide(pipe_name);
-    // C3: 仅允许本机 SYSTEM、管理员及当前交互登录用户访问控制管道
-    let sddl = wide("D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)");
+    let expected_client = parent_pid.and_then(capture_expected_client);
+    let sddl = crate::security::current_user_sddl_wide();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let sd_ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -510,8 +721,18 @@ pub fn serve_control_pipe(
         )
         .is_ok()
     };
+    let pipe_w = wide(pipe_name);
+    let ttl_deadline = Instant::now() + HELPER_TTL;
+    let Some(mut io) = OverlappedIo::new() else {
+        if sd_ok && !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
+        return;
+    };
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && Instant::now() < ttl_deadline {
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: if sd_ok { sd.0 } else { std::ptr::null_mut() },
@@ -520,57 +741,79 @@ pub fn serve_control_pipe(
         let pipe = unsafe {
             CreateNamedPipeW(
                 PCWSTR(pipe_w.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                4,
+                1,
                 8192,
                 8192,
-                1000,
-                if sd_ok { Some(&sa) } else { None },
+                0,
+                Some(&sa),
             )
         };
         if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(u64::from(PIPE_CONNECT_POLL_MS)));
             continue;
         }
-
-        let connected = unsafe {
-            match ConnectNamedPipe(pipe, None) {
-                Ok(()) => true,
-                Err(e) => hresult_to_win32(e.code().0) == ERROR_PIPE_CONNECTED.0,
-            }
-        };
-
-        if connected && !stop.load(Ordering::Relaxed) {
-            let mut buf = vec![0u8; 8192];
-            let mut read_n = 0u32;
-            let read_ok = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read_n), None).is_ok() };
-            if read_ok && read_n > 0 {
-                let slice = &buf[..read_n as usize];
-                let resp = match serde_json::from_slice::<KillRequest>(slice) {
-                    Ok(req) if !req.restart_services.is_empty() => {
-                        execute_restart_services_privileged(&req.restart_services)
+        io.reset();
+        let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut *io.ov)) } {
+            Ok(()) => true,
+            Err(e) => {
+                let code = hresult_to_win32(e.code().0);
+                if code == ERROR_PIPE_CONNECTED.0 {
+                    true
+                } else if code == ERROR_IO_PENDING.0 {
+                    let w = unsafe { WaitForSingleObject(io.event, PIPE_CONNECT_POLL_MS) };
+                    if w == WAIT_OBJECT_0 {
+                        let mut n = 0u32;
+                        unsafe { GetOverlappedResult(pipe, &*io.ov, &mut n, false) }.is_ok()
+                    } else {
+                        unsafe {
+                            let _ = CancelIoEx(pipe, Some(&*io.ov));
+                        }
+                        false
                     }
-                    Ok(req) => execute_kill_privileged(&req),
-                    Err(e) => KillResponse {
-                        status: KillStatus::Error,
-                        killed_count: 0,
-                        protected_pids: Vec::new(),
-                        error_pids: Vec::new(),
-                        message: format!("控制请求格式无效: {}", e),
-                    },
-                };
-                if let Ok(mut bytes) = serde_json::to_vec(&resp) {
-                    bytes.push(b'\n');
-                    let mut written = 0u32;
-                    unsafe {
-                        let _ = WriteFile(pipe, Some(&bytes), Some(&mut written), None);
-                        let _ = FlushFileBuffers(pipe);
-                    }
+                } else {
+                    false
                 }
             }
+        };
+        if !connected {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+            continue;
         }
-
+        if !verify_helper_client(pipe, expected_client.as_ref()) {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+            continue;
+        }
+        let mut buf = vec![0u8; PIPE_MAX_PAYLOAD];
+        if let Some(read_n) = overlapped_read(pipe, &mut io, &mut buf, PIPE_IO_TIMEOUT_MS)
+            && read_n > 0
+        {
+            let slice = &buf[..(read_n as usize).min(PIPE_MAX_PAYLOAD)];
+            let resp = match serde_json::from_slice::<KillRequest>(slice) {
+                Ok(req) if !req.restart_services.is_empty() => {
+                    execute_restart_services_privileged(&req.restart_services)
+                }
+                Ok(req) => execute_kill_privileged(&req),
+                Err(e) => KillResponse {
+                    status: KillStatus::Error,
+                    killed_count: 0,
+                    protected_pids: Vec::new(),
+                    error_pids: Vec::new(),
+                    message: format!("控制请求格式无效: {}", e),
+                },
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+                bytes.push(b'\n');
+                let _ = overlapped_write(pipe, &mut io, &bytes, PIPE_IO_TIMEOUT_MS);
+            }
+        }
         unsafe {
             let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
@@ -612,13 +855,43 @@ fn wake_pipe_for_shutdown(pipe_name: &str) -> Result<(), ()> {
     Ok(())
 }
 
+// 客户端校验服务端：必须是同一程序文件、已提权、同会话同用户的进程
+#[cfg(windows)]
+fn verify_pipe_server(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) }.is_err() || pid == 0 {
+        return false;
+    }
+    let Some(server_exe) = crate::security::process_exe_path(pid) else {
+        return false;
+    };
+    let Ok(own_exe) = std::env::current_exe() else {
+        return false;
+    };
+    if !crate::security::paths_eq_ci(&server_exe, &own_exe)
+        || (pid != std::process::id() && !crate::security::process_is_elevated(pid))
+        || crate::security::process_session_id(pid) != crate::security::current_session_id()
+        || crate::security::process_user_sid_string(pid) != crate::security::current_user_sid_string()
+    {
+        return false;
+    }
+    match (
+        crate::security::sha256_file(&server_exe),
+        crate::security::sha256_file(&own_exe),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> Option<KillResponse> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+        OPEN_EXISTING,
     };
     use windows::Win32::System::Pipes::WaitNamedPipeW;
 
@@ -630,7 +903,7 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
+            FILE_FLAG_OVERLAPPED,
             None,
         )
     };
@@ -645,9 +918,19 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
             if !waited {
                 return None;
             }
-            open().ok()?
+            match open() {
+                Ok(h) => h,
+                Err(_) => return None,
+            }
         }
     };
+
+    if !verify_pipe_server(handle) {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
 
     let Ok(mut payload) = serde_json::to_vec(req) else {
         unsafe {
@@ -656,29 +939,28 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
         return None;
     };
     payload.push(b'\n');
-
-    let mut written = 0u32;
-    let write_ok = unsafe { WriteFile(handle, Some(&payload), Some(&mut written), None).is_ok() };
-    if !write_ok {
+    let Some(mut io) = OverlappedIo::new() else {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    };
+    if overlapped_write(handle, &mut io, &payload, PIPE_IO_TIMEOUT_MS).is_none() {
         unsafe {
             let _ = CloseHandle(handle);
         }
         return None;
     }
-    unsafe {
-        let _ = FlushFileBuffers(handle);
-    }
-
-    let mut buf = vec![0u8; 8192];
-    let mut read_n = 0u32;
-    let read_ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read_n), None).is_ok() };
+    let mut buf = vec![0u8; PIPE_MAX_PAYLOAD];
+    let read = overlapped_read(handle, &mut io, &mut buf, 60_000);
     unsafe {
         let _ = CloseHandle(handle);
     }
-    if !read_ok || read_n == 0 {
+    let read_n = read?;
+    if read_n == 0 {
         return None;
     }
-    serde_json::from_slice::<KillResponse>(&buf[..read_n as usize]).ok()
+    serde_json::from_slice::<KillResponse>(&buf[..(read_n as usize).min(PIPE_MAX_PAYLOAD)]).ok()
 }
 
 #[cfg(not(windows))]
@@ -785,10 +1067,10 @@ fn merge_privileged_response(
     summarize_kill_result(total, killed, not_found, resp.protected_pids, base_errors)
 }
 
-// C3: 按普通权限 → 后台 LocalSystem 服务管道 → 单次 UAC 会话常驻助手三级降级结束进程，避免每次重复弹出管理员确认
+// C3: 普通权限直接结束；权限不足时走单次 UAC 会话短生命周期助手（不再经过 SYSTEM 服务）
 #[cfg(windows)]
-pub fn kill_processes_smart(pids: &[u32], tree: bool) -> KillResponse {
-    let targets = expand_targets(pids, tree);
+pub fn kill_processes_smart(targets: &[KillTarget], tree: bool) -> KillResponse {
+    let targets = expand_targets(targets, tree);
     if targets.is_empty() {
         return KillResponse {
             status: KillStatus::NotFound,
@@ -801,44 +1083,40 @@ pub fn kill_processes_smart(pids: &[u32], tree: bool) -> KillResponse {
 
     let mut killed = 0usize;
     let mut not_found = 0usize;
-    let mut denied = Vec::new();
+    let mut denied: Vec<KillTarget> = Vec::new();
     let mut errors = Vec::new();
 
-    for &pid in &targets {
-        match terminate_single_pid(pid, 200) {
+    for target in &targets {
+        match terminate_single_pid(*target, 200) {
             Ok(()) => killed += 1,
             Err(SingleKillErr::NotFound) => not_found += 1,
-            Err(SingleKillErr::AccessDenied) => denied.push(pid),
-            Err(SingleKillErr::Other(_)) => errors.push(pid),
+            Err(SingleKillErr::AccessDenied) => denied.push(*target),
+            Err(SingleKillErr::Other(_)) => errors.push(target.pid),
         }
     }
 
     if killed > 0 && !denied.is_empty() {
-        let still_alive: HashSet<u32> = wait_for_exits(&denied, Duration::from_millis(350))
-            .into_iter()
-            .collect();
-        let gone = denied.iter().filter(|p| !still_alive.contains(p)).count();
+        let denied_pids: Vec<u32> = denied.iter().map(|t| t.pid).collect();
+        let still_alive: HashSet<u32> =
+            wait_for_exits(&denied_pids, Duration::from_millis(350)).into_iter().collect();
+        let gone = denied.iter().filter(|t| !still_alive.contains(&t.pid)).count();
         killed += gone;
-        denied.retain(|p| still_alive.contains(p));
+        denied.retain(|t| still_alive.contains(&t.pid));
     }
 
     if denied.is_empty() {
-        return summarize_kill_result(targets.len(), killed, not_found, denied, errors);
+        return summarize_kill_result(targets.len(), killed, not_found, denied_pids(&[]), errors);
     }
 
     let priv_req = KillRequest {
-        pids: denied.clone(),
+        targets: denied.clone(),
         tree: false,
         restart_services: Vec::new(),
     };
 
-    if let Some(resp) = send_kill_via_pipe(SERVICE_CONTROL_PIPE, &priv_req, 400) {
-        return merge_privileged_response(targets.len(), killed, not_found, errors, resp);
-    }
-
     let helper_pipe = session_helper_pipe_name();
     let lock = HELPER_LOCK.get_or_init(|| Mutex::new(false));
-    let mut guard = lock.lock().unwrap();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(resp) = send_kill_via_pipe(&helper_pipe, &priv_req, 150) {
         return merge_privileged_response(targets.len(), killed, not_found, errors, resp);
     }
@@ -852,7 +1130,7 @@ pub fn kill_processes_smart(pids: &[u32], tree: bool) -> KillResponse {
             KillResponse {
                 status: KillStatus::Error,
                 killed_count: killed,
-                protected_pids: denied,
+                protected_pids: denied.iter().map(|t| t.pid).collect(),
                 error_pids: errors,
                 message: "提权助手未响应，未能结束进程".to_string(),
             }
@@ -860,22 +1138,27 @@ pub fn kill_processes_smart(pids: &[u32], tree: bool) -> KillResponse {
         Err(KillStatus::UacDenied) => KillResponse {
             status: KillStatus::UacDenied,
             killed_count: killed,
-            protected_pids: denied,
+            protected_pids: denied.iter().map(|t| t.pid).collect(),
             error_pids: errors,
             message: "已取消管理员授权，进程未被结束".to_string(),
         },
         Err(_) => KillResponse {
             status: KillStatus::Error,
             killed_count: killed,
-            protected_pids: denied,
+            protected_pids: denied.iter().map(|t| t.pid).collect(),
             error_pids: errors,
             message: "启动管理员助手失败，未能结束进程".to_string(),
         },
     }
 }
 
+#[cfg(windows)]
+fn denied_pids(targets: &[KillTarget]) -> Vec<u32> {
+    targets.iter().map(|t| t.pid).collect()
+}
+
 #[cfg(not(windows))]
-pub fn kill_processes_smart(_pids: &[u32], _tree: bool) -> KillResponse {
+pub fn kill_processes_smart(_targets: &[KillTarget], _tree: bool) -> KillResponse {
     KillResponse {
         status: KillStatus::Error,
         killed_count: 0,
@@ -1156,7 +1439,7 @@ fn execute_restart_services_privileged(names: &[String]) -> KillResponse {
     }
 }
 
-// C3 / C7: 优先通过后台 LocalSystem 服务管道一键重启服务，若未就绪则复用单次 UAC 会话常驻助手
+// C3 / C7: 优先按当前权限直接重启服务，权限不足时走单次 UAC 会话短生命周期助手（不再经过 SYSTEM 服务）
 #[cfg(windows)]
 pub fn restart_services_smart(names: &[String]) -> KillResponse {
     let clean: Vec<String> = names
@@ -1174,28 +1457,20 @@ pub fn restart_services_smart(names: &[String]) -> KillResponse {
         };
     }
 
-    let req = KillRequest {
-        pids: Vec::new(),
-        tree: false,
-        restart_services: clean.clone(),
-    };
-
-    if let Some(resp) = send_kill_via_pipe(SERVICE_CONTROL_PIPE, &req, 400) {
-        let legacy_service_ignored =
-            resp.status == KillStatus::NotFound && resp.message.contains("目标进程");
-        if !legacy_service_ignored {
-            return resp;
-        }
-    }
-
     let direct = execute_restart_services_privileged(&clean);
     if direct.status != KillStatus::Protected {
         return direct;
     }
 
+    let req = KillRequest {
+        targets: Vec::new(),
+        tree: false,
+        restart_services: clean.clone(),
+    };
+
     let helper_pipe = session_helper_pipe_name();
     let lock = HELPER_LOCK.get_or_init(|| Mutex::new(false));
-    let mut guard = lock.lock().unwrap();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(resp) = send_kill_via_pipe(&helper_pipe, &req, 150) {
         return resp;
     }
@@ -1245,7 +1520,7 @@ pub fn run_elevated_helper_from_args(args: &[std::ffi::OsString]) -> bool {
         let pipe_name = args[1].to_string_lossy().into_owned();
         let parent_pid = args[2].to_string_lossy().parse::<u32>().ok();
         let stop = Arc::new(AtomicBool::new(false));
-        serve_control_pipe(&pipe_name, parent_pid, stop);
+        serve_helper_pipe(&pipe_name, parent_pid, stop);
         return true;
     }
     false
@@ -1256,30 +1531,35 @@ pub fn run_elevated_helper_from_args(_args: &[std::ffi::OsString]) -> bool {
     false
 }
 
-// C3: 验证本地控制管道能够接收终止请求、结束目标进程并返回明确结果
+// C3: 验证提权助手管道能够接收终止请求、结束目标进程并返回明确结果
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
+    fn spawn_sleeper() -> std::process::Child {
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn dummy child")
+    }
+
     #[test]
-    fn c3_control_pipe_kills_child_process_with_clear_result() {
+    fn c3_helper_pipe_kills_child_process_with_clear_result() {
         let pipe = format!(r"\\.\pipe\find-stutter-test-c3-{}", std::process::id());
         let stop = Arc::new(AtomicBool::new(false));
         let pipe_srv = pipe.clone();
         let stop_srv = stop.clone();
-        std::thread::spawn(move || serve_control_pipe(&pipe_srv, None, stop_srv));
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::spawn(move || serve_helper_pipe(&pipe_srv, None, stop_srv));
+        std::thread::sleep(Duration::from_millis(150));
 
-        let mut child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
-            .spawn()
-            .expect("spawn dummy child");
+        let mut child = spawn_sleeper();
         let pid = child.id();
+        let created_at = crate::security::process_creation_time_ticks(pid).unwrap_or(0);
 
         let resp = send_kill_via_pipe(
             &pipe,
             &KillRequest {
-                pids: vec![pid],
+                targets: vec![KillTarget { pid, created_at }],
                 tree: true,
                 restart_services: Vec::new(),
             },
@@ -1315,5 +1595,113 @@ mod tests {
         assert_eq!(merged.status, KillStatus::Killed);
         assert!(merged.protected_pids.is_empty());
         assert_eq!(merged.killed_count, 2);
+    }
+
+    #[test]
+    fn c3_pid_reuse_created_at_mismatch_does_not_kill() {
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+        let real = crate::security::process_creation_time_ticks(pid).expect("creation time");
+        let stale = KillTarget {
+            pid,
+            created_at: real ^ 1,
+        };
+        assert!(matches!(
+            terminate_single_pid(stale, 200),
+            Err(SingleKillErr::NotFound)
+        ));
+        assert!(child.try_wait().unwrap().is_none(), "新进程不得被误杀");
+        let fresh = KillTarget {
+            pid,
+            created_at: real,
+        };
+        assert!(terminate_single_pid(fresh, 200).is_ok());
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn c3_helper_pipe_rejects_unrelated_client() {
+        let pipe = format!(r"\\.\pipe\find-stutter-test-c3-unauth-{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut parent = spawn_sleeper();
+        let parent_pid = parent.id();
+        let pipe_srv = pipe.clone();
+        let stop_srv = stop.clone();
+        std::thread::spawn(move || serve_helper_pipe(&pipe_srv, Some(parent_pid), stop_srv));
+        std::thread::sleep(Duration::from_millis(200));
+
+        let req = KillRequest {
+            targets: vec![KillTarget {
+                pid: parent.id(),
+                created_at: crate::security::process_creation_time_ticks(parent.id()).unwrap_or(0),
+            }],
+            tree: false,
+            restart_services: Vec::new(),
+        };
+        assert!(
+            send_kill_via_pipe(&pipe, &req, 2000).is_none(),
+            "非父进程客户端必须被拒绝"
+        );
+        assert!(parent.try_wait().unwrap().is_none());
+        stop.store(true, Ordering::SeqCst);
+        let _ = wake_pipe_for_shutdown(&pipe);
+        let _ = parent.kill();
+        let _ = parent.wait();
+    }
+
+    #[test]
+    fn c3_blocked_client_does_not_block_later_client() {
+        let pipe = format!(r"\\.\pipe\find-stutter-test-c3-block-{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+        let pipe_srv = pipe.clone();
+        let stop_srv = stop.clone();
+        std::thread::spawn(move || serve_helper_pipe(&pipe_srv, None, stop_srv));
+        std::thread::sleep(Duration::from_millis(150));
+
+        // 先连一个只占位不发送请求的客户端，等它被读超时断开
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                FILE_SHARE_NONE, OPEN_EXISTING,
+            };
+            use windows::Win32::System::Pipes::WaitNamedPipeW;
+            let pw = wide(&pipe);
+            let ok = unsafe { WaitNamedPipeW(PCWSTR(pw.as_ptr()), 2000).as_bool() };
+            assert!(ok, "等待管道超时");
+            let h = unsafe {
+                CreateFileW(
+                    PCWSTR(pw.as_ptr()),
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+            }
+            .expect("connect blocked client");
+            std::thread::sleep(Duration::from_millis(PIPE_IO_TIMEOUT_MS as u64 + 600));
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+        }
+
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+        let req = KillRequest {
+            targets: vec![KillTarget {
+                pid,
+                created_at: crate::security::process_creation_time_ticks(pid).unwrap_or(0),
+            }],
+            tree: false,
+            restart_services: Vec::new(),
+        };
+        let resp = send_kill_via_pipe(&pipe, &req, 3000).expect("阻塞客户端后正常客户端仍可用");
+        assert_eq!(resp.status, KillStatus::Killed);
+        let _ = child.wait();
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = wake_pipe_for_shutdown(&pipe);
     }
 }

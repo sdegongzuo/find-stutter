@@ -4045,7 +4045,7 @@ fn collect_group_pids(
     row_key: &str,
     cache: &ProcessSnapshotCache,
     split: &Mutex<SplitSettings>,
-) -> Vec<u32> {
+) -> Vec<find_stutter_core::process_control::KillTarget> {
     let snapshot = cache.lock().unwrap().clone();
     let Some(gkey) = row_key.strip_prefix("g:") else {
         return Vec::new();
@@ -4060,7 +4060,13 @@ fn collect_group_pids(
     }
     std::iter::once(group.root)
         .chain(group.children.iter().copied())
-        .map(|index| snapshot.rows[index].pid)
+        .map(|index| {
+            let row = &snapshot.rows[index];
+            find_stutter_core::process_control::KillTarget {
+                pid: row.pid,
+                created_at: row.created_at.unwrap_or(0),
+            }
+        })
         .collect()
 }
 
@@ -4070,7 +4076,7 @@ fn collect_tree_pids_in_group(
     row_key: &str,
     cache: &ProcessSnapshotCache,
     split: &Mutex<SplitSettings>,
-) -> Vec<u32> {
+) -> Vec<find_stutter_core::process_control::KillTarget> {
     let snapshot = cache.lock().unwrap().clone();
     let groups = snapshot.groups(&split.lock().unwrap());
 
@@ -4115,8 +4121,18 @@ fn collect_tree_pids_in_group(
     for r in &snapshot.rows {
         children_of.entry(r.parent_pid).or_default().push(r.pid);
     }
+    let created_by_pid: HashMap<u32, u64> = snapshot
+        .rows
+        .iter()
+        .map(|r| (r.pid, r.created_at.unwrap_or(0)))
+        .collect();
 
-    let mut out: Vec<u32> = vec![target_pid];
+    let mut out: Vec<find_stutter_core::process_control::KillTarget> = vec![
+        find_stutter_core::process_control::KillTarget {
+            pid: target_pid,
+            created_at: target_created.unwrap_or(0),
+        },
+    ];
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     seen.insert(target_pid);
     let mut stack = vec![target_pid];
@@ -4132,7 +4148,10 @@ fn collect_tree_pids_in_group(
             if owner_map.get(kid).map(String::as_str) != Some(root_key.as_str()) {
                 continue;
             }
-            out.push(*kid);
+            out.push(find_stutter_core::process_control::KillTarget {
+                pid: *kid,
+                created_at: created_by_pid.get(kid).copied().unwrap_or(0),
+            });
             stack.push(*kid);
         }
     }
@@ -4663,17 +4682,17 @@ fn sync_compare_ui(ui: &crate::ProcessList, shared: &RenderShared) {
     });
 }
 
-// C3: 后台执行三级提权终止并在页面内即时反馈明确结果（不弹模态框、不重复弹管理员确认）
+// C3: 后台执行终止（普通权限直接结束，权限不足走会话级 UAC 助手）并在页面内即时反馈明确结果
 #[allow(clippy::too_many_arguments)]
 fn trigger_smart_kill(
     ui: &crate::ProcessList,
-    pids: Vec<u32>,
+    targets: Vec<find_stutter_core::process_control::KillTarget>,
     tree: bool,
     label: String,
     feedback_gen: Arc<AtomicUsize>,
     sub: SamplerSubscriptionHandle,
 ) {
-    if pids.is_empty() {
+    if targets.is_empty() {
         return;
     }
     let seq = feedback_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4684,7 +4703,7 @@ fn trigger_smart_kill(
     let weak = ui.as_weak();
     let gen_ref = feedback_gen.clone();
     std::thread::spawn(move || {
-        let resp = find_stutter_core::process_control::kill_processes_smart(&pids, tree);
+        let resp = find_stutter_core::process_control::kill_processes_smart(&targets, tree);
         let (kind, text, auto_clear) = match resp.status {
             find_stutter_core::process_control::KillStatus::Killed => (
                 2,
@@ -6090,6 +6109,7 @@ impl ProcessListWindow {
         let weak_detail_kill = ui.as_weak();
         let gen_detail_kill = feedback_gen.clone();
         let sub_detail_kill = sub_handle.clone();
+        let cache_detail_kill = cache_tick.clone();
         ui.on_detail_kill(move || {
             let Some(ui) = weak_detail_kill.upgrade() else {
                 return;
@@ -6100,9 +6120,23 @@ impl ProcessListWindow {
             }
             let title = ui.get_detail_title().to_string();
             ui.set_detail_visible(false);
+            let target = cache_detail_kill
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|r| r.pid == pid as u32)
+                .map(|r| find_stutter_core::process_control::KillTarget {
+                    pid: r.pid,
+                    created_at: r.created_at.unwrap_or(0),
+                });
+            let Some(target) = target else {
+                show_transient_feedback(&ui, &gen_detail_kill, 1, "进程已退出或已变化".into());
+                return;
+            };
             trigger_smart_kill(
                 &ui,
-                vec![pid as u32],
+                vec![target],
                 false,
                 title,
                 gen_detail_kill.clone(),
@@ -7678,6 +7712,10 @@ fn parse_port(kw: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
+    fn kill_pids(targets: Vec<find_stutter_core::process_control::KillTarget>) -> Vec<u32> {
+        targets.into_iter().map(|t| t.pid).collect()
+    }
+
     fn sample_process_row() -> ProcessRow {
         ProcessRow {
             pid: 4242,
@@ -7757,11 +7795,11 @@ mod tests {
             subscription: hub.register(30_000, true, Arc::new(|| {})),
         };
         assert_eq!(source.sample(std::slice::from_ref(&root_key))[0].cpu_pct, 21.0);
-        assert_eq!(collect_group_pids(pid, &root_key, cache, split), [pid, child_pid]);
+        assert_eq!(kill_pids(collect_group_pids(pid, &root_key, cache, split)), [pid, child_pid]);
 
         split.lock().unwrap().set_relation("node.exe", "companion.exe", Some(RelationMode::Independent));
         assert_eq!(source.sample(std::slice::from_ref(&root_key))[0].cpu_pct, 6.0);
-        assert_eq!(collect_group_pids(pid, &root_key, cache, split), [pid]);
+        assert_eq!(kill_pids(collect_group_pids(pid, &root_key, cache, split)), [pid]);
 
         let next = ProcessSnapshot {
             rows: vec![sample_process_row()],
@@ -7971,9 +8009,9 @@ mod tests {
         assert_eq!(test_target.key, test_row_key);
         assert_eq!(daily_target.name, "dsh · DeepSeek Harness");
         assert_eq!(test_target.name, "portable-test · DeepSeek Harness");
-        assert_eq!(collect_group_pids(100, &daily_row_key, cache, split), vec![100, 101, 102]);
-        assert_eq!(collect_group_pids(200, &test_row_key, cache, split), vec![200, 201]);
-        assert_eq!(collect_tree_pids_in_group(101, "p:101:1001", cache, split), vec![101, 102]);
+        assert_eq!(kill_pids(collect_group_pids(100, &daily_row_key, cache, split)), vec![100, 101, 102]);
+        assert_eq!(kill_pids(collect_group_pids(200, &test_row_key, cache, split)), vec![200, 201]);
+        assert_eq!(kill_pids(collect_tree_pids_in_group(101, "p:101:1001", cache, split)), vec![101, 102]);
         let child_target = build_compare_target("p:102:1002", 102, "DeepSeek Harness", false, cache, split).unwrap();
         assert_eq!(child_target.key, "p:102:1002");
         assert_eq!(child_target.app_name, "dsh · DeepSeek Harness");
@@ -8055,7 +8093,7 @@ mod tests {
         let hub = c25_hub(old_rows, HashMap::new(), SplitSettings::default());
         let cache = &hub.cache;
         let split = &hub.split;
-        assert_eq!(collect_group_pids(100, old_group_key, cache, split), vec![100]);
+        assert_eq!(kill_pids(collect_group_pids(100, old_group_key, cache, split)), vec![100]);
         assert!(build_compare_target(old_group_key, 100, "App", true, cache, split).is_some());
 
         let new_rows = vec![c25_row(100, 0, "app.exe", "App", path, 2000)];
@@ -8070,7 +8108,7 @@ mod tests {
         assert!(build_compare_target(old_group_key, 100, "App", true, cache, split).is_none());
         assert!(build_compare_target("p:100:1000", 100, "App", false, cache, split).is_none());
         let new_group_key = "g:app.exe:100:2000";
-        assert_eq!(collect_group_pids(100, new_group_key, cache, split), vec![100]);
+        assert_eq!(kill_pids(collect_group_pids(100, new_group_key, cache, split)), vec![100]);
         let target = build_compare_target(new_group_key, 100, "App", true, cache, split).unwrap();
         assert_eq!(target.key, new_group_key);
     }
@@ -8094,12 +8132,12 @@ mod tests {
         let split = &hub.split;
         let group_101 = "g:app.exe:101:1001";
         let group_103 = "g:app.exe:103:1003";
-        assert_eq!(collect_group_pids(101, group_101, cache, split), vec![101, 102]);
-        assert_eq!(collect_group_pids(103, group_103, cache, split), vec![103]);
-        assert_eq!(collect_tree_pids_in_group(101, "p:101:1001", cache, split), vec![101, 102]);
-        assert_eq!(collect_tree_pids_in_group(102, "p:102:1002", cache, split), vec![102]);
-        assert!(!collect_group_pids(101, group_101, cache, split).contains(&103));
-        assert!(!collect_tree_pids_in_group(101, "p:101:1001", cache, split).contains(&103));
+        assert_eq!(kill_pids(collect_group_pids(101, group_101, cache, split)), vec![101, 102]);
+        assert_eq!(kill_pids(collect_group_pids(103, group_103, cache, split)), vec![103]);
+        assert_eq!(kill_pids(collect_tree_pids_in_group(101, "p:101:1001", cache, split)), vec![101, 102]);
+        assert_eq!(kill_pids(collect_tree_pids_in_group(102, "p:102:1002", cache, split)), vec![102]);
+        assert!(!kill_pids(collect_group_pids(101, group_101, cache, split)).contains(&103));
+        assert!(!kill_pids(collect_tree_pids_in_group(101, "p:101:1001", cache, split)).contains(&103));
     }
 
     #[test]

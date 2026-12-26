@@ -65,14 +65,28 @@ impl Default for ProbePolicy {
     }
 }
 
-// C32: 服务与界面共用同一份 ui_preferences.json 里的探针开关偏好，缺省为「开启且仅插电启用」
+// C32: 服务侧持久化探针开关偏好到受保护数据目录的 service_prefs.json，缺省为「开启且仅插电启用」
 pub fn read_persisted_probe_prefs(db_path: &Path) -> ProbePrefs {
     let pref_path = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join("ui_preferences.json");
+        .join("service_prefs.json");
     read_persisted_probe_prefs_file(&pref_path)
+}
+
+pub fn write_persisted_probe_prefs(db_path: &Path, prefs: &ProbePrefs) -> anyhow::Result<()> {
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("service_prefs.json");
+    let tmp = dir.join("service_prefs.json.tmp");
+    let json = serde_json::to_string_pretty(prefs)?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 pub fn read_persisted_probe_prefs_file(pref_path: &Path) -> ProbePrefs {

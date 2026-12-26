@@ -22,7 +22,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 chrono = "0.4"
 
-serde_json = "1"
+serde_json = "1.0.157"
 
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"

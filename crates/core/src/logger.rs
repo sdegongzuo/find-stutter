@@ -297,13 +297,21 @@ pub fn shrink_sqlite_memory(conn: &Connection) {
 
 impl Logger {
     pub fn new(config: &StorageConfig) -> anyhow::Result<Self> {
-        let conn = Connection::open(&config.db_path)?;
+        // 受保护数据库统一使用回滚日志模式（DELETE），普通用户只读连接无需写 -shm 即可读取；
+        // SQLITE_OPEN_NOFOLLOW 阻止打开时跟随符号链接/重解析点。
+        let conn = Connection::open_with_flags(
+            &config.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         tune_sqlite_memory(&conn);
 
         // C2: 检查点太密会把同一页反复写进磁盘。放大自动检查点后，已提交的数据仍能被读到。
         let _ = conn.execute_batch(
-            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; \
-             PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=524288;",
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; \
+             PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=524288;",
         );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS samples (
@@ -518,7 +526,7 @@ impl Logger {
         if let Err(err) = ensure_traffic_day_agg(&conn) {
             warn!("每日流量汇总初始化失败，将退回原始样本扫描：{err}");
         }
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
 
         Ok(Self {
             conn,
@@ -2296,9 +2304,12 @@ mod since_boot_persistence_tests {
             )
             .unwrap();
         assert_eq!(stored, Some(58));
-        // C2: 写连接的检查点间隔放大后，已提交的数据仍能读到。
-        let pages: i64 = logger.conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
-        assert_eq!(pages, 4000);
+        // 受保护数据库使用回滚日志模式（DELETE），普通用户只读连接无需写 -shm 即可读取。
+        let mode: String = logger
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert!(matches!(mode.to_ascii_lowercase().as_str(), "delete" | "memory"));
 
         let no_boot = StutterEvent::default();
         let id = logger.write_event(&no_boot).unwrap();

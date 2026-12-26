@@ -27,6 +27,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Registry",
     "Win32_Security_Authorization",
     "Win32_System_Services",
+    "Win32_System_RemoteDesktop",
     "Wdk_System_SystemInformation",
     "Win32_System_WindowsProgramming",
     "Win32_NetworkManagement_IpHelper",
@@ -43,5 +44,5 @@ toml = "1.1"
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
 anyhow = "1"
-serde_json = "1"
-tokio = { version = "1.55.0", features = ["rt", "net", "sync", "io-util", "macros"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt", "net", "sync", "io-util", "macros", "time"] }

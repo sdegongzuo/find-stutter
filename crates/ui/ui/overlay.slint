@@ -5588,6 +5588,13 @@ export component Settings inherits Window {
     in-out property <bool> show-event-badge: false;
     in property <bool> clean-mode-active: false;
     in property <bool> full-exit-busy: false;
+    // 隐私页：默认不记录窗口标题、不采集使用场景；首次开启使用场景需明确确认
+    in-out property <bool> record-window-titles: false;
+    in-out property <bool> usage-context-enabled: false;
+    in-out property <bool> privacy-mode: false;
+    in-out property <int> usage-retention-days: 30;
+    in-out property <bool> export-redact: true;
+    in property <string> privacy-status-text: "";
 
     callback theme-picked(string);
     callback probe-enabled-toggled(bool);
@@ -5595,6 +5602,12 @@ export component Settings inherits Window {
     callback show-event-badge-toggled(bool);
     callback clean-mode-toggled();
     callback quit-with-service-requested();
+    callback record-window-titles-toggled(bool);
+    callback usage-context-enabled-toggled(bool);
+    callback privacy-mode-toggled(bool);
+    callback usage-retention-picked(int);
+    callback clear-usage-requested();
+    callback export-redact-toggled(bool);
     callback close-requested();
     callback drag-started();
 
@@ -5646,11 +5659,11 @@ export component Settings inherits Window {
                     vertical-alignment: center;
                 }
 
-                // C24, C32, C33: 页签：主题 / 监控 / 关于
+                // C24, C32, C33: 页签：主题 / 监控 / 隐私 / 关于
                 Rectangle {
                     x: 52px;
                     y: 3px;
-                    width: 192px;
+                    width: 256px;
                     height: 30px;
                     border-radius: 7px;
                     background: #e9edf3;
@@ -5696,6 +5709,27 @@ export component Settings inherits Window {
                                 color: root.page == 2 ? #18202c : #667085;
                                 font-size: 12px;
                                 font-weight: root.page == 2 ? 700 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 5px;
+                            background: root.page == 3 ? #ffffff : transparent;
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.page = 3; }
+                            }
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "隐私";
+                                color: root.page == 3 ? #18202c : #667085;
+                                font-size: 12px;
+                                font-weight: root.page == 3 ? 700 : 500;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -6132,6 +6166,310 @@ export component Settings inherits Window {
                                         danger: true;
                                         enabled: !root.full-exit-busy;
                                         clicked => { root.quit-with-service-requested(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 隐私页：采集开关、保留期限、清除使用记录与导出脱敏
+            if root.page == 3: ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: root.width - 42px;
+                    spacing: 10px;
+                    padding-right: 4px;
+
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #e5e9f0;
+                        background: #ffffff;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "采集与隐私";
+                                color: #18202c;
+                                font-size: 13px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "记录完整窗口标题";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "关闭时只记录程序进程，不保存窗口标题文字；开启后卡顿与使用记录会包含窗口标题";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.record-window-titles;
+                                        label: "记录完整窗口标题";
+                                        toggled(v) => {
+                                            root.record-window-titles = v;
+                                            root.record-window-titles-toggled(v);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "采集使用场景";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "记录前台程序与可见窗口的停留时间（默认关闭，首次开启前会再次确认范围）";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.usage-context-enabled;
+                                        label: "采集使用场景";
+                                        toggled(v) => {
+                                            root.usage-context-enabled = v;
+                                            root.usage-context-enabled-toggled(v);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "隐私模式";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "暂停窗口标题与使用场景采集，新增卡顿不再记录标题；已有的资源与卡顿统计不受影响";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.privacy-mode;
+                                        label: "隐私模式";
+                                        toggled(v) => {
+                                            root.privacy-mode = v;
+                                            root.privacy-mode-toggled(v);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "使用场景保留期限";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "超过期限的使用记录会自动清理";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+
+                                        ToolbarChip {
+                                            label: "7 天";
+                                            active: root.usage-retention-days == 7;
+                                            primary-active: true;
+                                            clicked => {
+                                                root.usage-retention-days = 7;
+                                                root.usage-retention-picked(7);
+                                            }
+                                        }
+
+                                        ToolbarChip {
+                                            label: "30 天";
+                                            active: root.usage-retention-days == 30;
+                                            primary-active: true;
+                                            clicked => {
+                                                root.usage-retention-days = 30;
+                                                root.usage-retention-picked(30);
+                                            }
+                                        }
+
+                                        ToolbarChip {
+                                            label: "90 天";
+                                            active: root.usage-retention-days == 90;
+                                            primary-active: true;
+                                            clicked => {
+                                                root.usage-retention-days = 90;
+                                                root.usage-retention-picked(90);
+                                            }
+                                        }
+
+                                        ToolbarChip {
+                                            label: "365 天";
+                                            active: root.usage-retention-days == 365;
+                                            primary-active: true;
+                                            clicked => {
+                                                root.usage-retention-days = 365;
+                                                root.usage-retention-picked(365);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "清除使用记录";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "删除已采集的使用场景与窗口标题记录，保留资源与卡顿统计";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    ToolbarChip {
+                                        label: "清除使用记录";
+                                        danger: true;
+                                        clicked => { root.clear-usage-requested(); }
+                                    }
+                                }
+                            }
+
+                            if root.privacy-status-text != "": Text {
+                                text: root.privacy-status-text;
+                                color: #475467;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "导出脱敏";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "导出 CSV 时对窗口标题与路径中的敏感字段打码（默认开启）";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.export-redact;
+                                        label: "导出脱敏";
+                                        toggled(v) => {
+                                            root.export-redact = v;
+                                            root.export-redact-toggled(v);
+                                        }
                                     }
                                 }
                             }

@@ -139,8 +139,11 @@ pub struct KpiSummary {
 pub fn open_readonly(db_path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(800));
     crate::logger::tune_sqlite_memory(&conn);
     Ok(conn)
 }
@@ -2404,6 +2407,70 @@ pub fn export_real_events_csv(
     range: &TimeRange,
     path: &Path,
 ) -> anyhow::Result<usize> {
+    export_real_events_csv_with_redaction(conn, range, path, false)
+}
+
+/// 导出脱敏：打码文本中的 Windows 路径与「无响应 …（窗口标题）」里的窗口标题
+pub fn redact_export_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        // 「无响应」后的括号内是窗口标题，保留原因只打码标题
+        if chars[i] == '无' && i + 2 < chars.len() && chars[i + 1] == '响' && chars[i + 2] == '应' {
+            out.push('无');
+            out.push('响');
+            out.push('应');
+            i += 3;
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t' || chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == 's') {
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && (chars[i] == '（' || chars[i] == '(') {
+                let close = if chars[i] == '（' { '）' } else { ')' };
+                out.push(chars[i]);
+                out.push_str("窗口标题已脱敏");
+                out.push(close);
+                i += 1;
+                while i < chars.len() && chars[i] != close {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Windows 盘符路径或 UNC 路径整体打码
+        let is_drive = i + 2 < chars.len()
+            && chars[i].is_ascii_alphabetic()
+            && chars[i + 1] == ':'
+            && (chars[i + 2] == '\\' || chars[i + 2] == '/');
+        let is_unc = chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\\';
+        if is_drive || is_unc {
+            out.push_str("[路径已脱敏]");
+            i += if is_drive { 3 } else { 2 };
+            while i < chars.len() {
+                let c = chars[i];
+                if matches!(c, ',' | ';' | '，' | '；' | '、' | '"' | '\n' | '\r' | '\t' | '）' | ')' | '（' | '(') {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn export_real_events_csv_with_redaction(
+    conn: &Connection,
+    range: &TimeRange,
+    path: &Path,
+    redact: bool,
+) -> anyhow::Result<usize> {
     let rows = load_real_stutter_events(conn, range)?;
     let mut wtr = csv::Writer::from_path(path)?;
     wtr.write_record([
@@ -2415,15 +2482,18 @@ pub fn export_real_events_csv(
         "触发信号",
         "关联进程",
     ])?;
+    let clean = |s: &str| -> String {
+        if redact { redact_export_text(s) } else { s.to_string() }
+    };
     for r in &rows {
         wtr.write_record([
-            &r.time_local,
-            &r.duration_ms.to_string(),
-            &r.severity_cn,
-            &r.primary_label,
-            &r.summary_text,
-            &r.causes_text,
-            &r.culprits_text,
+            clean(&r.time_local),
+            r.duration_ms.to_string(),
+            clean(&r.severity_cn),
+            clean(&r.primary_label),
+            clean(&r.summary_text),
+            clean(&r.causes_text),
+            clean(&r.culprits_text),
         ])?;
     }
     wtr.flush()?;
@@ -2542,6 +2612,19 @@ mod cause_classification_tests {
             "2026-12-14T04:00:03+00:00".into(),
         );
         assert!(load_cause_types(&conn, &empty_range).unwrap().is_empty());
+    }
+
+    #[test]
+    fn redact_export_text_masks_titles_and_paths() {
+        let raw = "UI frozen: chrome.exe 无响应 2.1s（登录银行 - 个人隐私）";
+        let masked = redact_export_text(raw);
+        assert!(masked.contains("chrome.exe 无响应 2.1s"));
+        assert!(masked.contains("窗口标题已脱敏"));
+        assert!(!masked.contains("银行"));
+        let with_path = "进程 C:\\Users\\alice\\Desktop\\secret.docx；来源 \\\\server\\share\\a.txt";
+        let masked_path = redact_export_text(with_path);
+        assert!(!masked_path.contains("alice") && !masked_path.contains("secret.docx"));
+        assert_eq!(masked_path.matches("[路径已脱敏]").count(), 2);
     }
 }
 
