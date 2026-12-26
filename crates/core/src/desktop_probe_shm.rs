@@ -2,7 +2,7 @@ use crate::live_shm::db_path_hash;
 use crate::power::{PowerGate, WaitOutcome};
 use chrono::Utc;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -18,6 +18,12 @@ use windows::Win32::{
 use windows::core::PWSTR;
 
 pub const DESKTOP_INCIDENT_RING: usize = 8;
+
+// owner 仅可同步等待读取暂停状态，绝不可 SetEvent/ResetEvent 修改暂停控制。C1 C33
+const EVENT_OWNER_FORBIDDEN_MASK: u32 = 0x100D_0002; // GENERIC_ALL|WRITE_DAC|WRITE_OWNER|DELETE|EVENT_MODIFY_STATE
+// owner 对管道有 GRGW 读写数据权，但不能改 DACL/owner/删除或完全控制。
+const PIPE_OWNER_FORBIDDEN_MASK: u32 = 0x100D_0000;
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DesktopControlFlags {
     pub has_prefs: bool,
@@ -78,10 +84,10 @@ fn name(db: &Path) -> String {
     format!(r"\\.\pipe\FindStutterDesktopV1-{:016x}", db_path_hash(db))
 }
 
-fn server(name: &str, sid: &str) -> anyhow::Result<NamedPipeServer> {
+fn server(pipe_name: &str, owner_sid: &str) -> anyhow::Result<NamedPipeServer> {
     unsafe {
         let sddl = crate::security::wide(&format!(
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{owner_sid})S:(ML;;NW;;;ME)"
         ));
         let mut sd = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -99,9 +105,18 @@ fn server(name: &str, sid: &str) -> anyhow::Result<NamedPipeServer> {
             .first_pipe_instance(true)
             .max_instances(1)
             .reject_remote_clients(true)
-            .create_with_security_attributes_raw(name, std::ptr::addr_of_mut!(sa).cast());
+            .create_with_security_attributes_raw(pipe_name, std::ptr::addr_of_mut!(sa).cast());
         let _ = LocalFree(Some(HLOCAL(sd.0)));
-        Ok(result?)
+        let pipe = result?;
+        // 创建后核对实际安全描述符：只允许 SY/BA 与持久化 owner，owner 无 WRITE_DAC/DELETE 等权限。
+        if !crate::security::verify_kernel_object_security(
+            HANDLE(pipe.as_raw_handle()),
+            owner_sid,
+            PIPE_OWNER_FORBIDDEN_MASK,
+        ) {
+            anyhow::bail!("桌面探针管道安全属性校验失败");
+        }
+        Ok(pipe)
     }
 }
 
@@ -111,7 +126,13 @@ fn paths_eq_ci(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
-fn peer_process(pipe: &impl AsRawHandle, client: bool) -> anyhow::Result<(u32, std::path::PathBuf)> {
+/// 校验管道对端进程身份：client=true 表示校验连入的客户端必须是持久化 owner。
+/// 返回 (pid, session_id, 镜像路径)。
+fn peer_process(
+    pipe: &impl AsRawHandle,
+    client: bool,
+    expected_owner_sid: Option<&str>,
+) -> anyhow::Result<(u32, u32, PathBuf)> {
     use std::os::windows::ffi::OsStringExt;
     let mut pid = 0;
     let mut buf = vec![0u16; 32768];
@@ -124,71 +145,70 @@ fn peer_process(pipe: &impl AsRawHandle, client: bool) -> anyhow::Result<(u32, s
             GetNamedPipeServerProcessId(h, &mut pid)?;
         }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| -> anyhow::Result<(u32, PathBuf)> {
             QueryFullProcessImageNameW(
                 process,
                 PROCESS_NAME_WIN32,
                 PWSTR(buf.as_mut_ptr()),
                 &mut len,
             )?;
-            if client {
-                let mut token = HANDLE::default();
-                OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
-                let mut info = [0usize; 64];
-                let mut size = 0;
-                let result = GetTokenInformation(
-                    token,
-                    TokenIntegrityLevel,
-                    Some(info.as_mut_ptr().cast()),
-                    std::mem::size_of_val(&info) as u32,
-                    &mut size,
-                );
-                let _ = CloseHandle(token);
-                result?;
-                let sid = (*info.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-                let count = *GetSidSubAuthorityCount(sid);
+            let session_id = if client {
+                let expected = expected_owner_sid
+                    .ok_or_else(|| anyhow::anyhow!("缺少持久化 owner，拒绝探针客户端"))?;
+                let (sid, session_id, integrity_rid, app_container, _elevated) =
+                    crate::security::process_handle_token_info(process)
+                        .ok_or_else(|| anyhow::anyhow!("无法读取客户端 token 信息"))?;
+                anyhow::ensure!(sid == expected, "客户端用户身份不是持久化 owner");
                 anyhow::ensure!(
-                    count > 0 && *GetSidSubAuthority(sid, u32::from(count) - 1) >= 0x2000,
-                    "完整性不足"
+                    integrity_rid >= 0x2000 && !app_container,
+                    "客户端完整性不足或为 AppContainer"
                 );
-                anyhow::ensure!(
-                    crate::security::process_user_sid_string(pid)
-                        == crate::security::interactive_user_sid_string(),
-                    "用户身份不匹配"
-                );
-                anyhow::ensure!(
-                    crate::security::process_session_id(pid)
-                        == crate::security::interactive_session_id(),
-                    "会话不匹配"
-                );
-            }
-            Ok(())
+                session_id
+            } else {
+                crate::security::process_handle_token_info(process)
+                    .map(|t| t.1)
+                    .unwrap_or(0)
+            };
+            Ok((session_id, PathBuf::from(
+                std::ffi::OsString::from_wide(&buf[..len as usize]),
+            )))
         })();
         let _ = CloseHandle(process);
-        result?;
+        let (session_id, path) = result?;
+        anyhow::ensure!(!path.to_string_lossy().starts_with(r"\\"), "非本地进程");
+        if !client {
+            anyhow::ensure!(
+                paths_eq_ci(&path, &crate::elevate::service_copy_path())
+                    || paths_eq_ci(&path, &std::env::current_exe()?),
+                "未知服务路径"
+            );
+            let self_pid = std::process::id();
+            anyhow::ensure!(
+                pid == self_pid || crate::security::process_is_elevated(pid),
+                "服务端未提权"
+            );
+        }
+        Ok((pid, session_id, path))
     }
-    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
-    anyhow::ensure!(!path.to_string_lossy().starts_with(r"\\"), "非本地进程");
-    if !client {
-        anyhow::ensure!(
-            paths_eq_ci(&path, &crate::elevate::service_copy_path())
-                || paths_eq_ci(&path, &std::env::current_exe()?),
-            "未知服务路径"
-        );
-        let self_pid = std::process::id();
-        anyhow::ensure!(
-            pid == self_pid || crate::security::process_is_elevated(pid),
-            "服务端未提权"
-        );
-    }
-    Ok((pid, path))
 }
 
 fn peer(pipe: &impl AsRawHandle, own: &ExeFingerprint) -> anyhow::Result<u32> {
-    let (pid, path) = peer_process(pipe, false)?;
+    let (pid, _session, path) = peer_process(pipe, false, None)?;
     let peer_fp = file_fingerprint(&path)?;
     anyhow::ensure!(peer_fp == *own, "服务端程序内容不匹配");
     Ok(pid)
+}
+
+/// 会话内复查对端仍是同一 owner 会话且 owner 未发生转移，防止把旧会话句柄留给新用户。
+fn peer_session_still_valid(pid: u32, expected_session: u32, expected_sid: &str) -> bool {
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let info = crate::security::process_handle_token_info(process);
+        let _ = CloseHandle(process);
+        info.is_some_and(|(sid, session, _, _, _)| sid == expected_sid && session == expected_session)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,8 +225,12 @@ fn file_fingerprint(path: &Path) -> anyhow::Result<ExeFingerprint> {
     })
 }
 
-async fn verify_client_peer(pipe: &NamedPipeServer, own: &ExeFingerprint) -> anyhow::Result<u32> {
-    let (pid, path) = peer_process(pipe, true)?;
+async fn verify_client_peer(
+    pipe: &NamedPipeServer,
+    own: &ExeFingerprint,
+    owner_sid: &str,
+) -> anyhow::Result<(u32, u32)> {
+    let (pid, session_id, path) = peer_process(pipe, true, Some(owner_sid))?;
     let own = *own;
     let matched = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let peer = file_fingerprint(&path)?;
@@ -215,7 +239,7 @@ async fn verify_client_peer(pipe: &NamedPipeServer, own: &ExeFingerprint) -> any
     .await
     .map_err(|e| anyhow::anyhow!("校验线程失败: {e}"))??;
     anyhow::ensure!(matched, "探针版本不匹配");
-    Ok(pid)
+    Ok((pid, session_id))
 }
 
 fn warn_peer_rejected(role: &str, e: &anyhow::Error) {
@@ -258,8 +282,25 @@ impl DesktopHost {
         db: &Path,
         on_control: impl Fn(DesktopControlFlags, bool) + Send + 'static,
     ) -> anyhow::Result<Self> {
+        Self::create_inner(db, None, on_control)
+    }
+
+    #[cfg(test)]
+    fn create_for_test(
+        db: &Path,
+        owner_sid: String,
+        on_control: impl Fn(DesktopControlFlags, bool) + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::create_inner(db, Some(owner_sid), on_control)
+    }
+
+    fn create_inner(
+        db: &Path,
+        owner_override: Option<String>,
+        on_control: impl Fn(DesktopControlFlags, bool) + Send + 'static,
+    ) -> anyhow::Result<Self> {
         let rt = runtime()?;
-        let status = pause_event(db)?;
+        let db_path = db.to_path_buf();
         let pipe_name = name(db);
         let own_fp = file_fingerprint(&std::env::current_exe()?)?;
         let (stop, stop_rx) = watch::channel(());
@@ -273,14 +314,28 @@ impl DesktopHost {
                     let serve = async {
                         let mut stop_inner = stop_rx;
                         loop {
-                            // 服务可能在用户登录前启动：等交互用户可用后按其 SID 建管道
-                            let Some(sid) = crate::security::interactive_user_sid_string() else {
+                            // C1：只按持久化 owner 建管道；无持久化 owner 时不提供任何探针服务。
+                            let resolved_owner = match &owner_override {
+                                Some(sid) => Some(sid.clone()),
+                                None => crate::security::ipc_owner_sid(&db_path),
+                            };
+                            let Some(owner_sid) = resolved_owner else {
                                 tokio::select! {
                                     _ = stop_inner.changed() => break,
                                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => continue,
                                 }
                             };
-                            let mut pipe = match server(&pipe_name, &sid) {
+                            let status = match pause_event_for_owner(&db_path, &owner_sid) {
+                                Ok(ev) => ev,
+                                Err(e) => {
+                                    log::warn!("desktop pause event create failed: {e}");
+                                    tokio::select! {
+                                        _ = stop_inner.changed() => break,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => continue,
+                                    }
+                                }
+                            };
+                            let mut pipe = match server(&pipe_name, &owner_sid) {
                                 Ok(p) => p,
                                 Err(e) => {
                                     log::warn!("desktop pipe create failed: {e}");
@@ -299,21 +354,21 @@ impl DesktopHost {
                             }
                             let verified = tokio::select! {
                                 _ = stop_inner.changed() => None,
-                                res = verify_client_peer(&pipe, &own_fp) => Some(res),
+                                res = verify_client_peer(&pipe, &own_fp, &owner_sid) => Some(res),
                             };
                             let Some(res) = verified else { break };
-                            let pid = match res {
-                                Ok(pid) => pid,
+                            let (pid, peer_session) = match res {
+                                Ok(info) => info,
                                 Err(e) => {
                                     warn_peer_rejected("server", &e);
                                     let _ = pipe.disconnect();
                                     continue;
                                 }
                             };
-                            let mut last = None;
+                            let mut last: Option<DesktopControlFlags> = None;
                             loop {
                                 let read = tokio::time::timeout(
-                                    std::time::Duration::from_secs(10),
+                                    std::time::Duration::from_secs(5),
                                     async {
                                         let n = pipe.read_u32().await?;
                                         anyhow::ensure!(n <= 65536, "frame too large");
@@ -323,38 +378,53 @@ impl DesktopHost {
                                     },
                                 )
                                 .await;
-                                let data = match read {
-                                    Ok(Ok(data)) => data,
-                                    _ => break,
+                                // 每次收到数据或超时醒来都复核 owner 与对端会话，变化时立即断开旧句柄。
+                                let owner_now = match &owner_override {
+                                    Some(s) => Some(s.clone()),
+                                    None => crate::security::ipc_owner_sid(&db_path),
                                 };
-                                let Ok(mut snap) = serde_json::from_slice::<DesktopProbeSnapshot>(&data)
-                                else {
+                                if owner_now.as_deref() != Some(owner_sid.as_str())
+                                    || !peer_session_still_valid(pid, peer_session, &owner_sid)
+                                {
                                     break;
-                                };
-                                snap.probe_pid = pid;
-                                let ctrl = snap.control;
-                                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
-                                if last != Some(ctrl) {
-                                    on_control(ctrl, true);
-                                    unsafe {
-                                        let handle = HANDLE(status.as_raw_handle());
-                                        let _ = if ctrl.clean_paused {
-                                            SetEvent(handle)
-                                        } else {
-                                            ResetEvent(handle)
+                                }
+                                match read {
+                                    Ok(Ok(data)) => {
+                                        let Ok(mut snap) =
+                                            serde_json::from_slice::<DesktopProbeSnapshot>(&data)
+                                        else {
+                                            break;
                                         };
+                                        snap.probe_pid = pid;
+                                        let ctrl = snap.control;
+                                        *latest.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(snap);
+                                        if last != Some(ctrl) {
+                                            on_control(ctrl, true);
+                                            unsafe {
+                                                let handle = HANDLE(status.as_raw_handle());
+                                                let _ = if ctrl.clean_paused {
+                                                    SetEvent(handle)
+                                                } else {
+                                                    ResetEvent(handle)
+                                                };
+                                            }
+                                            last = Some(ctrl);
+                                        }
                                     }
-                                    last = Some(ctrl);
+                                    Ok(Err(_)) => break,
+                                    Err(_) => continue, // 超时醒来进行上面的身份复查
                                 }
                             }
                             *latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if let Some(ctrl) = last {
                                 on_control(ctrl, false);
-                                unsafe {
-                                    let _ = ResetEvent(HANDLE(status.as_raw_handle()));
-                                }
+                            }
+                            unsafe {
+                                let _ = ResetEvent(HANDLE(status.as_raw_handle()));
                             }
                             let _ = pipe.disconnect();
+                            // status 与 pipe 在本轮结束时随作用域关闭，绝不留给下一位 owner/会话复用
                         }
                     };
                     tokio::select! { _ = stop_outer.changed() => (), _ = serve => () }
@@ -378,8 +448,22 @@ impl DesktopHost {
 pub struct DesktopClient(watch::Sender<Option<DesktopProbeSnapshot>>);
 impl DesktopClient {
     pub fn open(db: &Path, gate: Arc<PowerGate>) -> Self {
+        Self::open_inner(db, None, gate)
+    }
+
+    #[cfg(test)]
+    fn open_for_test(db: &Path, owner_sid: String, gate: Arc<PowerGate>) -> Self {
+        Self::open_inner(db, Some(owner_sid), gate)
+    }
+
+    fn open_inner(
+        db: &Path,
+        owner_override: Option<String>,
+        gate: Arc<PowerGate>,
+    ) -> Self {
         let (tx, mut rx) = watch::channel::<Option<DesktopProbeSnapshot>>(None);
         let addr = name(db);
+        let db_path = db.to_path_buf();
         std::thread::spawn(move || {
             let Ok(rt) = runtime() else { return };
             let own_fp = match std::env::current_exe()
@@ -395,6 +479,25 @@ impl DesktopClient {
             while !gate.is_stopped() && rx.has_changed().is_ok() {
                 if !gate.in_standby() {
                     rt.block_on(async {
+                        // C1：非持久化 owner 账户的进程不连接探针管道；无 owner 也不连。
+                        let allowed = match &owner_override {
+                            Some(sid) => {
+                                crate::security::current_user_sid_string().as_deref()
+                                    == Some(sid.as_str())
+                            }
+                            None => {
+                                match crate::security::ipc_owner_sid(&db_path) {
+                                    Some(owner) => {
+                                        crate::security::current_user_sid_string().as_deref()
+                                            == Some(owner.as_str())
+                                    }
+                                    None => false,
+                                }
+                            }
+                        };
+                        if !allowed {
+                            return;
+                        }
                         let Ok(mut pipe) = ClientOptions::new().open(&addr) else {
                             return;
                         };
@@ -404,7 +507,20 @@ impl DesktopClient {
                         }
                         backoff = 1;
                         let mut buf = [0u8; 1];
+                        let mut last_owner_check = std::time::Instant::now();
                         loop {
+                            if last_owner_check.elapsed() >= std::time::Duration::from_secs(5) {
+                                last_owner_check = std::time::Instant::now();
+                                let owner_now = match &owner_override {
+                                    Some(sid) => Some(sid.clone()),
+                                    None => crate::security::ipc_owner_sid(&db_path),
+                                };
+                                if owner_now.as_deref()
+                                    != crate::security::current_user_sid_string().as_deref()
+                                {
+                                    return;
+                                }
+                            }
                             let snapshot = rx.borrow_and_update().clone();
                             if let Some(s) = snapshot {
                                 let Ok(data) = serde_json::to_vec(&s) else {
@@ -426,6 +542,7 @@ impl DesktopClient {
                             tokio::select! {
                                 _=pipe.read(&mut buf)=>return,
                                 changed=rx.changed()=>if changed.is_err(){return},
+                                _=tokio::time::sleep(std::time::Duration::from_secs(5))=>{},
                             }
                         }
                     });
@@ -461,14 +578,14 @@ fn pause_name(db: &Path) -> windows::core::HSTRING {
     format!(r"Global\FindStutterPause-{:016x}", db_path_hash(db)).into()
 }
 
-fn pause_event(db: &Path) -> anyhow::Result<std::os::windows::io::OwnedHandle> {
+fn pause_event_for_owner(
+    db: &Path,
+    owner_sid: &str,
+) -> anyhow::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::FromRawHandle;
     unsafe {
-        let sddl_text = match crate::security::interactive_user_sid_string() {
-            Some(sid) => format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;{sid})"),
-            // 登录前创建时暂无交互用户 SID，只给已认证用户查询权限（不可修改）
-            None => "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)".to_string(),
-        };
+        // owner 只有 SYNCHRONIZE (0x00100000) 可读状态，不可改暂停状态；无 IU 宽松回退。
+        let sddl_text = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;{owner_sid})");
         let sddl = crate::security::wide(&sddl_text);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -482,11 +599,21 @@ fn pause_event(db: &Path) -> anyhow::Result<std::os::windows::io::OwnedHandle> {
             lpSecurityDescriptor: sd.0,
             ..Default::default()
         };
-        let result = CreateEventW(Some(&sa), true, false, &pause_name(db));
+        let raw = CreateEventW(Some(&sa), true, false, &pause_name(db));
+        let last_err = GetLastError();
         let _ = LocalFree(Some(HLOCAL(sd.0)));
-        Ok(std::os::windows::io::OwnedHandle::from_raw_handle(
-            result?.0,
-        ))
+        let h = raw?;
+        let owned = std::os::windows::io::OwnedHandle::from_raw_handle(h.0);
+        // 新建或已存在（ERROR_ALREADY_EXISTS）都核对 DACL 与对象所有者，绝不盲信任接管。
+        if !crate::security::verify_kernel_object_security(
+            HANDLE(h.0),
+            owner_sid,
+            EVENT_OWNER_FORBIDDEN_MASK,
+        ) {
+            drop(owned);
+            anyhow::bail!("暂停事件已存在但安全属性不可信 (err={})", last_err.0);
+        }
+        Ok(owned)
     }
 }
 
@@ -549,11 +676,33 @@ mod tests {
         );
     }
 
+    // C1：没有可信持久化 owner 时，生产入口不创建探针管道、不接收快照，也不回退交互用户。
     #[test]
-    fn c29_c33_pipe_early_client() {
-        let db = std::env::temp_dir().join(format!("desktop-{}.db", std::process::id()));
+    fn c1_desktop_host_serves_nothing_without_persisted_owner() {
+        let db = std::env::temp_dir().join(format!("desktop-noowner-{}.db", std::process::id()));
         let gate = PowerGate::new(false);
         let client = DesktopClient::open(&db, gate.clone());
+        let ctrl = DesktopControlFlags {
+            has_prefs: true,
+            probe_enabled: true,
+            probe_ac_only: false,
+            clean_paused: true,
+        };
+        client.publish(ctrl, &DesktopActiveState::default(), &[]);
+        let host = DesktopHost::create(&db, |_, _| {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(host.read().is_none());
+        assert!(clean_paused(&db).is_none());
+        gate.stop();
+    }
+
+    // C29 C33：owner 匹配时完整探针数据流（早期客户端、服务端重建、客户端断开通知）正常。
+    #[test]
+    fn c29_c33_pipe_early_client_owner_scoped() {
+        let owner = crate::security::current_user_sid_string().expect("current user sid");
+        let db = std::env::temp_dir().join(format!("desktop-owner-{}.db", std::process::id()));
+        let gate = PowerGate::new(false);
+        let client = DesktopClient::open_for_test(&db, owner.clone(), gate.clone());
         let active = DesktopActiveState {
             kind: Some(DesktopIncidentKind::UiFrozen),
             onset_unix_ms: 1_700_000_000_000,
@@ -586,7 +735,7 @@ mod tests {
         };
         client.publish(ctrl, &active, &incidents);
         let (tx, rx) = std::sync::mpsc::channel();
-        let host = DesktopHost::create(&db, move |ctrl, alive| {
+        let host = DesktopHost::create_for_test(&db, owner.clone(), move |ctrl, alive| {
             let _ = tx.send((ctrl, alive));
         })
         .unwrap();
@@ -595,9 +744,10 @@ mod tests {
             (ctrl, true)
         );
         let snap = host.read().unwrap();
+        assert_eq!(clean_paused(&db), Some(true));
         drop(host);
         let (tx, rx) = std::sync::mpsc::channel();
-        let _replacement = DesktopHost::create(&db, move |ctrl, alive| {
+        let _replacement = DesktopHost::create_for_test(&db, owner.clone(), move |ctrl, alive| {
             let _ = tx.send((ctrl, alive));
         })
         .unwrap();
