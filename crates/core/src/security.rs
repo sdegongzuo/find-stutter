@@ -633,13 +633,23 @@ mod win {
             let mut present = windows::core::BOOL(0);
             let mut dacl: *mut ACL = std::ptr::null_mut();
             let mut defaulted = windows::core::BOOL(0);
+            // C1: 同步把 NTFS 所有者固定为 BA，确保 verify_trusted_* 校验所有者时确定通过（即使创建者凭据为个人管理员 SID）。
+            let ba_sd = build_sd("O:BA")?;
+            let mut ba_owner: PSID = PSID::default();
+            windows::Win32::Security::GetSecurityDescriptorOwner(
+                ba_sd.0,
+                &mut ba_owner,
+                &mut defaulted,
+            )?;
             let parsed = GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted);
             let result = if parsed.is_ok() && present.as_bool() && !dacl.is_null() {
                 SetNamedSecurityInfoW(
                     PCWSTR(wpath.as_ptr()),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None,
+                    windows::Win32::Security::OWNER_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION
+                        | PROTECTED_DACL_SECURITY_INFORMATION,
+                    Some(ba_owner),
                     None,
                     Some(dacl),
                     None,
@@ -1030,14 +1040,45 @@ mod win {
 
     const OWNER_FILE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
-    fn ensure_trusted_dir_created(dir: &Path, owner_sid: Option<&str>) -> anyhow::Result<()> {
+    // C1: 仅做加固前的结构/重解析点检查，不要求目录已经处于加固后的 DACL 状态。
+    fn verify_chain_no_reparse_pre_harden(dir: &Path) -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
         let base = program_data_dir();
-        verify_trusted_dir_chain(dir)?;
+        let chain = build_trusted_dir_chain(dir, &base)?;
+        for cur in &chain {
+            match std::fs::symlink_metadata(cur) {
+                Ok(m) => {
+                    anyhow::ensure!(m.is_dir(), "路径不是目录: {}", cur.display());
+                    anyhow::ensure!(
+                        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                        "拒绝重解析目录 {}",
+                        cur.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_trusted_dir_created(dir: &Path, owner_sid: Option<&str>) -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        verify_chain_no_reparse_pre_harden(dir)?;
+        let base = program_data_dir();
         let chain = build_trusted_dir_chain(dir, &base)?;
         let sddl = dir_sddl_for(owner_sid);
         for cur in &chain {
             match std::fs::symlink_metadata(cur) {
-                Ok(_) => {
+                Ok(m) => {
+                    anyhow::ensure!(m.is_dir(), "路径不是目录: {}", cur.display());
+                    anyhow::ensure!(
+                        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                        "拒绝重解析目录 {}",
+                        cur.display()
+                    );
+                    // C1: 先加固 DACL 与所有者，再做完整可信目录校验（不可信主体不能因此绕过校验）。
+                    set_dacl_sddl(cur, &sddl)?;
                     verify_trusted_dir_entry(cur)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1051,14 +1092,13 @@ mod win {
                             anyhow::bail!("创建受保护目录失败: {}", cur.display());
                         }
                     }
-                    verify_trusted_dir_entry(cur)?;
                     set_dacl_sddl(cur, &sddl)?;
                     verify_trusted_dir_entry(cur)?;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(())
+        verify_trusted_dir_chain(dir)
     }
 
     fn verify_trusted_file_for_acl(path: &Path) -> anyhow::Result<()> {
@@ -1075,13 +1115,21 @@ mod win {
         Ok(())
     }
 
+    fn verify_file_shape_pre_harden(path: &Path) -> anyhow::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(meta.is_file(), "路径不是普通文件: {}", path.display());
+        anyhow::ensure!(!file_is_reparse(path)?, "文件是重解析点，拒绝处理: {}", path.display());
+        ensure_single_hardlink(path)?;
+        Ok(())
+    }
+
     fn verify_existing_target_files_for_acl(db_path: &Path, dir: &Path) -> anyhow::Result<()> {
         for file in std::iter::once(db_path.to_path_buf())
             .chain(db_sidecars(db_path))
             .chain(std::iter::once(dir.join("service_prefs.json")))
         {
             if path_exists_no_follow(&file)? {
-                verify_trusted_file_for_acl(&file)?;
+                verify_file_shape_pre_harden(&file)?;
             }
         }
         Ok(())
@@ -1230,12 +1278,14 @@ mod win {
         let dir_sddl = dir_sddl_for(owner_sid);
         let base = program_data_dir();
         if path_exists_no_follow(&base)? {
-            verify_trusted_dir_entry(&base)?;
+            verify_chain_no_reparse_pre_harden(&base)?;
             set_dacl_sddl(&base, &dir_sddl)?;
+            verify_trusted_dir_entry(&base)?;
         }
         if !paths_eq_ci(dir, &base) {
-            verify_trusted_dir_entry(dir)?;
+            verify_chain_no_reparse_pre_harden(dir)?;
             set_dacl_sddl(dir, &dir_sddl)?;
+            verify_trusted_dir_entry(dir)?;
         }
         let file_sddl = file_sddl_for(owner_sid);
         for file in std::iter::once(db_path.to_path_buf())
@@ -1243,8 +1293,9 @@ mod win {
             .chain(std::iter::once(dir.join("service_prefs.json")))
         {
             if path_exists_no_follow(&file)? {
-                verify_trusted_file_for_acl(&file)?;
+                verify_file_shape_pre_harden(&file)?;
                 set_dacl_sddl(&file, &file_sddl)?;
+                verify_trusted_file_for_acl(&file)?;
             }
         }
         Ok(())
@@ -1261,11 +1312,12 @@ mod win {
         for comp in dir.components() {
             anyhow::ensure!(!matches!(comp, Component::ParentDir), "数据库目录含非法路径");
         }
-        verify_trusted_dir_chain(dir)?;
+        verify_chain_no_reparse_pre_harden(dir)?;
         verify_existing_target_files_for_acl(&db, dir)?;
         match read_service_owner_sid(&db)? {
             Some(existing) => {
                 // 已存在 owner 时绝不覆盖、绝不转移归属；按已记录 owner 重刷 ACL。
+                ensure_trusted_dir_created(dir, Some(&existing))?;
                 apply_secure_acls(&db, Some(&existing))?
             }
             None => {
@@ -1451,6 +1503,13 @@ pub use win::*;
 mod tests {
     use super::*;
 
+    // 触碰共享 ProgramData\FindStutter 根目录的管理员 ACL 测试串行执行，避免互相覆盖根 DACL。
+    static ACL_ADMIN_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn acl_admin_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        ACL_ADMIN_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn validate_service_db_location_enforces_programdata_boundary() {
         let base = program_data_dir();
@@ -1539,13 +1598,14 @@ mod tests {
             assert!(transfer_service_owner(&default_db_path(), "S-1-5-21-1-2-3-1001").is_err());
             return;
         }
+        let _guard = acl_admin_test_lock();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = program_data_dir().join(format!("unit-test-owner-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        ensure_trusted_dir_created(&dir, None).unwrap();
         let db = dir.join("stutter.db");
         std::fs::write(&db, b"x").unwrap();
         let prefs = dir.join("service_prefs.json");
@@ -1631,6 +1691,7 @@ mod tests {
             eprintln!("跳过：需要管理员/提权身份才能设置受保护目录 ACL");
             return;
         }
+        let _guard = acl_admin_test_lock();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1639,7 +1700,7 @@ mod tests {
         let dir = base.clone();
         let db = dir.join("stutter.db");
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&dir).unwrap();
+        ensure_trusted_dir_created(&dir, None).unwrap();
         std::fs::write(&db, b"x").unwrap();
         let sidecar = dir.join("stutter.db-journal");
         std::fs::write(&sidecar, b"j").unwrap();
