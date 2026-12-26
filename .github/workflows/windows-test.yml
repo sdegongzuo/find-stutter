@@ -77,9 +77,24 @@ jobs:
     # Windows 双身份测试：管理员准备受保护目录与高权限进程，普通用户验证只读/不可替换/不可结束
     name: security-identity
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: 构建单文件调试版本
+        run: cargo build --bin find-stutter
       - name: 普通用户与管理员双身份安全边界
         shell: pwsh
         run: ./scripts/ci/security-identity.ps1
+      - name: 真实产品安装、权限隔离与升级迁移验收
+        shell: pwsh
+        run: ./scripts/ci/product-boundary.ps1 -ExePath target/debug/find-stutter.exe

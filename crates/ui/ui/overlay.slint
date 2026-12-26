@@ -17,14 +17,14 @@ component MetricRowCell inherits Rectangle {
     in property <bool> hovered: false;
     in property <color> hover-bg: #8cffffff;
     in property <string> tooltip-text: "";
+    in property <length> pad-x: 2px;
+    in property <length> prefix-size: 10.5px;
+    in property <length> unit-size: 10px;
 
     accessible-role: button;
     accessible-label: root.tooltip-text != "" ? root.tooltip-text : (root.prefix + " " + root.value + root.unit);
 
-    property <length> pad-x: 2px;
     property <length> unit-gap: root.unit != "" ? 1.5px : 0px;
-    property <length> prefix-size: 10.5px;
-    property <length> unit-size: 10px;
 
     // C19 + C26: 用原始字号的隐藏文本量出本行自然内容宽度，列宽固定后仅在放不下时等比缩小字号
     prefix-measure := Text {
@@ -80,9 +80,9 @@ component MetricRowCell inherits Rectangle {
 
     unit-txt := Text {
         x: parent.width - root.pad-x - self.preferred-width;
-        y: 2.5px;
+        y: max(1px, parent.height * 0.12);
         width: self.preferred-width;
-        height: parent.height - 2.5px;
+        height: parent.height - self.y;
         vertical-alignment: center;
         text: root.unit;
         color: root.unit-color;
@@ -107,7 +107,7 @@ enum TooltipTarget {
 }
 
 export component Overlay inherits Window {
-    // C13: 正常态缩小占屏面积并放大核心字号，异常/暂停时临时展开底部状态条
+    // C13, C34: 支持标准/紧致/微缩/两列/单行五种布局，异常/暂停时临时展开底部状态条
     in property <length> skin-width: 246px;
     in property <length> skin-height: 48px;
     in property <length> outer-border-width: 0px;
@@ -117,11 +117,30 @@ export component Overlay inherits Window {
     in property <bool> show-alert-bar: false;
     // C27: 今日卡顿数字入口可由用户控制显示/隐藏；隐藏时同步收起徽标占位让窗口收窄
     in-out property <bool> show-event-badge: false;
-    // C26: 窗口宽度只取当前主题设定的固定宽度，数字、网速或卡顿数变化都不再改变窗口宽度和分栏位置
+    // C26, C34: 窗口宽度固定由主题+布局模式决定，数字变化不再晃动分栏
     in property <length> edge-pad: 6px;
-    property <length> col-gap: 4px;
-    property <length> badge-w: 24px;
-    property <length> badge-font-size: root.event-count-num >= 100 ? 11px : 13px;
+    in property <length> col-gap: 4px;
+    in property <length> row-height: 19px;
+    in property <length> row-gap: 2px;
+    in property <length> cell-pad-x: 2px;
+    in property <length> prefix-size: 10.5px;
+    in property <length> unit-size: 10px;
+    in property <length> net-text-size: 14.5px;
+    in property <length> badge-w: 24px;
+    in property <int> col1-permille: 335;
+    in property <int> col2-permille: 325;
+    in property <bool> show-today-col: true;
+    in property <bool> single-row: false;
+
+    // C35, C36: 贴边自动隐藏视觉状态（0=无, 1=顶, 2=左, 3=右；style: 0=细触发边, 1=半露精简数值）
+    in property <int> autohide-dock-edge: 0;
+    in property <bool> autohide-collapsed: false;
+    in property <int> autohide-style: 0;
+    in property <bool> autohide-alert-glow: false;
+
+    property <length> badge-font-size: root.single-row
+        ? (root.event-count-num >= 100 ? 10px : 11.5px)
+        : (root.event-count-num >= 100 ? 11px : 13px);
     property <int> badge-weight: root.stutter-alert-active || root.event-count-num > 0 ? 700 : 500;
     out property <float> badge-fit:
         badge-measure.preferred-width > 0px
@@ -129,19 +148,47 @@ export component Overlay inherits Window {
             : 1.0;
     out property <length> card-width: root.skin-width - (root.show-event-badge ? 0px : root.badge-w + root.col-gap);
     width: root.card-width + root.outer-border-width * 2;
-    // C26 + C27: 三列按固定比例分配（数值列略宽），数字变化时列宽不移动，隐藏徽标只收起右侧占位
-    property <length> cols-total: max(0px, root.card-width - root.edge-pad * 2 - root.col-gap * (root.show-event-badge ? 3 : 2) - (root.show-event-badge ? root.badge-w : 0px));
-    out property <length> col1-w: root.cols-total * 335 / 1000;
-    out property <length> col2-w: root.cols-total * 325 / 1000;
-    out property <length> col3-w: root.cols-total - root.col1-w - root.col2-w;
+    // C26 + C27 + C34: 两行模式下按固定比例分配列宽，隐藏徽标只收起右侧占位
+    property <int> two-row-gaps: root.show-today-col
+        ? (root.show-event-badge ? 3 : 2)
+        : (root.show-event-badge ? 2 : 1);
+    property <length> cols-total: max(0px, root.card-width - root.edge-pad * 2 - root.col-gap * root.two-row-gaps - (root.show-event-badge ? root.badge-w : 0px));
+    out property <length> col1-w: root.cols-total * root.col1-permille / 1000;
+    out property <length> col2-w: root.show-today-col ? (root.cols-total * root.col2-permille / 1000) : 0px;
+    out property <length> col3-w: root.show-today-col
+        ? (root.cols-total - root.col1-w - root.col2-w)
+        : (root.cols-total - root.col1-w);
     property <length> col1-x: root.edge-pad;
     property <length> col2-x: root.col1-x + root.col1-w + root.col-gap;
-    property <length> col3-x: root.col2-x + root.col2-w + root.col-gap;
-    property <length> badge-x: root.col3-x + root.col3-w + root.col-gap;
-    out property <float> min-fit: min(
-        min(cpu-cell.fit, mem-cell.fit),
-        min(min(today-up-cell.fit, today-down-cell.fit), min(live-send-cell.fit, live-recv-cell.fit))
-    );
+    property <length> col3-x: root.show-today-col
+        ? (root.col2-x + root.col2-w + root.col-gap)
+        : (root.col1-x + root.col1-w + root.col-gap);
+    property <length> two-row-total-h: root.row-height * 2 + root.row-gap;
+    property <length> two-row-top-y: max(1px, (root.skin-height - root.two-row-total-h) / 2);
+
+    // C34: 单行顶栏模式四格水平分配
+    property <length> sr-cols-total: max(0px, root.card-width - root.edge-pad * 2 - 1px - root.col-gap * (root.show-event-badge ? 5 : 4) - (root.show-event-badge ? root.badge-w : 0px));
+    property <length> sr-cpu-w: root.sr-cols-total * root.col1-permille / 1000;
+    property <length> sr-mem-w: root.sr-cols-total * root.col2-permille / 1000;
+    property <length> sr-send-w: root.sr-cols-total * 285 / 1000;
+    property <length> sr-recv-w: root.sr-cols-total - root.sr-cpu-w - root.sr-mem-w - root.sr-send-w;
+    property <length> sr-cpu-x: root.edge-pad;
+    property <length> sr-mem-x: root.sr-cpu-x + root.sr-cpu-w + root.col-gap;
+    property <length> sr-div-x: root.sr-mem-x + root.sr-mem-w + root.col-gap;
+    property <length> sr-send-x: root.sr-div-x + 1px + root.col-gap;
+    property <length> sr-recv-x: root.sr-send-x + root.sr-send-w + root.col-gap;
+    property <length> badge-x: root.single-row
+        ? (root.sr-recv-x + root.sr-recv-w + root.col-gap)
+        : (root.col3-x + root.col3-w + root.col-gap);
+
+    out property <float> min-fit: root.single-row
+        ? min(min(sr-cpu-cell.fit, sr-mem-cell.fit), min(sr-send-cell.fit, sr-recv-cell.fit))
+        : (root.show-today-col
+            ? min(
+                min(cpu-cell.fit, mem-cell.fit),
+                min(min(today-up-cell.fit, today-down-cell.fit), min(live-send-cell.fit, live-recv-cell.fit))
+            )
+            : min(min(cpu-cell.fit, mem-cell.fit), min(live-send-cell.fit, live-recv-cell.fit)));
     height: root.top-cap-height + root.outer-border-width * 2 + (root.show-alert-bar ? root.skin-height + 18px : root.skin-height);
     callback layout-resized(length, length);
     changed width => { root.layout-resized(self.width, self.height); }
@@ -232,6 +279,8 @@ export component Overlay inherits Window {
 
     in property <string> net-up-tip: "";
     in property <string> net-down-tip: "";
+    in property <string> live-send-tip: "点击查看实时网络占用最高的进程";
+    in property <string> live-recv-tip: "点击查看实时网络占用最高的进程";
     in property <string> event-badge-text: "0";
     in property <int> event-count-num: 0;
     in property <bool> stutter-alert-active: false;
@@ -255,7 +304,7 @@ export component Overlay inherits Window {
     property <bool> drag-suppressed-click: false;
     property <length> drag-distance: 0px;
 
-    property <TooltipTarget> tooltip-target: ta.has-hover && !ta.pressed
+    property <TooltipTarget> tooltip-target: ta.has-hover && !ta.pressed && !root.autohide-collapsed
         ? root.tooltip-hit(ta.mouse-x, ta.mouse-y) : TooltipTarget.none;
 
     property <bool> is-clickable-hover:
@@ -270,8 +319,8 @@ export component Overlay inherits Window {
     out property <string> tooltip-text:
         tooltip-target == TooltipTarget.cpu ? cpu-cell.tooltip-text :
         tooltip-target == TooltipTarget.memory ? mem-cell.tooltip-text :
-        tooltip-target == TooltipTarget.network-send ? live-send-cell.tooltip-text :
-        tooltip-target == TooltipTarget.network-receive ? live-recv-cell.tooltip-text :
+        tooltip-target == TooltipTarget.network-send ? root.live-send-tip :
+        tooltip-target == TooltipTarget.network-receive ? root.live-recv-tip :
         tooltip-target == TooltipTarget.upload ? today-up-cell.tooltip-text :
         tooltip-target == TooltipTarget.download ? today-down-cell.tooltip-text :
         tooltip-target == TooltipTarget.event-count ? root.event-badge-tip :
@@ -279,7 +328,9 @@ export component Overlay inherits Window {
         tooltip-target == TooltipTarget.summary ? root.bubble-tip : "";
 
     out property <length> tooltip-anchor-y:
-        tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.upload
+        root.single-row
+        ? sr-cpu-cell.absolute-position.y
+        : (tooltip-target == TooltipTarget.cpu || tooltip-target == TooltipTarget.upload
             || tooltip-target == TooltipTarget.network-send || tooltip-target == TooltipTarget.summary
         ? cpu-cell.absolute-position.y
         : tooltip-target == TooltipTarget.memory || tooltip-target == TooltipTarget.download
@@ -287,7 +338,7 @@ export component Overlay inherits Window {
         ? mem-cell.absolute-position.y
         : tooltip-target == TooltipTarget.event-count
         ? stutter-badge.absolute-position.y
-        : root.top-cap-height + root.outer-border-width + root.skin-height;
+        : root.top-cap-height + root.outer-border-width + root.skin-height);
 
     changed tooltip-target => { root.tooltip-hover(root.tooltip-target != TooltipTarget.none); }
 
@@ -296,6 +347,14 @@ export component Overlay inherits Window {
     }
 
     function resource-kind(x: length, y: length) -> string {
+        if (root.autohide-collapsed) { return ""; }
+        if (root.single-row) {
+            if (root.in-elem(x, y, sr-cpu-cell.absolute-position.x, sr-cpu-cell.absolute-position.y, sr-cpu-cell.width, sr-cpu-cell.height)) { return "cpu"; }
+            if (root.in-elem(x, y, sr-mem-cell.absolute-position.x, sr-mem-cell.absolute-position.y, sr-mem-cell.width, sr-mem-cell.height)) { return "mem"; }
+            if (root.in-elem(x, y, sr-send-cell.absolute-position.x, sr-send-cell.absolute-position.y, sr-send-cell.width, sr-send-cell.height)
+                || root.in-elem(x, y, sr-recv-cell.absolute-position.x, sr-recv-cell.absolute-position.y, sr-recv-cell.width, sr-recv-cell.height)) { return "net"; }
+            return "";
+        }
         if (root.in-elem(x, y, cpu-cell.absolute-position.x, cpu-cell.absolute-position.y, cpu-cell.width, cpu-cell.height)) { return "cpu"; }
         if (root.in-elem(x, y, mem-cell.absolute-position.x, mem-cell.absolute-position.y, mem-cell.width, mem-cell.height)) { return "mem"; }
         if (root.in-elem(x, y, live-send-cell.absolute-position.x, live-send-cell.absolute-position.y, live-send-cell.width, live-send-cell.height)
@@ -304,10 +363,11 @@ export component Overlay inherits Window {
     }
 
     function event-count-hit(x: length, y: length) -> bool {
-        return root.show-event-badge && root.in-elem(x, y, stutter-badge.absolute-position.x, stutter-badge.absolute-position.y, stutter-badge.width, stutter-badge.height);
+        return !root.autohide-collapsed && root.show-event-badge && root.in-elem(x, y, stutter-badge.absolute-position.x, stutter-badge.absolute-position.y, stutter-badge.width, stutter-badge.height);
     }
 
     function traffic-target(x: length, y: length) -> TooltipTarget {
+        if (root.autohide-collapsed || root.single-row || !root.show-today-col) { return TooltipTarget.none; }
         if (root.in-elem(x, y, today-up-cell.absolute-position.x, today-up-cell.absolute-position.y, today-up-cell.width, today-up-cell.height)) { return TooltipTarget.upload; }
         if (root.in-elem(x, y, today-down-cell.absolute-position.x, today-down-cell.absolute-position.y, today-down-cell.width, today-down-cell.height)) { return TooltipTarget.download; }
         return TooltipTarget.none;
@@ -318,8 +378,16 @@ export component Overlay inherits Window {
     }
 
     function tooltip-hit(x: length, y: length) -> TooltipTarget {
+        if (root.autohide-collapsed) { return TooltipTarget.none; }
         if (root.show-alert-bar && y >= root.top-cap-height + root.outer-border-width + root.skin-height) { return TooltipTarget.service; }
         if (root.event-count-hit(x, y)) { return TooltipTarget.event-count; }
+        if (root.single-row) {
+            if (root.in-elem(x, y, sr-cpu-cell.absolute-position.x, sr-cpu-cell.absolute-position.y, sr-cpu-cell.width, sr-cpu-cell.height)) { return TooltipTarget.cpu; }
+            if (root.in-elem(x, y, sr-mem-cell.absolute-position.x, sr-mem-cell.absolute-position.y, sr-mem-cell.width, sr-mem-cell.height)) { return TooltipTarget.memory; }
+            if (root.in-elem(x, y, sr-send-cell.absolute-position.x, sr-send-cell.absolute-position.y, sr-send-cell.width, sr-send-cell.height)) { return TooltipTarget.network-send; }
+            if (root.in-elem(x, y, sr-recv-cell.absolute-position.x, sr-recv-cell.absolute-position.y, sr-recv-cell.width, sr-recv-cell.height)) { return TooltipTarget.network-receive; }
+            return TooltipTarget.summary;
+        }
         let traffic = root.traffic-target(x, y);
         if (traffic != TooltipTarget.none) { return traffic; }
         if (root.in-elem(x, y, cpu-cell.absolute-position.x, cpu-cell.absolute-position.y, cpu-cell.width, cpu-cell.height)) { return TooltipTarget.cpu; }
@@ -330,7 +398,7 @@ export component Overlay inherits Window {
     }
 
     function hovering(el-x: length, el-y: length, el-w: length, el-h: length) -> bool {
-        return ta.has-hover && !ta.pressed && root.in-elem(ta.mouse-x, ta.mouse-y, el-x, el-y, el-w, el-h);
+        return ta.has-hover && !ta.pressed && !root.autohide-collapsed && root.in-elem(ta.mouse-x, ta.mouse-y, el-x, el-y, el-w, el-h);
     }
 
     ta := TouchArea {
@@ -354,12 +422,13 @@ export component Overlay inherits Window {
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
                 root.menu-requested(self.mouse-x, self.mouse-y);
             }
-            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+            if ((event.button == PointerEventButton.left && event.kind == PointerEventKind.up)
+                || event.kind == PointerEventKind.cancel) {
                 root.drag-ended();
             }
         }
         clicked => {
-            if (root.drag-suppressed-click) {
+            if (root.drag-suppressed-click || root.autohide-collapsed) {
                 root.drag-suppressed-click = false;
                 return;
             }
@@ -377,7 +446,7 @@ export component Overlay inherits Window {
     }
 
     // 顶沿装饰（例如霜雪冰晶皮肤的积雪帽与飘雪）：位于卡片上沿外侧，随窗口动态宽度铺展
-    if root.top-cap-visible : Image {
+    if root.top-cap-visible && !root.autohide-collapsed : Image {
         x: max(6px, root.skin-border-radius - 4px);
         y: 0px;
         width: max(0px, parent.width - max(6px, root.skin-border-radius - 4px) * 2);
@@ -388,6 +457,7 @@ export component Overlay inherits Window {
 
     // 双层外框（仅在皮肤配置 outer-border-width > 0 时显式包裹，用于双边胶囊装饰主题）
     Rectangle {
+        visible: !root.autohide-collapsed;
         x: 0px;
         y: root.top-cap-height;
         width: parent.width;
@@ -419,7 +489,7 @@ export component Overlay inherits Window {
             if root.corner-left-visible : Image {
                 x: 0px;
                 y: 0px;
-                width: root.corner-width;
+                width: min(root.corner-width, parent.width * 0.38);
                 height: root.skin-height;
                 source: root.corner-left-image;
                 image-fit: contain;
@@ -428,7 +498,7 @@ export component Overlay inherits Window {
             if root.corner-right-visible : Image {
                 x: parent.width - self.width;
                 y: 0px;
-                width: root.corner-width;
+                width: min(root.corner-width, parent.width * 0.38);
                 height: root.skin-height;
                 source: root.corner-right-image;
                 image-fit: contain;
@@ -460,17 +530,192 @@ export component Overlay inherits Window {
             width: parent.width;
             height: root.skin-height;
 
-            // Col 1: CPU & 内存
+            // C34: 两行布局（标准 / 紧致 / 微缩 / 两列）
             Rectangle {
-                x: root.col1-x;
-                y: 4px;
-                width: root.col1-w;
-                height: parent.height - 8px;
+                visible: !root.single-row;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
 
-                cpu-cell := MetricRowCell {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
+                // Col 1: CPU & 内存
+                Rectangle {
+                    x: root.col1-x;
+                    y: root.two-row-top-y;
+                    width: root.col1-w;
+                    height: root.two-row-total-h;
+
+                    cpu-cell := MetricRowCell {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: root.row-height;
+                        pad-x: root.cell-pad-x;
+                        prefix-size: root.prefix-size;
+                        unit-size: root.unit-size;
+                        prefix: root.cpu-label;
+                        prefix-color: root.label-color;
+                        value: root.cpu-value;
+                        unit: root.cpu-unit;
+                        value-color: root.cpu-color;
+                        unit-color: root.cpu-color.with-alpha(0.68);
+                        value-size: root.text-size;
+                        value-weight: 700;
+                        tooltip-text: "点击查看占用 CPU 最高的进程";
+                        hover-bg: root.hover-bg;
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        accessible-action-default => { root.resource-clicked("cpu"); }
+                    }
+
+                    mem-cell := MetricRowCell {
+                        x: 0px;
+                        y: root.row-height + root.row-gap;
+                        width: parent.width;
+                        height: root.row-height;
+                        pad-x: root.cell-pad-x;
+                        prefix-size: root.prefix-size;
+                        unit-size: root.unit-size;
+                        prefix: root.mem-label;
+                        prefix-color: root.label-color;
+                        value: root.mem-value;
+                        unit: root.mem-unit;
+                        value-color: root.mem-color;
+                        unit-color: root.mem-color.with-alpha(0.68);
+                        value-size: root.text-size;
+                        value-weight: 700;
+                        tooltip-text: "点击查看占用内存最高的进程";
+                        hover-bg: root.hover-bg;
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        accessible-action-default => { root.resource-clicked("mem"); }
+                    }
+                }
+
+                // C34: Col 2 今日累计流量（两列模式下隐藏）
+                Rectangle {
+                    visible: root.show-today-col;
+                    x: root.col2-x;
+                    y: root.two-row-top-y;
+                    width: root.col2-w;
+                    height: root.two-row-total-h;
+
+                    today-up-cell := MetricRowCell {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: root.row-height;
+                        pad-x: root.cell-pad-x;
+                        prefix-size: root.prefix-size;
+                        unit-size: root.unit-size;
+                        prefix: "↑";
+                        prefix-color: root.uplink-arrow-color;
+                        prefix-weight: 700;
+                        value: root.net-today-up-value;
+                        unit: root.net-today-up-unit;
+                        value-color: root.net-color;
+                        unit-color: root.label-color;
+                        value-size: root.net-text-size;
+                        value-weight: 600;
+                        tooltip-text: root.net-up-tip;
+                        hover-bg: root.hover-bg;
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        accessible-action-default => { root.traffic-clicked(); }
+                    }
+
+                    today-down-cell := MetricRowCell {
+                        x: 0px;
+                        y: root.row-height + root.row-gap;
+                        width: parent.width;
+                        height: root.row-height;
+                        pad-x: root.cell-pad-x;
+                        prefix-size: root.prefix-size;
+                        unit-size: root.unit-size;
+                        prefix: "↓";
+                        prefix-color: root.downlink-arrow-color;
+                        prefix-weight: 700;
+                        value: root.net-today-down-value;
+                        unit: root.net-today-down-unit;
+                        value-color: root.net-color;
+                        unit-color: root.label-color;
+                        value-size: root.net-text-size;
+                        value-weight: 600;
+                        tooltip-text: root.net-down-tip;
+                        hover-bg: root.hover-bg;
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        accessible-action-default => { root.traffic-clicked(); }
+                    }
+                }
+
+                // Col 3: 实时网速
+                Rectangle {
+                    x: root.col3-x;
+                    y: root.two-row-top-y;
+                    width: root.col3-w;
+                    height: root.two-row-total-h;
+
+                    live-send-cell := MetricRowCell {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: root.row-height;
+                        pad-x: root.cell-pad-x;
+                        prefix-size: root.prefix-size;
+                        unit-size: root.unit-size;
+                        prefix: root.net-send-label;
+                        prefix-color: root.net-send-arrow-color;
+                        prefix-weight: 700;
+                        value: root.net-send-value;
+                        unit: root.net-send-unit;
+                        value-color: root.net-send-color;
+                        unit-color: root.label-color;
+                        value-size: root.net-text-size;
+                        value-weight: 600;
+                        tooltip-text: root.live-send-tip;
+                        hover-bg: root.hover-bg;
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        accessible-action-default => { root.resource-clicked("net"); }
+                    }
+
+                    live-recv-cell := MetricRowCell {
+                        x: 0px;
+                        y: root.row-height + root.row-gap;
+                        width: parent.width;
+                        height: root.row-height;
+                        pad-x: root.cell-pad-x;
+                        prefix-size: root.prefix-size;
+                        unit-size: root.unit-size;
+                        prefix: root.net-recv-label;
+                        prefix-color: root.net-recv-arrow-color;
+                        prefix-weight: 700;
+                        value: root.net-recv-value;
+                        unit: root.net-recv-unit;
+                        value-color: root.net-recv-color;
+                        unit-color: root.label-color;
+                        value-size: root.net-text-size;
+                        value-weight: 600;
+                        tooltip-text: root.live-recv-tip;
+                        hover-bg: root.hover-bg;
+                        hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        accessible-action-default => { root.resource-clicked("net"); }
+                    }
+                }
+            }
+
+            // C34: 单行顶栏布局（C / M | ↑网速 ↓网速）
+            Rectangle {
+                visible: root.single-row;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+
+                sr-cpu-cell := MetricRowCell {
+                    x: root.sr-cpu-x;
+                    y: (parent.height - root.row-height) / 2;
+                    width: root.sr-cpu-w;
+                    height: root.row-height;
+                    pad-x: root.cell-pad-x;
+                    prefix-size: root.prefix-size;
+                    unit-size: root.unit-size;
                     prefix: root.cpu-label;
                     prefix-color: root.label-color;
                     value: root.cpu-value;
@@ -485,10 +730,14 @@ export component Overlay inherits Window {
                     accessible-action-default => { root.resource-clicked("cpu"); }
                 }
 
-                mem-cell := MetricRowCell {
-                    x: 0px;
-                    y: 21px;
-                    width: parent.width;
+                sr-mem-cell := MetricRowCell {
+                    x: root.sr-mem-x;
+                    y: (parent.height - root.row-height) / 2;
+                    width: root.sr-mem-w;
+                    height: root.row-height;
+                    pad-x: root.cell-pad-x;
+                    prefix-size: root.prefix-size;
+                    unit-size: root.unit-size;
                     prefix: root.mem-label;
                     prefix-color: root.label-color;
                     value: root.mem-value;
@@ -502,65 +751,23 @@ export component Overlay inherits Window {
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("mem"); }
                 }
-            }
 
-            // Col 2: 今日累计流量
-            Rectangle {
-                x: root.col2-x;
-                y: 4px;
-                width: root.col2-w;
-                height: parent.height - 8px;
-
-                today-up-cell := MetricRowCell {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    prefix: "↑";
-                    prefix-color: root.uplink-arrow-color;
-                    prefix-weight: 700;
-                    value: root.net-today-up-value;
-                    unit: root.net-today-up-unit;
-                    value-color: root.net-color;
-                    unit-color: root.label-color;
-                    value-size: max(13px, root.text-size - 0.5px);
-                    value-weight: 600;
-                    tooltip-text: root.net-up-tip;
-                    hover-bg: root.hover-bg;
-                    hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    accessible-action-default => { root.traffic-clicked(); }
+                Rectangle {
+                    x: root.sr-div-x;
+                    y: (parent.height - 11px) / 2;
+                    width: 1px;
+                    height: 11px;
+                    background: root.stutter-alert-active ? root.divider-flash-color : root.divider-color;
                 }
 
-                today-down-cell := MetricRowCell {
-                    x: 0px;
-                    y: 21px;
-                    width: parent.width;
-                    prefix: "↓";
-                    prefix-color: root.downlink-arrow-color;
-                    prefix-weight: 700;
-                    value: root.net-today-down-value;
-                    unit: root.net-today-down-unit;
-                    value-color: root.net-color;
-                    unit-color: root.label-color;
-                    value-size: max(13px, root.text-size - 0.5px);
-                    value-weight: 600;
-                    tooltip-text: root.net-down-tip;
-                    hover-bg: root.hover-bg;
-                    hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                    accessible-action-default => { root.traffic-clicked(); }
-                }
-            }
-
-            // Col 3: 实时网速
-            Rectangle {
-                x: root.col3-x;
-                y: 4px;
-                width: root.col3-w;
-                height: parent.height - 8px;
-
-                live-send-cell := MetricRowCell {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
+                sr-send-cell := MetricRowCell {
+                    x: root.sr-send-x;
+                    y: (parent.height - root.row-height) / 2;
+                    width: root.sr-send-w;
+                    height: root.row-height;
+                    pad-x: root.cell-pad-x;
+                    prefix-size: root.prefix-size;
+                    unit-size: root.unit-size;
                     prefix: root.net-send-label;
                     prefix-color: root.net-send-arrow-color;
                     prefix-weight: 700;
@@ -568,18 +775,22 @@ export component Overlay inherits Window {
                     unit: root.net-send-unit;
                     value-color: root.net-send-color;
                     unit-color: root.label-color;
-                    value-size: max(13px, root.text-size - 0.5px);
+                    value-size: root.net-text-size;
                     value-weight: 600;
-                    tooltip-text: "点击查看实时网络占用最高的进程";
+                    tooltip-text: root.live-send-tip;
                     hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("net"); }
                 }
 
-                live-recv-cell := MetricRowCell {
-                    x: 0px;
-                    y: 21px;
-                    width: parent.width;
+                sr-recv-cell := MetricRowCell {
+                    x: root.sr-recv-x;
+                    y: (parent.height - root.row-height) / 2;
+                    width: root.sr-recv-w;
+                    height: root.row-height;
+                    pad-x: root.cell-pad-x;
+                    prefix-size: root.prefix-size;
+                    unit-size: root.unit-size;
                     prefix: root.net-recv-label;
                     prefix-color: root.net-recv-arrow-color;
                     prefix-weight: 700;
@@ -587,9 +798,9 @@ export component Overlay inherits Window {
                     unit: root.net-recv-unit;
                     value-color: root.net-recv-color;
                     unit-color: root.label-color;
-                    value-size: max(13px, root.text-size - 0.5px);
+                    value-size: root.net-text-size;
                     value-weight: 600;
-                    tooltip-text: "点击查看实时网络占用最高的进程";
+                    tooltip-text: root.live-recv-tip;
                     hover-bg: root.hover-bg;
                     hovered: root.hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     accessible-action-default => { root.resource-clicked("net"); }
@@ -599,15 +810,15 @@ export component Overlay inherits Window {
             // C14 + C27: 平时保留柔和克制的数字入口（可隐藏），新卡顿刚发生时短暂亮起提醒
             stutter-badge := Rectangle {
                 x: root.badge-x;
-                y: 8px;
+                y: root.single-row ? 3px : min(8px, max(4px, (root.skin-height - 24px) / 2));
                 width: root.badge-w;
-                height: parent.height - 16px;
+                height: root.single-row ? (parent.height - 6px) : (parent.height - self.y * 2);
                 visible: root.show-event-badge;
 
                 accessible-role: button;
                 accessible-label: "今日卡顿 " + root.event-count-num + " 次，点击打开卡顿分析";
                 accessible-action-default => { root.event-count-clicked(); }
-                border-radius: root.badge-radius;
+                border-radius: root.single-row ? 6px : root.badge-radius;
                 border-width: root.stutter-alert-active ? 1px : 0px;
                 border-color: root.stutter-alert-active ? root.badge-active-border : transparent;
                 background: root.stutter-alert-active
@@ -655,13 +866,26 @@ export component Overlay inherits Window {
             }
         }
 
-        // C14: 仅在监控异常或已暂停时显示底部告警条，正常运行时保持静默不占位
+        // C14, C26, C34: 仅在监控异常或已暂停时显示底部告警条；超窄两列模式下自动等比缩字避免两侧裁断
         if root.show-alert-bar : Rectangle {
             x: 1px;
             y: root.skin-height;
             width: parent.width - 2px;
             height: 17px;
             background: root.alert-bar-bg;
+
+            alert-measure := Text {
+                y: -40px;
+                text: root.alert-bar-text;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: transparent;
+            }
+
+            property <float> alert-fit:
+                alert-measure.preferred-width > 0px
+                    ? min(1.0, max(0.55, (self.width - 8px) / alert-measure.preferred-width))
+                    : 1.0;
 
             Rectangle {
                 x: 0px;
@@ -677,12 +901,115 @@ export component Overlay inherits Window {
                 vertical-alignment: center;
                 text: root.alert-bar-text;
                 color: root.alert-bar-fg;
-                font-size: 10.5px;
+                font-size: 10.5px * parent.alert-fit;
                 font-weight: 600;
                 accessible-role: text;
                 accessible-label: root.alert-bar-text;
             }
         }
+        }
+    }
+
+    // C36: 贴边收起态专属触发条 / 半露精简数值条（贴合露出边缘，不出现被裁断的半截文字）
+    if root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 0 : Rectangle {
+        x: max(12px, parent.width * 0.14);
+        y: parent.height - 6px;
+        width: max(48px, parent.width * 0.72);
+        height: 5px;
+        border-radius: 2.5px;
+        border-width: 1px;
+        border-color: root.autohide-alert-glow ? root.flash-border : root.outer-border-color;
+        background: root.autohide-alert-glow ? root.flash-border : root.uplink-arrow-color.with-alpha(0.72);
+    }
+
+    if root.autohide-collapsed && root.autohide-dock-edge == 1 && root.autohide-style == 1 : Rectangle {
+        x: max(8px, (parent.width - min(parent.width - 16px, 118px)) / 2);
+        y: parent.height - 18px;
+        width: min(parent.width - 16px, 118px);
+        height: 18px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.autohide-alert-glow ? root.flash-border : (root.outer-border-width > 0px ? root.outer-border-color : root.skin-border-color);
+        background: root.autohide-alert-glow
+            ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
+            : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 6px;
+            alignment: center;
+
+            Text {
+                text: "C " + root.cpu-value + root.cpu-unit;
+                color: root.cpu-color;
+                font-size: 11px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: "·";
+                color: root.label-color;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: "M " + root.mem-value + root.mem-unit;
+                color: root.mem-color;
+                font-size: 11px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // C36: 左外侧边（edge==2，窗口右沿露出）与右外侧边（edge==3，窗口左沿露出）共用收起条定义
+    if root.autohide-collapsed && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3) && root.autohide-style == 0 : Rectangle {
+        x: root.autohide-dock-edge == 2 ? (parent.width - 6px) : 1px;
+        y: root.top-cap-height + 4px;
+        width: 5px;
+        height: max(16px, parent.height - root.top-cap-height - 8px);
+        border-radius: 2.5px;
+        border-width: 1px;
+        border-color: root.autohide-alert-glow ? root.flash-border : root.outer-border-color;
+        background: root.autohide-alert-glow ? root.flash-border : root.uplink-arrow-color.with-alpha(0.72);
+    }
+
+    if root.autohide-collapsed && (root.autohide-dock-edge == 2 || root.autohide-dock-edge == 3) && root.autohide-style == 1 : Rectangle {
+        x: root.autohide-dock-edge == 2 ? (parent.width - 34px) : 0px;
+        y: root.top-cap-height;
+        width: 34px;
+        height: max(22px, parent.height - root.top-cap-height);
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.autohide-alert-glow ? root.flash-border : (root.outer-border-width > 0px ? root.outer-border-color : root.skin-border-color);
+        background: root.autohide-alert-glow
+            ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
+            : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
+
+        VerticalLayout {
+            padding-top: root.single-row ? 1px : 2px;
+            padding-bottom: root.single-row ? 1px : 2px;
+            alignment: center;
+            spacing: 0px;
+
+            Text {
+                text: root.cpu-value + root.cpu-unit;
+                color: root.cpu-color;
+                font-size: root.single-row ? 8.5px : 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: root.mem-value + root.mem-unit;
+                color: root.mem-color;
+                font-size: root.single-row ? 8.5px : 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
         }
     }
 }
@@ -5578,7 +5905,7 @@ export component Settings inherits Window {
     in property <[ThemeOption]> themes: [];
     in property <int> current: 0;
     in property <string> version-text: "";
-    // 页签：0 = 主题，1 = 关于（关于页承载 Slint 开源署名，C24），2 = 监控与纯净模式（C32, C33）
+    // 页签：0 = 主题，1 = 关于（关于页承载 Slint 开源署名，C24），2 = 监控与纯净模式（C32, C33），3 = 悬浮窗（C34, C35, C36）
     in-out property <int> page: 0;
     in-out property <bool> probe-enabled: true;
     in-out property <bool> probe-ac-only: true;
@@ -5595,8 +5922,17 @@ export component Settings inherits Window {
     in-out property <int> usage-retention-days: 30;
     in-out property <bool> export-redact: true;
     in property <string> privacy-status-text: "";
+    // C34, C35, C36: 悬浮窗布局模式与贴边自动隐藏偏好
+    in-out property <int> overlay-layout: 0;
+    in-out property <bool> autohide-enabled: false;
+    in-out property <int> autohide-style: 0;
+    in-out property <bool> autohide-peek-on-alert: true;
 
     callback theme-picked(string);
+    callback overlay-layout-picked(int);
+    callback autohide-enabled-toggled(bool);
+    callback autohide-style-picked(int);
+    callback autohide-peek-toggled(bool);
     callback probe-enabled-toggled(bool);
     callback probe-ac-only-toggled(bool);
     callback show-event-badge-toggled(bool);
@@ -5659,11 +5995,11 @@ export component Settings inherits Window {
                     vertical-alignment: center;
                 }
 
-                // C24, C32, C33: 页签：主题 / 监控 / 隐私 / 关于
+                // C24, C32, C33, C34, C35, C36: 页签：主题 / 悬浮窗 / 监控 / 隐私 / 关于
                 Rectangle {
                     x: 52px;
                     y: 3px;
-                    width: 256px;
+                    width: 320px;
                     height: 30px;
                     border-radius: 7px;
                     background: #e9edf3;
@@ -5688,6 +6024,27 @@ export component Settings inherits Window {
                                 color: root.page == 0 ? #18202c : #667085;
                                 font-size: 12px;
                                 font-weight: root.page == 0 ? 700 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 5px;
+                            background: root.page == 4 ? #ffffff : transparent;
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.page = 4; }
+                            }
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "悬浮窗";
+                                color: root.page == 4 ? #18202c : #667085;
+                                font-size: 12px;
+                                font-weight: root.page == 4 ? 700 : 500;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -5901,6 +6258,289 @@ export component Settings inherits Window {
                         card-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.theme-picked(theme.id); }
+                        }
+                    }
+                }
+            }
+
+            // C34, C35, C36: 悬浮窗尺寸布局与贴边自动隐藏页签
+            if root.page == 4: ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: root.width - 42px;
+                    spacing: 10px;
+                    padding-right: 4px;
+
+                    // C34: 五种悬浮窗尺寸布局
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #e5e9f0;
+                        background: #ffffff;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            Text {
+                                text: "悬浮窗尺寸与布局";
+                                color: #18202c;
+                                font-size: 13px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                for item in [
+                                    { idx: 0, title: "标准", sub: "默认三列" },
+                                    { idx: 1, title: "紧致", sub: "零妥协" },
+                                    { idx: 2, title: "微缩", sub: "C/M 极小" },
+                                    { idx: 3, title: "两列", sub: "去今日流量" },
+                                    { idx: 4, title: "单行", sub: "顶栏超薄" },
+                                ] : Rectangle {
+                                    height: 44px;
+                                    horizontal-stretch: 1;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: root.overlay-layout == item.idx ? #1668dc : #e5e9f0;
+                                    background: root.overlay-layout == item.idx ? #e8f2ff : #f8fafc;
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.overlay-layout = item.idx;
+                                            root.overlay-layout-picked(item.idx);
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: item.title;
+                                            color: root.overlay-layout == item.idx ? #1668dc : #18202c;
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: item.sub;
+                                            color: root.overlay-layout == item.idx ? #2b6cb0 : #667085;
+                                            font-size: 10px;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: root.overlay-layout == 0
+                                    ? "标准模式：保留原有宽松间距与 KB/s 完整单位。"
+                                    : root.overlay-layout == 1
+                                    ? "紧致模式：数字字号不变、6 项数据全留，去除列内多余留白并将网速精简为 K/s、M/s（占地缩小约 40%）。"
+                                    : root.overlay-layout == 2
+                                    ? "微缩模式：CPU/内存精简为 C/M 并微调字号，保留全部 6 项数据，极致小巧（占地缩小约 59%）。"
+                                    : root.overlay-layout == 3
+                                    ? "两列模式：常驻显示 CPU/内存与实时网速，今日累计流量收进悬停提示与右键菜单。"
+                                    : "单行模式：压成贴合窗口标题栏高度的超薄单行条，不遮挡网页标签页。";
+                                color: #667085;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // C35, C36: 贴边自动隐藏设置
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #e5e9f0;
+                        background: #ffffff;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "贴边自动隐藏";
+                                color: #18202c;
+                                font-size: 13px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "启用贴边自动隐藏";
+                                        color: #18202c;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "拖到屏幕顶边或双屏最外侧左/右边松手即收起，鼠标贴边滑出；两屏中间接缝不误触发，拖离边缘即恢复常驻";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.autohide-enabled;
+                                        label: "启用贴边自动隐藏";
+                                        toggled(v) => {
+                                            root.autohide-enabled = v;
+                                            root.autohide-enabled-toggled(v);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "收起后的露出样式";
+                                        color: root.autohide-enabled ? #18202c : #98a2b3;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "选择收进边缘后只留细微触发条，还是半露紧凑的 CPU/内存数值";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 176px;
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: #eef2f6;
+                                        opacity: root.autohide-enabled ? 1.0 : 0.55;
+
+                                        HorizontalLayout {
+                                            padding: 2px;
+                                            spacing: 2px;
+
+                                            Rectangle {
+                                                border-radius: 4px;
+                                                background: root.autohide-style == 0 ? #ffffff : transparent;
+
+                                                TouchArea {
+                                                    enabled: root.autohide-enabled;
+                                                    mouse-cursor: root.autohide-enabled ? pointer : default;
+                                                    clicked => {
+                                                        root.autohide-style = 0;
+                                                        root.autohide-style-picked(0);
+                                                    }
+                                                }
+
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: "细触发边";
+                                                    color: root.autohide-style == 0 ? #18202c : #667085;
+                                                    font-size: 11.5px;
+                                                    font-weight: root.autohide-style == 0 ? 700 : 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                border-radius: 4px;
+                                                background: root.autohide-style == 1 ? #ffffff : transparent;
+
+                                                TouchArea {
+                                                    enabled: root.autohide-enabled;
+                                                    mouse-cursor: root.autohide-enabled ? pointer : default;
+                                                    clicked => {
+                                                        root.autohide-style = 1;
+                                                        root.autohide-style-picked(1);
+                                                    }
+                                                }
+
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: "半露数值";
+                                                    color: root.autohide-style == 1 ? #18202c : #667085;
+                                                    font-size: 11.5px;
+                                                    font-weight: root.autohide-style == 1 ? 700 : 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #f0f3f7;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "异常时自动探头提醒";
+                                        color: root.autohide-enabled ? #18202c : #98a2b3;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "检测到新卡顿、CPU/内存高负载或服务异常时自动滑出提醒，恢复后自动缩回";
+                                        color: #667085;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SettingToggle {
+                                        checked: root.autohide-peek-on-alert;
+                                        enabled: root.autohide-enabled;
+                                        label: "异常时自动探头提醒";
+                                        toggled(v) => {
+                                            root.autohide-peek-on-alert = v;
+                                            root.autohide-peek-toggled(v);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

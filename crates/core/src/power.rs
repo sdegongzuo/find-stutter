@@ -76,17 +76,8 @@ pub fn read_persisted_probe_prefs(db_path: &Path) -> ProbePrefs {
 }
 
 pub fn write_persisted_probe_prefs(db_path: &Path, prefs: &ProbePrefs) -> anyhow::Result<()> {
-    let dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join("service_prefs.json");
-    let tmp = dir.join("service_prefs.json.tmp");
     let json = serde_json::to_string_pretty(prefs)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::security::write_service_data_file(db_path, "service_prefs.json", json.as_bytes())
 }
 
 pub fn read_persisted_probe_prefs_file(pref_path: &Path) -> ProbePrefs {

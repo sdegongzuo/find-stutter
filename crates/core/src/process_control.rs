@@ -151,55 +151,50 @@ fn snapshot_parent_map() -> HashMap<u32, Vec<u32>> {
 }
 
 #[cfg(windows)]
-fn fill_target_created_at(targets: &mut [KillTarget]) {
-    for t in targets {
-        if t.created_at == 0 && t.pid > 0 {
-            t.created_at = crate::security::process_creation_time_ticks(t.pid).unwrap_or(0);
-        }
-    }
-}
-
-#[cfg(windows)]
 fn expand_targets(roots: &[KillTarget], tree: bool) -> Vec<KillTarget> {
     let mut seen: HashSet<u32> = HashSet::new();
     let mut ordered: Vec<(KillTarget, u32)> = Vec::new();
-    if !tree {
-        for &target in roots {
-            if target.pid > 0 && seen.insert(target.pid) {
-                ordered.push((target, 0));
-            }
+    // 高权限操作必须有有效创建时间并核对当前进程身份；缺失或不匹配直接拒绝。
+    let mut valid_roots: Vec<KillTarget> = Vec::new();
+    for &target in roots {
+        if target.pid == 0 || target.created_at == 0 || !seen.insert(target.pid) {
+            continue;
         }
-        let mut out: Vec<KillTarget> = ordered.into_iter().map(|(t, _)| t).collect();
-        fill_target_created_at(&mut out);
-        return out;
+        let actual = crate::security::process_creation_time_ticks(target.pid).unwrap_or(0);
+        if actual != target.created_at {
+            continue;
+        }
+        valid_roots.push(target);
+        ordered.push((target, 0));
+    }
+    if valid_roots.is_empty() {
+        return Vec::new();
+    }
+    if !tree {
+        return ordered.into_iter().map(|(t, _)| t).collect();
     }
 
     let children_map = snapshot_parent_map();
-    let mut stack: Vec<(KillTarget, u32)> = Vec::new();
-    for &target in roots {
-        if target.pid > 0 && seen.insert(target.pid) {
-            ordered.push((target, 0));
-            stack.push((target, 0));
-        }
-    }
+    let mut stack: Vec<(KillTarget, u32)> = valid_roots.into_iter().map(|t| (t, 0)).collect();
     while let Some((parent, depth)) = stack.pop() {
         if let Some(kids) = children_map.get(&parent.pid) {
             for &kid in kids {
-                if kid > 0 && seen.insert(kid) {
-                    let target = KillTarget {
-                        pid: kid,
-                        created_at: crate::security::process_creation_time_ticks(kid).unwrap_or(0),
-                    };
-                    ordered.push((target, depth + 1));
-                    stack.push((target, depth + 1));
+                if kid == 0 || kid == parent.pid || seen.contains(&kid) {
+                    continue;
                 }
+                let created = crate::security::process_creation_time_ticks(kid).unwrap_or(0);
+                if created == 0 || created < parent.created_at {
+                    continue;
+                }
+                seen.insert(kid);
+                let target = KillTarget { pid: kid, created_at: created };
+                ordered.push((target, depth + 1));
+                stack.push((target, depth + 1));
             }
         }
     }
     ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let mut out: Vec<KillTarget> = ordered.into_iter().map(|(t, _)| t).collect();
-    fill_target_created_at(&mut out);
-    out
+    ordered.into_iter().map(|(t, _)| t).collect()
 }
 
 
@@ -319,13 +314,15 @@ fn terminate_single_pid(target: KillTarget, wait_ms: u32) -> Result<(), SingleKi
             }
         };
 
-        // C3: PID 复用防护：请求记录的创建时间与当前进程不一致时拒绝结束
-        if target.created_at != 0 {
-            let actual = crate::security::handle_creation_time_ticks(handle);
-            if actual != Some(target.created_at) {
-                let _ = CloseHandle(handle);
-                return Err(SingleKillErr::NotFound);
-            }
+        // C3: PID 复用防护：创建时间缺失或与当前进程不一致时一律拒绝结束
+        if target.created_at == 0 {
+            let _ = CloseHandle(handle);
+            return Err(SingleKillErr::NotFound);
+        }
+        let actual = crate::security::handle_creation_time_ticks(handle);
+        if actual != Some(target.created_at) {
+            let _ = CloseHandle(handle);
+            return Err(SingleKillErr::NotFound);
         }
 
         let res = TerminateProcess(handle, 1);
@@ -357,7 +354,6 @@ fn terminate_single_pid(target: KillTarget, wait_ms: u32) -> Result<(), SingleKi
     }
 }
 
-#[cfg(windows)]
 #[cfg(windows)]
 pub fn execute_kill_privileged(req: &KillRequest) -> KillResponse {
     enable_debug_privilege();
@@ -531,7 +527,7 @@ impl OverlappedIo {
     }
 
     pub(crate) fn wait(&mut self, handle: windows::Win32::Foundation::HANDLE, timeout_ms: u32) -> Option<u32> {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
         use windows::Win32::System::Threading::WaitForSingleObject;
         let w = unsafe { WaitForSingleObject(self.event, timeout_ms) };
@@ -542,8 +538,16 @@ impl OverlappedIo {
             }
             return None;
         }
-        unsafe {
-            let _ = CancelIoEx(handle, Some(&*self.ov));
+        // 超时或等待失败必须取消并等待最终完成（含 ERROR_OPERATION_ABORTED）后才能复用 OVERLAPPED/缓冲区
+        if w == WAIT_TIMEOUT || w.0 != 0 {
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&*self.ov));
+            }
+            let mut n = 0u32;
+            // bWait=true 会等到内核确认该次 I/O 真正结束（正常是取消完成），保证缓冲区生命周期安全
+            unsafe {
+                let _ = GetOverlappedResult(handle, &*self.ov, &mut n, true);
+            }
         }
         None
     }
@@ -554,6 +558,30 @@ impl Drop for OverlappedIo {
     fn drop(&mut self) {
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(self.event);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn overlapped_connect(
+    pipe: windows::Win32::Foundation::HANDLE,
+    io: &mut OverlappedIo,
+    timeout_ms: u32,
+) -> bool {
+    use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED};
+    use windows::Win32::System::Pipes::ConnectNamedPipe;
+    io.reset();
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut *io.ov)) } {
+        Ok(()) => true,
+        Err(e) => {
+            let code = hresult_to_win32(e.code().0);
+            if code == ERROR_PIPE_CONNECTED.0 {
+                true
+            } else if code == ERROR_IO_PENDING.0 {
+                io.wait(pipe, timeout_ms).is_some()
+            } else {
+                false
+            }
         }
     }
 }
@@ -673,8 +701,7 @@ fn verify_helper_client(
 pub fn serve_helper_pipe(pipe_name: &str, parent_pid: Option<u32>, stop: Arc<AtomicBool>) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HLOCAL, INVALID_HANDLE_VALUE,
-        WAIT_OBJECT_0,
+        CloseHandle, LocalFree, HLOCAL, INVALID_HANDLE_VALUE,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -683,12 +710,10 @@ pub fn serve_helper_pipe(pipe_name: &str, parent_pid: Option<u32>, stop: Arc<Ato
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
-    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows::Win32::System::Threading::WaitForSingleObject;
 
     enable_debug_privilege();
 
@@ -754,29 +779,7 @@ pub fn serve_helper_pipe(pipe_name: &str, parent_pid: Option<u32>, stop: Arc<Ato
             std::thread::sleep(Duration::from_millis(u64::from(PIPE_CONNECT_POLL_MS)));
             continue;
         }
-        io.reset();
-        let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut *io.ov)) } {
-            Ok(()) => true,
-            Err(e) => {
-                let code = hresult_to_win32(e.code().0);
-                if code == ERROR_PIPE_CONNECTED.0 {
-                    true
-                } else if code == ERROR_IO_PENDING.0 {
-                    let w = unsafe { WaitForSingleObject(io.event, PIPE_CONNECT_POLL_MS) };
-                    if w == WAIT_OBJECT_0 {
-                        let mut n = 0u32;
-                        unsafe { GetOverlappedResult(pipe, &*io.ov, &mut n, false) }.is_ok()
-                    } else {
-                        unsafe {
-                            let _ = CancelIoEx(pipe, Some(&*io.ov));
-                        }
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-        };
+        let connected = overlapped_connect(pipe, &mut io, PIPE_CONNECT_POLL_MS);
         if !connected {
             unsafe {
                 let _ = DisconnectNamedPipe(pipe);
@@ -1703,5 +1706,89 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = wake_pipe_for_shutdown(&pipe);
+    }
+
+    #[test]
+    fn pid_reuse_guard_rejects_missing_or_mismatched_creation_time() {
+        let pid = std::process::id();
+        let actual = crate::security::process_creation_time_ticks(pid).expect("self creation time");
+        assert!(expand_targets(&[KillTarget { pid, created_at: 0 }], false).is_empty());
+        assert!(expand_targets(&[KillTarget { pid, created_at: 0 }], true).is_empty());
+        assert!(expand_targets(&[KillTarget { pid, created_at: actual ^ 1 }], false).is_empty());
+        assert!(expand_targets(&[KillTarget { pid, created_at: actual ^ 1 }], true).is_empty());
+        assert_eq!(
+            expand_targets(&[KillTarget { pid, created_at: actual }], false),
+            vec![KillTarget { pid, created_at: actual }]
+        );
+        assert_eq!(
+            terminate_single_pid(KillTarget { pid, created_at: 0 }, 0),
+            Err(SingleKillErr::NotFound)
+        );
+        assert_eq!(
+            terminate_single_pid(KillTarget { pid, created_at: actual ^ 1 }, 0),
+            Err(SingleKillErr::NotFound)
+        );
+    }
+
+    #[test]
+    fn overlapped_io_cancellation_allows_storage_reuse() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+            WriteFile,
+        };
+        use windows::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_WAIT,
+        };
+        let name = format!(r"\\.\pipe\find-stutter-test-overlap-{}", std::process::id());
+        let pw = wide(&name);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pw.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(pipe != INVALID_HANDLE_VALUE && !pipe.is_invalid());
+        let mut io = OverlappedIo::new().expect("overlapped io");
+        // 连接多次超时取消后继续复用同一 OVERLAPPED 存储
+        assert!(!overlapped_connect(pipe, &mut io, 20));
+        assert!(!overlapped_connect(pipe, &mut io, 20));
+        let client = unsafe {
+            CreateFileW(
+                PCWSTR(pw.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .expect("connect client");
+        assert!(overlapped_connect(pipe, &mut io, 1000));
+        let mut written = 0u32;
+        let mut buf = [0u8; 8];
+        unsafe { WriteFile(client, Some(b"ping"), Some(&mut written), None) }.unwrap();
+        assert_eq!(overlapped_read(pipe, &mut io, &mut buf, 1000), Some(4));
+        assert_eq!(&buf[..4], b"ping");
+        // 读超时取消后同一 OVERLAPPED/缓冲区再次读取新数据
+        assert_eq!(overlapped_read(pipe, &mut io, &mut buf, 20), None);
+        unsafe { WriteFile(client, Some(b"pong"), Some(&mut written), None) }.unwrap();
+        assert_eq!(overlapped_read(pipe, &mut io, &mut buf, 1000), Some(4));
+        assert_eq!(&buf[..4], b"pong");
+        assert_eq!(overlapped_write(pipe, &mut io, b"ok", 1000), Some(2));
+        unsafe {
+            let _ = CloseHandle(client);
+            let _ = CloseHandle(pipe);
+        }
     }
 }

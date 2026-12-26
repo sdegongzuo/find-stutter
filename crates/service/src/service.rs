@@ -48,6 +48,9 @@ use windows_service::service_dispatcher;
 
 pub const SERVICE_NAME: &str = "FindStutter";
 
+// SCM 拉起时 ServiceMain 参数为空，必须在进入 dispatcher 前保留进程命令行里的 --db
+#[cfg(windows)]
+static SCM_LAUNCH_DB: OnceLock<Option<String>> = OnceLock::new();
 
 pub const SERVICE_DISPLAY_NAME: &str = "Find Stutter Monitor";
 
@@ -406,15 +409,6 @@ pub fn run_foreground(config: Config) -> anyhow::Result<()> {
     diag_log("run_foreground: Collector created");
     let mut detector = Detector::new(&config.detection);
     diag_log("run_foreground: Detector created");
-    if let Err(e) = find_stutter_core::elevate::ensure_no_reparse_in_chain(std::path::Path::new(
-        &config.storage.db_path,
-    )) {
-        diag_log(&format!(
-            "run_foreground: refuse db path with reparse point: {} ({e})",
-            config.storage.db_path
-        ));
-        return Err(e);
-    }
     if let Err(e) = find_stutter_core::security::secure_service_db_path(std::path::Path::new(
         &config.storage.db_path,
     )) {
@@ -1036,8 +1030,12 @@ fn scm_service_entry(arguments: Vec<OsString>) {
     diag_log("scm_service_entry: entered");
     // 单 exe 发行:SCM 拉起参数可带 --db <绝对路径> 覆盖 db 位置
     // (服务进程 cwd=System32,相对 db_path 无法定位用户配置的 db)
-    let db_override = parse_scm_db_override(&arguments);
-    diag_log(&format!("scm_service_entry: db_override={:?}", db_override));
+    let db_override = parse_scm_db_override(&arguments)
+        .or_else(|| SCM_LAUNCH_DB.get().cloned().flatten());
+    diag_log(&format!(
+        "scm_service_entry: args={:?} db_override={:?}",
+        arguments, db_override
+    ));
     if let Err(e) = scm_loop(db_override.as_deref()) {
         error!("SCM service entry failed: {}", e);
         diag_log(&format!("scm_service_entry: FAILED: {}", e));
@@ -1159,11 +1157,13 @@ pub fn run_scm() -> anyhow::Result<()> {
 /// 带 launch 参数的 SCM 入口(单 exe 发行:参数里可带 --db <绝对路径>)
 #[cfg(windows)]
 pub fn run_scm_with_args(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
+    let launch_db = parse_scm_db_override(&arguments);
+    let _ = SCM_LAUNCH_DB.set(launch_db.clone());
     match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
         Ok(()) => Ok(()),
         Err(_) => {
             // 非 SCM 上下文(手动运行调试):按前台跑,尊重 --db 且把相对路径锚定到主程序目录
-            let db_override = parse_scm_db_override(&arguments);
+            let db_override = launch_db;
             let exe = std::env::current_exe().ok();
             let cwd = std::env::current_dir().ok();
             let mut config = Config::load_or_default_with("config.toml", exe.as_deref(), cwd.as_deref());
@@ -1290,6 +1290,10 @@ mod tests {
             Some(&svc_dir),
         );
         assert_eq!(std::path::PathBuf::from(&abs_arg.storage.db_path), abs_target);
+        assert!(
+            find_stutter_core::security::validate_service_db_location(&abs_target).is_err(),
+            "受保护目录之外的绝对数据库路径必须被拒绝"
+        );
     }
 
     // C29, C30: 主动轮询 Windows 系统日志时，只将服务启动后新出现的显卡驱动 TDR / 磁盘 IO 超时转为卡顿信号，不重放历史日志且去重

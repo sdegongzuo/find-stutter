@@ -17,6 +17,7 @@ pub fn service_scm_dispatch(args: Vec<std::ffi::OsString>) -> anyhow::Result<()>
 pub fn service_cmd_dispatch(cmd: &str, rest: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let sub = cmd.strip_prefix("service-").expect("service- prefix");
     let db_arg = parse_db_arg(rest);
+    let owner_sid = parse_owner_sid_arg(rest);
 
     match sub {
         "install" | "install-start" => {
@@ -26,18 +27,12 @@ pub fn service_cmd_dispatch(cmd: &str, rest: &[std::ffi::OsString]) -> anyhow::R
             let launch_args =
                 build_scm_launch_args(db_arg.as_deref(), exe.as_deref(), cwd.as_deref());
             let launch_refs: Vec<&str> = launch_args.iter().map(|s| s.as_str()).collect();
-            let previous = install::install_with(&launch_refs)?;
-            for _ in 0..40 {
-                if matches!(install::status()?, ServiceStatusInfo::Running) {
-                    if let Some(old) = previous {
-                        find_stutter_core::elevate::cleanup_legacy_copy(&old);
-                    }
-                    println!("Service installed and started: {}", service::SERVICE_NAME);
-                    return Ok(());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+            let previous = install::install_with(&launch_refs, owner_sid.as_deref())?;
+            if let Some(old) = previous {
+                find_stutter_core::elevate::cleanup_legacy_copy(&old);
             }
-            anyhow::bail!("服务未在 10 秒内进入运行状态")
+            println!("Service installed and started: {}", service::SERVICE_NAME);
+            Ok(())
         }
         "uninstall" => {
             install::uninstall().map_err(anyhow::Error::from)?;
@@ -85,6 +80,20 @@ fn parse_db_arg(rest: &[std::ffi::OsString]) -> Option<String> {
             return it.next().map(|v| v.to_string_lossy().into_owned());
         }
         if let Some(v) = a.strip_prefix("--db=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn parse_owner_sid_arg(rest: &[std::ffi::OsString]) -> Option<String> {
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let a = a.to_string_lossy();
+        if a == "--owner-sid" {
+            return it.next().map(|v| v.to_string_lossy().into_owned());
+        }
+        if let Some(v) = a.strip_prefix("--owner-sid=") {
             return Some(v.to_string());
         }
     }

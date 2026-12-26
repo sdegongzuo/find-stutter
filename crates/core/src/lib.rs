@@ -26,6 +26,8 @@ pub mod compare;
 pub mod elevate;
 pub mod process_control;
 pub mod security;
+pub mod migration;
+pub mod service_check;
 pub mod service_data;
 
 pub use types::*;
