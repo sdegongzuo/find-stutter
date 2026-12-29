@@ -235,9 +235,10 @@ pub fn run() -> anyhow::Result<()> {
     let apply_autohide_out = {
         let driver = Rc::clone(&autohide_driver);
         Rc::new(move |ui: &Overlay, out: autohide::StepOutput| {
+            let was_collapsed = ui.get_autohide_collapsed();
             ui.set_autohide_dock_edge(out.dock_edge_code());
             ui.set_autohide_collapsed(out.collapsed_visual);
-            if out.collapsed_visual {
+            if out.collapsed_visual != was_collapsed {
                 ui.invoke_tooltip_hover(false);
             }
             match (out.move_to, out.resize_to) {
@@ -360,37 +361,61 @@ pub fn run() -> anyhow::Result<()> {
     });
 
 
-    // C35: 累计拖拽位移（而非单帧增量），避免高回报率鼠标平稳拖拽时漏判 drag_ended 导致无法贴边吸附
+    // C35, C36: 累计拖拽位移（而非单帧增量），避免点击微抖移位；直接拖拽半露收起条时恢复完整尺寸并锚定光标平滑跟随
     let dragged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drag_accum = Rc::new(std::cell::Cell::new(0.0f32));
+    let drag_grab_offset = Rc::new(std::cell::Cell::new(None::<(i32, i32)>));
     let dragged_for_move = dragged.clone();
     let drag_accum_for_move = Rc::clone(&drag_accum);
+    let drag_grab_for_move = Rc::clone(&drag_grab_offset);
     let weak_ui_for_drag = ui.as_weak();
     let autohide_for_drag = Rc::clone(&autohide_engine);
     ui.on_drag_moved(move |dx, dy| {
         let total = drag_accum_for_move.get() + dx.abs() + dy.abs();
         drag_accum_for_move.set(total);
-        if total > 3.0 {
-            dragged_for_move.store(true, std::sync::atomic::Ordering::Relaxed);
-            autohide_for_drag.borrow_mut().set_dragging(true);
-            if let Some(ui) = weak_ui_for_drag.upgrade() {
+        if total <= 3.0 {
+            return;
+        }
+        let Some(ui) = weak_ui_for_drag.upgrade() else {
+            return;
+        };
+        let window = ui.window();
+        let cursor = crate::window::cursor_screen_px();
+        if !dragged_for_move.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if let Some(p) = autohide_for_drag.borrow_mut().begin_drag(cursor) {
                 ui.set_autohide_collapsed(false);
+                if let Some((rw, rh)) = p.size {
+                    crate::window::set_window_rect(window, p.pos.0, p.pos.1, rw, rh);
+                } else {
+                    crate::window::move_window_pos(window, p.pos.0, p.pos.1);
+                }
+                if let Some((cx, cy)) = cursor {
+                    drag_grab_for_move.set(Some((cx - p.pos.0, cy - p.pos.1)));
+                }
+                return;
+            }
+            ui.set_autohide_collapsed(false);
+            if let (Some((cx, cy)), Some((wx, wy, _, _))) =
+                (cursor, crate::window::native_rect(window))
+            {
+                drag_grab_for_move.set(Some((cx - wx, cy - wy)));
             }
         }
-        if let Some(ui) = weak_ui_for_drag.upgrade() {
-            let window = ui.window();
-            let scale = window.scale_factor();
-            let (cur_x, cur_y) = crate::window::native_rect(window)
-                .map(|(x, y, _, _)| (x, y))
-                .unwrap_or_else(|| {
-                    let p = window.position();
-                    (p.x, p.y)
-                });
-
-            let new_x = cur_x + (dx * scale).round() as i32;
-            let new_y = cur_y + (dy * scale).round() as i32;
-            crate::window::move_window_pos(window, new_x, new_y);
+        if let (Some((cx, cy)), Some((gx, gy))) = (cursor, drag_grab_for_move.get()) {
+            crate::window::move_window_pos(window, cx - gx, cy - gy);
+            return;
         }
+        let scale = window.scale_factor();
+        let (cur_x, cur_y) = crate::window::native_rect(window)
+            .map(|(x, y, _, _)| (x, y))
+            .unwrap_or_else(|| {
+                let p = window.position();
+                (p.x, p.y)
+            });
+
+        let new_x = cur_x + (dx * scale).round() as i32;
+        let new_y = cur_y + (dy * scale).round() as i32;
+        crate::window::move_window_pos(window, new_x, new_y);
     });
 
 
@@ -431,8 +456,10 @@ pub fn run() -> anyhow::Result<()> {
     let autohide_for_drag_end = Rc::clone(&autohide_engine);
     let eval_dock_for_drag = Rc::clone(&evaluate_overlay_dock);
     let drag_accum_for_end = Rc::clone(&drag_accum);
+    let drag_grab_for_end = Rc::clone(&drag_grab_offset);
     ui.on_drag_ended(move || {
         drag_accum_for_end.set(0.0);
+        drag_grab_for_end.set(None);
         autohide_for_drag_end.borrow_mut().set_dragging(false);
         if !dragged.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -1317,7 +1344,7 @@ pub fn run() -> anyhow::Result<()> {
                 } else {
                     crate::window::move_window_pos(ui.window(), p.pos.0, p.pos.1);
                 }
-            } else {
+            } else if !autohide_for_menu.borrow().is_collapsed_visual() {
                 ui.set_autohide_collapsed(false);
             }
             let allow_hide = tray_ok_for_menu.load(std::sync::atomic::Ordering::Relaxed);

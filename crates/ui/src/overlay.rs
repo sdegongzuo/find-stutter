@@ -628,13 +628,21 @@ pub fn format_peek_bps(bps: u64) -> String {
     format!("{num}{unit}")
 }
 
+pub fn format_peek_bps_short_parts(bps: u64) -> (String, String) {
+    format_scaled_parts(bps as f64, 0, &BYTE_UNITS, MAX_PEEK_DIGIT_CHARS)
+}
+
 pub fn format_peek_bps_short(bps: u64) -> String {
-    let (num, unit) = format_scaled_parts(bps as f64, 0, &BYTE_UNITS, MAX_PEEK_DIGIT_CHARS);
+    let (num, unit) = format_peek_bps_short_parts(bps);
     format!("{num}{unit}")
 }
 
+pub fn format_peek_bytes_parts(bytes: u64) -> (String, String) {
+    format_scaled_parts(bytes as f64, 0, &BYTE_UNITS, MAX_PEEK_DIGIT_CHARS)
+}
+
 pub fn format_peek_bytes(bytes: u64) -> String {
-    let (num, unit) = format_scaled_parts(bytes as f64, 0, &BYTE_UNITS, MAX_PEEK_DIGIT_CHARS);
+    let (num, unit) = format_peek_bytes_parts(bytes);
     format!("{num}{unit}")
 }
 
@@ -921,8 +929,14 @@ fn apply_live_metrics(
             ui.set_net_recv_unit(SharedString::from(recv_unit));
             ui.set_peek_net_send_text(SharedString::from(format_peek_bps(s.net_sent_bps)));
             ui.set_peek_net_recv_text(SharedString::from(format_peek_bps(s.net_recv_bps)));
-            ui.set_peek_net_send_short(SharedString::from(format_peek_bps_short(s.net_sent_bps)));
-            ui.set_peek_net_recv_short(SharedString::from(format_peek_bps_short(s.net_recv_bps)));
+            let (peek_tx_v, peek_tx_u) = format_peek_bps_short_parts(s.net_sent_bps);
+            let (peek_rx_v, peek_rx_u) = format_peek_bps_short_parts(s.net_recv_bps);
+            ui.set_peek_net_send_short(SharedString::from(format!("{peek_tx_v}{peek_tx_u}")));
+            ui.set_peek_net_recv_short(SharedString::from(format!("{peek_rx_v}{peek_rx_u}")));
+            ui.set_peek_net_send_short_value(SharedString::from(peek_tx_v));
+            ui.set_peek_net_send_short_unit(SharedString::from(peek_tx_u));
+            ui.set_peek_net_recv_short_value(SharedString::from(peek_rx_v));
+            ui.set_peek_net_recv_short_unit(SharedString::from(peek_rx_u));
             ui.set_net_send_color(if s.net_sent_bps > 0 { text_color } else { muted_color });
             ui.set_net_recv_color(if s.net_recv_bps > 0 { text_color } else { muted_color });
             ui.set_net_send_arrow_color(if s.net_sent_bps > 0 {
@@ -956,6 +970,10 @@ fn apply_live_metrics(
             ui.set_peek_net_recv_text(SharedString::from("--"));
             ui.set_peek_net_send_short(SharedString::from("--"));
             ui.set_peek_net_recv_short(SharedString::from("--"));
+            ui.set_peek_net_send_short_value(SharedString::from("--"));
+            ui.set_peek_net_send_short_unit(SharedString::from(""));
+            ui.set_peek_net_recv_short_value(SharedString::from("--"));
+            ui.set_peek_net_recv_short_unit(SharedString::from(""));
             ui.set_net_send_color(muted_color);
             ui.set_net_recv_color(muted_color);
             ui.set_net_send_arrow_color(muted_color);
@@ -981,8 +999,14 @@ fn apply_live_metrics(
     ui.set_net_today_up_unit(SharedString::from(up_unit));
     ui.set_net_today_down_value(SharedString::from(down_num));
     ui.set_net_today_down_unit(SharedString::from(down_unit));
-    ui.set_peek_traffic_up_text(SharedString::from(format_peek_bytes(state.today_net_bytes.0)));
-    ui.set_peek_traffic_down_text(SharedString::from(format_peek_bytes(state.today_net_bytes.1)));
+    let (peek_up_v, peek_up_u) = format_peek_bytes_parts(state.today_net_bytes.0);
+    let (peek_dn_v, peek_dn_u) = format_peek_bytes_parts(state.today_net_bytes.1);
+    ui.set_peek_traffic_up_text(SharedString::from(format!("{peek_up_v}{peek_up_u}")));
+    ui.set_peek_traffic_down_text(SharedString::from(format!("{peek_dn_v}{peek_dn_u}")));
+    ui.set_peek_traffic_up_value(SharedString::from(peek_up_v));
+    ui.set_peek_traffic_up_unit(SharedString::from(peek_up_u));
+    ui.set_peek_traffic_down_value(SharedString::from(peek_dn_v));
+    ui.set_peek_traffic_down_unit(SharedString::from(peek_dn_u));
 
     let (net_up_tip, net_down_tip) = format_traffic_tips(state);
     ui.set_net_up_tip(SharedString::from(net_up_tip));
@@ -1144,6 +1168,10 @@ mod tests {
         assert_eq!((num.as_str(), unit.as_str()), ("1.0", "GB/s"));
     }
 
+    thread_local! {
+        static LAST_SW_WINDOW: std::cell::RefCell<Option<std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>>> = const { std::cell::RefCell::new(None) };
+    }
+
     fn ensure_headless_slint_platform() {
         use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
         use slint::platform::Platform;
@@ -1156,6 +1184,7 @@ mod tests {
             {
                 let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
                 win.set_size(slint::PhysicalSize::new(320, 120));
+                LAST_SW_WINDOW.with(|slot| *slot.borrow_mut() = Some(win.clone()));
                 Ok(win)
             }
         }
@@ -1503,6 +1532,267 @@ mod tests {
                 }
             }
         }
+
+        // C36: 可选导出贴右边细长条多场景渲染预览（正常/极值/双组），便于肉眼验收缩窄、放大与区分度
+        if let Some(dir) = std::env::var_os("PEEK_RENDER_OUT").map(std::path::PathBuf::from) {
+            use slint::platform::WindowAdapter;
+            use slint::ComponentHandle;
+            let _ = std::fs::create_dir_all(&dir);
+            let sw = LAST_SW_WINDOW.with(|slot| slot.borrow().clone()).expect("sw window");
+            let render_case = |name: &str, cpu_v: f32, mem_v: f32, tx_b: u64, rx_b: u64, up_b: u64, dn_b: u64, show: (bool, bool, bool, bool), h_logical: u32| {
+                let mut st = OverlayState::new(skin.clone());
+                st.set_layout_mode(OverlayLayoutMode::Compact);
+                st.show_event_badge = false;
+                st.today_net_bytes = (up_b, dn_b);
+                st.last_summary = Some(LatestSampleSummary {
+                    timestamp: String::new(),
+                    cpu_usage_percent: cpu_v,
+                    mem_usage_percent: mem_v,
+                    mem_available_mb: 2048,
+                    net_sent_bps: tx_b,
+                    net_recv_bps: rx_b,
+                    disk_read_bps: 0,
+                    disk_write_bps: 0,
+                    gpu_usage_percent: None,
+                    cpu_temp_celsius: None,
+                });
+                apply_metrics(&ui, &mut st);
+                ui.set_autohide_collapsed(true);
+                ui.set_autohide_style(1);
+                ui.set_autohide_peek_layout(0);
+                ui.set_autohide_dock_edge(3);
+                ui.set_autohide_peek_show_cpu(show.0);
+                ui.set_autohide_peek_show_mem(show.1);
+                ui.set_autohide_peek_show_net(show.2);
+                ui.set_autohide_peek_show_traffic(show.3);
+                let scale = 2u32;
+                let w_px = 46 * scale;
+                let h_px = (h_logical + 8) * scale;
+                sw.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+                sw.set_size(slint::PhysicalSize::new(w_px, h_px));
+                let _ = ui.show();
+                sw.request_redraw();
+                sw.draw_if_needed(|renderer| {
+                    let mut buf = vec![slint::Rgb8Pixel { r: 255, g: 255, b: 255 }; (w_px * h_px) as usize];
+                    renderer.render(&mut buf, w_px as usize);
+                    let file = std::fs::File::create(dir.join(name)).unwrap();
+                    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w_px, h_px);
+                    enc.set_color(png::ColorType::Rgb);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut writer = enc.write_header().unwrap();
+                    let raw: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+                    writer.write_image_data(&raw).unwrap();
+                });
+            };
+            render_case(
+                "slim_all_normal.png",
+                11.0,
+                78.0,
+                133 * 1024,
+                (8.4 * 1024.0) as u64,
+                (2.3 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (3.4 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (true, true, true, true),
+                136,
+            );
+            render_case(
+                "slim_all_extreme.png",
+                100.0,
+                96.0,
+                999 * 1024,
+                (88.5 * 1024.0 * 1024.0) as u64,
+                (999.0 * 1024.0 * 1024.0) as u64,
+                (12.8 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (true, true, true, true),
+                136,
+            );
+            render_case(
+                "slim_cm_net.png",
+                24.0,
+                65.0,
+                42 * 1024,
+                (1.5 * 1024.0 * 1024.0) as u64,
+                0,
+                0,
+                (true, true, true, false),
+                92,
+            );
+            render_case(
+                "slim_cm_only.png",
+                11.0,
+                78.0,
+                0,
+                0,
+                0,
+                0,
+                (true, true, false, false),
+                48,
+            );
+        }
+    }
+
+    // C36: 半露精简数值收起态直接左键点击各指标分区打开对应进程页或历史流量页，点击透明空白或细触发边不误触
+    #[test]
+    fn c36_peek_collapsed_direct_click_opens_target_pages() {
+        use slint::platform::{PointerEventButton, WindowAdapter, WindowEvent};
+        use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        ensure_headless_slint_platform();
+        let skin = SkinConfig::load("frost");
+        let ui = crate::Overlay::new().expect("overlay");
+        let sw = LAST_SW_WINDOW
+            .with(|slot| slot.borrow().clone())
+            .expect("sw window");
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let ev = Rc::clone(&events);
+            ui.on_resource_clicked(move |k| ev.borrow_mut().push(format!("res:{k}")));
+        }
+        {
+            let ev = Rc::clone(&events);
+            ui.on_traffic_clicked(move || ev.borrow_mut().push("traffic".to_string()));
+        }
+
+        let mut state = OverlayState::new(skin);
+        state.set_layout_mode(OverlayLayoutMode::Compact);
+        state.show_event_badge = false;
+        state.today_net_bytes = (
+            (2.3 * 1024.0 * 1024.0 * 1024.0) as u64,
+            (3.4 * 1024.0 * 1024.0 * 1024.0) as u64,
+        );
+        state.last_summary = Some(LatestSampleSummary {
+            timestamp: String::new(),
+            cpu_usage_percent: 11.0,
+            mem_usage_percent: 77.0,
+            mem_available_mb: 4096,
+            net_sent_bps: 248 * 1024,
+            net_recv_bps: 6200,
+            disk_read_bps: 0,
+            disk_write_bps: 0,
+            gpu_usage_percent: None,
+            cpu_temp_celsius: None,
+        });
+        apply_metrics(&ui, &mut state);
+
+        let click_at = |x: f32, y: f32| -> Option<String> {
+            events.borrow_mut().clear();
+            let pos = LogicalPosition::new(x, y);
+            sw.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
+            sw.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            sw.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            events.borrow().last().cloned()
+        };
+
+        let _ = ui.show();
+        sw.window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+
+        // 1) 顶边细长条全选（宽 300px，高 48px，可见胶囊在底部 y=30..48）
+        ui.set_autohide_collapsed(true);
+        ui.set_autohide_style(1);
+        ui.set_autohide_peek_layout(0);
+        ui.set_autohide_dock_edge(1);
+        ui.set_autohide_peek_show_cpu(true);
+        ui.set_autohide_peek_show_mem(true);
+        ui.set_autohide_peek_show_traffic(true);
+        ui.set_autohide_peek_show_net(true);
+        sw.set_size(PhysicalSize::new(300, 48));
+        sw.request_redraw();
+        sw.draw_if_needed(|_| {});
+
+        let pill_x = ui.get_collapsed_hit_x();
+        let pill_y = ui.get_collapsed_hit_y();
+        let pill_w = ui.get_collapsed_hit_w();
+        let pill_h = ui.get_collapsed_hit_h();
+        let mid_y = pill_y + pill_h * 0.5;
+
+        // 胶囊上方透明区不触发
+        assert_eq!(click_at(pill_x + pill_w * 0.5, pill_y - 4.0), None);
+        // 沿顶边胶囊从左到右扫描，顺序依次出现 CPU -> 内存 -> 今日流量 -> 实时网速四段（且顶边最边缘像素 y=pill_y 也能命中）
+        let mut seq: Vec<String> = Vec::new();
+        for step in (4..pill_w as i32 - 4).step_by(6) {
+            if let Some(ev) = click_at(pill_x + step as f32, mid_y)
+                && seq.last() != Some(&ev)
+            {
+                seq.push(ev);
+            }
+        }
+        assert_eq!(
+            seq,
+            vec!["res:cpu", "res:mem", "traffic", "res:net"],
+            "顶边单行半露条四段点击顺序应与显示一致"
+        );
+        // 顶边最外沿像素（y = pill_y）点击实时网速同样直接命中
+        assert_eq!(
+            click_at(pill_x + pill_w - 30.0, pill_y).as_deref(),
+            Some("res:net")
+        );
+
+        // 2) 顶边紧凑块三组（双行排布）
+        ui.set_autohide_peek_layout(1);
+        sw.set_size(PhysicalSize::new(220, 48));
+        sw.request_redraw();
+        sw.draw_if_needed(|_| {});
+        let p2_x = ui.get_collapsed_hit_x();
+        let p2_y = ui.get_collapsed_hit_y();
+        let p2_w = ui.get_collapsed_hit_w();
+        let p2_h = ui.get_collapsed_hit_h();
+        assert_eq!(click_at(p2_x + 20.0, p2_y + p2_h * 0.28).as_deref(), Some("res:cpu"));
+        assert_eq!(click_at(p2_x + 20.0, p2_y + p2_h * 0.75).as_deref(), Some("res:mem"));
+        assert_eq!(click_at(p2_x + p2_w * 0.5, p2_y + p2_h * 0.5).as_deref(), Some("traffic"));
+        assert_eq!(click_at(p2_x + p2_w - 20.0, p2_y + p2_h * 0.5).as_deref(), Some("res:net"));
+
+        // 3) 右侧细长条全选（纵向三组：上 CPU/Mem、中 今日流量、下 实时网速；且贴最边缘 x=sx+sw_w-1 也能精准命中各行）
+        ui.set_autohide_peek_layout(0);
+        ui.set_autohide_dock_edge(3);
+        sw.set_size(PhysicalSize::new(200, 136));
+        sw.request_redraw();
+        sw.draw_if_needed(|_| {});
+        let sx = ui.get_collapsed_hit_x();
+        let sy = ui.get_collapsed_hit_y();
+        let sw_w = ui.get_collapsed_hit_w();
+        let sh = ui.get_collapsed_hit_h();
+        // 胶囊右侧透明区域不触发
+        assert_eq!(click_at(sx + sw_w + 20.0, sy + sh * 0.5), None);
+        assert_eq!(click_at(sx + sw_w - 1.0, sy + 14.0).as_deref(), Some("res:cpu"));
+        assert_eq!(click_at(sx + sw_w - 1.0, sy + 32.0).as_deref(), Some("res:mem"));
+        assert_eq!(click_at(sx + sw_w - 1.0, sy + sh * 0.5).as_deref(), Some("traffic"));
+        assert_eq!(click_at(sx + sw_w - 1.0, sy + sh - 16.0).as_deref(), Some("res:net"));
+
+        // 4) 右侧紧凑块全选（横向三列：左 CPU/Mem、中 今日流量、右 实时网速）
+        ui.set_autohide_peek_layout(1);
+        sw.set_size(PhysicalSize::new(200, 48));
+        sw.request_redraw();
+        sw.draw_if_needed(|_| {});
+        let cx = ui.get_collapsed_hit_x();
+        let cy = ui.get_collapsed_hit_y();
+        let cw = ui.get_collapsed_hit_w();
+        let ch = ui.get_collapsed_hit_h();
+        assert_eq!(click_at(cx + 12.0, cy + ch * 0.25).as_deref(), Some("res:cpu"));
+        assert_eq!(click_at(cx + 12.0, cy + ch * 0.75).as_deref(), Some("res:mem"));
+        assert_eq!(click_at(cx + cw * 0.45, cy + ch * 0.5).as_deref(), Some("traffic"));
+        assert_eq!(click_at(cx + cw - 16.0, cy + ch * 0.5).as_deref(), Some("res:net"));
+
+        // 5) 细触发边（style=0）收起态点击不触发打开页面
+        ui.set_autohide_style(0);
+        ui.set_autohide_dock_edge(1);
+        sw.set_size(PhysicalSize::new(200, 48));
+        sw.request_redraw();
+        sw.draw_if_needed(|_| {});
+        let tx = ui.get_collapsed_hit_x();
+        let ty = ui.get_collapsed_hit_y();
+        let tw = ui.get_collapsed_hit_w();
+        let th = ui.get_collapsed_hit_h();
+        assert_eq!(click_at(tx + tw * 0.5, ty + th * 0.5), None);
     }
 
 }
