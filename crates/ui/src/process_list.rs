@@ -4749,6 +4749,66 @@ fn trigger_smart_kill(
     });
 }
 
+// C3: 一键重启：结束原进程（同应用/子树范围）后按原路径、参数与工作目录拉起并反馈新 PID 或明确失败原因
+#[allow(clippy::too_many_arguments)]
+fn trigger_smart_restart(
+    ui: &crate::ProcessList,
+    targets: Vec<find_stutter_core::process_control::KillTarget>,
+    label: String,
+    feedback_gen: Arc<AtomicUsize>,
+    sub: SamplerSubscriptionHandle,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let seq = feedback_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    ui.set_kill_busy(true);
+    ui.set_feedback_kind(1);
+    ui.set_feedback_text(SharedString::from(format!("正在重启 {}…", label)));
+
+    let weak = ui.as_weak();
+    let gen_ref = feedback_gen.clone();
+    std::thread::spawn(move || {
+        let resp = find_stutter_core::process_control::restart_processes_smart(&targets, false);
+        let (kind, text, auto_clear) = match resp.status {
+            find_stutter_core::process_control::KillStatus::Killed => (
+                2,
+                format!("已重启 {}（{}）", label, resp.message),
+                true,
+            ),
+            _ => (
+                3,
+                format!("无法重启 {}：{}", label, resp.message),
+                false,
+            ),
+        };
+        sub.request_sample_now();
+
+        let weak_done = weak.clone();
+        let gen_done = gen_ref.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak_done.upgrade() {
+                ui.set_kill_busy(false);
+                if gen_done.load(Ordering::SeqCst) == seq {
+                    ui.set_feedback_kind(kind);
+                    ui.set_feedback_text(SharedString::from(text));
+                    if auto_clear {
+                        let weak_clear = ui.as_weak();
+                        let gen_clear = gen_done.clone();
+                        slint::Timer::single_shot(Duration::from_secs(5), move || {
+                            if gen_clear.load(Ordering::SeqCst) == seq
+                                && let Some(ui) = weak_clear.upgrade() {
+                                    ui.set_feedback_text(SharedString::new());
+                                    ui.set_feedback_kind(0);
+                                }
+                        });
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn show_transient_feedback(
     ui: &crate::ProcessList,
     feedback_gen: &Arc<AtomicUsize>,
@@ -5688,12 +5748,15 @@ impl ProcessListWindow {
                             &cache_rowmenu,
                             &shared_rowmenu,
                         );
+                    let restart_enabled = cur_pid > 0
+                        && !(cur_rk.starts_with("w:") || cur_rk.starts_with("s:"));
                     match crate::window::show_row_menu_once(
                         ui.window(),
                         &crate::window::RowMenuOptions {
                             pid: cur_pid,
                             name: &cur_name,
                             kill_tree_enabled,
+                            restart_enabled,
                             compare_enabled,
                             in_compare,
                             launcher_state,
@@ -5752,6 +5815,31 @@ impl ProcessListWindow {
                                 &ui,
                                 pids,
                                 false,
+                                cur_name.clone(),
+                                gen_rowmenu.clone(),
+                                sub_rowmenu.clone(),
+                            );
+                            break;
+                        }
+                        RowMenuOutcome::Command(RowMenuCmd::Restart) => {
+                            let pids = if cur_is_group {
+                                collect_group_pids(
+                                    cur_pid as u32,
+                                    &cur_rk,
+                                    &cache_rowmenu,
+                                    &shared_rowmenu.split,
+                                )
+                            } else {
+                                collect_tree_pids_in_group(
+                                    cur_pid as u32,
+                                    &cur_rk,
+                                    &cache_rowmenu,
+                                    &shared_rowmenu.split,
+                                )
+                            };
+                            trigger_smart_restart(
+                                &ui,
+                                pids,
                                 cur_name.clone(),
                                 gen_rowmenu.clone(),
                                 sub_rowmenu.clone(),

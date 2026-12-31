@@ -1458,6 +1458,7 @@ pub enum RowMenuCmd {
     RelationKeepMerged = 9,
     RelationIndependent = 10,
     RelationAuto = 11,
+    Restart = 12,
 }
 
 impl RowMenuCmd {
@@ -1474,6 +1475,7 @@ impl RowMenuCmd {
             9 => Some(Self::RelationKeepMerged),
             10 => Some(Self::RelationIndependent),
             11 => Some(Self::RelationAuto),
+            12 => Some(Self::Restart),
             _ => None,
         }
     }
@@ -1503,6 +1505,8 @@ pub struct RowMenuOptions<'a> {
     pub pid: i32,
     pub name: &'a str,
     pub kill_tree_enabled: bool,
+    /// 真实进程/应用行可一键重启，窗口行/服务行不提供。
+    pub restart_enabled: bool,
     /// 该行是否可加入对比（窗口行/服务行不可）。
     pub compare_enabled: bool,
     pub in_compare: bool,
@@ -1586,6 +1590,15 @@ pub fn show_row_menu_once(window: &slint::Window, opts: &RowMenuOptions<'_>) -> 
             RowMenuCmd::Kill as usize,
             &windows::core::HSTRING::from("结束任务"),
         );
+
+        if opts.restart_enabled && pid > 0 {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                RowMenuCmd::Restart as usize,
+                &windows::core::HSTRING::from("重启"),
+            );
+        }
 
         if opts.kill_tree_enabled && pid > 0 {
             let _ = AppendMenuW(

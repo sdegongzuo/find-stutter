@@ -12,6 +12,9 @@ const STUTTER_FLASH_DURATION: Duration = Duration::from_secs(6);
 // C14: 仅对最近 60 秒内发生的事件触发「刚刚发生卡顿」闪动，避免历史记录误闪
 const RECENT_STUTTER_WINDOW_SECS: i64 = 60;
 
+// C36: 顶边半露条 CPU/内存出现三位数（100%）时按需撑开百位，回落两位数并稳定该时长后收回
+const PEEK_WIDE_HOLD_DURATION: Duration = Duration::from_secs(6);
+
 // C34: 不同布局模式下的有效尺寸与排版参数，适配全部皮肤并保持固定宽度
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutGeometry {
@@ -198,6 +201,9 @@ pub struct OverlayState {
     skin_dirty: bool,
     initialized: bool,
     stutter_flash_until: Option<Instant>,
+    // C36: 顶边半露条 CPU/内存三位数按需撑开的回落保持截止时刻
+    peek_cpu_wide_until: Option<Instant>,
+    peek_mem_wide_until: Option<Instant>,
 }
 
 impl OverlayState {
@@ -221,6 +227,8 @@ impl OverlayState {
             skin_dirty: true,
             initialized: false,
             stutter_flash_until: None,
+            peek_cpu_wide_until: None,
+            peek_mem_wide_until: None,
         }
     }
 
@@ -320,9 +328,35 @@ impl OverlayState {
         self.stutter_flash_until = None;
     }
 
+    // C36: 顶边半露条 CPU/内存平时不预留百位，出现三位数（100%）时立即撑开，回落稳定数秒后再收回
+    pub fn update_peek_percent_wide(&mut self, now: Instant) -> (bool, bool) {
+        let (cpu_3d, mem_3d) = match &self.last_summary {
+            Some(s) => (
+                format_percent_parts(s.cpu_usage_percent).0.len() >= 3,
+                format_percent_parts(s.mem_usage_percent).0.len() >= 3,
+            ),
+            None => (false, false),
+        };
+        let cpu_wide = advance_wide_hold(&mut self.peek_cpu_wide_until, cpu_3d, now);
+        let mem_wide = advance_wide_hold(&mut self.peek_mem_wide_until, mem_3d, now);
+        (cpu_wide, mem_wide)
+    }
+
     // C14: 正常运行态保持静默，仅服务异常、数据延迟或暂停刷新时显示底部告警条
     pub fn should_show_alert_bar(&self) -> bool {
         self.paused || (self.initialized && !self.service_health.is_responsive())
+    }
+}
+
+fn advance_wide_hold(until: &mut Option<Instant>, need_wide: bool, now: Instant) -> bool {
+    if need_wide {
+        *until = Some(now + PEEK_WIDE_HOLD_DURATION);
+        true
+    } else if until.is_some_and(|t| now < t) {
+        true
+    } else {
+        *until = None;
+        false
     }
 }
 
@@ -883,7 +917,7 @@ fn apply_skin(
 
 fn apply_live_metrics(
     ui: &crate::Overlay,
-    state: &OverlayState,
+    state: &mut OverlayState,
     geom: &LayoutGeometry,
     text_color: Color,
     muted_color: Color,
@@ -1026,6 +1060,9 @@ fn apply_live_metrics(
     ui.set_live_recv_tip(SharedString::from(live_net_tip));
 
     let now = Instant::now();
+    let (peek_cpu_wide, peek_mem_wide) = state.update_peek_percent_wide(now);
+    ui.set_peek_cpu_wide(peek_cpu_wide);
+    ui.set_peek_mem_wide(peek_mem_wide);
     let flash_active = state.is_stutter_alert_active(now);
     ui.set_autohide_alert_glow(state.has_alert_for_peek(now));
     ui.set_show_event_badge(state.show_event_badge);
@@ -1515,6 +1552,7 @@ mod tests {
                     });
                     apply_metrics(&ui, &mut state);
                     let top_fit_low = ui.get_peek_top_fit();
+                    let top_w_low = ui.get_collapsed_hit_w();
                     assert_eq!(
                         top_fit_low, top_fit,
                         "top peek fit changed on value update: layout={peek_layout} mode={mode:?} combo=({cpu},{mem},{net},{traffic}) {top_fit} != {top_fit_low}"
@@ -1522,6 +1560,13 @@ mod tests {
                     state.today_net_bytes = saved_bytes;
                     state.last_summary = saved_summary;
                     apply_metrics(&ui, &mut state);
+                    if peek_layout == 0 {
+                        let top_w_normal = ui.get_collapsed_hit_w();
+                        assert!(
+                            (top_w_low - top_w_normal).abs() < 0.1,
+                            "C36: 顶边细长条两位日常波动不得改变胶囊宽度: combo=({cpu},{mem},{net},{traffic}) {top_w_low} != {top_w_normal}"
+                        );
+                    }
 
                     ui.set_autohide_dock_edge(3);
                     let side_fit = ui.get_peek_side_fit();
@@ -1628,7 +1673,170 @@ mod tests {
                 (true, true, false, false),
                 48,
             );
+
+            // C36: 顶边单行半露条多场景渲染预览（截图原值、单 CPU 100% 撑开、双百极限、极短低载、仅 CPU+内存）
+            let render_top_case = |name: &str, cpu_v: f32, mem_v: f32, tx_b: u64, rx_b: u64, up_b: u64, dn_b: u64, show: (bool, bool, bool, bool)| {
+                let mut st = OverlayState::new(skin.clone());
+                st.set_layout_mode(OverlayLayoutMode::Standard);
+                st.show_event_badge = false;
+                st.today_net_bytes = (up_b, dn_b);
+                st.last_summary = Some(LatestSampleSummary {
+                    timestamp: String::new(),
+                    cpu_usage_percent: cpu_v,
+                    mem_usage_percent: mem_v,
+                    mem_available_mb: 2048,
+                    net_sent_bps: tx_b,
+                    net_recv_bps: rx_b,
+                    disk_read_bps: 0,
+                    disk_write_bps: 0,
+                    gpu_usage_percent: None,
+                    cpu_temp_celsius: None,
+                });
+                apply_metrics(&ui, &mut st);
+                ui.set_autohide_collapsed(true);
+                ui.set_autohide_style(1);
+                ui.set_autohide_peek_layout(0);
+                ui.set_autohide_dock_edge(1);
+                ui.set_autohide_peek_show_cpu(show.0);
+                ui.set_autohide_peek_show_mem(show.1);
+                ui.set_autohide_peek_show_net(show.2);
+                ui.set_autohide_peek_show_traffic(show.3);
+                let scale = 2u32;
+                let w_logical = 320u32;
+                let h_logical = 56u32;
+                let w_px = w_logical * scale;
+                let h_px = h_logical * scale;
+                sw.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+                sw.set_size(slint::PhysicalSize::new(w_px, h_px));
+                let _ = ui.show();
+                sw.request_redraw();
+                sw.draw_if_needed(|renderer| {
+                    let mut buf = vec![slint::Rgb8Pixel { r: 248, g: 250, b: 252 }; (w_px * h_px) as usize];
+                    renderer.render(&mut buf, w_px as usize);
+                    // 裁剪到底部 28 逻辑像素（露出 18px 胶囊 + 上下留白）
+                    let crop_h = 28 * scale;
+                    let y0 = h_px - crop_h;
+                    let file = std::fs::File::create(dir.join(name)).unwrap();
+                    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w_px, crop_h);
+                    enc.set_color(png::ColorType::Rgb);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut writer = enc.write_header().unwrap();
+                    let raw: Vec<u8> = buf[(y0 * w_px) as usize..]
+                        .iter()
+                        .flat_map(|p| [p.r, p.g, p.b])
+                        .collect();
+                    writer.write_image_data(&raw).unwrap();
+                });
+            };
+            render_top_case(
+                "top_slim_shot.png",
+                27.0,
+                71.0,
+                86 * 1024,
+                12 * 1024,
+                (2.5 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (3.4 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (true, true, true, true),
+            );
+            render_top_case(
+                "top_slim_cpu100.png",
+                100.0,
+                71.0,
+                86 * 1024,
+                12 * 1024,
+                (2.5 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (3.4 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (true, true, true, true),
+            );
+            render_top_case(
+                "top_slim_extreme.png",
+                100.0,
+                100.0,
+                (45.0 * 1024.0 * 1024.0) as u64,
+                (186.0 * 1024.0 * 1024.0) as u64,
+                (13.0 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (128.0 * 1024.0 * 1024.0 * 1024.0) as u64,
+                (true, true, true, true),
+            );
+            render_top_case(
+                "top_slim_idle.png",
+                3.0,
+                42.0,
+                0,
+                2 * 1024,
+                18 * 1024 * 1024,
+                64 * 1024 * 1024,
+                (true, true, true, true),
+            );
+            render_top_case(
+                "top_slim_cm_only.png",
+                27.0,
+                71.0,
+                0,
+                0,
+                0,
+                0,
+                (true, true, false, false),
+            );
         }
+    }
+
+    #[test]
+    fn c36_peek_percent_wide_expands_immediately_and_collapses_after_cooldown() {
+        let mut st = OverlayState::new(SkinConfig::default());
+        let t0 = Instant::now();
+        let make_sample = |cpu: f32, mem: f32| LatestSampleSummary {
+            timestamp: String::new(),
+            cpu_usage_percent: cpu,
+            mem_usage_percent: mem,
+            mem_available_mb: 2048,
+            net_sent_bps: 0,
+            net_recv_bps: 0,
+            disk_read_bps: 0,
+            disk_write_bps: 0,
+            gpu_usage_percent: None,
+            cpu_temp_celsius: None,
+        };
+
+        // 平时两位数不预留百位
+        st.last_summary = Some(make_sample(27.0, 71.0));
+        assert_eq!(st.update_peek_percent_wide(t0), (false, false));
+
+        // 仅 CPU 达到三位数（100%）时立刻只撑开 CPU，内存仍保持两位
+        st.last_summary = Some(make_sample(100.0, 71.0));
+        assert_eq!(
+            st.update_peek_percent_wide(t0 + Duration::from_secs(1)),
+            (true, false)
+        );
+
+        // 回落到两位数后在稳定保持期内不立即收回
+        st.last_summary = Some(make_sample(45.0, 71.0));
+        assert_eq!(
+            st.update_peek_percent_wide(t0 + Duration::from_secs(5)),
+            (true, false)
+        );
+
+        // 超过稳定保持期后自动收回百位
+        assert_eq!(
+            st.update_peek_percent_wide(t0 + Duration::from_secs(7)),
+            (false, false)
+        );
+
+        // 内存独立触发 100% 同样按需撑开并延迟收回
+        st.last_summary = Some(make_sample(18.0, 99.6));
+        assert_eq!(
+            st.update_peek_percent_wide(t0 + Duration::from_secs(8)),
+            (false, true)
+        );
+        st.last_summary = Some(make_sample(18.0, 70.0));
+        assert_eq!(
+            st.update_peek_percent_wide(t0 + Duration::from_secs(13)),
+            (false, true)
+        );
+        assert_eq!(
+            st.update_peek_percent_wide(t0 + Duration::from_secs(14)),
+            (false, false)
+        );
     }
 
     // C36: 半露精简数值收起态直接左键点击各指标分区打开对应进程页或历史流量页，点击透明空白或细触发边不误触

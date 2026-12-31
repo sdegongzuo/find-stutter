@@ -103,10 +103,7 @@ component MetricRowCell inherits Rectangle {
 }
 
 component SlimPeekRow inherits Rectangle {
-    in property <bool> show-accent: true;
-    in property <color> accent-color: #64748b;
-    in property <length> accent-w: 2px;
-    in property <length> accent-gap: 1.5px;
+    in property <bool> align-center: false;
     in property <string> value;
     in property <string> unit: "";
     in property <color> value-color: #18202c;
@@ -119,22 +116,12 @@ component SlimPeekRow inherits Rectangle {
 
     background: transparent;
 
-    accent-bar := Rectangle {
-        visible: root.show-accent && root.accent-w > 0px;
-        x: 0px;
-        y: (parent.height - self.height) / 2;
-        width: root.accent-w;
-        height: max(6px, min(11px, parent.height * 0.56));
-        border-radius: root.accent-w / 2;
-        background: root.accent-color;
-    }
-
     property <length> unit-w: root.unit != "" ? unit-txt.preferred-width : 0px;
     property <length> val-w: val-txt.preferred-width;
     property <length> content-w: self.val-w + (root.unit != "" ? root.unit-gap + self.unit-w : 0px);
-    property <length> start-x: !root.show-accent || root.accent-w <= 0px
+    property <length> start-x: root.align-center
         ? max(0px, (root.width - self.content-w) / 2)
-        : max(root.accent-w + root.accent-gap, root.width - self.content-w);
+        : max(0px, root.width - self.content-w);
 
     val-txt := Text {
         x: root.start-x;
@@ -156,6 +143,88 @@ component SlimPeekRow inherits Rectangle {
         color: root.unit-color;
         font-size: root.unit-size;
         font-weight: root.unit-weight;
+        vertical-alignment: center;
+    }
+}
+
+// C36: 顶边单行半露条双锚锁位单元格（前缀钉左、定宽单字符单位钉右、等宽数字向右贴齐单位，确保日常 0 位移）
+component TopPeekAnchorCell inherits Rectangle {
+    in property <string> prefix;
+    in property <color> prefix-color: #202124;
+    in property <length> prefix-w: 9px;
+    in property <string> value;
+    in property <color> value-color: #202124;
+    in property <string> unit: "";
+    in property <color> unit-color: #5f6368;
+    in property <length> unit-w: 9px;
+    in property <length> prefix-size: 11.5px;
+    in property <length> value-size: 12.5px;
+    in property <length> unit-size: 10px;
+    in property <length> unit-gap: 1px;
+    in property <bool> hovered: false;
+    in property <color> hover-bg: #144285f4;
+
+    background: transparent;
+
+    Rectangle {
+        visible: root.hovered;
+        x: -1px;
+        y: 1px;
+        width: parent.width + 2px;
+        height: max(0px, parent.height - 2px);
+        border-radius: 4px;
+        background: root.hover-bg;
+    }
+
+    val-measure := Text {
+        y: -40px;
+        color: transparent;
+        text: root.value;
+        font-size: root.value-size;
+        font-weight: 700;
+    }
+
+    property <length> val-right: root.unit != "" ? (root.width - root.unit-w - root.unit-gap) : root.width;
+    property <length> val-avail: max(1px, self.val-right - root.prefix-w - 0.5px);
+    property <float> val-fit: val-measure.preferred-width > 0px
+        ? min(1.0, max(0.70, self.val-avail / val-measure.preferred-width))
+        : 1.0;
+
+    prefix-txt := Text {
+        x: 0px;
+        y: 0px;
+        width: root.prefix-w;
+        height: parent.height;
+        text: root.prefix;
+        color: root.prefix-color;
+        font-size: root.prefix-size;
+        font-weight: 700;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+    }
+
+    val-txt := Text {
+        x: max(root.prefix-w, root.val-right - self.preferred-width);
+        y: 0px;
+        height: parent.height;
+        text: root.value;
+        color: root.value-color;
+        font-size: root.value-size * root.val-fit;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+
+    unit-txt := Text {
+        visible: root.unit != "";
+        x: root.width - root.unit-w;
+        y: max(0px, (root.value-size - root.unit-size) * 0.42);
+        width: root.unit-w;
+        height: parent.height - self.y;
+        text: root.unit;
+        color: root.unit-color;
+        font-size: root.unit-size;
+        font-weight: 600;
+        horizontal-alignment: left;
         vertical-alignment: center;
     }
 }
@@ -200,6 +269,9 @@ export component Overlay inherits Window {
     in property <bool> autohide-peek-show-net: false;
     in property <bool> autohide-peek-show-traffic: false;
     in property <bool> autohide-alert-glow: false;
+    // C36: 顶边单行半露条 CPU/内存平时不预留百位，出现三位数（100%）时按需撑开并延迟回落
+    in property <bool> peek-cpu-wide: false;
+    in property <bool> peek-mem-wide: false;
 
     // C36: 半露精简数值自适应几何（与 autohide.rs 同源像素公式一致，支持「细长条」与「紧凑块」双形态）
     property <bool> peek-is-slim: root.autohide-peek-layout == 0;
@@ -211,22 +283,18 @@ export component Overlay inherits Window {
     property <int> peek-groups: (root.peek-has-cm ? 1 : 0)
         + (root.autohide-peek-show-traffic ? 1 : 0)
         + (root.autohide-peek-show-net ? 1 : 0);
-    property <length> slim-top-raw-w:
-        8px
-        + (root.autohide-peek-show-cpu ? 40px : 0px)
-        + (root.autohide-peek-show-mem ? 42px : 0px)
-        + (root.autohide-peek-show-traffic ? 92px : 0px)
-        + (root.autohide-peek-show-net ? 112px : 0px)
-        + (root.peek-items > 1 ? 2px * (root.peek-items - 1) : 0px);
-    property <length> slim-top-w:
-        (root.autohide-peek-show-cpu && root.autohide-peek-show-mem && !root.autohide-peek-show-traffic && !root.autohide-peek-show-net)
-            ? 92px
-            : (root.peek-items == 1
-                ? (root.autohide-peek-show-net ? max(120px, root.slim-top-raw-w)
-                    : (root.autohide-peek-show-traffic ? max(100px, root.slim-top-raw-w) : max(60px, root.slim-top-raw-w)))
-                : max(60px, root.slim-top-raw-w));
+    property <length> slim-top-w: max(
+        60px,
+        16px
+        + (root.autohide-peek-show-cpu ? 44px : 0px)
+        + (root.autohide-peek-show-mem ? 46px : 0px)
+        + (root.autohide-peek-show-cpu && root.autohide-peek-show-mem ? 4px : 0px)
+        + (root.autohide-peek-show-traffic ? (root.peek-groups > 1 ? 92px : 86px) : 0px)
+        + (root.autohide-peek-show-net ? 86px : 0px)
+        + (root.peek-groups > 1 ? 8px * (root.peek-groups - 1) : 0px)
+    );
     property <length> slim-side-w:
-        (root.autohide-peek-show-net || root.autohide-peek-show-traffic) ? 40px : 34px;
+        (root.autohide-peek-show-net || root.autohide-peek-show-traffic) ? 36px : 32px;
     property <length> slim-side-h:
         root.peek-groups >= 3 ? 136px
         : (root.peek-groups == 2 ? 92px
@@ -1164,37 +1232,44 @@ export component Overlay inherits Window {
                 : (root.peek-groups == 1
                     ? min(parent.width - 12px, 132px)
                     : min(parent.width - 4px, 226px)));
-        property <length> pill-w: root.peek-is-slim
-            ? min(parent.width, root.slim-top-w)
-            : max(48px, self.compact-target-w);
+        property <length> desired-1r-w: max(54px, self.nat-1r-w + self.pad-x * 2 + 2px);
+        property <length> pill-w: root.peek-top-two-row
+            ? max(48px, self.compact-target-w)
+            : (root.peek-is-slim
+                ? min(parent.width, min(root.slim-top-w, self.desired-1r-w))
+                : min(max(48px, self.compact-target-w), self.desired-1r-w));
         x: root.peek-is-slim
             ? max(0px, (parent.width - self.pill-w) / 2)
             : max(2px, (parent.width - self.pill-w) / 2);
         y: parent.height - root.peek-top-h;
         width: self.pill-w;
         height: root.peek-top-h;
-        border-radius: root.peek-top-two-row ? 9px : 8px;
+        border-radius: 9px;
         border-width: 1px;
         border-color: root.autohide-alert-glow ? root.flash-border : (root.outer-border-width > 0px ? root.outer-border-color : root.skin-border-color);
         background: root.autohide-alert-glow
             ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
             : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
 
-        property <length> base-1r-size: self.compact-top ? 10px : 13px;
+        property <length> base-1r-prefix-size: self.compact-top ? 9.5px : 11.5px;
+        property <length> base-1r-val-size: self.compact-top ? 10.5px : 12.5px;
+        property <length> base-1r-unit-size: self.compact-top ? 8.5px : 10px;
         property <length> base-2r-size: root.single-row ? 9px : 10px;
-        property <string> s-net-up: self.compact-top ? root.peek-net-send-short : root.peek-net-send-text;
-        property <string> s-net-dn: self.compact-top ? root.peek-net-recv-short : root.peek-net-recv-text;
-        property <length> gap-1r: 2px;
-        property <length> pair-gap-1r: 2px;
-        property <length> pad-x: 4px;
+        property <length> cm-gap-1r: self.compact-top ? 3px : 4px;
+        property <length> pair-gap-1r: self.compact-top ? 3px : 4px;
+        property <length> group-gap-1r: self.compact-top ? 6px : 8px;
+        property <length> tr-chip-pad: root.peek-groups > 1 ? (self.compact-top ? 2.5px : 3px) : 0px;
+        property <length> pad-x: self.compact-top ? 5px : 7px;
 
-        // C26 + C36: 按最宽占位串量测固定槽宽，数值变化时不触发缩字也不带动相邻项左右跳动
-        m1-lbl-c := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "C"; }
-        m1-lbl-m := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "M"; }
-        m1-pct := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "100%"; }
-        m1-arrow := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "↑"; }
-        m1-tr-val := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: "888M"; }
-        m1-net-val := Text { y: -40px; color: transparent; font-size: parent.base-1r-size; font-weight: 700; text: parent.compact-top ? "888M" : "888M/s"; }
+        // C26 + C36: 双锚锁位量测固定前缀/数值/单字符单位槽宽；CPU/内存平时按两位定宽，仅真到三位数时按需撑开
+        m1-lbl-c := Text { y: -40px; color: transparent; font-size: parent.base-1r-prefix-size; font-weight: 700; text: "C"; }
+        m1-lbl-m := Text { y: -40px; color: transparent; font-size: parent.base-1r-prefix-size; font-weight: 700; text: "M"; }
+        m1-arrow := Text { y: -40px; color: transparent; font-size: parent.base-1r-prefix-size; font-weight: 700; text: "↑"; }
+        m1-pct-2 := Text { y: -40px; color: transparent; font-size: parent.base-1r-val-size; font-weight: 700; text: "99"; }
+        m1-pct-3 := Text { y: -40px; color: transparent; font-size: parent.base-1r-val-size; font-weight: 700; text: "100"; }
+        m1-val-3 := Text { y: -40px; color: transparent; font-size: parent.base-1r-val-size; font-weight: 700; text: "888"; }
+        m1-u-pct := Text { y: -40px; color: transparent; font-size: parent.base-1r-unit-size; font-weight: 600; text: "%"; }
+        m1-u-byte := Text { y: -40px; color: transparent; font-size: parent.base-1r-unit-size; font-weight: 600; text: "M"; }
 
         m2-lbl-c := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "C"; }
         m2-lbl-m := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "M"; }
@@ -1204,17 +1279,26 @@ export component Overlay inherits Window {
         m2-tr-val := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "888M"; }
         m2-net-val := Text { y: -40px; color: transparent; font-size: parent.base-2r-size; font-weight: 700; text: "888M/s"; }
 
-        property <length> slot1-cpu-w: m1-lbl-c.preferred-width + m1-pct.preferred-width;
-        property <length> slot1-mem-w: m1-lbl-m.preferred-width + m1-pct.preferred-width;
-        property <length> slot1-tr-item-w: m1-arrow.preferred-width + m1-tr-val.preferred-width;
-        property <length> slot1-net-item-w: m1-arrow.preferred-width + m1-net-val.preferred-width;
+        property <length> pref1-c-w: m1-lbl-c.preferred-width + 1px;
+        property <length> pref1-m-w: m1-lbl-m.preferred-width + 1px;
+        property <length> pref1-arr-w: m1-arrow.preferred-width + 0.5px;
+        property <length> u1-pct-w: m1-u-pct.preferred-width;
+        property <length> u1-byte-w: m1-u-byte.preferred-width;
+        property <length> slot1-cpu-w: self.pref1-c-w + (root.peek-cpu-wide ? m1-pct-3.preferred-width : m1-pct-2.preferred-width) + 1px + self.u1-pct-w;
+        property <length> slot1-mem-w: self.pref1-m-w + (root.peek-mem-wide ? m1-pct-3.preferred-width : m1-pct-2.preferred-width) + 1px + self.u1-pct-w;
+        property <length> slot1-tr-item-w: self.pref1-arr-w + m1-val-3.preferred-width + 1px + self.u1-byte-w;
+        property <length> slot1-net-item-w: self.pref1-arr-w + m1-val-3.preferred-width + 1px + self.u1-byte-w;
 
-        property <length> nat-1r-w:
+        property <length> g1-cm-w:
             (root.autohide-peek-show-cpu ? self.slot1-cpu-w : 0px)
-            + (root.autohide-peek-show-mem ? self.slot1-mem-w : 0px)
-            + (root.autohide-peek-show-traffic ? (self.slot1-tr-item-w * 2 + self.pair-gap-1r) : 0px)
-            + (root.autohide-peek-show-net ? (self.slot1-net-item-w * 2 + self.pair-gap-1r) : 0px)
-            + self.gap-1r * max(0, root.peek-items - 1);
+            + (root.autohide-peek-show-cpu && root.autohide-peek-show-mem ? self.cm-gap-1r : 0px)
+            + (root.autohide-peek-show-mem ? self.slot1-mem-w : 0px);
+        property <length> g1-tr-w:
+            root.autohide-peek-show-traffic ? (self.slot1-tr-item-w * 2 + self.pair-gap-1r + self.tr-chip-pad * 2) : 0px;
+        property <length> g1-net-w:
+            root.autohide-peek-show-net ? (self.slot1-net-item-w * 2 + self.pair-gap-1r) : 0px;
+        property <length> nat-1r-w:
+            self.g1-cm-w + self.g1-tr-w + self.g1-net-w + self.group-gap-1r * max(0, root.peek-groups - 1);
 
         property <length> slot2-cm-w: max(m2-lbl-c.preferred-width, m2-lbl-m.preferred-width) + 2px + m2-pct.preferred-width;
         property <length> slot2-tr-item-w: m2-arrow.preferred-width + m2-tr-val.preferred-width;
@@ -1232,24 +1316,28 @@ export component Overlay inherits Window {
 
         property <length> w1-cpu: root.autohide-peek-show-cpu ? self.slot1-cpu-w * self.fit : 0px;
         property <length> w1-mem: root.autohide-peek-show-mem ? self.slot1-mem-w * self.fit : 0px;
+        property <length> cm-gap-eff: (root.autohide-peek-show-cpu && root.autohide-peek-show-mem) ? self.cm-gap-1r * self.fit : 0px;
+        property <length> w1-cm: self.w1-cpu + self.cm-gap-eff + self.w1-mem;
         property <length> w1-tr-item: self.slot1-tr-item-w * self.fit;
-        property <length> w1-tr: root.autohide-peek-show-traffic ? (self.w1-tr-item * 2 + self.pair-gap-1r) : 0px;
+        property <length> pair-gap-eff: self.pair-gap-1r * self.fit;
+        property <length> chip-pad-eff: self.tr-chip-pad * self.fit;
+        property <length> w1-tr: root.autohide-peek-show-traffic ? (self.w1-tr-item * 2 + self.pair-gap-eff + self.chip-pad-eff * 2) : 0px;
         property <length> w1-net-item: self.slot1-net-item-w * self.fit;
-        property <length> w1-net: root.autohide-peek-show-net ? (self.w1-net-item * 2 + self.pair-gap-1r) : 0px;
+        property <length> w1-net: root.autohide-peek-show-net ? (self.w1-net-item * 2 + self.pair-gap-eff) : 0px;
+        property <length> group-gap-eff: self.group-gap-1r * self.fit;
         property <length> total1-w:
-            self.w1-cpu
-            + (root.autohide-peek-show-cpu && (root.autohide-peek-show-mem || root.autohide-peek-show-traffic || root.autohide-peek-show-net) ? self.gap-1r : 0px)
-            + self.w1-mem
-            + (root.autohide-peek-show-mem && (root.autohide-peek-show-traffic || root.autohide-peek-show-net) ? self.gap-1r : 0px)
+            self.w1-cm
+            + (root.peek-has-cm && (root.autohide-peek-show-traffic || root.autohide-peek-show-net) ? self.group-gap-eff : 0px)
             + self.w1-tr
-            + (root.autohide-peek-show-traffic && root.autohide-peek-show-net ? self.gap-1r : 0px)
+            + (root.autohide-peek-show-traffic && root.autohide-peek-show-net ? self.group-gap-eff : 0px)
             + self.w1-net;
-        property <length> x1-cpu: max(self.pad-x, (self.width - self.total1-w) / 2);
-        property <length> x1-mem: self.x1-cpu + self.w1-cpu + (root.autohide-peek-show-cpu ? self.gap-1r : 0px);
-        property <length> x1-tr: self.x1-mem + self.w1-mem + (root.autohide-peek-show-mem ? self.gap-1r : 0px);
-        property <length> x1-net: self.x1-tr + self.w1-tr + (root.autohide-peek-show-traffic ? self.gap-1r : 0px);
+        property <length> x1-start: max(self.pad-x, (self.width - self.total1-w) / 2);
+        property <length> x1-cpu: self.x1-start;
+        property <length> x1-mem: self.x1-cpu + self.w1-cpu + self.cm-gap-eff;
+        property <length> x1-tr: self.x1-start + self.w1-cm + (root.peek-has-cm ? self.group-gap-eff : 0px);
+        property <length> x1-net: self.x1-tr + self.w1-tr + (root.autohide-peek-show-traffic ? self.group-gap-eff : 0px);
 
-        // C36: 顶边单行半露条（按指标分区可直接悬停高亮与左键点击）
+        // C36: 顶边单行半露条（微底块极简双锚锁位，按指标分区直接悬停高亮与左键点击）
         Rectangle {
             visible: !root.peek-top-two-row;
             x: 0px;
@@ -1258,86 +1346,52 @@ export component Overlay inherits Window {
             height: parent.height;
             background: transparent;
 
-            top1-cpu := Rectangle {
+            top1-cpu := TopPeekAnchorCell {
                 visible: root.autohide-peek-show-cpu;
                 x: top-peek-pill.x1-cpu;
                 y: 0px;
                 width: top-peek-pill.w1-cpu;
                 height: parent.height;
-                background: transparent;
                 accessible-role: button;
                 accessible-action-default => { root.resource-clicked("cpu"); }
-
-                Rectangle {
-                    x: -1px;
-                    y: 1px;
-                    width: parent.width + 2px;
-                    height: max(0px, parent.height - 2px);
-                    border-radius: 5px;
-                    background: root.peek-hovering(parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height)
-                        ? root.hover-bg : transparent;
-                }
-
-                HorizontalLayout {
-                    spacing: 0px;
-                    alignment: start;
-
-                    Text {
-                        text: "C";
-                        color: root.cpu-color;
-                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: root.cpu-value + root.cpu-unit;
-                        color: root.cpu-color;
-                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                }
+                prefix: "C";
+                prefix-color: root.cpu-color;
+                prefix-w: top-peek-pill.pref1-c-w * top-peek-pill.fit;
+                value: root.cpu-value;
+                value-color: root.cpu-color;
+                unit: root.cpu-unit;
+                unit-color: root.cpu-color.with-alpha(0.68);
+                unit-w: top-peek-pill.u1-pct-w * top-peek-pill.fit;
+                prefix-size: top-peek-pill.base-1r-prefix-size * top-peek-pill.fit;
+                value-size: top-peek-pill.base-1r-val-size * top-peek-pill.fit;
+                unit-size: top-peek-pill.base-1r-unit-size * top-peek-pill.fit;
+                unit-gap: 1px * top-peek-pill.fit;
+                hover-bg: root.hover-bg;
+                hovered: root.peek-hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
             }
 
-            top1-mem := Rectangle {
+            top1-mem := TopPeekAnchorCell {
                 visible: root.autohide-peek-show-mem;
                 x: top-peek-pill.x1-mem;
                 y: 0px;
                 width: top-peek-pill.w1-mem;
                 height: parent.height;
-                background: transparent;
                 accessible-role: button;
                 accessible-action-default => { root.resource-clicked("mem"); }
-
-                Rectangle {
-                    x: -1px;
-                    y: 1px;
-                    width: parent.width + 2px;
-                    height: max(0px, parent.height - 2px);
-                    border-radius: 5px;
-                    background: root.peek-hovering(parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height)
-                        ? root.hover-bg : transparent;
-                }
-
-                HorizontalLayout {
-                    spacing: 0px;
-                    alignment: start;
-
-                    Text {
-                        text: "M";
-                        color: root.mem-color;
-                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: root.mem-value + root.mem-unit;
-                        color: root.mem-color;
-                        font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                }
+                prefix: "M";
+                prefix-color: root.mem-color;
+                prefix-w: top-peek-pill.pref1-m-w * top-peek-pill.fit;
+                value: root.mem-value;
+                value-color: root.mem-color;
+                unit: root.mem-unit;
+                unit-color: root.mem-color.with-alpha(0.68);
+                unit-w: top-peek-pill.u1-pct-w * top-peek-pill.fit;
+                prefix-size: top-peek-pill.base-1r-prefix-size * top-peek-pill.fit;
+                value-size: top-peek-pill.base-1r-val-size * top-peek-pill.fit;
+                unit-size: top-peek-pill.base-1r-unit-size * top-peek-pill.fit;
+                unit-gap: 1px * top-peek-pill.fit;
+                hover-bg: root.hover-bg;
+                hovered: root.peek-hovering(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
             }
 
             top1-tr-group := Rectangle {
@@ -1350,68 +1404,58 @@ export component Overlay inherits Window {
                 accessible-role: button;
                 accessible-action-default => { root.traffic-clicked(); }
 
+                // C36: 多组同时展示时铺一层淡圆角微底块，与实时网速（省去 /s）清晰区分
                 Rectangle {
-                    x: -1px;
-                    y: 1px;
-                    width: parent.width + 2px;
-                    height: max(0px, parent.height - 2px);
+                    x: 0px;
+                    y: 1.5px;
+                    width: parent.width;
+                    height: max(0px, parent.height - 3px);
                     border-radius: 5px;
                     background: root.peek-hovering(parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height)
-                        ? root.hover-bg : transparent;
+                        ? root.hover-bg
+                        : (root.peek-groups > 1
+                            ? (root.autohide-alert-glow
+                                ? root.divider-flash-color.with-alpha(0.32)
+                                : root.uplink-arrow-color.with-alpha(0.10))
+                            : transparent);
                 }
 
-                top1-tr-up := Rectangle {
-                    x: 0px;
+                top1-tr-up := TopPeekAnchorCell {
+                    x: top-peek-pill.chip-pad-eff;
                     y: 0px;
                     width: top-peek-pill.w1-tr-item;
                     height: parent.height;
-                    background: transparent;
-
-                    HorizontalLayout {
-                        spacing: 0px;
-                        alignment: start;
-                        Text {
-                            text: "↑";
-                            color: root.uplink-arrow-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: root.peek-traffic-up-text;
-                            color: root.net-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                    }
+                    prefix: "↑";
+                    prefix-color: root.uplink-arrow-color;
+                    prefix-w: top-peek-pill.pref1-arr-w * top-peek-pill.fit;
+                    value: root.peek-traffic-up-value;
+                    value-color: root.net-color;
+                    unit: root.peek-traffic-up-unit;
+                    unit-color: root.label-color;
+                    unit-w: top-peek-pill.u1-byte-w * top-peek-pill.fit;
+                    prefix-size: top-peek-pill.base-1r-prefix-size * top-peek-pill.fit;
+                    value-size: top-peek-pill.base-1r-val-size * top-peek-pill.fit;
+                    unit-size: top-peek-pill.base-1r-unit-size * top-peek-pill.fit;
+                    unit-gap: 1px * top-peek-pill.fit;
                 }
 
-                top1-tr-dn := Rectangle {
-                    x: top-peek-pill.w1-tr-item + top-peek-pill.pair-gap-1r;
+                top1-tr-dn := TopPeekAnchorCell {
+                    x: top-peek-pill.chip-pad-eff + top-peek-pill.w1-tr-item + top-peek-pill.pair-gap-eff;
                     y: 0px;
                     width: top-peek-pill.w1-tr-item;
                     height: parent.height;
-                    background: transparent;
-
-                    HorizontalLayout {
-                        spacing: 0px;
-                        alignment: start;
-                        Text {
-                            text: "↓";
-                            color: root.downlink-arrow-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: root.peek-traffic-down-text;
-                            color: root.net-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                    }
+                    prefix: "↓";
+                    prefix-color: root.downlink-arrow-color;
+                    prefix-w: top-peek-pill.pref1-arr-w * top-peek-pill.fit;
+                    value: root.peek-traffic-down-value;
+                    value-color: root.net-color;
+                    unit: root.peek-traffic-down-unit;
+                    unit-color: root.label-color;
+                    unit-w: top-peek-pill.u1-byte-w * top-peek-pill.fit;
+                    prefix-size: top-peek-pill.base-1r-prefix-size * top-peek-pill.fit;
+                    value-size: top-peek-pill.base-1r-val-size * top-peek-pill.fit;
+                    unit-size: top-peek-pill.base-1r-unit-size * top-peek-pill.fit;
+                    unit-gap: 1px * top-peek-pill.fit;
                 }
             }
 
@@ -1435,58 +1479,42 @@ export component Overlay inherits Window {
                         ? root.hover-bg : transparent;
                 }
 
-                top1-net-up := Rectangle {
+                top1-net-up := TopPeekAnchorCell {
                     x: 0px;
                     y: 0px;
                     width: top-peek-pill.w1-net-item;
                     height: parent.height;
-                    background: transparent;
-
-                    HorizontalLayout {
-                        spacing: 0px;
-                        alignment: start;
-                        Text {
-                            text: "↑";
-                            color: root.net-send-arrow-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: top-peek-pill.s-net-up;
-                            color: root.net-send-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                    }
+                    prefix: "↑";
+                    prefix-color: root.net-send-arrow-color;
+                    prefix-w: top-peek-pill.pref1-arr-w * top-peek-pill.fit;
+                    value: root.peek-net-send-short-value;
+                    value-color: root.net-send-color;
+                    unit: root.peek-net-send-short-unit;
+                    unit-color: root.label-color;
+                    unit-w: top-peek-pill.u1-byte-w * top-peek-pill.fit;
+                    prefix-size: top-peek-pill.base-1r-prefix-size * top-peek-pill.fit;
+                    value-size: top-peek-pill.base-1r-val-size * top-peek-pill.fit;
+                    unit-size: top-peek-pill.base-1r-unit-size * top-peek-pill.fit;
+                    unit-gap: 1px * top-peek-pill.fit;
                 }
 
-                top1-net-dn := Rectangle {
-                    x: top-peek-pill.w1-net-item + top-peek-pill.pair-gap-1r;
+                top1-net-dn := TopPeekAnchorCell {
+                    x: top-peek-pill.w1-net-item + top-peek-pill.pair-gap-eff;
                     y: 0px;
                     width: top-peek-pill.w1-net-item;
                     height: parent.height;
-                    background: transparent;
-
-                    HorizontalLayout {
-                        spacing: 0px;
-                        alignment: start;
-                        Text {
-                            text: "↓";
-                            color: root.net-recv-arrow-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: top-peek-pill.s-net-dn;
-                            color: root.net-recv-color;
-                            font-size: top-peek-pill.base-1r-size * top-peek-pill.fit;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                    }
+                    prefix: "↓";
+                    prefix-color: root.net-recv-arrow-color;
+                    prefix-w: top-peek-pill.pref1-arr-w * top-peek-pill.fit;
+                    value: root.peek-net-recv-short-value;
+                    value-color: root.net-recv-color;
+                    unit: root.peek-net-recv-short-unit;
+                    unit-color: root.label-color;
+                    unit-w: top-peek-pill.u1-byte-w * top-peek-pill.fit;
+                    prefix-size: top-peek-pill.base-1r-prefix-size * top-peek-pill.fit;
+                    value-size: top-peek-pill.base-1r-val-size * top-peek-pill.fit;
+                    unit-size: top-peek-pill.base-1r-unit-size * top-peek-pill.fit;
+                    unit-gap: 1px * top-peek-pill.fit;
                 }
             }
         }
@@ -1771,19 +1799,17 @@ export component Overlay inherits Window {
             ? @linear-gradient(180deg, root.flash-top 0%, root.flash-bottom 100%)
             : @linear-gradient(180deg, root.card-top 0%, root.card-bottom 100%);
 
-        // C26 + C36: 细长条用左侧 2px 极细色条 + 单位呼应色 + 今日累计微底块区分各行，去掉字符前缀以缩窄并放大字号
+        // C26 + C36: 细长条去掉左侧字符与竖线，靠右对齐大号数字、单位呼应色与今日累计微底块区分各行并进一步缩窄
         property <bool> slim-has-net-or-tr: root.autohide-peek-show-net || root.autohide-peek-show-traffic;
-        property <length> slim-pad-x: self.width >= 38px ? 2.5px : 2px;
+        property <length> slim-pad-x: self.width >= 35px ? 2.5px : 2px;
         property <length> slim-pad-y: (self.slim-use-normal-h && root.single-row) ? 1.5px : 5px;
         property <length> slim-div-h: 6px;
-        property <length> slim-accent-w: 2px;
-        property <length> slim-accent-gap: 2px;
         property <length> slim-avail-w: max(1px, self.width - self.slim-pad-x * 2);
-        property <length> slim-val-avail-w: max(1px, self.slim-avail-w - self.slim-accent-w - self.slim-accent-gap);
+        property <length> slim-val-avail-w: self.slim-avail-w;
         property <length> slim-avail-h: max(1px, self.pill-h - self.slim-pad-y * 2 - self.slim-div-h * max(0, root.peek-groups - 1));
         property <length> slim-row-h: self.slim-avail-h / max(1, root.peek-groups * 2);
 
-        property <length> slim-val-base: self.slim-has-net-or-tr ? 14px : 13px;
+        property <length> slim-val-base: self.slim-has-net-or-tr ? 14px : 13.5px;
         property <length> slim-unit-base: self.slim-has-net-or-tr ? 9.5px : 9px;
         slim-val-m := Text {
             y: -40px;
@@ -1796,7 +1822,7 @@ export component Overlay inherits Window {
             y: -40px;
             color: transparent;
             font-size: parent.slim-unit-base;
-            font-weight: 600;
+            font-weight: 700;
             text: parent.slim-has-net-or-tr ? "M" : "%";
         }
 
@@ -1829,7 +1855,7 @@ export component Overlay inherits Window {
                 ? min(1.0, max(0.65, (self.width - self.pad-x * 2) / self.nat-total))
                 : 1.0);
 
-        // C36: 细长条形态（左侧 2px 色条 + 大号右对齐数字 + 呼应单位色；多组时今日累计铺极淡圆角底块与实时网速形成静/动区分；支持按行直接悬停高亮与左键点击）
+        // C36: 细长条形态（纯右对齐大号数字 + 方向单位染色 + 多组时今日累计淡色圆角微底块静/动区分；支持按行直接悬停高亮与左键点击）
         Rectangle {
             visible: root.peek-is-slim;
             x: 0px;
@@ -1866,9 +1892,6 @@ export component Overlay inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        accent-color: root.cpu-color.with-alpha(0.84);
-                        accent-w: side-peek-pill.slim-accent-w;
-                        accent-gap: side-peek-pill.slim-accent-gap;
                         value: root.cpu-value;
                         unit: root.cpu-unit;
                         value-color: root.cpu-color;
@@ -1895,7 +1918,7 @@ export component Overlay inherits Window {
                         y: side-peek-pill.slim-row-h;
                         width: parent.width;
                         height: side-peek-pill.slim-row-h;
-                        show-accent: false;
+                        align-center: true;
                         value: root.cpu-value;
                         unit: root.cpu-unit;
                         value-color: root.cpu-color;
@@ -1922,14 +1945,11 @@ export component Overlay inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        accent-color: root.mem-color.with-alpha(0.34);
-                        accent-w: side-peek-pill.slim-accent-w;
-                        accent-gap: side-peek-pill.slim-accent-gap;
                         value: root.mem-value;
                         unit: root.mem-unit;
                         value-color: root.mem-color;
-                        value-weight: 600;
-                        unit-color: root.mem-color.with-alpha(0.50);
+                        value-weight: 500;
+                        unit-color: root.mem-color.with-alpha(0.48);
                         unit-weight: 500;
                         value-size: side-peek-pill.slim-val-fs;
                         unit-size: side-peek-pill.slim-unit-fs;
@@ -1951,7 +1971,7 @@ export component Overlay inherits Window {
                         y: side-peek-pill.slim-row-h;
                         width: parent.width;
                         height: side-peek-pill.slim-row-h;
-                        show-accent: false;
+                        align-center: true;
                         value: root.mem-value;
                         unit: root.mem-unit;
                         value-color: root.mem-color;
@@ -1972,7 +1992,7 @@ export component Overlay inherits Window {
                 background: root.divider-color.with-alpha(0.68);
             }
 
-            // C36: 多组同时展示时，今日累计铺一层极淡圆角微底块，与上下两组自然分区且不打断色条对齐
+            // C36: 多组同时展示时，今日累计铺一层极淡圆角微底块，与上下两组自然分区
             if root.autohide-peek-show-traffic && root.peek-groups > 1 : Rectangle {
                 x: 1.5px;
                 y: parent.tr-y - 1.5px;
@@ -2006,15 +2026,12 @@ export component Overlay inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        accent-color: root.uplink-arrow-color.with-alpha(0.75);
-                        accent-w: side-peek-pill.slim-accent-w;
-                        accent-gap: side-peek-pill.slim-accent-gap;
                         value: root.peek-traffic-up-value;
                         unit: root.peek-traffic-up-unit;
                         value-color: root.peek-groups > 1 ? root.net-color.with-alpha(0.76) : root.net-color;
                         value-weight: root.peek-groups > 1 ? 500 : 600;
-                        unit-color: root.uplink-arrow-color.with-alpha(0.82);
-                        unit-weight: 600;
+                        unit-color: root.uplink-arrow-color.with-alpha(0.92);
+                        unit-weight: 700;
                         value-size: side-peek-pill.slim-val-fs;
                         unit-size: side-peek-pill.slim-unit-fs;
                     }
@@ -2032,15 +2049,12 @@ export component Overlay inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        accent-color: root.downlink-arrow-color.with-alpha(0.75);
-                        accent-w: side-peek-pill.slim-accent-w;
-                        accent-gap: side-peek-pill.slim-accent-gap;
                         value: root.peek-traffic-down-value;
                         unit: root.peek-traffic-down-unit;
                         value-color: root.peek-groups > 1 ? root.net-color.with-alpha(0.76) : root.net-color;
                         value-weight: root.peek-groups > 1 ? 500 : 600;
-                        unit-color: root.downlink-arrow-color.with-alpha(0.82);
-                        unit-weight: 600;
+                        unit-color: root.downlink-arrow-color.with-alpha(0.92);
+                        unit-weight: 700;
                         value-size: side-peek-pill.slim-val-fs;
                         unit-size: side-peek-pill.slim-unit-fs;
                     }
@@ -2069,15 +2083,12 @@ export component Overlay inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        accent-color: root.net-send-arrow-color;
-                        accent-w: side-peek-pill.slim-accent-w;
-                        accent-gap: side-peek-pill.slim-accent-gap;
                         value: root.peek-net-send-short-value;
                         unit: root.peek-net-send-short-unit;
                         value-color: root.net-send-color;
                         value-weight: 700;
-                        unit-color: root.net-send-arrow-color.with-alpha(0.90);
-                        unit-weight: 600;
+                        unit-color: root.net-send-arrow-color;
+                        unit-weight: 700;
                         value-size: side-peek-pill.slim-val-fs;
                         unit-size: side-peek-pill.slim-unit-fs;
                     }
@@ -2095,15 +2106,12 @@ export component Overlay inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        accent-color: root.net-recv-arrow-color;
-                        accent-w: side-peek-pill.slim-accent-w;
-                        accent-gap: side-peek-pill.slim-accent-gap;
                         value: root.peek-net-recv-short-value;
                         unit: root.peek-net-recv-short-unit;
                         value-color: root.net-recv-color;
                         value-weight: 700;
-                        unit-color: root.net-recv-arrow-color.with-alpha(0.90);
-                        unit-weight: 600;
+                        unit-color: root.net-recv-arrow-color;
+                        unit-weight: 700;
                         value-size: side-peek-pill.slim-val-fs;
                         unit-size: side-peek-pill.slim-unit-fs;
                     }

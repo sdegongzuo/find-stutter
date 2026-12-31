@@ -31,6 +31,9 @@ pub struct KillRequest {
     // C7: 支持通过同一提权控制通道一键重启指定 Windows 后台服务
     #[serde(default)]
     pub restart_services: Vec<String>,
+    // 重启目标进程：由同一提权助手先读取启动信息，再结束并重新拉起（不在协议里信任任意启动路径）
+    #[serde(default)]
+    pub restart: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,6 +888,275 @@ pub fn execute_kill_privileged(req: &KillRequest) -> KillResponse {
     stats.into_response()
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct ProcessLaunchSpec {
+    exe_path: String,
+    command_line: String,
+    cwd: Option<String>,
+}
+
+#[cfg(windows)]
+fn restart_error(message: String) -> KillResponse {
+    KillResponse {
+        status: KillStatus::Error,
+        killed_count: 0,
+        protected_pids: Vec::new(),
+        error_pids: Vec::new(),
+        message,
+    }
+}
+
+#[cfg(windows)]
+fn query_process_cwd(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::{
+        IsWow64Process, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+    use windows::core::BOOL;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: isize,
+        peb_base_address: *mut core::ffi::c_void,
+        affinity_mask: usize,
+        base_priority: isize,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut core::ffi::c_void,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }.ok()?;
+    let result = (|| -> Option<String> {
+        let mut wow64 = BOOL(0);
+        let _ = unsafe { IsWow64Process(h, &mut wow64) };
+        let is_wow64 = wow64.as_bool();
+        let mut pbi = ProcessBasicInformation {
+            exit_status: 0,
+            peb_base_address: std::ptr::null_mut(),
+            affinity_mask: 0,
+            base_priority: 0,
+            unique_process_id: 0,
+            inherited_from_unique_process_id: 0,
+        };
+        let mut ret = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                h.0,
+                0,
+                &mut pbi as *mut ProcessBasicInformation as *mut core::ffi::c_void,
+                std::mem::size_of::<ProcessBasicInformation>() as u32,
+                &mut ret,
+            )
+        };
+        if status < 0 || pbi.peb_base_address.is_null() {
+            return None;
+        }
+        let peb = pbi.peb_base_address as usize;
+        let read_remote = |addr: usize, buf: &mut [u8]| -> bool {
+            if addr == 0 {
+                return false;
+            }
+            let mut got = 0usize;
+            unsafe {
+                ReadProcessMemory(
+                    h,
+                    addr as *const core::ffi::c_void,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf.len(),
+                    Some(&mut got),
+                )
+            }
+            .is_ok()
+                && got == buf.len()
+        };
+        let (params_off, curdir_off, ptr_bytes) = if is_wow64 {
+            (0x10usize, 0x24usize, 4usize)
+        } else {
+            (0x20usize, 0x38usize, 8usize)
+        };
+        let mut pp_buf = [0u8; 8];
+        if !read_remote(peb + params_off, &mut pp_buf[..ptr_bytes]) {
+            return None;
+        }
+        let params = if ptr_bytes == 4 {
+            u32::from_le_bytes(pp_buf[..4].try_into().ok()?) as usize
+        } else {
+            u64::from_le_bytes(pp_buf) as usize
+        };
+        if params == 0 {
+            return None;
+        }
+        let mut cur_buf = [0u8; 16];
+        let curdir_len = if ptr_bytes == 4 { 8 } else { 16 };
+        if !read_remote(params + curdir_off, &mut cur_buf[..curdir_len]) {
+            return None;
+        }
+        let byte_len = u16::from_le_bytes([cur_buf[0], cur_buf[1]]) as usize;
+        let buffer = if ptr_bytes == 4 {
+            u32::from_le_bytes(cur_buf[4..8].try_into().ok()?) as usize
+        } else {
+            u64::from_le_bytes(cur_buf[8..16].try_into().ok()?) as usize
+        };
+        if buffer == 0 || byte_len == 0 || byte_len > 32 * 1024 || !byte_len.is_multiple_of(2) {
+            return None;
+        }
+        let mut raw = vec![0u8; byte_len];
+        if !read_remote(buffer, &mut raw) {
+            return None;
+        }
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        if units.is_empty() {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&units);
+        (!path.trim().is_empty()).then_some(path)
+    })();
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn query_launch_spec(pid: u32, expected_created_at: u64) -> Option<ProcessLaunchSpec> {
+    if pid == 0 {
+        return None;
+    }
+    if expected_created_at != 0 {
+        let actual = crate::security::process_creation_time_ticks(pid)?;
+        if actual != expected_created_at {
+            return None;
+        }
+    }
+    let (exe_path, cmdline) = crate::win32::process_launch_info(pid)?;
+    if exe_path.trim().is_empty() || !std::path::Path::new(&exe_path).is_file() {
+        return None;
+    }
+    let command_line = match cmdline.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(c) => c,
+        None => crate::elevate::quote_windows_arg(&exe_path),
+    };
+    let cwd = query_process_cwd(pid).filter(|d| std::path::Path::new(d).is_dir());
+    Some(ProcessLaunchSpec { exe_path, command_line, cwd })
+}
+
+#[cfg(windows)]
+fn launch_process_locally(spec: &ProcessLaunchSpec) -> Result<u32, String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let exe_w = wide(&spec.exe_path);
+    let mut cmd_w = wide(&spec.command_line);
+    let cwd_owned = spec
+        .cwd
+        .clone()
+        .or_else(|| {
+            std::path::Path::new(&spec.exe_path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+    let cwd_w = cwd_owned.as_deref().map(wide);
+    let cwd_ptr = cwd_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let created = unsafe {
+        CreateProcessW(
+            PCWSTR(exe_w.as_ptr()),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT,
+            None,
+            cwd_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    match created {
+        Ok(()) => {
+            let new_pid = pi.dwProcessId;
+            unsafe {
+                let _ = CloseHandle(pi.hProcess);
+                let _ = CloseHandle(pi.hThread);
+            }
+            Ok(new_pid)
+        }
+        Err(e) => {
+            let code = hresult_to_win32(e.code().0);
+            if code == 740 {
+                Err("需要管理员权限".to_string())
+            } else {
+                Err(format!("Windows 错误 {code}"))
+            }
+        }
+    }
+}
+
+// 提权助手内执行的重启：启动信息必须从仍存活且身份匹配的目标进程读取，读取失败就不结束也不启动。
+#[cfg(windows)]
+pub fn execute_restart_privileged(req: &KillRequest) -> KillResponse {
+    enable_debug_privilege();
+    let Some(primary) = req.targets.first().copied() else {
+        return restart_error("未找到需要重启的目标进程".to_string());
+    };
+    let Some(spec) = query_launch_spec(primary.pid, primary.created_at) else {
+        return restart_error("无法读取该进程的启动信息，未结束也未重启".to_string());
+    };
+    let kill_req = KillRequest {
+        targets: req.targets.clone(),
+        tree: req.tree,
+        restart_services: Vec::new(),
+        restart: false,
+    };
+    let kill_resp = execute_kill_privileged(&kill_req);
+    if !matches!(kill_resp.status, KillStatus::Killed | KillStatus::NotFound) {
+        return KillResponse {
+            status: kill_resp.status,
+            killed_count: kill_resp.killed_count,
+            protected_pids: kill_resp.protected_pids,
+            error_pids: kill_resp.error_pids,
+            message: format!("未能结束原进程，未重启：{}", kill_resp.message),
+        };
+    }
+    match launch_process_locally(&spec) {
+        Ok(new_pid) => KillResponse {
+            status: KillStatus::Killed,
+            killed_count: kill_resp.killed_count,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: format!("新 PID {new_pid}"),
+        },
+        Err(e) => restart_error(format!("原进程已结束，但重新启动失败：{e}")),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn execute_kill_privileged(_req: &KillRequest) -> KillResponse {
     KillResponse {
@@ -1669,6 +1941,7 @@ fn serve_helper_pipe_inner(
                     Some(req) if !req.restart_services.is_empty() => {
                         Some(execute_restart_services_privileged(&req.restart_services))
                     }
+                    Some(req) if req.restart => Some(execute_restart_privileged(&req)),
                     Some(req) => Some(execute_kill_privileged(&req)),
                     None => Some(KillResponse {
                         status: KillStatus::Error,
@@ -2296,6 +2569,7 @@ pub fn kill_processes_smart(targets: &[KillTarget], tree: bool) -> KillResponse 
         targets: denied.clone(),
         tree: false,
         restart_services: Vec::new(),
+        restart: false,
     };
 
     let helper_pipe = session_helper_pipe_name();
@@ -2662,6 +2936,7 @@ pub fn restart_services_smart(names: &[String]) -> KillResponse {
         targets: Vec::new(),
         tree: false,
         restart_services: clean.clone(),
+        restart: false,
     };
 
     let helper_pipe = session_helper_pipe_name();
@@ -2701,6 +2976,90 @@ pub fn restart_services_smart(names: &[String]) -> KillResponse {
 
 #[cfg(not(windows))]
 pub fn restart_services_smart(_names: &[String]) -> KillResponse {
+    KillResponse {
+        status: KillStatus::Error,
+        killed_count: 0,
+        protected_pids: Vec::new(),
+        error_pids: Vec::new(),
+        message: "当前系统不支持".to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn restart_via_helper(targets: &[KillTarget], tree: bool) -> KillResponse {
+    let req = KillRequest {
+        targets: targets.to_vec(),
+        tree,
+        restart_services: Vec::new(),
+        restart: true,
+    };
+    let helper_pipe = session_helper_pipe_name();
+    let lock = HELPER_LOCK.get_or_init(|| Mutex::new(false));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(resp) = send_kill_via_pipe(&helper_pipe, &req, 150) {
+        return resp;
+    }
+    match spawn_elevated_helper(&helper_pipe) {
+        Ok(()) => {
+            *guard = true;
+            send_kill_via_pipe(&helper_pipe, &req, 1500)
+                .unwrap_or_else(|| restart_error("提权助手未响应，未重启".to_string()))
+        }
+        Err(KillStatus::UacDenied) => KillResponse {
+            status: KillStatus::UacDenied,
+            killed_count: 0,
+            protected_pids: Vec::new(),
+            error_pids: Vec::new(),
+            message: "已取消管理员授权，未结束也未重启".to_string(),
+        },
+        Err(_) => restart_error("启动管理员助手失败，未重启".to_string()),
+    }
+}
+
+// C3: 重启普通权限程序直接本地完成；需要提权的程序交给会话级助手读取启动信息后结束并拉起。
+#[cfg(windows)]
+pub fn restart_processes_smart(targets: &[KillTarget], tree: bool) -> KillResponse {
+    if targets.is_empty() {
+        return restart_error("未找到需要重启的目标进程".to_string());
+    }
+    let primary = targets[0];
+    let local_spec = query_launch_spec(primary.pid, primary.created_at);
+    let self_elevated = crate::security::process_is_elevated(std::process::id());
+    let target_elevated = crate::security::process_is_elevated(primary.pid);
+    if local_spec.is_none() || (target_elevated && !self_elevated) {
+        return restart_via_helper(targets, tree);
+    }
+    let spec = local_spec.unwrap();
+    let kill_req = KillRequest {
+        targets: targets.to_vec(),
+        tree,
+        restart_services: Vec::new(),
+        restart: false,
+    };
+    let kill_resp = execute_kill_privileged(&kill_req);
+    if matches!(kill_resp.status, KillStatus::Killed | KillStatus::NotFound) {
+        return match launch_process_locally(&spec) {
+            Ok(new_pid) => KillResponse {
+                status: KillStatus::Killed,
+                killed_count: kill_resp.killed_count,
+                protected_pids: Vec::new(),
+                error_pids: Vec::new(),
+                message: format!("新 PID {new_pid}"),
+            },
+            Err(e) => restart_error(format!("原进程已结束，但重新启动失败：{e}")),
+        };
+    }
+    if crate::security::process_creation_time_ticks(primary.pid) == Some(primary.created_at) {
+        return restart_via_helper(targets, tree);
+    }
+    restart_error(format!(
+        "原进程已结束，但未能结束其余进程，未重新启动：{}",
+        kill_resp.message
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn restart_processes_smart(_targets: &[KillTarget], _tree: bool) -> KillResponse {
     KillResponse {
         status: KillStatus::Error,
         killed_count: 0,
@@ -3113,6 +3472,7 @@ mod tests {
                 targets: vec![KillTarget { pid, created_at }],
                 tree: true,
                 restart_services: Vec::new(),
+                restart: false,
             },
             2000,
         )
@@ -3286,6 +3646,7 @@ mod tests {
             }],
             tree: false,
             restart_services: Vec::new(),
+            restart: false,
         };
         assert!(
             send_kill_via_pipe(&pipe, &req, 2000).is_none(),
@@ -3345,6 +3706,7 @@ mod tests {
             }],
             tree: false,
             restart_services: Vec::new(),
+            restart: false,
         };
         let resp = send_kill_via_pipe(&pipe, &req, 3000).expect("阻塞客户端后正常客户端仍可用");
         assert_eq!(resp.status, KillStatus::Killed);
@@ -3667,6 +4029,7 @@ mod tests {
             targets: vec![KillTarget { pid, created_at: ct }],
             tree: false,
             restart_services: Vec::new(),
+            restart: false,
         };
         {
             let mut map = helper_launches_map().lock().unwrap();
@@ -3855,5 +4218,77 @@ mod tests {
         unsafe { let _ = windows::Win32::Foundation::CloseHandle(h2); }
         assert!(load_validated_launch_record(&file2, &token2, &pipe, Some(self_pid)).is_none());
         let _ = std::fs::remove_file(&file2);
+    }
+
+    #[test]
+    // C3: 重启普通进程会按原路径、命令行参数与工作目录拉起新进程，并返回新 PID
+    fn c3_restart_local_process_keeps_args_cwd_and_reports_new_pid() {
+        let cwd = std::env::temp_dir();
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .current_dir(&cwd)
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = child.id();
+        let created = crate::security::process_creation_time_ticks(pid).expect("created");
+        let spec = query_launch_spec(pid, created).expect("launch spec");
+        assert!(spec.exe_path.to_ascii_lowercase().contains("powershell"));
+        assert!(spec.command_line.to_ascii_lowercase().contains("start-sleep"));
+        let c = spec.cwd.as_deref().expect("cwd should be readable");
+        assert!(
+            c.trim_end_matches('\\').eq_ignore_ascii_case(cwd.to_string_lossy().trim_end_matches('\\')),
+            "cwd {c} != {:?}",
+            cwd
+        );
+
+        let resp = restart_processes_smart(&[KillTarget { pid, created_at: created }], false);
+        assert_eq!(resp.status, KillStatus::Killed, "resp: {}", resp.message);
+        let new_pid = resp
+            .message
+            .rsplit(' ')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .expect("new pid in message");
+        assert_ne!(new_pid, pid);
+        let new_created = crate::security::process_creation_time_ticks(new_pid).expect("new process alive");
+        let _ = child.wait();
+        assert!(terminate_single_pid(KillTarget { pid: new_pid, created_at: new_created }, 2000).is_ok());
+    }
+
+    #[test]
+    // C3: 提权重启路径先从存活目标读取启动信息再结束并拉起；读不到启动信息时不得结束或启动
+    fn c3_restart_privileged_reads_live_spec_and_refuses_invalid_target() {
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = child.id();
+        let created = crate::security::process_creation_time_ticks(pid).expect("created");
+        let req = KillRequest {
+            targets: vec![KillTarget { pid, created_at: created }],
+            tree: false,
+            restart_services: Vec::new(),
+            restart: true,
+        };
+        let resp = execute_restart_privileged(&req);
+        assert_eq!(resp.status, KillStatus::Killed, "resp: {}", resp.message);
+        let new_pid = resp
+            .message
+            .rsplit(' ')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .expect("new pid in message");
+        let new_created = crate::security::process_creation_time_ticks(new_pid).expect("new process alive");
+        let _ = child.wait();
+        assert!(terminate_single_pid(KillTarget { pid: new_pid, created_at: new_created }, 2000).is_ok());
+
+        let bad = execute_restart_privileged(&KillRequest {
+            targets: vec![KillTarget { pid: u32::MAX, created_at: 1 }],
+            tree: false,
+            restart_services: Vec::new(),
+            restart: true,
+        });
+        assert_eq!(bad.status, KillStatus::Error);
+        assert!(bad.message.contains("未结束也未重启"), "{}", bad.message);
     }
 }

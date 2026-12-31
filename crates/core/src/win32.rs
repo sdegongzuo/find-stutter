@@ -1207,6 +1207,14 @@ pub fn query_process_identity(pid: u32, version_cache: &mut FileVersionCache) ->
     identity_from_handle(handle.0, version_cache)
 }
 
+/// 读取重启进程所需的临时启动信息（完整可执行路径与原始命令行），仅在调用栈上使用，不写入身份或日志。
+pub(crate) fn process_launch_info(pid: u32) -> Option<(String, Option<String>)> {
+    let handle = open_query_handle(pid)?;
+    let exe_path = query_image_path(handle.0)?;
+    let cmdline = query_command_line(handle.0);
+    Some((exe_path, cmdline))
+}
+
 fn identity_from_handle(process_handle: HANDLE, version_cache: &mut FileVersionCache) -> ProcessIdentity {
     let exe_path = query_image_path(process_handle);
     // C2: 命令行只在这次调用的栈上解析，函数返回前就丢掉，不能写进身份或日志。

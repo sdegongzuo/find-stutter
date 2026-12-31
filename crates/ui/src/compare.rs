@@ -884,6 +884,15 @@ impl CompareFloatWindow {
         }
 
         ui.show()?;
+        crate::window::install_native_resize(ui.window());
+        {
+            let weak_resize = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(500), move || {
+                if let Some(ui) = weak_resize.upgrade() {
+                    crate::window::install_native_resize(ui.window());
+                }
+            });
+        }
 
         // 采样与绘图都在后台线程，UI 线程只收结果
         {

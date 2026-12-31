@@ -151,51 +151,39 @@ impl StepOutput {
     }
 }
 
-// C36: 细长条形态下顶边单行胶囊的逻辑宽度（高度恒定 18px，无分隔点极简紧凑排布，适配 13px 固定槽宽）
+// C36: 细长条形态下顶边单行胶囊的最大逻辑宽度（含 CPU/内存三位数按需撑开余量，高度恒定 18px）
 pub fn slim_top_logical_width(prefs: AutoHidePrefs) -> f32 {
     let p = prefs.normalized();
-    if p.peek_show_cpu && p.peek_show_mem && !p.peek_show_traffic && !p.peek_show_net {
-        return 92.0;
-    }
-    let items = (p.peek_show_cpu as usize)
-        + (p.peek_show_mem as usize)
-        + (p.peek_show_traffic as usize)
-        + (p.peek_show_net as usize);
-    let mut w = 8.0;
+    let groups = p.peek_group_count();
+    let mut w = 16.0;
     if p.peek_show_cpu {
-        w += 40.0;
+        w += 44.0;
     }
     if p.peek_show_mem {
-        w += 42.0;
+        w += 46.0;
+    }
+    if p.peek_show_cpu && p.peek_show_mem {
+        w += 4.0;
     }
     if p.peek_show_traffic {
-        w += 92.0;
+        w += if groups > 1 { 92.0 } else { 86.0 };
     }
     if p.peek_show_net {
-        w += 112.0;
+        w += 86.0;
     }
-    if items > 1 {
-        w += 2.0 * (items - 1) as f32;
-    }
-    if items == 1 {
-        if p.peek_show_net {
-            return w.max(120.0);
-        }
-        if p.peek_show_traffic {
-            return w.max(100.0);
-        }
-        return w.max(60.0);
+    if groups > 1 {
+        w += 8.0 * (groups - 1) as f32;
     }
     w.max(60.0)
 }
 
-// C36: 细长条形态下左右侧边竖条的露出逻辑宽度（仅 CPU/内存 34px，含流量/网速 40px）
+// C36: 细长条形态下左右侧边竖条的露出逻辑宽度（仅 CPU/内存 32px，含流量/网速 36px）
 pub fn slim_side_logical_width(prefs: AutoHidePrefs) -> f32 {
     let p = prefs.normalized();
     if p.peek_show_net || p.peek_show_traffic {
-        40.0
+        36.0
     } else {
-        34.0
+        32.0
     }
 }
 
@@ -1547,7 +1535,7 @@ mod tests {
         assert!(out.collapsed_visual);
         assert_eq!(out.move_to, Some((500, -27)));
 
-        // C36: 顶边三组全选（细长条保持 18px 高度并横向延展至 300px；切到紧凑块变为 28px 高、恢复 184px 宽）
+        // C36: 顶边三组全选（细长条保持 18px 高度并横向延展至 304px 上限；切到紧凑块变为 28px 高、恢复 184px 宽）
         let out = engine.set_prefs(
             AutoHidePrefs {
                 enabled: true,
@@ -1561,8 +1549,8 @@ mod tests {
             &ctx(&mons, 14, t0 + Duration::from_secs(21), AlertFlags::EMPTY),
         );
         assert!(out.collapsed_visual);
-        assert_eq!(out.move_to, Some((442, -27)));
-        assert_eq!(out.resize_to, Some((300, 45)));
+        assert_eq!(out.move_to, Some((440, -27)));
+        assert_eq!(out.resize_to, Some((304, 45)));
 
         let out = engine.set_prefs(
             AutoHidePrefs {
@@ -1698,20 +1686,20 @@ mod tests {
             ..slim_base
         };
 
-        // 细长条：顶边恒定 18px，侧边保持 34~40px 极窄宽并纵向拉高
-        assert_eq!(exposed_logical_px(DockEdge::Right, slim_base), 34.0);
+        // 细长条：顶边恒定 18px，侧边保持 32~36px 极窄宽并纵向拉高
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_base), 32.0);
         assert_eq!(exposed_logical_px(DockEdge::Top, slim_base), 18.0);
         let slim_with_net = AutoHidePrefs { peek_show_net: true, ..slim_base };
-        assert_eq!(exposed_logical_px(DockEdge::Right, slim_with_net), 40.0);
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_with_net), 36.0);
         assert_eq!(slim_side_logical_height(slim_with_net), 92.0);
         let slim_with_traffic = AutoHidePrefs { peek_show_traffic: true, ..slim_base };
-        assert_eq!(exposed_logical_px(DockEdge::Right, slim_with_traffic), 40.0);
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_with_traffic), 36.0);
         assert_eq!(slim_side_logical_height(slim_with_traffic), 92.0);
         let slim_all = AutoHidePrefs { peek_show_net: true, peek_show_traffic: true, ..slim_base };
-        assert_eq!(exposed_logical_px(DockEdge::Right, slim_all), 40.0);
+        assert_eq!(exposed_logical_px(DockEdge::Right, slim_all), 36.0);
         assert_eq!(exposed_logical_px(DockEdge::Top, slim_all), 18.0);
         assert_eq!(slim_side_logical_height(slim_all), 136.0);
-        assert_eq!(slim_top_logical_width(slim_all), 300.0);
+        assert_eq!(slim_top_logical_width(slim_all), 304.0);
 
         // 紧凑块：顶边全选 28px，侧边按分组横向分列
         let compact_with_net = AutoHidePrefs { peek_show_net: true, ..compact_base };
@@ -1732,7 +1720,7 @@ mod tests {
         let _ = engine.step(t0 + Duration::from_millis(600), Some((2500, 500)));
         let out = engine.step(t0 + Duration::from_millis(800), Some((2500, 500)));
         assert!(out.collapsed_visual);
-        assert_eq!(out.move_to, Some((3840 - 34, 400)));
+        assert_eq!(out.move_to, Some((3840 - 32, 400)));
         assert_eq!(out.resize_to, None);
 
         let out = engine.set_prefs(
@@ -1741,7 +1729,7 @@ mod tests {
             &ctx(&mons, 16, t0 + Duration::from_secs(1), AlertFlags::EMPTY),
         );
         assert!(out.collapsed_visual);
-        assert_eq!(out.move_to, Some((3840 - 40, 356)));
+        assert_eq!(out.move_to, Some((3840 - 36, 356)));
         assert_eq!(out.resize_to, Some((200, 136)));
 
         // 悬停到纵向拉长的下边缘区域（y=488，位于 356..492 内）：半露精简数值不悬停展开，保持收起且停表零唤醒，直接支持点击
@@ -1902,7 +1890,7 @@ mod tests {
         assert_eq!(rec.dock_edge, Some(DockEdge::Right));
         assert!(rec.collapsed_visual);
         assert_eq!(engine.dock.as_ref().unwrap().work, (1920, 0, 3800, 1000));
-        assert_eq!(rec.move_to, Some((3800 - 34, 400)));
+        assert_eq!(rec.move_to, Some((3800 - 32, 400)));
 
         // 右侧再接一块屏幕使原右边变成双屏接缝：解除吸附且拉回可见区，不停留在接缝收起
         let triple = vec![
@@ -1947,8 +1935,8 @@ mod tests {
             let d = engine.dock.as_ref().unwrap();
             assert_eq!(d.expanded_pos, (100, 0));
             assert_eq!(d.size, (200, 48));
-            assert_eq!(d.collapsed_pos, (50, -30));
-            assert_eq!(d.collapsed_size, (300, 48));
+            assert_eq!(d.collapsed_pos, (48, -30));
+            assert_eq!(d.collapsed_size, (304, 48));
         }
 
         let _ = engine.step(t0 + Duration::from_millis(100), Some((900, 500)));
@@ -2059,8 +2047,8 @@ mod tests {
             let d = engine.dock.as_ref().unwrap();
             assert_eq!(d.size, (200, 66));
             assert_eq!(d.slide_in_target, (100, -48));
-            assert_eq!(d.collapsed_pos, (50, -48));
-            assert_eq!(d.collapsed_size, (300, 66));
+            assert_eq!(d.collapsed_pos, (48, -48));
+            assert_eq!(d.collapsed_size, (304, 66));
             assert_eq!(d.anim_to, d.expanded_pos);
         }
         engine.step(t0 + Duration::from_millis(1120), Some((150, 5)));
@@ -2102,22 +2090,22 @@ mod tests {
             assert_eq!(d.size, (200, 70));
             assert_eq!(d.slide_in_target, (100, -52));
             assert_eq!(d.anim_to, d.slide_in_target);
-            assert_eq!(d.collapsed_size, (300, 70));
+            assert_eq!(d.collapsed_size, (304, 70));
         }
         let fin = engine2.step(t0 + Duration::from_millis(2700), Some((900, 500)));
         assert!(fin.collapsed_visual);
-        assert_eq!(fin.move_to, Some((50, -52)));
-        assert_eq!(engine2.dock.as_ref().unwrap().current_pos, (50, -52));
+        assert_eq!(fin.move_to, Some((48, -52)));
+        assert_eq!(engine2.dock.as_ref().unwrap().current_pos, (48, -52));
 
         // DPI/布局刷新回调：Collapsed 下 scale 变为 1.5 时 collapsed_size/collapsed_pos 按新比例重算
         let p = engine2.on_size_changed(300, 105, 1.5).expect("collapsed resize placement");
         let d = engine2.dock.as_ref().unwrap();
         assert_eq!(d.scale, 1.5);
-        // 露出高度 18*1.5=27，slide_in_y = 0 - 105 + 27 = -78；细长条宽 300*1.5=450
-        assert_eq!(d.collapsed_size, (450, 105));
-        assert_eq!(d.collapsed_pos, (25, -78));
+        // 露出高度 18*1.5=27，slide_in_y = 0 - 105 + 27 = -78；细长条宽 304*1.5=456
+        assert_eq!(d.collapsed_size, (456, 105));
+        assert_eq!(d.collapsed_pos, (22, -78));
         assert_eq!(p.pos, d.collapsed_pos);
-        assert_eq!(p.size, Some((450, 105)));
+        assert_eq!(p.size, Some((456, 105)));
     }
 
     // C35: 错位相邻屏只与延长后的细长条重叠时（正常窗跨度仍在外侧边），初始不吸附、拓扑变化后解除吸附并拉回可见区
@@ -2159,15 +2147,15 @@ mod tests {
         assert!(thin.reconcile_monitors(&mons).is_none());
         assert!(thin.is_docked());
 
-        // 宽细长条先在单屏正常吸附收起（细长条 x=1200..1500，越入 B 的 x 范围），B 出现后 reconcile 必须解除吸附
+        // 宽细长条先在单屏正常吸附收起（细长条 x=1198..1502，越入 B 的 x 范围），B 出现后 reconcile 必须解除吸附
         let mut wide = AutoHideEngine::new(wide_slim);
         let _ = wide.evaluate_dock_from_rect((1250, 195, 200, 48), &ctx(&[mon_a], 16, t0, AlertFlags::EMPTY));
         assert!(wide.is_docked());
         let _ = wide.step(t0 + Duration::from_millis(100), Some((600, 600)));
         let _ = wide.step(t0 + Duration::from_millis(600), Some((600, 600)));
         assert!(wide.step(t0 + Duration::from_millis(800), Some((600, 600))).collapsed_visual);
-        assert_eq!(wide.dock.as_ref().unwrap().collapsed_pos, (1200, 170));
-        assert_eq!(wide.dock.as_ref().unwrap().collapsed_size, (300, 48));
+        assert_eq!(wide.dock.as_ref().unwrap().collapsed_pos, (1198, 170));
+        assert_eq!(wide.dock.as_ref().unwrap().collapsed_size, (304, 48));
 
         let rec = wide.reconcile_monitors(&mons).expect("strip cross-monitor topology release");
         assert!(!wide.is_docked());
