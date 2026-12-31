@@ -468,7 +468,6 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
     let mut latest_net_ts: i64 = 0;
     let mut live_shm =
         find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(&config.storage.db_path));
-    // 界面写入使用记录/偏好通过服务端数据管道落库，界面自身只读数据库
     let data_pipe_stop = std::sync::Arc::new(AtomicBool::new(false));
     {
         let db = config.storage.db_path.clone();
@@ -926,7 +925,6 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
             }
         }
 
-        // 启动确认第二阶段：第一轮真实采集落库后推进 startup_seq 到 2；不新增常驻定时器，纯净暂停/S0 时不触发。
         if startup_seq < 2 && !power_gate.in_standby() {
             match logger
                 .flush()
@@ -946,7 +944,6 @@ fn run_foreground_inner<F: FnMut() -> anyhow::Result<()>>(
             live_shm = None;
         }
         if live_shm.is_none() {
-            // 登录前无交互用户 SID 时暂不创建共享内存，登录后自动补建
             live_shm = find_stutter_core::live_shm::LiveShmWriter::create(std::path::Path::new(
                 &config.storage.db_path,
             ));
@@ -1175,7 +1172,6 @@ fn scm_loop() -> anyhow::Result<()> {
 
     *handle_slot.lock().unwrap() = Some(handler);
 
-    // StartPending checkpoint 1：控制处理器已注册，开始加载服务配置。
     set_scm_status(
         &handler,
         ServiceState::StartPending,
@@ -1192,7 +1188,6 @@ fn scm_loop() -> anyhow::Result<()> {
         config.storage.db_path, config.sampling.interval_ms
     ));
 
-    // StartPending checkpoint 2：配置已就绪，进入 SQLite/schema 初始化与首次实例心跳写入。
     set_scm_status(
         &handler,
         ServiceState::StartPending,
@@ -1245,14 +1240,12 @@ pub fn run_scm() -> anyhow::Result<()> {
     }
 }
 
-/// 带 launch 参数的 SCM 入口：进入 dispatcher 后强制固定库；非 SCM 手动调试才允许 --db 覆盖前台路径。
 #[cfg(windows)]
 pub fn run_scm_with_args(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     let launch_db = parse_scm_db_override(&arguments);
     match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
         Ok(()) => Ok(()),
         Err(_) => {
-            // 非 SCM 上下文(手动运行调试):按前台跑,尊重 --db 且把相对路径锚定到主程序目录
             let db_override = launch_db;
             let exe = std::env::current_exe().ok();
             let cwd = std::env::current_dir().ok();
@@ -1364,7 +1357,6 @@ mod tests {
         assert_eq!(filter_net_rows(1122, &[rate(1, 0, 0, 500)], &mut last).len(), 0);
     }
 
-    // 安全边界：SCM 服务在无 config.toml 且未带 --db 或带相对 --db 时，绝不落到相对路径/System32，统一锚定到 ProgramData
     #[test]
     fn c28_resolve_scm_config_anchors_missing_and_relative_db_to_service_dir() {
         let svc_dir = std::env::temp_dir().join("find_stutter_scm_c28_copy");
@@ -1515,7 +1507,6 @@ mod tests {
             extract_desktop_signals(&snap, now + 20_000, &mut last_pid, &mut last_seq, true);
         assert!(act_stale.is_none());
 
-        // 关闭完整窗口标题时，detail 不含标题，但归属 pid / 进程名保留。
         let mut pid_reset = 0;
         let mut seq_reset = 0;
         let (act_no_title, _) =

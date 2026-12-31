@@ -1,5 +1,3 @@
-//! Compare one process-table sample per second with and without the resource tracker.
-//! Prints one JSON object. Does not touch the installed database.
 
 use std::thread;
 use std::time::{Duration, Instant};

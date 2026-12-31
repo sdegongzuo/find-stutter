@@ -19,8 +19,7 @@ use windows::Win32::{
 pub const DESKTOP_INCIDENT_RING: usize = 8;
 
 // owner 仅可同步等待读取暂停状态，绝不可 SetEvent/ResetEvent 修改暂停控制。C1 C33
-const EVENT_OWNER_FORBIDDEN_MASK: u32 = 0x100D_0002; // GENERIC_ALL|WRITE_DAC|WRITE_OWNER|DELETE|EVENT_MODIFY_STATE
-// owner 对管道有 GRGW 读写数据权，但不能改 DACL/owner/删除或完全控制。
+const EVENT_OWNER_FORBIDDEN_MASK: u32 = 0x100D_0002;
 const PIPE_OWNER_FORBIDDEN_MASK: u32 = 0x100D_0000;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +108,6 @@ fn server(pipe_name: &str, owner_sid: &str) -> anyhow::Result<NamedPipeServer> {
             .create_with_security_attributes_raw(pipe_name, std::ptr::addr_of_mut!(sa).cast());
         let _ = LocalFree(Some(HLOCAL(sd.0)));
         let pipe = result?;
-        // 创建后核对实际安全描述符：只允许 SY/BA 与持久化 owner，owner 无 WRITE_DAC/DELETE 等权限。
         if !crate::security::verify_kernel_object_security(
             HANDLE(pipe.as_raw_handle()),
             owner_sid,
@@ -130,7 +128,6 @@ fn peer(pipe: &impl AsRawHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 会话内复查对端仍是同一 owner 会话且 owner 未发生转移，防止把旧会话句柄留给新用户。
 fn peer_session_still_valid(pid: u32, expected_session: u32, expected_sid: &str) -> bool {
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
@@ -278,7 +275,6 @@ impl DesktopHost {
                                     },
                                 )
                                 .await;
-                                // 每次收到数据或超时醒来都复核 owner 与对端会话，变化时立即断开旧句柄。
                                 let owner_now = match &owner_override {
                                     Some(s) => Some(s.clone()),
                                     None => crate::security::read_service_owner_sid(&db_path).ok().flatten(),
@@ -313,7 +309,7 @@ impl DesktopHost {
                                         }
                                     }
                                     Ok(Err(_)) => break,
-                                    Err(_) => continue, // 超时醒来进行上面的身份复查
+                                    Err(_) => continue,
                                 }
                             }
                             *latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -324,7 +320,6 @@ impl DesktopHost {
                                 let _ = ResetEvent(HANDLE(status.as_raw_handle()));
                             }
                             let _ = pipe.disconnect();
-                            // status 与 pipe 在本轮结束时随作用域关闭，绝不留给下一位 owner/会话复用
                         }
                     };
                     tokio::select! { _ = stop_outer.changed() => (), _ = serve => () }
@@ -477,7 +472,6 @@ fn pause_event_for_owner(
 ) -> anyhow::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::FromRawHandle;
     unsafe {
-        // owner 只有 SYNCHRONIZE (0x00100000) 可读状态，不可改暂停状态；无 IU 宽松回退。
         let sddl_text = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;{owner_sid})");
         let sddl = crate::security::wide(&sddl_text);
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -497,7 +491,6 @@ fn pause_event_for_owner(
         let _ = LocalFree(Some(HLOCAL(sd.0)));
         let h = raw?;
         let owned = std::os::windows::io::OwnedHandle::from_raw_handle(h.0);
-        // 新建或已存在（ERROR_ALREADY_EXISTS）都核对 DACL 与对象所有者，绝不盲信任接管。
         if !crate::security::verify_kernel_object_security(
             HANDLE(h.0),
             owner_sid,

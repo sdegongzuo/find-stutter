@@ -78,7 +78,6 @@ impl ParsedSpec {
     }
 }
 
-/// 解析持续时间 / 采样间隔：支持 `5`、`5s`、`500ms`、`1m`。
 pub fn parse_duration_arg(raw: &str) -> anyhow::Result<Duration> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -120,7 +119,6 @@ pub fn parse_duration_arg(raw: &str) -> anyhow::Result<Duration> {
     Ok(Duration::from_secs_f64(v))
 }
 
-/// 解析 `--a`、`--b`、`--group NAME=SPEC` 为有序 `(group_id, Vec<spec>)` 列表。
 pub fn parse_group_specs(
     group_a: &[String],
     group_b: &[String],
@@ -175,7 +173,6 @@ fn parse_view_mode(raw: &str) -> anyhow::Result<CompareViewMode> {
     }
 }
 
-/// 执行 `compare` 子命令，返回 `(JSON, exit_code)`。
 pub fn run_compare(opts: &CompareCliOptions) -> anyhow::Result<(Value, i32)> {
     if opts.from_window {
         let res = match &opts.window_snapshot_path {
@@ -231,7 +228,6 @@ pub fn run_compare(opts: &CompareCliOptions) -> anyhow::Result<(Value, i32)> {
     let mut cpu_table = CpuUsageTable::default();
     cpu_table.refresh();
 
-    // 基线等待，让第一次正式采样即可得到有效 CPU%
     let baseline_wait = interval.min(Duration::from_millis(250));
     std::thread::sleep(baseline_wait);
     cpu_table.refresh();
@@ -277,7 +273,6 @@ pub fn run_compare(opts: &CompareCliOptions) -> anyhow::Result<(Value, i32)> {
         }
     }
 
-    // 任意请求组完全未命中时返回 EXIT_NO_MATCH，同时输出结构化 JSON 便于 Agent 修正
     if resolved_groups.len() < group_specs.len() {
         let out = CompareCliOutput {
             ok: false,
@@ -548,7 +543,6 @@ fn build_cli_target(
         ParsedSpec::App(s) | ParsedSpec::Auto(s) => {
             let key = format!("g:app:{}", s.to_ascii_lowercase());
             let needle = strip_exe(s).to_ascii_lowercase();
-            // 优先从直接命中关键词的根进程取主 PID 与展示名，避免取到子进程名
             let root_row = matched_pids
                 .iter()
                 .filter_map(|pid| rows.iter().find(|r| r.pid == *pid))

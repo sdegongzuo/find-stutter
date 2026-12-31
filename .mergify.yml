@@ -1,6 +1,3 @@
-# 可选的远端 PR 合并队列，安装并授权 Mergify 后生效。
-# check-success=test 对应 .github/workflows/windows-test.yml 的 test 任务。
-# 集成流程见 docs/并行开发规范.md §5。
 
 queue_rules:
   - name: default

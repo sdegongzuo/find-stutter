@@ -1,4 +1,3 @@
-// 本机权限边界公共工具：文件内容哈希、用户 SID 解析、进程身份查询。
 use std::path::{Path, PathBuf};
 
 pub struct Sha256 {
@@ -194,7 +193,6 @@ pub fn path_exists_no_follow(path: &Path) -> anyhow::Result<bool> {
     }
 }
 
-/// 用户级状态目录：%LOCALAPPDATA%\FindStutter（界面偏好、窗口位置等）
 pub fn app_state_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -235,7 +233,6 @@ mod win {
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    /// 写/删除/改权限类位（GENERIC_WRITE、GENERIC_ALL、WRITE_DAC、WRITE_OWNER、DELETE 与文件写删低位）
     pub(crate) const WRITE_DELETE_FORBIDDEN_MASK: u32 = 0x4000_0000
         | 0x1000_0000
         | 0x0004_0000
@@ -306,7 +303,6 @@ mod win {
         matches!(sid, "S-1-5-18" | "S-1-5-19" | "S-1-5-20")
     }
 
-    /// 交互登录用户 SID：保留给兼容调用方；owner 授权请使用 ipc_owner_sid。
     pub fn interactive_user_sid_string() -> Option<String> {
         let current = current_user_sid_string()?;
         if !is_service_account(&current) {
@@ -495,7 +491,6 @@ mod win {
         process_session_id(std::process::id())
     }
 
-    /// 当前交互登录会话 ID：普通进程返回自身会话；服务进程返回控制台会话。
     pub fn interactive_session_id() -> Option<u32> {
         if current_is_service_account() {
             let session = unsafe { WTSGetActiveConsoleSessionId() };
@@ -505,7 +500,6 @@ mod win {
         }
     }
 
-    /// 本进程是否以 SYSTEM/服务账户运行。
     pub fn current_is_service_account() -> bool {
         current_user_sid_string()
             .map(|s| is_service_account(&s))
@@ -516,13 +510,11 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 兼容保留：交互用户管道 SDDL；跨账户隔离的新代码请用 owner_scoped_sddl。
     pub fn user_pipe_sddl(user_rights: &str) -> Option<String> {
         let sid = interactive_user_sid_string()?;
         Some(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{user_rights};;;{sid})"))
     }
 
-    /// 兼容保留：交互用户共享内存 SDDL。
     pub fn user_shm_sddl() -> Option<String> {
         let sid = interactive_user_sid_string()?;
         Some(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{sid})"))
@@ -570,7 +562,6 @@ mod win {
         }
     }
 
-    /// 当前进程是否为有效 Administrators 成员且处于提权状态（或 SYSTEM）。
     pub fn current_is_elevated_admin() -> bool {
         unsafe {
             let wsid = wide("S-1-5-32-544");
@@ -662,7 +653,6 @@ mod win {
         Ok(())
     }
 
-    /// 读取文件/目录当前 DACL 的 SDDL 文本，用于验收测试普通用户是否被限制为只读
     pub fn dacl_sddl_string(path: &Path) -> anyhow::Result<String> {
         use windows::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
@@ -833,7 +823,6 @@ mod win {
         }
     }
 
-    /// 校验已打开内核对象（管道/事件/共享内存）的 DACL 与对象所有者：仅允许 SY、BA 与持久化 owner。
     pub(crate) fn verify_kernel_object_security(
         handle: HANDLE,
         owner_sid: &str,
@@ -882,7 +871,7 @@ mod win {
         unsafe {
             let h = CreateFileW(
                 PCWSTR(wpath.as_ptr()),
-                0x80, // FILE_READ_ATTRIBUTES
+                0x80,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
@@ -949,7 +938,6 @@ mod win {
         Ok(db_path.to_path_buf())
     }
 
-    /// 构造从 program_data_dir()（含）到 dir（含）的目录链；绝不包含 ProgramData 根目录。
     pub(crate) fn build_trusted_dir_chain(dir: &Path, base: &Path) -> anyhow::Result<Vec<PathBuf>> {
         use std::path::Component;
         for comp in dir.components() {
@@ -1108,7 +1096,6 @@ mod win {
                             anyhow::bail!("创建受保护目录失败: {}", cur.display());
                         }
                     }
-                    // 并发间隙被别的进程抢先创建时按已存在目录校验；新建目录已带保护 SD 只需幂等确认。
                     if !created_new {
                         verify_trusted_dir_entry(cur)?;
                     }
@@ -1262,7 +1249,6 @@ mod win {
         Ok(())
     }
 
-    /// 用明确 SECURITY_DESCRIPTOR 以 CREATE_NEW 独占创建受保护文件，缩小先创建后改 ACL 窗口。
     fn create_protected_new_file(path: &Path, sddl: &str) -> anyhow::Result<std::fs::File> {
         use std::os::windows::io::FromRawHandle;
         let sd = build_sd(sddl)?;
@@ -1271,7 +1257,7 @@ mod win {
         unsafe {
             let h = CreateFileW(
                 PCWSTR(wpath.as_ptr()),
-                0x4000_0000 | 0x0010_0000, // GENERIC_WRITE | SYNCHRONIZE
+                0x4000_0000 | 0x0010_0000,
                 FILE_SHARE_READ,
                 Some(&sa),
                 CREATE_NEW,
@@ -1292,7 +1278,6 @@ mod win {
         format!("{}.{nanos}.{seq}", std::process::id())
     }
 
-    /// 读取已记录的数据所有者 SID；文件必须受保护、单硬链接、非重解析点且 DACL 仅含 SY/BA。
     pub fn read_service_owner_sid(db_path: &Path) -> anyhow::Result<Option<String>> {
         let path = service_owner_file_path(db_path);
         match std::fs::symlink_metadata(&path) {
@@ -1385,7 +1370,6 @@ mod win {
         verify_existing_target_files_for_acl(&db, dir)?;
         match read_service_owner_sid(&db)? {
             Some(existing) => {
-                // 已存在 owner 时绝不覆盖、绝不转移归属；按已记录 owner 重刷 ACL。
                 ensure_trusted_dir_created(dir, Some(&existing))?;
                 apply_secure_acls(&db, Some(&existing))?
             }
@@ -1404,17 +1388,14 @@ mod win {
         Ok(())
     }
 
-    /// 仅当 service_owner.sid 不存在时写入初始 owner；已存在时按已记录 owner 重刷 ACL 并返回 Ok。
     pub fn ensure_service_owner(db_path: &Path, sid: &str) -> anyhow::Result<()> {
         ensure_or_set_owner_initial_only(db_path, sid)
     }
 
-    /// 与 ensure_service_owner 语义一致：仅首次初始化写入，绝不覆盖已有 owner 或转移归属。
     pub fn set_service_owner_sid(db_path: &Path, sid: &str) -> anyhow::Result<()> {
         ensure_or_set_owner_initial_only(db_path, sid)
     }
 
-    /// 显式管理员归属转移入口：要求已提权 Administrators 成员身份，原子更新 owner 文件并刷新 ACL。
     pub fn transfer_service_owner(db_path: &Path, new_sid: &str) -> anyhow::Result<()> {
         validate_owner_sid_text(new_sid)?;
         anyhow::ensure!(
@@ -1439,7 +1420,6 @@ mod win {
         Ok(())
     }
 
-    /// 在受保护的数据库目录内原子写入服务附属文件：临时文件创建即带受保护 DACL、独占随机名。
     pub fn write_service_data_file(db_path: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         use std::io::Write;
         anyhow::ensure!(
@@ -1488,7 +1468,6 @@ mod win {
             .ok_or_else(|| anyhow::anyhow!("数据库路径缺少目录"))?;
         enable_privilege("SeTakeOwnershipPrivilege");
         enable_privilege("SeRestorePrivilege");
-        // 只采用持久化 owner，绝不回退到 interactive_user_sid_string()，避免服务把归属授给当前控制台路人。
         let owner_sid = read_service_owner_sid(&db)?;
         ensure_trusted_dir_created(dir, owner_sid.as_deref())?;
         verify_existing_target_files_for_acl(&db, dir)?;
@@ -1498,8 +1477,6 @@ mod win {
         apply_secure_acls(&db, owner_sid.as_deref())
     }
 
-    /// 非提权 owner 进程无法读取仅 SY/BA 可读的 service_owner.sid 时，从受保护 DB 的受保护 DACL
-    /// 提取唯一非特权只读授权 SID（该 ACL 由 service_owner.sid 派生，非 owner 无 READ_CONTROL 读不到）。
     fn owner_sid_from_db_dacl(db_path: &Path) -> Option<String> {
         verify_trusted_file_for_acl(db_path).ok()?;
         let (sd, present, dacl) = named_path_dacl(db_path).ok()?;
@@ -1534,7 +1511,6 @@ mod win {
         Some(sid)
     }
 
-    /// 读取受保护的 service_owner.sid（严格 SID 文本、owner/ACL 可信校验）；无合法 owner 返回 None，绝不回退交互用户。
     pub fn ipc_owner_sid(db_path: &Path) -> Option<String> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             verify_trusted_dir_chain(parent).ok()?;
@@ -1561,7 +1537,6 @@ mod win {
         owner_scoped_sddl(db_path, "GR")
     }
 
-    // 编译期确认 w! 宏可用
     #[allow(dead_code)]
     fn _w_marker() -> PCWSTR {
         w!("SY")
@@ -1575,7 +1550,6 @@ pub use win::*;
 mod tests {
     use super::*;
 
-    // 触碰共享 ProgramData\FindStutter 根目录的管理员 ACL 测试串行执行，避免互相覆盖根 DACL。
     static ACL_ADMIN_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn acl_admin_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1660,7 +1634,6 @@ mod tests {
         assert!(sddl_dir_dacl_has_untrusted_write(&owner_write).unwrap());
         let owner_delete_child = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x40;;;{owner})");
         assert!(sddl_dir_dacl_has_untrusted_write(&owner_delete_child).unwrap());
-        // GENERIC_READ 展开后的标准位不应误判为写权限
         let generic_read_expanded = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120089;;;{owner})");
         assert!(!sddl_dir_dacl_has_untrusted_write(&generic_read_expanded).unwrap());
     }
@@ -1726,7 +1699,6 @@ mod tests {
             assert!(!f_sids.iter().any(|s| s == "S-1-5-32-545"), "{f_sids:?}");
         }
 
-        // 显式管理员转移可以切换 owner
         transfer_service_owner(&db, sid_b).unwrap();
         assert_eq!(read_service_owner_sid(&db).unwrap().as_deref(), Some(sid_b));
         assert_eq!(ipc_owner_sid(&db).as_deref(), Some(sid_b));
@@ -1747,7 +1719,6 @@ mod tests {
         assert_eq!(owner_shm_sddl(&db), None);
 
         std::fs::write(service_owner_file_path(&db), "S-1-5-21-1-2-3-1004").unwrap();
-        // 非受保护目录中的伪造 owner 文件 NTFS owner 非 SY/BA 或 DACL 非受保护，必须不可信
         assert_eq!(ipc_owner_sid(&db), None);
         assert_eq!(owner_scoped_sddl(&db, "GR"), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1777,7 +1748,6 @@ mod tests {
         assert!(write_service_data_file(Path::new("stutter.db"), "service_prefs.json", b"x").is_err());
     }
 
-    // 验收 1：受保护数据库目录与文件仅 SYSTEM/管理员可写，唯一授权用户只读；附属文件与所有者记录同样受保护
     #[test]
     fn secure_service_db_path_restricts_to_owner_sid() {
         if !current_is_elevated_admin() {

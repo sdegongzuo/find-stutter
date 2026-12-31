@@ -249,7 +249,6 @@ fn skin_roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from("skins"));
     if let Ok(me) = std::env::current_exe() {
         let mut dir = me.parent().map(|p| p.to_path_buf());
-        // 从 exe 所在目录逐级向上找，双击启动（cwd 在 target\release）时也能找到仓库里的皮肤
         for _ in 0..5 {
             let Some(d) = dir else { break };
             roots.push(d.join("skins"));
@@ -534,7 +533,6 @@ impl AutoHidePrefs {
     }
 }
 
-// 用户在设置页选定的主题单独保存在小 json 里，不重写 config.toml（避免丢掉注释与手工配置）
 const PREF_FILE: &str = "ui_preferences.json";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -548,7 +546,6 @@ struct Preferences {
     stutter_probe_enabled: bool,
     #[serde(default = "default_true")]
     stutter_probe_ac_only: bool,
-    // 隐私开关：默认不记录完整窗口标题、默认不采集使用场景
     #[serde(default)]
     record_window_titles: bool,
     #[serde(default)]
@@ -917,7 +914,6 @@ mod tests {
                 let sz = img.size();
                 assert!(sz.width > 0 && sz.height > 0, "{id} {label} 图像尺寸为空: {sz:?}");
             }
-            // 设置页预览卡片同样能从内嵌素材渲染出顶沿与四角装饰
             let opt = crate::settings::theme_option_from_skin(&skin);
             assert!(opt.top_cap_visible, "{id} 设置页预览缺少 top_cap");
             assert!(opt.corner_visible, "{id} 设置页预览缺少 corner");
@@ -926,7 +922,6 @@ mod tests {
             assert!(opt.corner_right_image.size().width > 0);
         }
 
-        // 内嵌位图（PNG）同样可经 load_skin_image 直接解码为非空图像
         const TINY_PNG: &[u8] = &[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
@@ -942,7 +937,6 @@ mod tests {
         assert_eq!(png_img.size().width, 1);
         assert_eq!(png_img.size().height, 1);
 
-        // saved_skin 在无磁盘皮肤目录时必须仍能识别已选内嵌皮肤，忽略不存在的 id
         let tmp = temp_test_dir("saved");
         let pref = tmp.join(PREF_FILE);
         std::fs::write(&pref, r#"{"skin":"frost","show_event_badge":true}"#).unwrap();

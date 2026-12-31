@@ -1,4 +1,3 @@
-# 双身份安全边界验证：管理员创建受保护目录与高权限测试进程，普通用户验证只读/无法替换/无法结束
 $ErrorActionPreference = 'Stop'
 
 function Test-Elevated {
@@ -42,7 +41,6 @@ try {
     Remove-Item $workDir, $outDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $workDir, $outDir | Out-Null
 
-    # 管理员启动一个高权限测试进程，普通用户不得结束它
     $pwshPath = (Get-Process -Id $PID).Path
     $victim = Start-Process -FilePath $pwshPath -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 300' -PassThru -WindowStyle Hidden
 

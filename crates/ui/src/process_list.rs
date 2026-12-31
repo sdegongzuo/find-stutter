@@ -26,7 +26,6 @@ pub struct ProcessRow {
     pub display_name: String,
 
     pub exe_path: Option<String>,
-    /// 路径来自真实进程查询（而不是按 EXE 名猜的 System32 兜底）。
     pub exe_path_verified: bool,
 
     pub cpu_usage: f32,
@@ -731,7 +730,6 @@ pub struct GroupedProcess {
 
     pub windows: Vec<crate::window::AppWindowInfo>,
 
-    /// 被拆出的独立应用的启动来源（启动者仍在运行时可定位）。
     pub origin: Option<crate::app_split::OriginInfo>,
 }
 
@@ -770,7 +768,6 @@ fn process_row_key(r: &ProcessRow) -> String {
     }
 }
 
-/// 旧标识没有创建时间时不匹配任何真实实例（真实进程都有创建时间），避免 PID 复用串用。
 fn find_pid_row(
     rows: &[ProcessRow],
     pid: u32,
@@ -843,7 +840,6 @@ fn merge_path_bucket(bucket: Vec<PreGroup>) -> Vec<GroupedProcess> {
     let windowed = bucket.iter().filter(|p| p.has_window).count();
     let mut items: Vec<GroupedProcess> = bucket.into_iter().map(|p| p.group).collect();
     if windowed >= 2 {
-        // 同一路径下多个各自拥有可见窗口的根：是同时运行的独立实例，不按路径/名称强行合并。
         return items;
     }
     items.sort_by_key(|g| root_order_key(&g.root));
@@ -917,7 +913,6 @@ fn system32_fallback_path(exe_name: &str) -> Option<String> {
     p.is_file().then(|| p.to_string_lossy().into_owned())
 }
 
-/// 真实 exe 路径缓存：按 (PID, 创建时间) 定位实例，PID 复用不会命中旧路径。
 fn exe_path_cache() -> &'static Mutex<HashMap<(u32, u64), Option<String>>> {
     #[expect(clippy::type_complexity)]
     static CACHE: OnceLock<Mutex<HashMap<(u32, u64), Option<String>>>> = OnceLock::new();
@@ -1570,7 +1565,6 @@ fn open_process_detail(
     if is_sys {
         detail.push_str("\n\n说明: System (PID 4) 是 Windows 内核宿主进程，不能直接结束任务；多进程日常运行时常驻上万句柄属于正常基线。点击上方「系统诊断」可查看内核池与驱动占用归因及处理建议。");
     }
-    // 被拆出的独立应用保留启动来源线索，启动者仍在运行时可直接定位
     let (origin_text, origin_pid) = {
         let groups = snapshot.groups(&split.lock().unwrap());
         groups
@@ -2957,7 +2951,7 @@ fn variant_dir_parts(path: &str) -> Vec<String> {
     if parts.len() <= 1 {
         return Vec::new();
     }
-    parts.pop(); // exe 文件名
+    parts.pop();
     if parts.first().is_some_and(|part| part.ends_with(':')) {
         parts.remove(0);
     }
@@ -3006,7 +3000,6 @@ fn variant_start_index(parts: &[String], path: &str) -> Option<usize> {
     None
 }
 
-/// 同名应用分组 → 低对比度短目录标识；同一路径/无路径冲突时回退 PID。
 fn compute_group_variants(groups: &[GroupedProcess]) -> HashMap<String, String> {
     let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, g) in groups.iter().enumerate() {
@@ -4145,7 +4138,6 @@ fn collect_tree_pids_in_group(
             if !seen.insert(*kid) {
                 continue;
             }
-            // 被拆出的独立应用整棵子树都不属于本组，直接跳过
             if owner_map.get(kid).map(String::as_str) != Some(root_key.as_str()) {
                 continue;
             }
@@ -4159,7 +4151,6 @@ fn collect_tree_pids_in_group(
     out
 }
 
-/// 从行标识构造对比对象；子进程附带所属主应用与 PID 以便区分同名进程。
 fn build_compare_target(
     row_key: &str,
     pid: u32,
@@ -4220,7 +4211,6 @@ fn build_compare_target(
     })
 }
 
-/// 右键菜单需要的分组上下文：是否可对比、是否已加入对比、启动器标记、关系纠偏状态。
 fn row_menu_context(
     row_key: &str,
     pid: u32,
@@ -4640,7 +4630,6 @@ fn toggle_compare_item(
     sync_compare_ui(ui, shared);
 }
 
-/// 把对比选择与多组分组同步到控制条、行标记与浮窗。
 fn sync_compare_ui(ui: &crate::ProcessList, shared: &RenderShared) {
     let selection = shared.compare.lock().unwrap().clone();
     let mut chips: Vec<crate::CompareChipData> = Vec::with_capacity(selection.len());
@@ -5547,7 +5536,6 @@ impl ProcessListWindow {
             });
         }
 
-        // 详情弹窗里「定位启动来源」：把启动者带到列表最前并展开
         {
             let weak_lo = ui.as_weak();
             let cache_lo = cache_tick.clone();
@@ -6564,7 +6552,6 @@ impl ProcessListWindow {
             Duration::from_millis(CPU_REFRESH_MS),
             move || {
                 if let Some(ui) = weak_tick.upgrade() {
-                    // 最小化到任务栏时窗口看不见，不必每秒重排重绘；恢复后下一拍自动接上
                     let shown = ui.window().is_visible() && !crate::window::is_minimized(ui.window());
                     if shown && !crate::window::size_move_active() {
                         crate::window::reconcile_geometry(ui.window());
@@ -6660,9 +6647,6 @@ impl ProcessListWindow {
     pub fn refresh_with_anchor(&self, avoid_overlay: Option<&slint::Window>) {
         let keep_topmost = self.pinned.load(Ordering::Relaxed);
         let sub = self.subscription.handle();
-        // 采样已停或 Slint 认为窗口隐藏，都说明窗口需要重新走一次正规 show()：
-        // 窗口隐藏后被 Win32 强显示过时，Slint 侧仍停在不可见状态，不会重绘，
-        // 于是窗口在但一片空白，之后任何唤起都只会把它再拉到前面，永远空白。
         let need_reveal = !self.ui.window().is_visible() || !sub.is_active();
         if need_reveal {
             reveal_process_list_window(&self.ui, &sub, &self.saved_rect, &self.pinned, avoid_overlay);
@@ -6719,10 +6703,6 @@ impl Drop for ProcessListWindow {
 }
 
 
-/// 把「进程详情」主窗口从关闭状态重新带回屏幕。
-/// 关键点：只能走 Slint 的 hide()/show()。窗口隐藏期间一旦被 Win32 直接显示，
-/// Slint 侧仍认为窗口不可见，既不重绘也不恢复采样，留下一个标题存在、内容全白的僵尸窗口，
-/// 之后所有唤起都只是把它再拉到前面，所以必须先正规隐藏再正规显示。
 fn reveal_process_list_window(
     ui: &crate::ProcessList,
     sub: &SamplerSubscriptionHandle,
@@ -6735,7 +6715,6 @@ fn reveal_process_list_window(
         let _ = ui.hide();
     }
     sub.prepare_if_idle();
-    // 先取出快照再释放锁：块内还要写回 saved_rect，持锁进入会自死锁
     let saved_rect_now = *saved_rect.lock().unwrap();
     if let Some((x, y, w, h)) = saved_rect_now {
         // C15: 从隐藏状态重新唤起时先计算避开当前悬浮窗的落点
@@ -7286,7 +7265,6 @@ pub struct ResourceLaunch {
     pub prefer_event: bool,
 }
 
-// 返回「进程详情」时统一走主入口（可复用窗口，也可在窗口已关闭后重建）
 thread_local! {
     static REVEAL_PROCESS_LIST: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
@@ -7737,7 +7715,6 @@ fn render(
 }
 
 
-/// 多关键词同时筛选：任一关键词命中名称 / PID / 显示名 / 窗口标题 / 子进程即保留。
 fn filter_groups(groups: &[GroupedProcess], keyword: &str) -> Vec<GroupedProcess> {
     let keywords = crate::compare::split_keywords(keyword);
     if keywords.is_empty() {

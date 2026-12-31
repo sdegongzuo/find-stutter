@@ -9,7 +9,6 @@ pub const ELEVATED_HELPER_ARG: &str = "--elevated-kill-helper";
 
 // C3: 提权助手授权有效期
 pub const HELPER_TTL: Duration = Duration::from_secs(15 * 60);
-// 管道单次读写超时：阻塞/异常客户端不得长期占用助手
 pub(crate) const PIPE_IO_TIMEOUT_MS: u32 = 3000;
 pub(crate) const PIPE_CONNECT_POLL_MS: u32 = 300;
 pub(crate) const PIPE_MAX_PAYLOAD: usize = 65536;
@@ -31,7 +30,6 @@ pub struct KillRequest {
     // C7: 支持通过同一提权控制通道一键重启指定 Windows 后台服务
     #[serde(default)]
     pub restart_services: Vec<String>,
-    // 重启目标进程：由同一提权助手先读取启动信息，再结束并重新拉起（不在协议里信任任意启动路径）
     #[serde(default)]
     pub restart: bool,
 }
@@ -209,7 +207,6 @@ fn snapshot_parent_map() -> HashMap<u32, Vec<u32>> {
 fn expand_targets(roots: &[KillTarget], tree: bool) -> Vec<KillTarget> {
     let mut seen: HashSet<u32> = HashSet::new();
     let mut ordered: Vec<(KillTarget, u32)> = Vec::new();
-    // 高权限操作必须有有效创建时间并核对当前进程身份；缺失或不匹配直接拒绝。
     let mut valid_roots: Vec<KillTarget> = Vec::new();
     for &target in roots {
         if target.pid == 0 || target.created_at == 0 || !seen.insert(target.pid) {
@@ -551,7 +548,7 @@ fn execute_tree_terminate(roots: &[KillTarget], allow_denied_retry: bool) -> (Ki
 
     let mut held: Vec<HeldProc> = Vec::new();
     let mut held_index: HashMap<u32, usize> = HashMap::new();
-    let mut kill_order: Vec<(u32, usize)> = Vec::new(); // (depth, held index)
+    let mut kill_order: Vec<(u32, usize)> = Vec::new();
 
     let mut valid_roots: Vec<u32> = Vec::new();
     let mut seen_roots = HashSet::new();
@@ -593,7 +590,6 @@ fn execute_tree_terminate(roots: &[KillTarget], allow_denied_retry: bool) -> (Ki
                 valid_roots.push(root.pid);
             }
             Err(code) if code == ERROR_ACCESS_DENIED.0 => {
-                // 先用只读句柄核实根创建时间与请求一致，核实通过才允许提权助手重试；绝不凭裸 PID 转交。
                 if let Ok(qh) = open_process_with_access(root.pid, query_sync_access)
                     && handle_process_identity(qh.0) == Some((root.pid, root.created_at))
                 {
@@ -644,7 +640,6 @@ fn execute_tree_terminate(roots: &[KillTarget], allow_denied_retry: bool) -> (Ki
 
         let mut seen_candidate: HashSet<u32> = valid_roots.iter().copied().collect();
         for &root_pid in &valid_roots {
-            // 队列广度优先收集后代；每个候选独立沿快照父链回溯到本次根。
             let mut queue: std::collections::VecDeque<(u32, u32)> =
                 std::collections::VecDeque::new();
             let mut bfs_seen: HashSet<u32> = HashSet::new();
@@ -675,7 +670,6 @@ fn execute_tree_terminate(roots: &[KillTarget], allow_denied_retry: bool) -> (Ki
                     continue;
                 }
 
-                // 沿快照父链追溯到本次根，逐级核对创建时间单调递增与已持有祖先句柄身份。
                 let mut chain_ok = false;
                 let mut cur = kid;
                 let mut child_ct = kid_snap_ct;
@@ -729,7 +723,6 @@ fn execute_tree_terminate(roots: &[KillTarget], allow_denied_retry: bool) -> (Ki
                         }
                     }
                     Err(code) if code == ERROR_ACCESS_DENIED.0 => {
-                        // 先用只读句柄核实与快照一致的创建时间，核实通过才允许走提权助手；绝不凭裸 PID 提权结束。
                         let verified_q = open_process_with_access(kid, query_sync_access).ok().filter(|qh| {
                             handle_process_identity(qh.0) == Some((kid, kid_snap_ct)) && !process_handle_exited(qh.0)
                         });
@@ -1119,7 +1112,6 @@ fn launch_process_locally(spec: &ProcessLaunchSpec) -> Result<u32, String> {
     }
 }
 
-// 提权助手内执行的重启：启动信息必须从仍存活且身份匹配的目标进程读取，读取失败就不结束也不启动。
 #[cfg(windows)]
 pub fn execute_restart_privileged(req: &KillRequest) -> KillResponse {
     enable_debug_privilege();
@@ -1298,13 +1290,11 @@ impl OverlappedIo {
             }
             return None;
         }
-        // 超时或等待失败必须取消并等待最终完成（含 ERROR_OPERATION_ABORTED）后才能复用 OVERLAPPED/缓冲区
         if w == WAIT_TIMEOUT || w.0 != 0 {
             unsafe {
                 let _ = CancelIoEx(handle, Some(&*self.ov));
             }
             let mut n = 0u32;
-            // bWait=true 会等到内核确认该次 I/O 真正结束（正常是取消完成），保证缓冲区生命周期安全
             unsafe {
                 let _ = GetOverlappedResult(handle, &*self.ov, &mut n, true);
             }
@@ -1446,7 +1436,6 @@ pub(crate) fn overlapped_read_exact(
             return false;
         };
         if n == 0 {
-            // byte-mode 管道返回 0 表示 EOF / 连接断开，绝不把半截数据当成功。
             return false;
         }
         let step = (n as usize).min(buf.len());
@@ -1699,7 +1688,6 @@ fn verify_helper_client(
         }
     }
 
-    // 句柄持有期间再次核对创建时间一致，确认不是同一 PID 被复用后的新进程。
     if handle_process_identity(proc_h.0) == Some((pid, ct1)) && !process_handle_exited(proc_h.0) {
         Some(proc_h)
     } else {
@@ -1822,7 +1810,6 @@ fn serve_helper_pipe_inner(
     } else {
         #[cfg(not(test))]
         {
-            // 非测试构建下没有父进程/launch 绑定的匿名助手直接拒绝运行。
             return;
         }
         #[cfg(test)]
@@ -1960,7 +1947,6 @@ fn serve_helper_pipe_inner(
                 let _ = write_frame(pipe, &mut io, &bytes, PIPE_MAX_PAYLOAD, PIPE_IO_TIMEOUT_MS);
             }
         }
-        // 已验证的客户端进程句柄 client_proc 在 CloseHandle(pipe) 之后才释放，句柄生命周期覆盖整个响应过程。
         unsafe {
             let _ = CloseHandle(pipe);
         }
@@ -2000,8 +1986,6 @@ fn wake_pipe_for_shutdown(pipe_name: &str) -> Result<(), ()> {
     Ok(())
 }
 
-// 客户端校验服务端：必须是同一程序文件、同会话；跨管理员 launch 分支按本次 launch 记录的 helper_pid、
-// 进程句柄创建时间与 exe 哈希核对，绝不调用 OpenProcessToken 读取另一管理员 token。成功返回持有的服务端进程句柄。
 #[cfg(windows)]
 fn verify_pipe_server(handle: windows::Win32::Foundation::HANDLE, pipe_name: &str) -> Option<OwnedHandle> {
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
@@ -2102,8 +2086,6 @@ pub fn send_kill_via_pipe(pipe_name: &str, req: &KillRequest, wait_ms: u32) -> O
     let wire = HelperWireRequest { token, request: req.clone() };
     let Ok(payload) = serde_json::to_vec(&wire) else { return None };
 
-    // 仅对尚未完整写出请求的失败做有限重连重试；一旦 write_frame 完整写出即只等响应不重发，
-    // 避免助手响应途中断线导致重复结束进程或重复重启服务。
     let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
     for _ in 0..3 {
         // C3: 旧连接关闭到新实例创建之间可能暂时没有管道。
@@ -2430,11 +2412,8 @@ fn merge_confirmed_kill_results(local: &LocalKillSummary, resp: &KillResponse) -
 
     let mut not_found = local.already_gone;
     if resp.status == KillStatus::NotFound && resp.killed_count == 0 {
-        // 助手通过句柄核实目标原本不存在/已退出并整体返回 NotFound。
         not_found += unmatched_denied.len();
     } else {
-        // 助手未在 protected/error 列表中列出的 denied 目标，扣除其句柄确认 killed 数后仍有剩余的，
-        // 继续保留在 protected（未确认结束）中，绝不静默丢失或算作已结束。
         let excess = unmatched_denied.len().saturating_sub(resp.killed_count);
         for &pid in unmatched_denied.iter().take(excess) {
             push_unique(&mut protected, pid);
@@ -3152,7 +3131,6 @@ fn launch_security_descriptor_ok(
                 return false;
             }
             let header = &*(ace_ptr as *const ACE_HEADER);
-            // 0 = ACCESS_ALLOWED_ACE_TYPE；拒绝 DENY / 回调 / 对象 ACE 等其它类型，避免规则歧义。
             if header.AceType != 0 {
                 return false;
             }
@@ -3170,7 +3148,6 @@ fn launch_security_descriptor_ok(
                 }
                 continue;
             }
-            // 除 SY/BA/gui_sid 外任何其它账户的授权一律拒绝。
             return false;
         }
     }
@@ -3309,7 +3286,6 @@ fn read_verified_launch_record_once(
     if crate::security::validate_sid_text(&record.gui_sid).is_err() {
         return None;
     }
-    // 通过打开的文件句柄本身校验 DACL / owner，全程不重新按路径打开文件。
     if !launch_file_handle_security_ok(fh.0, &record.gui_sid, None) {
         return None;
     }
@@ -3370,7 +3346,6 @@ fn load_validated_launch_record(
     if !launch_process_binding_ok(&record, std::process::id(), gui_h.0) {
         return None;
     }
-    // launch 文件必须与当前仍存活的 GUI 进程 SID / 会话一致，防止跨会话或伪造记录绑定。
     if crate::security::process_session_id(record.gui_pid) != Some(record.session_id) {
         return None;
     }
@@ -3515,7 +3490,6 @@ mod tests {
         assert_eq!(merged.status, KillStatus::Partial);
         assert_eq!(merged.protected_pids, vec![exited_pid]);
 
-        // 纯合并 + 模拟存活核对：denied PID 不在存活集也不增加 killed。
         let pure = merge_confirmed_kill_results(&local, &fake_resp);
         assert_eq!(pure.killed_count, 1);
         assert!(pure.protected_pids.contains(&exited_pid));
@@ -3593,7 +3567,6 @@ mod tests {
         assert_eq!(merged_nf.status, KillStatus::NotFound);
         assert!(merged_nf.message.contains("2 个原本已退出或不存在"));
 
-        // 助手只确认杀了 1 个，另一个 denied PID 未出现在任何返回列表中：剩余 1 个必须保留为未确认。
         let partial_resp = KillResponse {
             status: KillStatus::Partial,
             killed_count: 1,
@@ -3668,7 +3641,6 @@ mod tests {
         std::thread::spawn(move || serve_helper_pipe(&pipe_srv, None, stop_srv));
         std::thread::sleep(Duration::from_millis(150));
 
-        // 先连一个只占位不发送请求的客户端，等它被读超时断开
         {
             use windows::core::PCWSTR;
             use windows::Win32::Storage::FileSystem::{
@@ -3782,7 +3754,6 @@ mod tests {
         };
         assert!(pipe != INVALID_HANDLE_VALUE && !pipe.is_invalid());
         let mut io = OverlappedIo::new().expect("overlapped io");
-        // 连接多次超时取消后继续复用同一 OVERLAPPED 存储
         assert!(!overlapped_connect(pipe, &mut io, 20));
         assert!(!overlapped_connect(pipe, &mut io, 20));
         let client = unsafe {
@@ -3803,7 +3774,6 @@ mod tests {
         unsafe { WriteFile(client, Some(b"ping"), Some(&mut written), None) }.unwrap();
         assert_eq!(overlapped_read(pipe, &mut io, &mut buf, 1000), Some(4));
         assert_eq!(&buf[..4], b"ping");
-        // 读超时取消后同一 OVERLAPPED/缓冲区再次读取新数据
         assert_eq!(overlapped_read(pipe, &mut io, &mut buf, 20), None);
         unsafe { WriteFile(client, Some(b"pong"), Some(&mut written), None) }.unwrap();
         assert_eq!(overlapped_read(pipe, &mut io, &mut buf, 1000), Some(4));
@@ -3887,7 +3857,6 @@ mod tests {
         assert!(writer.join().expect("writer thread"));
         unsafe { let _ = CloseHandle(server); }
 
-        // 手工按小碎片写入，验证 overlapped_read_exact 在 byte-mode 下循环推进剩余 buf。
         let (server2, client2): (HANDLE, HANDLE) = make_byte_pipe_pair();
         let mut wio = OverlappedIo::new().unwrap();
         assert!(overlapped_write_all(client2, &mut wio, b"abcdefgh", 2000));
@@ -3907,7 +3876,6 @@ mod tests {
         assert!(!write_frame(client, &mut wio, b"", 1024, 500));
         assert!(!write_frame(client, &mut wio, &vec![7u8; 1025], 1024, 500));
 
-        // 直接向服务端写 len=0 前缀与 len=999999（超过 max=1024）前缀，read_frame 立即拒绝且不分配大内存。
         assert_eq!(overlapped_write(client, &mut wio, &0u32.to_le_bytes(), 1000), Some(4));
         let mut rio = OverlappedIo::new().unwrap();
         assert_eq!(read_frame(server, &mut rio, 1024, 1000), None);
@@ -3918,7 +3886,6 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(500), "超长前缀应立即拒绝而非等待负载");
 
         unsafe { let _ = CloseHandle(client); }
-        // 对端关闭后完整读失败且旧 OVERLAPPED 可继续安全复用尝试。
         assert!(!overlapped_read_exact(server, &mut rio, &mut [0u8; 4], 200));
         unsafe { let _ = CloseHandle(server); }
     }
@@ -3934,11 +3901,9 @@ mod tests {
                 let client = windows::Win32::Foundation::HANDLE(client_addr as *mut core::ffi::c_void);
                 let mut io = OverlappedIo::new().unwrap();
                 if case == 0 {
-                    // 声明 200 字节，仅发送 4 字节头 + 50 字节负载后关闭管道。
                     assert_eq!(overlapped_write(client, &mut io, &200u32.to_le_bytes(), 1000), Some(4));
                     assert!(overlapped_write_all(client, &mut io, &[0x5a; 50], 1000));
                 } else {
-                    // 4 字节长度前缀本身只发 2 字节就断开。
                     assert_eq!(overlapped_write(client, &mut io, &123u32.to_le_bytes()[..2], 1000), Some(2));
                 }
                 unsafe { let _ = CloseHandle(client); }
@@ -4021,7 +3986,6 @@ mod tests {
             let mut map = helper_launches_map().lock().unwrap();
             map.insert(pipe.clone(), HelperClientLaunch { token: token.clone(), helper_pid: std::process::id(), helper_created_at: self_ct });
         }
-        // 先放一个不匹配令牌的客户端请求：服务端返回 Error 且不杀子进程。
         let mut child = spawn_sleeper();
         let pid = child.id();
         let ct = crate::security::process_creation_time_ticks(pid).unwrap_or(0);
@@ -4091,7 +4055,6 @@ mod tests {
         let h = create_launch_file(&file_path, &record, &sid).expect("create launch file");
         unsafe { let _ = CloseHandle(h); }
 
-        // 正向：普通用户创建的文件 owner 通常是 gui_sid 自身（或 BA），应通过校验。
         assert!(load_validated_launch_record(&file_path, &token, &pipe, Some(self_pid)).is_some());
         {
             let (fh, _) = open_verified_launch_handle(&file_path).expect("verified handle");
@@ -4099,20 +4062,17 @@ mod tests {
             assert!(launch_file_handle_security_ok(fh.0, &sid, Some("S-1-5-19")));
         }
 
-        // 硬链接数 > 1 必须拒绝（含 load_validated_launch_record 整体拒绝）。
         std::fs::hard_link(&file_path, &link_path).expect("create hard link");
         assert!(open_verified_launch_handle(&file_path).is_none(), "硬链接数 2 必须拒绝");
         assert!(load_validated_launch_record(&file_path, &token, &pipe, Some(self_pid)).is_none());
         std::fs::remove_file(&link_path).expect("remove hard link");
         assert!(open_verified_launch_handle(&file_path).is_some(), "移除多余硬链接后恢复可校验");
 
-        // 普通继承 ACL 文件没有 SE_DACL_PROTECTED 且含其它账户 ACE，必须拒绝。
         std::fs::write(&plain_path, b"{}").expect("write plain file");
         if let Some((fh, _)) = open_verified_launch_handle(&plain_path) {
             assert!(!launch_file_handle_security_ok(fh.0, &sid, None), "未保护 DACL 必须拒绝");
         }
 
-        // 直接对内存安全描述符验证 DACL / owner / mask 规则。
         let check_sddl = |sddl: &str, extra_owner: Option<&str>, change_owner_to: Option<&str>| -> bool {
             let w = wide(&change_owner_to.map_or_else(|| sddl.to_owned(), |owner| sddl.replacen("O:BA", &format!("O:{owner}"), 1)));
             unsafe {
@@ -4138,7 +4098,6 @@ mod tests {
         assert!(!check_sddl(&base_sddl, None, Some("S-1-5-19")), "非授权 owner 应拒绝");
         assert!(check_sddl(&base_sddl, Some("S-1-5-19"), Some("S-1-5-19")), "显式额外允许 owner 可测通过");
 
-        // 纯绑定规则：helper_pid 与 gui_created_at_100ns 任一不符即拒绝。
         let self_h = open_process_with_access(
             self_pid,
             windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION.0,
@@ -4208,7 +4167,6 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3), "应在补写后轮询命中，实际耗时 {elapsed:?}");
         let _ = std::fs::remove_file(&file_path);
 
-        // 非 0 但与本进程 PID 不符立即拒绝，绝不接受其它 helper 的 launch。
         let token2 = random_launch_token_hex().expect("token2");
         let file2 = std::env::temp_dir().join(format!("fs-test-launch-mismatch-{}-{token2}.json", self_pid));
         let mut rec2 = record.clone();

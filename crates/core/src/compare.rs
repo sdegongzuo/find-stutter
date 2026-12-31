@@ -8,16 +8,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 曲线保留窗口：默认 5 分钟，可配置在 1~5 分钟之间。
 pub const DEFAULT_WINDOW_SECS: u64 = 300;
 pub const MIN_WINDOW_SECS: u64 = 60;
 pub const MAX_WINDOW_SECS: u64 = 300;
-/// 默认采样间隔 1s。
 pub const SAMPLE_INTERVAL_MS: u64 = 1_000;
-/// JSON 快照协议版本。
 pub const COMPARE_SCHEMA_VERSION: u32 = 1;
 
-/// 浮窗展示模式：差值（默认）或总和。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareViewMode {
@@ -26,22 +22,16 @@ pub enum CompareViewMode {
     Total,
 }
 
-/// 一个对比对象：整应用（`g:<group_key>`），或某个具体子进程（`p:<pid>`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompareTarget {
-    /// 行标识：组行为 `g:<group_key>`，子进程为 `p:<pid>`。
     pub key: String,
     pub pid: u32,
     pub is_group: bool,
-    /// 对象自身名称。
     pub name: String,
-    /// 所属主应用名称（整应用时等于自身名称）。
     pub app_name: String,
-    /// 列表与浮窗里显示的标签，子进程附带所属应用与 PID。
     pub label: String,
 }
 
-/// 一个对比组（A、B、C… 或 CLI 自定义组名），包含 1 到多个对比对象。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompareGroup {
     pub id: String,
@@ -56,7 +46,6 @@ impl CompareGroup {
         }
     }
 
-    /// 组标题：单成员时直接用成员名，多成员时用 `<id> 组`。
     pub fn display_title(&self) -> String {
         if self.members.len() == 1 {
             self.members[0].name.clone()
@@ -67,7 +56,6 @@ impl CompareGroup {
         }
     }
 
-    /// 组副标题摘要（紧凑表头用）。
     pub fn summary_subtitle(&self) -> String {
         match self.members.len() {
             0 => "空组".to_string(),
@@ -141,7 +129,6 @@ impl CompareSelection {
         &self.groups
     }
 
-    /// 返回下一个未使用的默认组号（A、B、C…Z、G27…）。
     pub fn next_group_id(&self) -> String {
         for b in b'A'..=b'Z' {
             let cand = (b as char).to_string();
@@ -159,8 +146,6 @@ impl CompareSelection {
         }
     }
 
-    /// 加入或移出；返回操作后是否仍在对比中。
-    /// 首次加入进 A 组，第 2 项自动进 B 组，后续默认进当前人数最少的组。
     pub fn toggle(&mut self, target: CompareTarget) -> bool {
         if self.contains(&target.key) {
             self.remove(&target.key);
@@ -185,7 +170,6 @@ impl CompareSelection {
         true
     }
 
-    /// 将对象加入指定组（若已在其他组则迁移过去）。
     pub fn add_to_group(&mut self, target: CompareTarget, group_id: &str) {
         let gid = group_id.trim();
         let gid = if gid.is_empty() { "A" } else { gid };
@@ -200,7 +184,6 @@ impl CompareSelection {
         }
     }
 
-    /// 把已有成员挪到指定组（不存在则自动新建该组）。
     pub fn set_member_group(&mut self, key: &str, group_id: &str) -> bool {
         let Some(target) = self.take_member(key) else {
             return false;
@@ -209,8 +192,6 @@ impl CompareSelection {
         true
     }
 
-    /// 将成员切换到下一个已有组；若已在最后一个组且当前组人数 > 1，则自动建新组（C、D…）并迁入；
-    /// 否则循环回到第 1 组。返回迁移后的组 ID。
     pub fn cycle_member_group(&mut self, key: &str) -> Option<String> {
         let cur_idx = self
             .groups
@@ -231,7 +212,6 @@ impl CompareSelection {
         }
     }
 
-    /// 将成员拆到一个全新组（用于显式「+新组」）。
     pub fn move_to_new_group(&mut self, key: &str) -> Option<String> {
         let next_id = self.next_group_id();
         if self.set_member_group(key, &next_id) {
@@ -275,18 +255,15 @@ impl CompareSelection {
             .collect()
     }
 
-    /// 兼容旧调用：按加入展平顺序返回所有对象。
     pub fn items(&self) -> Vec<CompareTarget> {
         self.all_targets()
     }
 
-    /// 兼容旧调用：返回所有 key。
     pub fn keys(&self) -> Vec<String> {
         self.all_keys()
     }
 }
 
-/// 把搜索框内容拆成多个关键词（`|`、逗号、空格分隔）。
 pub fn split_keywords(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -305,7 +282,6 @@ pub fn split_keywords(raw: &str) -> Vec<String> {
     out
 }
 
-/// 任一关键词命中任一字段即为命中；没有关键词时不过滤。
 pub fn matches_any_keyword(keywords: &[String], haystacks: &[String]) -> bool {
     if keywords.is_empty() {
         return true;
@@ -317,7 +293,6 @@ pub fn matches_any_keyword(keywords: &[String], haystacks: &[String]) -> bool {
     })
 }
 
-/// 单个 PID 的实时指标（用于同组部分重叠时的精确去重）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PidMetric {
     pub pid: u32,
@@ -329,11 +304,9 @@ pub struct PidMetric {
     pub disk_bps: u64,
 }
 
-/// 某个对比对象在某一时刻的指标采样。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompareSample {
     pub key: String,
-    /// 进程或应用是否仍在运行。
     pub alive: bool,
     pub cpu_pct: f32,
     pub private_working_set: u64,
@@ -341,10 +314,8 @@ pub struct CompareSample {
     pub net_bps: u64,
     pub net_total: u64,
     pub disk_bps: u64,
-    /// 本次采样覆盖到的实际存活 PID 列表（用于同组父子重叠去重）。
     #[serde(default)]
     pub pids: Vec<u32>,
-    /// 可选：按 PID 拆分的细粒度指标，部分重叠时只累加未计入的 PID。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pid_metrics: Vec<PidMetric>,
 }
@@ -359,7 +330,6 @@ pub struct DedupRecord {
     pub partial: bool,
 }
 
-/// 实时 6 项指标快照（前 5 项在浮窗主表展示）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct MetricValues {
     pub cpu_pct: f64,
@@ -370,7 +340,6 @@ pub struct MetricValues {
     pub disk_bps: u64,
 }
 
-/// 带符号差值指标（`left - right`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignedMetricValues {
     pub cpu_pct: f64,
@@ -381,7 +350,6 @@ pub struct SignedMetricValues {
     pub disk_bps: i64,
 }
 
-/// 窗口内 4 项指标的均值与峰值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowStats {
     pub sample_count: usize,
@@ -395,7 +363,6 @@ pub struct WindowStats {
     pub net_peak: f64,
 }
 
-/// 窗口内带符号差值的均值与最大绝对差（保留符号）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignedWindowStats {
     pub sample_count: usize,
@@ -409,7 +376,6 @@ pub struct SignedWindowStats {
     pub net_peak: f64,
 }
 
-/// 对齐时间点上的非负指标。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlignedPoint {
     pub at_ms: u64,
@@ -419,7 +385,6 @@ pub struct AlignedPoint {
     pub net_bps: u64,
 }
 
-/// 对齐时间点上的带符号差值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignedAlignedPoint {
     pub at_ms: u64,
@@ -429,7 +394,6 @@ pub struct SignedAlignedPoint {
     pub net_bps: i64,
 }
 
-/// 单个成员的快照状态。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemberSnapshot {
     pub key: String,
@@ -446,7 +410,6 @@ pub struct MemberSnapshot {
     pub window_stats: WindowStats,
 }
 
-/// 单个对比组的快照状态。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupSnapshot {
     pub id: String,
@@ -465,7 +428,6 @@ pub struct GroupSnapshot {
     pub series: Vec<AlignedPoint>,
 }
 
-/// 全组总和快照（`Σ G_i`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TotalSnapshot {
     pub label: String,
@@ -476,7 +438,6 @@ pub struct TotalSnapshot {
     pub series: Vec<AlignedPoint>,
 }
 
-/// 两组差值快照（`left - right`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffSnapshot {
     pub left_group_id: String,
@@ -489,7 +450,6 @@ pub struct DiffSnapshot {
     pub series: Vec<SignedAlignedPoint>,
 }
 
-/// 完整对比会话快照（CLI JSON 输出与 `--from-window` 共用）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompareSessionSnapshot {
     pub schema_version: u32,
@@ -511,15 +471,11 @@ pub struct CompareSessionSnapshot {
 struct MemberState {
     alive: bool,
     has_current: bool,
-    /// 最后一次存活采样（退出后仅保留用于展示/累计网络，不计入组实时占用）。
     last_live: MetricValues,
     /// C22: 退出前已知的累计网络最大值，退出后继续计入组总和。
     last_known_net_total: u64,
-    /// 最近一次存活 PID 清单。
     last_pids: Vec<u32>,
-    /// 本次 tick 是否被同组整应用覆盖（去重）。
     dedup_by: Option<String>,
-    /// 历史上是否曾被同组整应用覆盖（防止退出后把已被父应用统计的 net_total 重复累加）。
     ever_covered_by_in_group: Option<String>,
     frozen_at_ms: Option<u64>,
     points: VecDeque<AlignedPoint>,
@@ -569,7 +525,6 @@ struct AlignedTick {
     groups: BTreeMap<String, GroupTickContribution>,
 }
 
-/// 共享资源对比引擎：维护多组、去重、时间对齐序列与窗口统计。
 #[derive(Debug, Clone)]
 pub struct CompareEngine {
     window_secs: u64,
@@ -628,7 +583,6 @@ impl CompareEngine {
         self.paused
     }
 
-    /// 暂停时不再追加采样点，但当前实时值仍会刷新。
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }
@@ -644,7 +598,6 @@ impl CompareEngine {
             .collect()
     }
 
-    /// 同步分组配置；保留仍存在成员的历史，若组结构发生变化则按现有成员重新对齐。
     pub fn set_groups(&mut self, groups: Vec<CompareGroup>) {
         if self.groups == groups {
             return;
@@ -661,7 +614,6 @@ impl CompareEngine {
                     .or_insert_with(MemberState::new);
             }
         }
-        // 分组结构变动时，清掉旧的组合对齐历史，避免旧分组口径混进新分组曲线
         let group_ids: HashSet<String> = groups.iter().map(|g| g.id.clone()).collect();
         self.group_runtime.retain(|id, _| group_ids.contains(id));
         for g in &groups {
@@ -678,7 +630,6 @@ impl CompareEngine {
         self.groups = groups;
     }
 
-    /// 重置起点：清空历史曲线与均/峰，保留分组与成员。
     pub fn reset(&mut self) {
         for m in self.members.values_mut() {
             m.points.clear();
@@ -691,13 +642,11 @@ impl CompareEngine {
         self.ticks.clear();
     }
 
-    /// 推入同一时刻的一批原始采样，执行同组父子去重并推进时间对齐序列。
     pub fn push(&mut self, now_ms: u64, samples: &[CompareSample]) {
         self.last_now_ms = self.last_now_ms.max(now_ms);
         let sample_map: HashMap<&str, &CompareSample> =
             samples.iter().map(|s| (s.key.as_str(), s)).collect();
 
-        // 1. 更新每个成员的存活状态与独立历史
         for group in &self.groups {
             for target in &group.members {
                 let state = self
@@ -753,7 +702,6 @@ impl CompareEngine {
         let mut tick_groups: BTreeMap<String, GroupTickContribution> = BTreeMap::new();
         for group in &self.groups {
             let mut ordered: Vec<&CompareTarget> = group.members.iter().collect();
-            // 整应用优先于单进程，确保父应用覆盖子进程
             ordered.sort_by_key(|t| if t.is_group { 0u8 } else { 1u8 });
 
             let mut counted_pids: HashMap<u32, String> = HashMap::new();
@@ -796,7 +744,6 @@ impl CompareEngine {
                         }
 
                         if overlapped.len() == pids.len() {
-                            // 全部 PID 已被同组其他对象覆盖：跳过计费，记录去重
                             let owner = covered_by.unwrap_or_default();
                             if let Some(st) = self.members.get_mut(&target.key) {
                                 st.dedup_by = Some(owner.clone());
@@ -811,7 +758,6 @@ impl CompareEngine {
                             });
                             continue;
                         } else if !overlapped.is_empty() && !s.pid_metrics.is_empty() {
-                            // 部分重叠且提供了按 PID 细粒度指标：只累加未覆盖的 PID
                             let owner = covered_by.unwrap_or_default();
                             for pm in &s.pid_metrics {
                                 if let std::collections::hash_map::Entry::Vacant(e) = counted_pids.entry(pm.pid) {
@@ -913,7 +859,6 @@ impl CompareEngine {
         }
 
         if !self.paused && !tick_groups.is_empty() {
-            // 至少有一个组存活时才向全局对齐时间轴追加点；全员都退出时冻结全局总和/差值曲线
             if tick_groups.values().any(|g| g.alive) {
                 self.ticks.push_back(AlignedTick {
                     at_ms: now_ms,
@@ -963,7 +908,6 @@ impl CompareEngine {
         }
     }
 
-    /// 构造与时间对齐的完整对比快照（UI 渲染与 CLI JSON 输出共用同一结果）。
     pub fn snapshot(
         &self,
         source: &str,
@@ -1170,7 +1114,6 @@ impl CompareEngine {
         }
     }
 
-    /// 供图表渲染使用：返回指定组的相对时间点 `(-age_secs, y)`（退出冻结时时间轴停在退出时刻）。
     pub fn group_chart_points(
         &self,
         group_id: &str,
@@ -1190,7 +1133,6 @@ impl CompareEngine {
             .collect()
     }
 
-    /// 供图表渲染使用：返回全组对齐总和的相对时间点 `(-age_secs, Σ y)`。
     pub fn total_chart_points(
         &self,
         now_ms: u64,
@@ -1321,12 +1263,10 @@ fn compute_signed_window_stats(iter: impl Iterator<Item = SignedAlignedPoint>) -
     }
 }
 
-/// 差值文案：按单位给出绝对差（`%`、`bytes`、`bps`）或倍数（其余）。
 pub fn diff_text(a: f64, b: f64, unit: &str) -> String {
     signed_diff_text(a - b, unit)
 }
 
-/// 已知带符号差值 `d` 时直接格式化文案。
 pub fn signed_diff_text(d: f64, unit: &str) -> String {
     match unit {
         "%" | "pct" => {
@@ -1362,7 +1302,6 @@ pub fn signed_diff_text(d: f64, unit: &str) -> String {
     }
 }
 
-/// 倍数文案：a 相对 b 是高还是低多少倍。
 pub fn ratio_text(a: f64, b: f64) -> String {
     if b.abs() < f64::EPSILON {
         return if a.abs() < f64::EPSILON {
@@ -1381,7 +1320,6 @@ pub fn ratio_text(a: f64, b: f64) -> String {
     }
 }
 
-/// 差值是否值得高亮。
 pub fn diff_hot(a: f64, b: f64, unit: &str) -> bool {
     signed_diff_hot(a - b, unit)
 }
@@ -1425,7 +1363,6 @@ pub fn window_snapshot_path() -> PathBuf {
     std::env::temp_dir().join("find-stutter-compare-window.json")
 }
 
-/// 原子写入对比浮窗快照。
 pub fn save_window_snapshot(snapshot: &CompareSessionSnapshot) -> std::io::Result<()> {
     save_window_snapshot_to(&window_snapshot_path(), snapshot)
 }
@@ -1439,14 +1376,12 @@ pub fn save_window_snapshot_to(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&tmp, json)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
-        // Windows 上目标文件被读时 rename 偶发失败，回退直接覆盖
         let _ = std::fs::copy(&tmp, path).map_err(|_| e)?;
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
 }
 
-/// 读取对比浮窗快照。
 pub fn load_window_snapshot() -> anyhow::Result<CompareSessionSnapshot> {
     load_window_snapshot_from(&window_snapshot_path())
 }
@@ -1459,7 +1394,6 @@ pub fn load_window_snapshot_from(path: &Path) -> anyhow::Result<CompareSessionSn
     Ok(snap)
 }
 
-/// 关闭浮窗时清理快照文件。
 pub fn remove_window_snapshot() {
     let _ = std::fs::remove_file(window_snapshot_path());
 }
@@ -1523,7 +1457,6 @@ mod tests {
             CompareGroup::new("A", vec![target_app("g:a", "AppA")]),
             CompareGroup::new("B", vec![target_app("g:b", "AppB")]),
         ]);
-        // t=0: A=60, B=10 -> A+B=70, A-B=+50
         engine.push(
             0,
             &[
@@ -1531,7 +1464,6 @@ mod tests {
                 sample_with_pids("g:b", true, 10.0, 50, 100, 200, 200, vec![2]),
             ],
         );
-        // t=1000: A=10, B=50 -> A+B=60, A-B=-40
         engine.push(
             1_000,
             &[
@@ -1548,12 +1480,10 @@ mod tests {
 
         assert!((ga.window_stats.cpu_peak - 60.0).abs() < 1e-6);
         assert!((gb.window_stats.cpu_peak - 50.0).abs() < 1e-6);
-        // 错峰总和峰值为 70，严格小于 60 + 50 = 110
         assert!((total.window_stats.cpu_peak - 70.0).abs() < 1e-6);
         assert!(total.window_stats.cpu_peak <= ga.window_stats.cpu_peak + gb.window_stats.cpu_peak);
         assert!((total.window_stats.cpu_avg - 65.0).abs() < 1e-6);
 
-        // 差值均值 = (+50 + -40)/2 = +5.0；最大绝对差带符号为 +50.0
         assert!((diff.window_stats.cpu_avg - 5.0).abs() < 1e-6);
         assert!((diff.window_stats.cpu_peak - 50.0).abs() < 1e-6);
     }
@@ -1583,7 +1513,6 @@ mod tests {
 
         let snap = engine.snapshot("headless", CompareViewMode::Diff, false, None);
         let ga = &snap.groups[0];
-        // A 组不能把 p:101 重复算一遍，应等于 g:chrome 的 30% / 300 / 400 / 5000
         assert!((ga.current.cpu_pct - 30.0).abs() < 1e-6);
         assert_eq!(ga.current.private_working_set, 300);
         assert_eq!(ga.current.commit, 400);
@@ -1616,7 +1545,6 @@ mod tests {
                 sample_with_pids("p:20", true, 10.0, 40, 60, 50, 500, vec![20]),
             ],
         );
-        // t=1000: worker1 退出
         engine.push(
             1_000,
             &[
@@ -1630,14 +1558,10 @@ mod tests {
         let ga = &snap.groups[0];
         assert!(ga.alive);
         assert_eq!(ga.alive_member_count, 1);
-        // 实时占用只剩 worker2
         assert!((ga.current.cpu_pct - 25.0).abs() < 1e-6);
         assert_eq!(ga.current.private_working_set, 60);
-        // 累计网络保留 worker1 退出前的 4000 + worker2 当前的 1500 = 5500
         assert_eq!(ga.current.net_total, 5500);
-        // A 组峰值仍保留 t=0 时的 40+20 = 60%
         assert!((ga.window_stats.cpu_peak - 60.0).abs() < 1e-6);
-        // worker1 自身峰值保留 40%
         let m1 = ga.members.iter().find(|m| m.key == "p:10").unwrap();
         assert!(!m1.alive);
         assert!((m1.window_stats.cpu_peak - 40.0).abs() < 1e-6);
@@ -1651,7 +1575,6 @@ mod tests {
             assert!(sel.toggle(target_proc(i, &format!("p{i}"), "App")));
         }
         assert_eq!(sel.len(), 6);
-        // 挪到新组 C
         let gid = sel.move_to_new_group("p:5").unwrap();
         assert_eq!(gid, "C");
         assert!(sel.set_member_group("p:6", "C"));

@@ -93,7 +93,6 @@ pub fn diagnose_json() -> (Value, i32) {
 }
 
 pub fn exit_code(report: &SystemDiagReport) -> i32 {
-    // 0 正常；2 已定位到需处理的内核池/句柄压力（Agent 可据此分支）
     if report.verdict.level > 0 { 2 } else { 0 }
 }
 

@@ -101,42 +101,32 @@ pub enum Commands {
     },
 
 
-    /// 无头多组资源对比（支持 --a/--b 或 --group NAME=SPEC，或 --from-window 读取当前浮窗）
     Compare {
-        /// A 组目标（可重复，支持应用名、进程名、pid:1234、app:chrome、proc:node.exe）
         #[arg(long = "a", action = clap::ArgAction::Append)]
         group_a: Vec<String>,
 
-        /// B 组目标（可重复）
         #[arg(long = "b", action = clap::ArgAction::Append)]
         group_b: Vec<String>,
 
-        /// 任意多组目标，格式 NAME=SPEC（可重复，例如 --group C=docker --group C=wsl）
         #[arg(short = 'g', long = "group", action = clap::ArgAction::Append)]
         groups: Vec<String>,
 
-        /// 采样时长（如 3s、10s、500ms、1m）
         #[arg(short = 'd', long, default_value = "3s")]
         duration: String,
 
-        /// 采样间隔（如 1s、500ms）
         #[arg(short = 'i', long, default_value = "1s")]
         interval: String,
 
-        /// 输出视角（diff 或 total）
         #[arg(long, default_value = "diff")]
         mode: String,
 
-        /// 在 JSON 中包含完整的时间对齐原始序列
         #[arg(long)]
         series: bool,
 
-        /// 读取当前正在运行的对比浮窗快照，不启动新采样
         #[arg(long)]
         from_window: bool,
     },
 
-    /// 无头系统资源诊断：读取当前内核池/System 句柄，给出归因与可执行处置建议（JSON）
     Diagnose,
 
     /// C2: 对一个正在运行的进程抓一次深层资源快照。--handles 才扫描全机句柄类型；--save 以 phase=manual 落盘
@@ -248,7 +238,6 @@ pub enum Commands {
         at: String,
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
-        /// handles、memory、growth、name 或 pid。默认按句柄从高到低，避免只剩 PID 最小的一段
         #[arg(long, default_value = "handles")]
         sort: String,
         #[arg(long)]

@@ -6,13 +6,10 @@ pub use service::{SERVICE_DISPLAY_NAME, SERVICE_NAME, request_stop, run_foregrou
 
 pub use find_stutter_core::elevate::{refresh_service_copy, service_copy_dir, service_copy_path};
 
-/// SCM dispatcher:被 SCM 以 service-scm 参数拉起时进入
 pub fn service_scm_dispatch(args: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     service::run_scm_with_args(args)
 }
 
-/// 服务管理子命令分发(install/start/stop/status/...)
-/// 全部使用服务副本 exe 提权执行,保证 SCM 注册路径与副本一致
 pub fn service_cmd_dispatch(cmd: &str, rest: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let sub = cmd.strip_prefix("service-").expect("service- prefix");
     let db_arg = parse_db_arg(rest);

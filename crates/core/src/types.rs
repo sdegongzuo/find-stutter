@@ -1313,7 +1313,6 @@ impl Config {
         crate::security::default_db_path()
     }
 
-    // 安全边界：相对 db_path 一律锚定到受保护的 ProgramData 目录，绝对路径保持不变（服务启动时再校验 ACL/所有者）
     pub fn resolve_db_path_for_exe(
         db_path: &std::path::Path,
         _exe_path: Option<&std::path::Path>,
@@ -1447,7 +1446,6 @@ mod config_path_tests {
         dir
     }
 
-    // 安全边界：无 config.toml 时默认 db_path 必须锚定到受保护的 ProgramData 目录，不受 exe 位置与 cwd 影响
     #[test]
     fn c28_missing_config_anchors_default_db_to_programdata() {
         let root = temp_test_dir("no_cfg");
@@ -1462,14 +1460,12 @@ mod config_path_tests {
         assert_eq!(std::path::PathBuf::from(&cfg.storage.db_path), expected);
         assert!(std::path::Path::new(&cfg.storage.db_path).is_absolute());
 
-        // 无法获取 exe 路径时同样锚定到受保护目录
         let fallback = Config::resolve_default_db_path_for_exe(None, Some(&other_cwd));
         assert_eq!(fallback, crate::security::default_db_path());
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // 安全边界：存在 config.toml 时相对 db_path 也解析到受保护的 ProgramData 目录
     #[test]
     fn c28_existing_config_resolves_relative_db_to_programdata() {
         let root = temp_test_dir("with_cfg");

@@ -257,7 +257,6 @@ pub struct PersistActor {
     pub tree_commit_peak_ms: Option<i64>,
     pub tree_commit_growth: Option<i64>,
     pub rank_handles: Option<i64>,
-    /// 这次异常真正触发的进程。树根和子进程角色不能拿来代替它。
     pub subject: bool,
     pub exe_path: Option<String>,
     pub file_version: Option<String>,
@@ -317,7 +316,7 @@ pub struct IngestInput<'a> {
 
 const PT_NONE_U32: u32 = u32::MAX;
 const PT_GAP_BIT: u32 = 1 << 30;
-const PT_MEM_HI_MASK: u32 = 0x3FF; // 10 bits high + 32 bits low = 42-bit exact bytes (up to 4 TiB)
+const PT_MEM_HI_MASK: u32 = 0x3FF;
 
 struct Pt {
     ts_ms: i64,
@@ -4012,10 +4011,8 @@ mod tests {
         };
         let mut tr = ResourceTracker::new(cfg);
         let t0 = 5_000_000_000_000;
-        // 先预热一拍，让后续出现的进程被标记为 appeared=true
         feed(&mut tr, t0, &[row(1, 1, 0, "base.exe", 50, 100, 1)], Some(50), Some(10_000));
         let _ = tr.take_snapshots();
-        // 新进程出生即带 1000 commit（超过阈值 500），随后保持平稳 30 秒
         let mut refired_after_window = false;
         for sec in 1..=30 {
             let now = t0 + sec * 1_000;
@@ -4030,7 +4027,6 @@ mod tests {
                 Some(9_000),
             );
             for snap in tr.take_snapshots() {
-                // 超过出生窗口(5s) + 稳定收尾后，不应再开出新的异常事件
                 if sec >= 15 && snap.started_ms > t0 + 10_000 {
                     refired_after_window = true;
                 }

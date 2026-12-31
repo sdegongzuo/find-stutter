@@ -1,30 +1,23 @@
-# Rust build artifacts
 /target
 /target2
 /fsbuild
-# 换二进制前把被占用的 exe 重命名腾出的文件（服务在跑时 exe 被锁）
 /locked-svc*.exe
 
-# Runtime / project data
 stutter.db
 process_window_state.json
 process_split_state.json
 ui_preferences.json
 .workbuddy/
 
-# OS / editor noise
 .DS_Store
 Thumbs.db
 
-# PowerShell scripts
 *.ps1
 
-# CSV data files
 *.csv
 
 .idea
 
-# Build documentation
 build.log
 test.log
 test_*.log
@@ -44,6 +37,5 @@ screenshot.png
 *.db*
 upgrade-transcript.log
 
-# ZCode session data
 .zcode/
 debug.log

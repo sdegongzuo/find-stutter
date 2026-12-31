@@ -49,7 +49,6 @@ pub fn find_repo_root() -> PathBuf {
 }
 
 pub fn find_service_exe() -> Option<PathBuf> {
-    // 单 exe 发行:服务操作都通过主 exe 自调用的 service-* 子命令完成
     std::env::current_exe().ok().filter(|p| p.is_file())
 }
 
@@ -115,7 +114,6 @@ pub fn run_upgrade(plan: &UpgradePlan) -> anyhow::Result<bool> {
                     .ok_or_else(|| anyhow::anyhow!("未找到本次构建产物"))?;
             }
             UpgradeStep::InstallStart => {
-                // 与 SCM 固定 service-scm 注册参数一致：不传 --db，服务库固定为 default_db_path()
                 let mut args: Vec<String> = vec!["service-install-start".to_string()];
                 if let Some(sid) = find_stutter_core::security::current_user_sid_string() {
                     args.push("--owner-sid".to_string());

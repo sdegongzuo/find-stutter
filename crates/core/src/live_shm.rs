@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
-const LIVE_SHM_MAGIC: u32 = 0x4653_4C31; // "FSL1"
+const LIVE_SHM_MAGIC: u32 = 0x4653_4C31;
 const LIVE_SHM_VERSION: u32 = 1;
 pub const MAX_LIVE_PROC_NET: usize = 512;
 
@@ -192,7 +192,6 @@ mod platform {
                     if h.is_invalid() {
                         continue;
                     }
-                    // 已存在同名对象绝不盲目接管写入：避免向伪造对象写数据或共享旧 ACL。
                     if last_err == ERROR_ALREADY_EXISTS {
                         unsafe {
                             let _ = CloseHandle(h);
@@ -270,7 +269,6 @@ mod platform {
                         != Some(self.owner_sid.as_str())
                     {
                         self.owner_valid = false;
-                        // 归属已变更：作废旧映射魔数并停止发布，后续由服务重建映射。
                         unsafe {
                             (*(self.view.Value as *mut LiveShmLayout)).magic = 0;
                         }
@@ -360,7 +358,6 @@ mod platform {
                     let raw = OpenFileMappingW(FILE_MAP_READ.0 | 0x0002_0000, false, PCWSTR(w.as_ptr()));
                     match raw {
                         Ok(h) if !h.is_invalid() => {
-                            // 打开后核对对象所有者与 DACL，拒绝伪造或宽松 ACL 的共享内存。
                             if crate::security::verify_kernel_object_security(
                                 h,
                                 &owner_sid,

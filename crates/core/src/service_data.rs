@@ -298,7 +298,6 @@ fn validate_token(value: &str, field: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// 每条命令独立校验请求形状与边界，不把客户端 EXE 哈希当成操作权限。
 fn validate_request(req: &DataRequest) -> anyhow::Result<()> {
     match req {
         DataRequest::AppendUsageBatch { batch_id, instance_id, events, .. } => {
@@ -328,7 +327,6 @@ fn validate_request(req: &DataRequest) -> anyhow::Result<()> {
     Ok(())
 }
 
-// 普通权限调用者只能诊断同用户、同会话的进程；管理员/提权调用者才允许全系统深查。
 fn authorize_target_pid(auth: &ClientAuth, pid: u32) -> anyhow::Result<()> {
     anyhow::ensure!(pid > 0, "PID 无效");
     anyhow::ensure!(!auth.sid.is_empty(), "调用者 SID 为空");
@@ -829,7 +827,6 @@ pub fn serve_data_pipe(db_path: &str, stop: std::sync::Arc<std::sync::atomic::At
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    // 预热隐私协调状态（从固定库 SQLite 恢复策略与 epoch，instance_id 重新随机生成）。
     let _ = server_privacy();
 
 
@@ -996,7 +993,6 @@ pub(crate) fn client_auth_info(
     }
     let raw = crate::process_control::open_process_handle(client_pid, 0x1000)?;
     let info = {
-        // 句柄作用域内读取真实 token 信息后立即关闭
         let out = crate::security::process_handle_token_info(raw);
         unsafe { let _ = windows::Win32::Foundation::CloseHandle(raw); };
         out
@@ -1238,12 +1234,10 @@ mod tests {
         let r1 = handle_test(&db_str, mutate("req-a", 1, true), &auth, &coord);
         assert!(r1.ok, "{}", r1.message);
         assert_eq!(r1.epoch, 2);
-        // 响应丢失后用相同 request_id 重试：直接返回原 ACK，不重复递增 epoch
         let r1_retry = handle_test(&db_str, mutate("req-a", 1, true), &auth, &coord);
         assert!(r1_retry.ok);
         assert_eq!(r1_retry.epoch, 2);
 
-        // 携带旧 epoch 的上报被拒绝并返回最新策略
         let mut ev = event();
         ev.ts_ms = now_ms();
         ev.fg_title = Some("secret title".into());
@@ -1253,7 +1247,6 @@ mod tests {
         }, &auth, &coord);
         assert!(!stale.ok && stale.error_kind == "epoch_stale");
 
-        // 当前 epoch 写入成功；相同 batch_id 重试不重复插入
         let batch = |bid: &str, ep: u64| DataRequest::AppendUsageBatch {
             batch_id: bid.into(), instance_id: "inst-1".into(), epoch: ep,
             events: vec![ev.clone()], retention_days: 30,
@@ -1264,13 +1257,11 @@ mod tests {
         let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM usage_context_events", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt, 1, "重试同批次不得重复写入");
 
-        // 关闭采集后服务端主动拒绝写入
         let off = handle_test(&db_str, mutate("req-b", 2, false), &auth, &coord);
         assert!(off.ok && off.epoch == 3);
         let denied = handle_test(&db_str, batch("batch-2", 3), &auth, &coord);
         assert!(!denied.ok && denied.error_kind == "policy_disabled");
 
-        // 清除策略再次递增 epoch，并清空数据
         let clear = handle_test(&db_str, DataRequest::MutateUsagePolicy {
             request_id: "req-clear".into(), instance_id: "inst-1".into(), expected_epoch: 3,
             usage_context_enabled: None, usage_context_consent: None, privacy_mode: None,
@@ -1347,7 +1338,6 @@ mod tests {
         }).to_string();
         assert!(serde_json::from_str::<DataRequest>(&raw).is_err(), "旧 append_usage 协议不得再被解析");
 
-        // 同进程测试：若攻击者发送非 enum 已知 tag，管道同样回 bad_request 且不写库
         let dir = std::env::temp_dir().join(format!("fs-legacy-append-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1371,7 +1361,6 @@ mod tests {
         let db = dir.join("stutter.db");
         init_test_db(&db);
         let db_str = db.to_string_lossy().to_string();
-        // 服务端保留期设为最大，客户端 PurgeUsage 传 1 不得清掉近期记录
         let policy = UsagePolicyState {
             usage_context_enabled: true, usage_context_consent: true, usage_retention_days: 3650,
             ..UsagePolicyState::default()
@@ -1379,7 +1368,6 @@ mod tests {
         let coord = Mutex::new(PrivacyCoordinator::new("inst-atomic".into(), 1, policy, true));
         let auth = ClientAuth { pid: 1, sid: "S-1-5-18".into(), session: Some(0), elevated: true };
 
-        // 写一条当前时间记录
         let mut ev = event();
         ev.ts_ms = now_ms();
         let w = handle_test(&db_str, DataRequest::AppendUsageBatch {
@@ -1388,7 +1376,6 @@ mod tests {
         }, &auth, &coord);
         assert!(w.ok, "{}", w.message);
 
-        // PurgeUsage 传 1 天也按服务端 3650 天策略清理，刚写的记录必须保留
         let purge = handle_test(&db_str, DataRequest::PurgeUsage { retention_days: 1 }, &auth, &coord);
         assert!(purge.ok);
         {
@@ -1397,7 +1384,6 @@ mod tests {
             assert_eq!(cnt, 1, "PurgeUsage 不得按客户端 retention_days 清理数据");
         }
 
-        // 正常修改策略并清库：策略、epoch 与清除同事务落 SQLite
         let m = handle_test(&db_str, DataRequest::MutateUsagePolicy {
             request_id: "req-atomic-1".into(), instance_id: "inst-atomic".into(), expected_epoch: 1,
             usage_context_enabled: Some(false), usage_context_consent: None, privacy_mode: None,
@@ -1407,12 +1393,10 @@ mod tests {
         let (loaded, init, ep) = load_persisted_usage_policy(&db).unwrap();
         assert!(init && ep == 2 && !loaded.usage_context_enabled && loaded.usage_retention_days == 7);
 
-        // 伪造 usage_policy.json 不被读取
         std::fs::write(dir.join("usage_policy.json"), b"{\"policy\":{\"usage_context_enabled\":true,\"usage_context_consent\":true,\"privacy_mode\":false,\"record_window_titles\":true,\"usage_retention_days\":999},\"initialized\":true}").unwrap();
         let (loaded2, init2, ep2) = load_persisted_usage_policy(&db).unwrap();
         assert!(!loaded2.usage_context_enabled && loaded2.usage_retention_days == 7 && ep2 == 2 && init2);
 
-        // 先直接往库里放一条基线数据（模拟已有数据），失败事务的 DELETE 也必须一起回滚恢复
         let base_ev = event();
         {
             let conn = rusqlite::Connection::open(&db).unwrap();
@@ -1475,10 +1459,8 @@ mod tests {
             lpSecurityDescriptor: sd.0,
             bInheritHandle: false.into(),
         };
-        // 用一个不存在的临时 DB 路径计算管道名（客户端仅按路径哈希算管道名，不会打开该文件）。
         let fake_db = std::env::temp_dir().join(format!("fs-pipe-roundtrip-{}-{}.db", std::process::id(), now_ms()));
         let full_name = pipe_name(&fake_db);
-        // pipe_name 返回 \\.\pipe\<leaf>；CreateNamedPipeW 直接接受该全路径。
         let pipe_w = wide(&full_name);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();

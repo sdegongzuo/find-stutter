@@ -166,7 +166,6 @@ pub fn inspect(pid: u32, handles: bool, save: bool, db: Option<&str>) -> anyhow:
         let db_path = db.map(str::to_owned).unwrap_or_else(|| {
             find_stutter_core::security::default_db_path().to_string_lossy().into_owned()
         });
-        // 受保护数据库只能由后台服务写入；先走服务数据管道，只有未被保护的本地开发库才允许直接写入
         let via_service = find_stutter_core::service_data::send_data_request_detail(
             std::path::Path::new(&db_path),
             &find_stutter_core::service_data::DataRequest::InspectManual { pid, handles },

@@ -1,30 +1,24 @@
-# Windows 工作区测试，本机验证和远端集成见 docs/并行开发规范.md §3 与 §5。
 name: windows-test
 
 on:
   push:
     branches: [main]
   pull_request:
-  # GitHub 原生合并队列通过 merge_group 触发检查。
   merge_group:
 
 env:
-  # 自动测试绝不拉起 SCM 服务、不弹 UAC；本机 Win32 采集的 ui_probe 已由 #[cfg(test)] 短路。
   FIND_STUTTER_SKIP_SERVICE: "1"
   CARGO_TERM_COLOR: never
   CARGO_BUILD_JOBS: 2
 
 jobs:
   test:
-    # 如果配置必需检查，使用此 job 名 test。
     name: test
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      # 供应链：所有第三方 Action 固定到 commit SHA，避免浮动标签被劫持
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      # edition 2024 需要 Rust >= 1.85。
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -40,7 +34,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # 需要真实交互桌面的示例单独验证，工作区测试使用无头环境。
       - name: 运行工作区测试
         shell: pwsh
         run: |
@@ -60,7 +53,6 @@ jobs:
           if-no-files-found: ignore
 
   audit:
-    # 依赖安全门禁：Cargo.lock 中已知漏洞直接阻止合并
     name: audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -74,7 +66,6 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   security-identity:
-    # Windows 双身份测试：管理员准备受保护目录与高权限进程，普通用户验证只读/不可替换/不可结束
     name: security-identity
     runs-on: windows-latest
     timeout-minutes: 30

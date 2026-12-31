@@ -316,7 +316,6 @@ $r | ConvertTo-Json | Set-Content -LiteralPath '__RESULT__' -Encoding utf8
     $res = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
     if ($ExpectOwnerRead) {
         Assert-True $res.db_read "owner 应能读取固定库（$UserName）"
-        # 服务副本目录 ACL 给 Authenticated Users GRGX（可读可执行但不可写），重点验收不可写/不可改名
     } else {
         Assert-True (-not $res.db_read) "非 owner 不能读取固定库（$UserName）"
         Assert-True (-not $res.copy_write -and -not $res.copy_delete) "非 owner 不能修改/替换服务副本（$UserName）"
@@ -415,7 +414,6 @@ try {
     $otherSid = (Get-LocalUser -Name $otherUser).SID.Value
     $script:ownerSid = $ownerSid
 
-    # ================= 场景 1：安装与权限隔离（指定 --owner-sid + 传入其它 --db 被忽略） =================
     Write-Host '--- 场景 1：安装与权限隔离 ---'
     # C1: 预置可写目录必须在接管之前拒绝。
     New-Item -ItemType Directory -Path $programDataRoot | Out-Null
@@ -441,14 +439,11 @@ try {
     Assert-True ($svcAfterAcl.PathName -eq $svc1.PathName) '普通用户尝试 sc config 后 SCM 二进制路径应保持不变'
     Assert-True ($svcAfterAcl.StartType -eq $svc1.StartType) '普通用户尝试 sc config 后 SCM 启动类型不应改变'
 
-    # ================= 场景 2：数据管道授权与非 owner / 跨目标隔离 =================
     Write-Host '--- 场景 2：数据管道授权与隔离 ---'
     $pipeLeaf = Get-PipeLeaf
     Assert-True ($pipeLeaf -ne '') '服务运行后未找到 FindStutterDataV1-* 数据管道'
 
-    # owner 对自己进程发合法管道请求成功，并由服务写入固定库
     $ownerScriptSelfPid = 0
-    # 先起一个属于 owner 用户的常驻进程作为明确的目标 PID
     $ownerSleeper = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120') -Credential (New-Object System.Management.Automation.PSCredential($ownerUser, (ConvertTo-SecureString $ownerPass -AsPlainText -Force))) -WindowStyle Hidden -PassThru
     Start-Sleep -Seconds 2
     try {
@@ -461,7 +456,6 @@ try {
         $sentinelRowText = Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)
         Assert-True ($sentinelRowText -ne 'NONE') "固定库应能读回服务写入的哨兵行 id=$($okRes.snapshot_id)"
 
-        # owner 请求其它用户/SID 目标被拒绝（非提权 owner 无权诊断其它 SID）
         $otherTargetPid = $PID
         $crossCountBefore = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
         $crossRes = Invoke-OwnerPipeRequest -TargetPid $otherTargetPid -ExpectSuccessLabel 'owner跨用户目标'
@@ -469,8 +463,6 @@ try {
         $crossCountAfter = [int](Invoke-DbQuery 'deep_count_pid' ([string]$otherTargetPid))
         Assert-True ($crossCountAfter -eq $crossCountBefore) '被拒绝的跨用户目标不得在固定库产生新快照'
 
-        # 按 dot 预审口径以真实 token 授权（GUI/CLI 与服务 EXE 哈希不同，不以磁盘 EXE 哈希判客户端）；
-        # 原始管道发送超限长度前缀帧（> 64KB 上限）必须被服务端直接拒绝关闭、拿不到 ok:true，且后续合法 owner 请求仍正常。
         $uRawOut = Join-Path $outDir 'owner-raw-pipe'
         New-Item -ItemType Directory -Force -Path $uRawOut | Out-Null
         & icacls.exe $uRawOut /grant "*${ownerSid}:(OI)(CI)F" | Out-Null
@@ -563,7 +555,6 @@ try {
         try { Stop-Process -Id $ownerSleeper.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
 
-    # 非 owner 标准用户：管道 SDDL 层 Connect 拒绝、数据管道请求 CLI 非零失败
     Invoke-UserCheck -UserName $otherUser -UserSid $otherSid -Password $otherPass -ExpectOwnerRead $false -PipeLeaf $pipeLeaf | Out-Null
     $otherOutDir = Join-Path $outDir 'other-pipe-cli'
     New-Item -ItemType Directory -Force -Path $otherOutDir | Out-Null
@@ -597,7 +588,6 @@ try {
     $sentinelBeforeUpgrade = Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)
     $summaryBeforeUpgrade = Invoke-DbQuery 'summary'
 
-    # 触发升级/重启，同时故意再传一个自定义 --db 验证 SCM 服务固定库不可被改变
     $up3 = Invoke-NativeExe @('service-install-start', '--db', $decoyDb)
     Write-Host $up3.Output
     Assert-True ($up3.ExitCode -eq 0) "场景3 升级 service-install-start 失败: $($up3.Output)"
@@ -616,10 +606,8 @@ try {
     Assert-FixedDbAcl -ExpectedOwnerSid $ownerSid
     Assert-NoLeftoverBackups '场景3成功升级'
 
-    # 移除伪造 config.toml / 旧库（仅清理测试布置的文件）
     Remove-Item -LiteralPath $fakeLegacyDb, $fakeLegacyCfg, $fakeOtherDb -Force -ErrorAction SilentlyContinue
 
-    # ================= 场景 4：回滚真实有效 + 防安全降级 + owner 不转移 =================
     Write-Host '--- 场景 4：回滚真实有效与 owner 不转移 ---'
     $hashBefore = (Get-FileHash -LiteralPath $serviceCopy -Algorithm SHA256).Hash
     $ownerHashBefore = (Get-FileHash -LiteralPath $ownerFile -Algorithm SHA256).Hash
@@ -631,7 +619,6 @@ try {
     Assert-True ((Get-FileHash $upgrade).Hash -ne $hashBefore) '升级夹具与旧版相同'
     $pidBefore = (Get-CimInstance Win32_Service -Filter "Name='FindStutter'").ProcessId
     Set-Service FindStutter -StartupType Manual
-    # 4b-i：升级替换后注入失败 -> 真实回滚恢复旧 EXE/SCM 并验证旧服务 Running 与心跳
     $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
     $r41 = Invoke-NativeExe @('service-install-start') -Binary $upgrade
     Remove-Item Env:\FIND_STUTTER_TEST_FAIL_AFTER_REPLACE -ErrorAction SilentlyContinue
@@ -648,7 +635,6 @@ try {
     Assert-True ((Get-FileHash -LiteralPath $ownerFile -Algorithm SHA256).Hash -eq $ownerHashBefore) '回滚不得改变 owner SID'
     Assert-NoLeftoverBackups '4b-i 成功回滚'
 
-    # 4b-ii：模拟回滚本身 change_config 失败 -> 非零退出 + 保留备份目录 + 明确报错，绝不报假成功
     $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
     $env:FIND_STUTTER_TEST_FAIL_ROLLBACK = '1'
     $r42 = Invoke-NativeExe @('service-install-start') -Binary $upgrade
@@ -664,14 +650,12 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $retained[0].FullName 'stage.txt')) '保留的备份目录必须含阶段标记'
 
     Assert-True ((Get-FileHash (Join-Path $retained[0].FullName 'find-stutter-service.exe')).Hash -eq $hashBefore) '旧版备份损坏'
-    # 下一次正常安装先自动恢复遗留备份（崩溃恢复路径），再完成安装并清理干净
     $rRec = Invoke-NativeExe @('service-install-start')
     Write-Host $rRec.Output
     Assert-True ($rRec.ExitCode -eq 0) "遗留备份自动恢复后重新安装应成功: $($rRec.Output)"
     Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null
     Assert-NoLeftoverBackups '遗留备份恢复后安装'
 
-    # 4c：首次安装（升级前无旧服务注册）注入失败 -> 清理服务注册和进程，固定库不误删
     Remove-FindStutterService
     Assert-True (-not (Get-CimInstance Win32_Service -Filter "Name='FindStutter'" -ErrorAction SilentlyContinue)) '前置条件：无旧服务注册'
     $env:FIND_STUTTER_TEST_FAIL_AFTER_REPLACE = '1'
@@ -687,7 +671,6 @@ try {
     Assert-True ($sum4c[0] -eq 'ok') '首次安装失败后固定库完整性必须 ok'
     Assert-True ((Invoke-DbQuery 'deep_row' ([string]$okRes.snapshot_id)) -eq $sentinelBeforeUpgrade) '首次安装失败固定库哨兵数据不得丢失'
 
-    # 4d：已有 owner 的固定库再次以不同 --owner-sid 升级 -> owner 不转移
     $r44a = Invoke-NativeExe @('service-install-start', '--owner-sid', $ownerSid)
     Assert-True ($r44a.ExitCode -eq 0) "4d 首次恢复安装失败: $($r44a.Output)"
     Assert-ServiceHealthy -ExpectedExe $serviceCopy -ExpectedHash $srcHash | Out-Null

@@ -1918,7 +1918,6 @@ fn can_inspect_subject(actors: Option<&Vec<Value>>, instance: Option<i64>) -> bo
 
 fn inspect_live(db: &Path, event_id: i64, instance: Option<i64>) -> Result<(), String> {
     use find_stutter_core::service_data::{send_data_request, DataRequest};
-    // 普通权限界面不得直接写受保护数据库：现场深查交由后台服务校验进程身份后代写
     let req = DataRequest::InspectLive {
         event_id,
         instance_id: instance,

@@ -1,10 +1,7 @@
-// 升级与启动后的真实状态校验：SCM 注册路径、运行进程身份、创建时间与本实例心跳，不再只看 status 退出码或旧心跳。
 use std::path::Path;
 
 pub const SERVICE_NAME: &str = "FindStutter";
-// 心跳 timestamp 与进程创建时间的允许偏差（毫秒），覆盖亚秒取整误差。
 const HEARTBEAT_CLOCK_TOLERANCE_MS: i64 = 500;
-// 1601-01-01 到 1970-01-01 的 100ns FILETIME tick 数。
 #[cfg(windows)]
 const FILETIME_UNIX_EPOCH_OFFSET_TICKS: u64 = 116_444_736_000_000_000;
 
@@ -88,7 +85,6 @@ pub fn launch_matches(line: &str, expected_exe: &Path, _db_path: &Path) -> bool 
         && crate::security::paths_eq_ci(Path::new(&args[0]), expected_exe)
 }
 
-// 打开并检查服务数据库完整性及心跳表是否真实有数据（替代原 migration::verify_service_database，不含任何迁移）。
 pub fn verify_service_database(db_path: &Path) -> anyhow::Result<()> {
     let conn = rusqlite::Connection::open_with_flags(
         db_path,
@@ -504,7 +500,6 @@ mod tests {
             .unwrap().to_rfc3339();
         assert!(heartbeat_matches_instance(4242, "inst-a", 2, &ts, 4242, base_ms, base_ms + 10));
         assert!(heartbeat_matches_instance(4242, "inst-a", 3, &ts, 4242, base_ms, base_ms + 10));
-        // 旧 PID、空 instance_id、startup_seq=0/1、早于进程创建的旧心跳均拒绝。
         assert!(!heartbeat_matches_instance(41, "inst-a", 2, &ts, 4242, base_ms, base_ms + 10));
         assert!(!heartbeat_matches_instance(4242, "", 2, &ts, 4242, base_ms, base_ms + 10));
         assert!(!heartbeat_matches_instance(4242, "inst-a", 1, &ts, 4242, base_ms, base_ms + 10));

@@ -10,14 +10,12 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::process_list::ProcessRow;
 
-/// 被拆出的独立应用的启动来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginInfo {
     pub launcher_pid: u32,
     pub launcher_name: String,
 }
 
-/// 用户对某条「启动者 → 被启动者」关系的手动纠偏。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationMode {
     KeepMerged,
@@ -52,18 +50,14 @@ pub struct SplitSettings {
     pub launcher_roles: BTreeSet<String>,
 }
 
-/// 一次分组判定的结果。
 #[derive(Debug, Clone, Default)]
 pub struct SplitOutcome {
-    /// 每个进程归属的顶级组根 PID。
     pub owner_of: HashMap<u32, u32>,
-    /// 被拆出的独立应用根 PID → 启动来源。
     pub origins: HashMap<u32, OriginInfo>,
     /// 手动规则或同 EXE 父子被拆出的根；后续合并不得再吞并它们（C8/C10）。
     pub independent_roots: HashSet<u32>,
 }
 
-/// 落盘用的镜像结构：字符串化便于向后兼容。
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct PersistedSettings {
@@ -89,7 +83,6 @@ impl SplitSettings {
         Self::from_json(raw.as_deref())
     }
 
-    /// 从 JSON 文本解析；读不到或格式坏掉都退回默认。
     pub fn from_json(raw: Option<&str>) -> Self {
         let Some(raw) = raw else {
             return Self::default();
@@ -126,7 +119,6 @@ impl SplitSettings {
         serde_json::to_string_pretty(&p).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// 原子写：先写临时文件再 rename，避免半截文件。
     pub fn save(&self) -> bool {
         Self::write_to(&state_file_path(), &self.to_json())
     }
@@ -186,7 +178,6 @@ impl SplitSettings {
         self.launcher_roles.contains(&exe_lower.to_ascii_lowercase())
     }
 
-    /// 观察一次进程快照：父进程已消失而它上次拉起的子进程仍在 → 记为「父亡子存」铁证。
     pub fn observe_survival(&mut self, rows: &[ProcessRow]) {
         let mut st = learn_state();
         let changed = observe_survival_into(&mut st, rows);
@@ -208,23 +199,17 @@ impl SplitSettings {
     }
 }
 
-/// 一次观察里学到的内容（纯数据，便于测试注入）。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LearnedFacts {
     pub survived: Vec<(String, String)>,
     pub launcher_roles: Vec<String>,
 }
 
-/// 自学习用的进程内状态。
 #[derive(Debug, Default)]
 pub struct LearnState {
-    /// 上次观察到的 (父 PID → 父 exe)，含父进程创建时间防 PID 复用。
     parent_seen: HashMap<u32, (String, Option<u64>)>,
-    /// 上次观察到的 (子 PID → (父 PID, 子 exe))。
     child_seen: HashMap<u32, (u32, String)>,
-    /// 已经记过「父消失」事件的 PID，防抖。
     parent_gone_reported: HashSet<u32>,
-    /// 某 exe 拉起过的独立应用产品身份集合。
     launched_identities: HashMap<String, BTreeSet<String>>,
 }
 
@@ -241,12 +226,10 @@ fn learn_state() -> std::sync::MutexGuard<'static, LearnState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// 纯逻辑：把一次快照喂进学习状态，返回新学到的铁证。
 pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> LearnedFacts {
     let mut out = LearnedFacts::default();
     let alive: HashMap<u32, &ProcessRow> = rows.iter().map(|r| (r.pid, r)).collect();
 
-    // 上一轮里记录过的父进程，这一轮已经不在 rows 里了
     let gone: Vec<(u32, String, Option<u64>)> = state
         .parent_seen
         .iter()
@@ -256,7 +239,7 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
 
     for (parent_pid, parent_exe, parent_created) in gone {
         if !state.parent_gone_reported.insert(parent_pid) {
-            continue; // 防抖：同一个父进程消失只记一次
+            continue;
         }
         for (child_pid, (child_parent, child_exe)) in &state.child_seen {
             if *child_parent != parent_pid {
@@ -265,7 +248,6 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
             let Some(child_row) = alive.get(child_pid) else {
                 continue;
             };
-            // PID 复用保护：父进程身份没变才认
             if parent_created.is_some() && child_row.created_at.is_some()
                 && child_row.created_at < parent_created
             {
@@ -277,7 +259,6 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
             if is_system_entry(&parent_exe) {
                 continue;
             }
-            // 同名父子进程随父进程退出是常规生命周期，不能据此拆成独立应用。
             if child_exe.as_str() == parent_exe.as_str() {
                 continue;
             }
@@ -285,7 +266,6 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
         }
     }
 
-    // 刷新本轮快照
     let mut next_parents: HashMap<u32, (String, Option<u64>)> = HashMap::new();
     let mut next_children: HashMap<u32, (u32, String)> = HashMap::new();
     for r in rows {
@@ -297,7 +277,6 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
     }
     state.parent_seen = next_parents;
     state.child_seen = next_children;
-    // PID 复用：消失过的 PID 又活回来了，就允许它下次消失时再记一次
     state.parent_gone_reported.retain(|pid| !alive.contains_key(pid));
     if state.parent_gone_reported.len() > 4096 {
         state.parent_gone_reported.clear();
@@ -305,7 +284,6 @@ pub fn observe_survival_into(state: &mut LearnState, rows: &[ProcessRow]) -> Lea
     out
 }
 
-/// 纯逻辑：统计「某 exe 拉起过几个不同产品身份的独立应用」，够 2 个即视为启动器。
 pub fn observe_launcher_roles_into(
     state: &mut LearnState,
     rows: &[ProcessRow],
@@ -343,7 +321,6 @@ pub fn observe_launcher_roles_into(
     learned
 }
 
-/// 产品身份：安装根目录 + 产品家族（版本信息里的 ProductName / CompanyName）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProductIdentity {
     pub install_root: Option<String>,
@@ -370,12 +347,10 @@ impl ProductIdentity {
     }
 }
 
-/// a 是否等于 b 或落在 b 的子目录里。
 fn path_is_within(a: &str, b: &str) -> bool {
     a == b || (a.starts_with(b) && a.as_bytes().get(b.len()) == Some(&b'\\'))
 }
 
-/// 两个身份是否属于同一软件：Some(true)=同一软件，Some(false)=不同软件，None=判不出来。
 pub fn same_identity(a: Option<&ProductIdentity>, b: Option<&ProductIdentity>) -> Option<bool> {
     let (a, b) = (a?, b?);
     if a.same_root(b) || a.same_family(b) {
@@ -385,7 +360,6 @@ pub fn same_identity(a: Option<&ProductIdentity>, b: Option<&ProductIdentity>) -
     }
 }
 
-/// 归一化产品名/公司名：小写、只留字母数字、去掉公司后缀。
 pub fn normalize_label(raw: &str) -> String {
     let mut out: String = raw
         .to_ascii_lowercase()
@@ -401,7 +375,6 @@ pub fn normalize_label(raw: &str) -> String {
     out
 }
 
-/// 通用目录：本身不代表某个软件，继续往上找。
 const GENERIC_DIRS: &[&str] = &[
     "program files",
     "program files (x86)",
@@ -442,7 +415,6 @@ const GENERIC_DIRS: &[&str] = &[
     "all users",
 ];
 
-/// 运行时/系统目录：路径里出现这些就认不出软件身份。
 const RUNTIME_DIRS: &[&str] = &[
     "node_modules",
     "temp",
@@ -454,14 +426,13 @@ const RUNTIME_DIRS: &[&str] = &[
     "windowsapps",
 ];
 
-/// 安装根目录：exe 所在目录向上找到第一层「不是通用运行时/系统目录」的目录。
 pub fn install_root_of(exe_path: &str) -> Option<String> {
     let lower = exe_path.to_ascii_lowercase().replace('/', "\\");
     let mut parts: Vec<&str> = lower.split('\\').collect();
     if parts.len() < 2 {
         return None;
     }
-    parts.pop(); // exe 文件名
+    parts.pop();
     let drive = parts.remove(0);
     if parts.iter().any(|p| RUNTIME_DIRS.contains(p)) {
         return None;
@@ -474,7 +445,6 @@ pub fn install_root_of(exe_path: &str) -> Option<String> {
     None
 }
 
-/// PE 子系统：GUI 视为独立桌面图形软件，CUI 视为命令行/后台工具。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Subsystem {
     Gui,
@@ -483,22 +453,15 @@ pub enum Subsystem {
     Unknown,
 }
 
-/// 进程在判定里用到的身份/形态/作业对象答案；测试可整体注入，不碰本机进程。
 pub struct ProbeContext {
-    /// key 为 row_key(row)：注入的软件身份。
     pub identities: HashMap<String, ProductIdentity>,
-    /// key 为 row_key(row)：注入的 PE 子系统。
     pub subsystems: HashMap<String, Subsystem>,
-    /// key 为子进程 PID：注入的「父亡子灭」强绑定结论。
     pub job_bound: HashMap<u32, bool>,
-    /// 有可见窗口的 PID。
     pub window_pids: HashSet<u32>,
-    /// 是否允许回落到真实系统探测（测试里关掉）。
     pub allow_system: bool,
     job_snapshot: OnceLock<Option<JobSnapshot>>,
 }
 
-/// 进程身份/形态缓存的键：优先完整路径，其次 exe 名。
 pub fn row_key(row: &ProcessRow) -> String {
     match row.exe_path.as_deref() {
         Some(p) if !p.is_empty() => p.to_ascii_lowercase(),
@@ -507,7 +470,6 @@ pub fn row_key(row: &ProcessRow) -> String {
 }
 
 impl ProbeContext {
-    /// 全注入上下文：所有系统探测都关掉。
     pub fn injected() -> Self {
         Self {
             identities: HashMap::new(),
@@ -519,7 +481,6 @@ impl ProbeContext {
         }
     }
 
-    /// 生产上下文：注入表为空，缺失项回落到真实系统探测。
     pub fn from_rows(
         rows: &[ProcessRow],
         windows: &HashMap<u32, Vec<crate::window::AppWindowInfo>>,
@@ -567,7 +528,6 @@ impl ProbeContext {
         self.window_pids.contains(&pid)
     }
 
-    /// 子进程是否被父进程用作业对象「父亡子灭」强绑定；检测失败一律 false（不拆）。
     pub fn is_job_bound(&self, child: &ProcessRow, parent: &ProcessRow) -> bool {
         if let Some(v) = self.job_bound.get(&child.pid) {
             return *v;
@@ -631,7 +591,6 @@ fn cached_subsystem(path: &str) -> Subsystem {
     v
 }
 
-/// 版本信息里我们关心的三个字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VersionInfo {
     pub product: String,
@@ -646,7 +605,6 @@ fn system_exe_path(row: &ProcessRow) -> Option<String> {
     }
 }
 
-/// 学习用的产品身份键：安装根目录优先，其次产品名。
 fn product_identity(row: &ProcessRow, ctx: &ProbeContext) -> Option<String> {
     let id = ctx.identity_of(row)?;
     id.install_root
@@ -654,7 +612,6 @@ fn product_identity(row: &ProcessRow, ctx: &ProbeContext) -> Option<String> {
         .or_else(|| (!id.product.is_empty()).then(|| id.product.clone()))
 }
 
-/// 是否具备独立桌面软件形态（PE 头为准；读不出 PE 头时用可见窗口兜底）。
 fn looks_independent(row: &ProcessRow, ctx: &ProbeContext) -> bool {
     match ctx.subsystem_of(row) {
         Subsystem::Gui => true,
@@ -663,14 +620,12 @@ fn looks_independent(row: &ProcessRow, ctx: &ProbeContext) -> bool {
     }
 }
 
-/// 父子之间该不该断开。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Link {
     Merge,
     Split,
 }
 
-/// 五级判定链。
 fn link_decision(
     child: &ProcessRow,
     parent: &ProcessRow,
@@ -690,23 +645,17 @@ fn link_decision(
         None => {}
     }
 
-    // (2) 自学习铁证：父退出子仍活
     if child_exe != parent_exe && settings.has_survived(&parent_exe, &child_exe) {
         return (Link::Split, false);
     }
 
-    // (4) 寄生/内嵌组件始终跟随宿主
     if is_parasitic_component(&child_exe) {
         return (Link::Merge, false);
     }
 
-    // (5) 启动者角色：系统入口与自学习启动器都不吞并所启动的应用
     let launcher_like = is_system_entry(&parent_exe) || settings.is_learned_launcher(&parent_exe);
 
-    // (5) 软件身份 + 程序形态
     let auto_split = if launcher_like {
-        // 自学习启动器拉起同 EXE 子进程时，属于应用自身多进程树（Electron/Chromium 等）；
-        // 系统入口下的同名子进程（如命令行嵌套）仍保持独立会话。
         child_exe != parent_exe || is_system_entry(&parent_exe)
     } else if child_exe == parent_exe {
         false
@@ -728,7 +677,6 @@ fn link_decision(
     (Link::Split, child_exe == parent_exe)
 }
 
-/// 现有分组边界（与 process_list 的名单一致，主代理保留作兜底）。
 fn is_group_boundary(name_lower: &str) -> bool {
     matches!(
         name_lower,
@@ -762,7 +710,6 @@ fn is_group_boundary(name_lower: &str) -> bool {
     )
 }
 
-/// 按五级判定规则计算每个进程的归属组根。
 pub fn resolve_ownership(
     rows: &[ProcessRow],
     windows: &HashMap<u32, Vec<crate::window::AppWindowInfo>>,
@@ -772,7 +719,6 @@ pub fn resolve_ownership(
     resolve_ownership_with(rows, &ctx, settings)
 }
 
-/// 可注入探测上下文的判定入口（测试用，不碰本机进程）。
 pub fn resolve_ownership_with(
     rows: &[ProcessRow],
     ctx: &ProbeContext,
@@ -796,14 +742,13 @@ pub fn resolve_ownership_with(
                 break;
             }
             if !visited.insert(p) {
-                break; // parent_pid 成环
+                break;
             }
             let Some(parent_row) = by_pid.get(&p) else {
                 break;
             };
             let cur_lower = cur_row.name.to_ascii_lowercase();
             if is_group_boundary(&cur_lower) {
-                // 边界进程只沿同名父进程向上合并（现有行为）
                 if parent_row.name.eq_ignore_ascii_case(&cur_row.name)
                     && cur_lower != "svchost.exe"
                 {
@@ -843,7 +788,6 @@ fn record_origin(outcome: &mut SplitOutcome, root: u32, launcher_pid: u32, launc
     });
 }
 
-/// 内嵌/寄生组件（网页内核、崩溃上报、打印预览代理等），固定跟随宿主。
 pub fn is_parasitic_component(exe_lower: &str) -> bool {
     let name = exe_lower.to_ascii_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
@@ -851,13 +795,11 @@ pub fn is_parasitic_component(exe_lower: &str) -> bool {
 }
 
 const PARASITIC_MARKERS: &[&str] = &[
-    // 网页内嵌内核
     "webview2",
     "webview",
     "cefsubproc",
     "libcef",
     "cefsharp",
-    // 崩溃上报
     "crashpad",
     "crashreport",
     "crashreporter",
@@ -865,11 +807,9 @@ const PARASITIC_MARKERS: &[&str] = &[
     "bugreport",
     "werfault",
     "wermgr",
-    // 打印/预览代理
     "prevhost",
     "printfilterpipeline",
     "splwow64",
-    // 输入法与输入法代理
     "imebroker",
     "inputmethod",
     "textservicesframework",
@@ -877,7 +817,6 @@ const PARASITIC_MARKERS: &[&str] = &[
     "qqime",
 ];
 
-/// 系统天然入口（桌面、开始菜单、终端外壳等），不吞并所启动的应用。
 pub fn is_system_entry(exe_lower: &str) -> bool {
     matches!(
         exe_lower,
@@ -918,7 +857,6 @@ pub fn is_system_entry(exe_lower: &str) -> bool {
     )
 }
 
-/// 系统里所有作业对象句柄（owner PID + 句柄值）。
 struct JobSnapshot {
     jobs: Vec<(u32, usize)>,
 }
@@ -988,7 +926,6 @@ fn probe_job_binding(snapshot: &OnceLock<Option<JobSnapshot>>, child_pid: u32, p
                 }
                 let mut contains = BOOL(0);
                 if IsProcessInJob(child, Some(dup), &mut contains).is_ok() && contains.as_bool() {
-                    // 父进程也在同一作业里 → 父施加的强绑定；父不在其中 → 祖先/系统兼容作业
                     let parent_in = match parent {
                         Some(ph) => {
                             let mut b = BOOL(0);
@@ -1034,7 +971,6 @@ fn job_kill_on_close(job: windows::Win32::Foundation::HANDLE) -> bool {
     ok.is_ok() && info.LimitFlags.0 & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0 != 0
 }
 
-/// Job 对象类型索引（各系统版本不同，运行时从类型表里查）。
 #[cfg(windows)]
 fn job_type_index() -> Option<u16> {
     static CACHE: OnceLock<Option<u16>> = OnceLock::new();
@@ -1231,7 +1167,6 @@ fn file_version_info(_path: &str) -> Option<VersionInfo> {
     None
 }
 
-/// 读 DOS 头 + NT 头拿 PE 子系统；读不出就 Unknown（往不拆方向退）。
 #[cfg(windows)]
 fn pe_subsystem(path: &str) -> Option<Subsystem> {
     use std::os::windows::ffi::OsStrExt;
@@ -1241,15 +1176,14 @@ fn pe_subsystem(path: &str) -> Option<Subsystem> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // CreateFileW / ReadFile 在 windows 0.101 里被 feature 门控，这里直接声明宽字符版本
     let file = unsafe {
         ntdll::CreateFileW(
             path_w.as_ptr(),
-            0x8000_0000, // GENERIC_READ
-            0x1 | 0x2 | 0x4, // FILE_SHARE_READ|WRITE|DELETE
+            0x8000_0000,
+            0x1 | 0x2 | 0x4,
             std::ptr::null_mut(),
-            3, // OPEN_EXISTING
-            0x80, // FILE_ATTRIBUTE_NORMAL
+            3,
+            0x80,
             std::ptr::null_mut(),
         )
     };
@@ -1325,7 +1259,6 @@ mod tests {
         }
     }
 
-    /// 全注入上下文：身份与子系统都按路径给死，不碰本机进程。
     fn ctx_with(idents: &[(&str, ProductIdentity)], subs: &[(&str, Subsystem)]) -> ProbeContext {
         let mut ctx = ProbeContext::injected();
         for (k, v) in idents {

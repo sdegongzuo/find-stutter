@@ -344,7 +344,6 @@ pub struct DriverOwner {
 }
 
 impl DriverOwner {
-    // Start=0 引导 / 1 系统 / 2 自动：由 Windows 自身加载，用户侧没有可关的软件入口
     pub fn is_boot_loaded(&self) -> bool {
         self.start <= 2
     }
@@ -573,7 +572,6 @@ pub fn build_diagnosis_report_with_owners(
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
-    // 1. 音频增强与 Windows 音频服务（支持弹窗内一键重启）
     let nahimic = rows
         .iter()
         .find(|r| r.name.to_ascii_lowercase().contains("nahimic"));
@@ -634,7 +632,6 @@ pub fn build_diagnosis_report_with_owners(
         });
     }
 
-    // 2. 扫描高句柄/高线程的普通应用或后台服务
     for r in rows {
         if is_system_kernel_process(r.pid, &r.name) {
             continue;
@@ -736,7 +733,6 @@ pub fn build_diagnosis_report_with_owners(
         }
     }
 
-    // 3. 归因内核池 Top 标签
     let mut cache_paged_sum = 0u64;
     let mut cache_nonpaged_sum = 0u64;
     let mut cache_tags: Vec<String> = Vec::new();
@@ -792,7 +788,6 @@ pub fn build_diagnosis_report_with_owners(
                 locate = find_live_process_name(rows, &cands);
                 if locate.is_none()
                     && let Some(display) = o.display.as_deref() {
-                        // 显示名可能是「火绒安全软件」这类中文名，按首段/空格切分后尝试匹配
                         let token = display
                             .split([' ', '（', '('])
                             .next()
@@ -888,7 +883,6 @@ pub fn build_diagnosis_report_with_owners(
     findings.truncate(8);
     let hidden_findings = total_findings.saturating_sub(findings.len());
 
-    // 4. 汇总整体结论（明确回答“能关软件/重启服务，还是只能重启电脑”）
     let pool_level = summary.map_or(0, |s| s.pool_level());
     let nonpaged_bytes = summary.map_or(0, |s| s.nonpaged);
     let sys_alert = sys_status.is_some_and(SystemHandleStatus::is_alert);

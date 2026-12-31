@@ -17,13 +17,10 @@ pub use find_stutter_core::compare::{
     MIN_WINDOW_SECS, SAMPLE_INTERVAL_MS,
 };
 
-/// 浮窗的数据来源：由「进程详情」按当前分组结果实现。
 pub trait CompareSource: Send + Sync {
-    /// 返回每个对比对象当前的指标（已退出的对象 `alive=false`）。
     fn sample(&self, keys: &[String]) -> Vec<CompareSample>;
 }
 
-/// 一条曲线的绘图数据：横轴为「距今秒数」（负数），纵轴为指标值。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartSeries {
     pub key: String,
@@ -33,15 +30,15 @@ pub struct ChartSeries {
 }
 
 const SERIES_COLORS: [[u8; 3]; 6] = [
-    [0x16, 0x68, 0xdc], // A: 蓝
-    [0xe8, 0x9a, 0x2e], // B: 橙
-    [0x16, 0xa3, 0x4a], // C: 绿
-    [0xc4, 0x4c, 0x4c], // D: 红
-    [0x08, 0x91, 0xb2], // E: 青
-    [0xdb, 0x27, 0x77], // F: 粉
+    [0x16, 0x68, 0xdc],
+    [0xe8, 0x9a, 0x2e],
+    [0x16, 0xa3, 0x4a],
+    [0xc4, 0x4c, 0x4c],
+    [0x08, 0x91, 0xb2],
+    [0xdb, 0x27, 0x77],
 ];
 
-const TOTAL_LINE_COLOR: [u8; 3] = [0x6d, 0x28, 0xd9]; // 总和合线：紫
+const TOTAL_LINE_COLOR: [u8; 3] = [0x6d, 0x28, 0xd9];
 
 pub fn group_color_rgb(index: usize) -> [u8; 3] {
     SERIES_COLORS[index % SERIES_COLORS.len()]
@@ -52,7 +49,6 @@ pub fn group_color_slint(index: usize) -> slint::Color {
     slint::Color::from_rgb_u8(r, g, b)
 }
 
-/// 总和模式下把各分组参考线调淡，突出粗紫合线。
 fn fade_color(rgb: [u8; 3]) -> [u8; 3] {
     let blend = |c: u8| -> u8 { ((c as u16 * 52 + 255 * 48) / 100) as u8 };
     [blend(rgb[0]), blend(rgb[1]), blend(rgb[2])]
@@ -160,7 +156,6 @@ pub struct FrameTablePayload {
     pub memory_chart_title: String,
 }
 
-/// 纯函数：从共享引擎产出的 `CompareSessionSnapshot` 构造 UI 表格载荷（保证 UI 与 CLI 逐字段同源）。
 pub fn frame_payload_from_snapshot(snap: &CompareSessionSnapshot) -> FrameTablePayload {
     let win = window_label(snap.window_secs);
     let show_total = snap.view_mode == CompareViewMode::Total;
@@ -696,7 +691,6 @@ fn apply_frame(ui: &crate::CompareWindow, frame: Frame) {
     sync_compare_window_height(ui);
 }
 
-/// 紧凑、浅色、默认置顶的独立对比浮窗。
 pub struct CompareFloatWindow {
     ui: crate::CompareWindow,
     shared: Arc<Shared>,
@@ -894,7 +888,6 @@ impl CompareFloatWindow {
             });
         }
 
-        // 采样与绘图都在后台线程，UI 线程只收结果
         {
             let shared_worker = shared.clone();
             let weak = ui.as_weak();
@@ -970,7 +963,6 @@ impl CompareFloatWindow {
                             }
                         }
 
-                        // 等到下一次采样或被 epoch 变化唤醒（如点击切换差值/总和）
                         if !shared_worker.closed.load(Ordering::Acquire) {
                             if shared_worker.epoch.load(Ordering::Acquire) != last_epoch {
                                 continue;
@@ -992,7 +984,6 @@ impl CompareFloatWindow {
             }
         }
 
-        // 自带 Timer：窗口独立存活，置顶状态不被其他窗口抢走
         {
             let weak = ui.as_weak();
             let shared_tick = shared.clone();
@@ -1051,7 +1042,6 @@ impl CompareFloatWindow {
         self.ui.window()
     }
 
-    /// 对比条内容或分组变化时同步浮窗。
     pub fn set_selection(&self, selection: CompareSelection) {
         if self.shared.closed.load(Ordering::Relaxed) {
             return;
@@ -1155,7 +1145,7 @@ mod tests {
                 "A",
                 vec![
                     target_app("g:chrome", "Chrome"),
-                    target_proc(101, "chrome.exe", "Chrome"), // 同组重叠，应被去重
+                    target_proc(101, "chrome.exe", "Chrome"),
                 ],
             ),
             CompareGroup::new(
@@ -1167,7 +1157,6 @@ mod tests {
             ),
         ]);
 
-        // t=0: A=60% / 300MiB, B=20% / 100MiB -> sum=80% / 400MiB, diff=+40% / +200MiB
         engine.push(
             0,
             &[
@@ -1214,7 +1203,6 @@ mod tests {
             ],
         );
 
-        // t=1000: A=10% / 300MiB, B=50% / 150MiB (node 退出但累计网络保留) -> sum=60% / 450MiB, diff=-40% / +150MiB
         engine.push(
             1_000,
             &[
@@ -1256,7 +1244,6 @@ mod tests {
         let ui_total = frame_payload_from_snapshot(&snap_total);
         assert!(ui_total.show_total);
         assert_eq!(ui_total.summary_label, "总和 A+B");
-        // 实时总和：10% + 50% = 60.0%；累计网络：11 MiB + (6 MiB + 退出前 3 MiB) = 20 MiB
         assert_eq!(ui_total.summary_values[0], "60.0%");
         assert_eq!(
             ui_total.summary_values[4],
@@ -1266,7 +1253,6 @@ mod tests {
             snap_total.total.as_ref().unwrap().current.net_total,
             20 * mib
         );
-        // 错峰总和均值 70.0%，同时峰值 80.0%（< 60% + 50% = 110%）
         assert_eq!(ui_total.summary_stats[0], ("70.0%".into(), "80.0%".into()));
         assert!(ui_total.dedup_hint.contains("去重 1 项"));
         assert!(ui_total.cpu_chart_title.contains("总和与分组"));
@@ -1276,7 +1262,6 @@ mod tests {
         assert!(!ui_diff.show_total);
         assert_eq!(ui_diff.summary_label, "差值 A−B");
         assert_eq!(ui_diff.summary_values[0], "-40.0%");
-        // 差值均值 (+40 + -40)/2 = 0 (持平)，最大绝对差 +40.0%
         assert_eq!(ui_diff.summary_stats[0], ("持平".into(), "+40.0%".into()));
     }
 
@@ -1369,7 +1354,6 @@ mod tests {
             }
         };
 
-        // 场景 1 & 2: 2 组多对多（含同组父子去重 + 成员中途退出 + 错峰峰值）
         let mut engine = CompareEngine::with_window(60);
         engine.set_groups(vec![
             CompareGroup::new(
@@ -1428,7 +1412,6 @@ mod tests {
         apply_frame(&ui, frame_total);
         save_png("compare_2g_total.png");
 
-        // 场景 3: 3 组（A、B、C）多组紧凑纵排 + 总和模式
         let mut engine3 = CompareEngine::with_window(60);
         engine3.set_groups(vec![
             CompareGroup::new("A", vec![target_app("g:chrome", "Chrome"), target_app("g:edge", "Edge")]),

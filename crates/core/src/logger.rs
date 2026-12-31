@@ -29,8 +29,6 @@ pub struct Logger {
 
 pub const PROCESS_NET_RETENTION_SECS: i64 = 180;
 
-// 固定库 schema 版本上限（PRAGMA user_version）：1 表示含 instance_id/startup_seq 心跳列的结构。
-// 纯增量的新表不提升该版本；更高 user_version 的库拒绝被本版本打开或升级覆盖。
 pub const SCHEMA_VERSION: i64 = 1;
 
 
@@ -323,8 +321,6 @@ fn add_column_if_missing(
 
 impl Logger {
     pub fn new(config: &StorageConfig) -> anyhow::Result<Self> {
-        // 受保护数据库统一使用回滚日志模式（DELETE），普通用户只读连接无需写 -shm 即可读取；
-        // SQLITE_OPEN_NOFOLLOW 阻止打开时跟随符号链接/重解析点。
         let mut conn = Connection::open_with_flags(
             &config.db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -345,7 +341,6 @@ impl Logger {
             current_user_version <= SCHEMA_VERSION,
             "数据库 schema 版本 user_version={current_user_version} 高于本程序支持的 {SCHEMA_VERSION}，拒绝打开以避免不兼容写入"
         );
-        // schema 建表/补列在同一事务内提交；不重置已有数据。
         let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS samples (
@@ -604,7 +599,6 @@ impl Logger {
         Ok(())
     }
 
-    /// 返回当前尚未刷入 SQLite 的本地当日累计网卡字节数 (ymd, sent, recv)，供共享内存实时叠加。
     pub fn unflushed_today_traffic(&self) -> (i32, u64, u64) {
         let today = Local::now().date_naive();
         let ymd = today.year() * 10_000 + (today.month() as i32) * 100 + (today.day() as i32);
@@ -1168,7 +1162,6 @@ impl Logger {
         Ok(())
     }
 
-    // 立即写入属于指定服务实例的心跳并更新进程内实例上下文（启动 seq=1、首轮真实采集后 seq=2）。
     pub fn write_instance_heartbeat(
         &mut self,
         instance_id: &str,
@@ -1733,7 +1726,6 @@ mod daily_traffic_aggregate_tests {
         Logger::new(&config).unwrap()
     }
 
-    /// Both paths must agree for every since value, including ones landing inside a local day.
     fn assert_same_as_scan(logger: &Logger) {
         let since_values = [
             "2026-12-01T00:00:00",
@@ -1783,10 +1775,8 @@ mod daily_traffic_aggregate_tests {
     fn c2_daily_aggregate_matches_raw_scan_after_writes_and_mutations() {
         let mut logger = memory_logger();
         assert!(traffic_day_agg_ready(&logger.conn));
-        // Empty database first.
         assert_same_as_scan(&logger);
 
-        // Full-precision RFC3339 rows through the real flush path (35-char UTC timestamps).
         let sample = |ts: &str, sent: u64, recv: u64| Sample {
             timestamp: DateTime::parse_from_rfc3339(ts).unwrap().with_timezone(&Utc),
             net_sent_delta_bytes: sent,
@@ -1794,14 +1784,12 @@ mod daily_traffic_aggregate_tests {
             ..Default::default()
         };
         logger.write_sample(sample("2026-12-04T12:10:00+00:00", 10, 20)).unwrap();
-        logger.write_sample(sample("2026-12-04T20:00:00+00:00", 30, 40)).unwrap(); // local 12-05 04:00
+        logger.write_sample(sample("2026-12-04T20:00:00+00:00", 30, 40)).unwrap();
         logger.flush().unwrap();
-        // 19-char minute rows with no byte columns -> estimated, bps*60.
         logger.conn.execute_batch(
             "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES ('2026-12-05T03:10:00', 5, 7),
                                                                                ('2026-12-05T03:11:00', 11, 13);",
         ).unwrap();
-        // Minute rows that already carry recorded byte deltas; non-empty bytes with 19 chars are not estimated.
         logger.conn.execute_batch(
             "INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps, net_sent_bytes, net_recv_bytes)
              VALUES ('2026-12-06T01:00:00', 999, 999, 7, 8), ('2026-12-06T01:01:00', 999, 999, 0, 0);
@@ -1811,7 +1799,6 @@ mod daily_traffic_aggregate_tests {
         assert_agg_matches_raw(&logger);
         assert_same_as_scan(&logger);
 
-        // UPDATE moving a row to another local day and changing its bytes.
         logger.conn.execute_batch(
             "UPDATE samples SET timestamp = '2026-12-07T01:00:00+00:00', net_sent_bytes = 100, net_recv_bytes = 200
              WHERE timestamp = '2026-12-04T12:10:00+00:00';",
@@ -1819,12 +1806,10 @@ mod daily_traffic_aggregate_tests {
         assert_agg_matches_raw(&logger);
         assert_same_as_scan(&logger);
 
-        // UPDATE that only touches unrelated columns must keep totals intact.
         logger.conn.execute_batch("UPDATE samples SET cpu_usage = 42.5;").unwrap();
         assert_agg_matches_raw(&logger);
         assert_same_as_scan(&logger);
 
-        // DELETE one whole day and a partial day.
         logger.conn.execute_batch("DELETE FROM samples WHERE timestamp LIKE '2026-12-06T01:%';").unwrap();
         assert_agg_matches_raw(&logger);
         assert_same_as_scan(&logger);
@@ -1844,7 +1829,6 @@ mod daily_traffic_aggregate_tests {
     #[test]
     fn c2_daily_aggregate_downsamples_like_real_retention_flow() {
         let mut logger = memory_logger();
-        // Two full-precision rows inside one minute become one minute row; totals must stay identical.
         for ts in ["2026-12-04T12:10:10+00:00", "2026-12-04T12:10:55+00:00"] {
             logger
                 .write_sample(Sample {
@@ -1872,7 +1856,6 @@ mod daily_traffic_aggregate_tests {
         let after = daily_network_traffic_detail(&logger.conn, "2026-12-01T00:00:00").unwrap();
         assert_eq!(after, before, "降采样前后历史流量口径不变");
 
-        // Retention deletes old rows; aggregate rows left empty must disappear from results.
         logger.conn.execute("DELETE FROM samples WHERE timestamp < '2026-12-05T00:00:00'", []).unwrap();
         assert_agg_matches_raw(&logger);
         assert_same_as_scan(&logger);
@@ -1901,7 +1884,6 @@ mod daily_traffic_aggregate_tests {
         assert_same_as_scan(&logger);
         let total: i64 = logger.conn.query_row("SELECT SUM(n) FROM traffic_day_agg", [], |row| row.get(0)).unwrap();
         assert_eq!(total, 3, "旧库历史行必须回填进汇总");
-        // Triggers created on the legacy database keep maintaining it for any writer.
         logger
             .conn
             .execute("INSERT INTO samples (timestamp, net_sent_bps, net_recv_bps) VALUES ('2026-12-06T12:10:00+00:00', 1, 2)", [])
@@ -1909,7 +1891,6 @@ mod daily_traffic_aggregate_tests {
         assert_agg_matches_raw(&logger);
         drop(logger);
 
-        // Reopening must not double count.
         let logger = Logger::new(&config).unwrap();
         assert_agg_matches_raw(&logger);
         drop(logger);
@@ -2013,7 +1994,6 @@ mod heartbeat_tests {
             .query_row("SELECT startup_seq FROM service_heartbeat WHERE id = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(seq, 2);
-        // 常规 touch_heartbeat 不得把已推进的 startup_seq 回退。
         logger.last_heartbeat = None;
         logger.touch_heartbeat().unwrap();
         let seq: i64 = logger
@@ -2262,7 +2242,6 @@ fn daily_network_traffic_detail_aggregated(
     let est_expr = row_estimated(has_bytes);
 
     let mut by_date: Vec<DailyTrafficDetail> = Vec::new();
-    // since 当天从 since 时刻起算，仍按原口径直接扫描当天的原始样本。
     if let Some((day_start, day_end)) = local_day_bounds(since_day) {
         let start = day_start
             .format("%Y-%m-%dT%H:%M:%S")
@@ -2295,7 +2274,6 @@ fn daily_network_traffic_detail_aggregated(
         }
     }
 
-    // 之后每个完整本地日直接读汇总；汇总随样本增删改同步维护，不保留额外内存缓存。
     let next_day = (since_day + ChronoDuration::days(1))
         .format("%Y-%m-%d")
         .to_string();
@@ -2465,7 +2443,6 @@ mod since_boot_persistence_tests {
             )
             .unwrap();
         assert_eq!(stored, Some(58));
-        // 受保护数据库使用回滚日志模式（DELETE），普通用户只读连接无需写 -shm 即可读取。
         let mode: String = logger
             .conn
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))

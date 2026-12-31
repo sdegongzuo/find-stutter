@@ -31,16 +31,11 @@ pub(crate) fn stage_rank(stage: &str) -> Option<usize> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecoveryPlan {
-    // 升级已验证成功且已写入 committed：绝不回滚 EXE/SCM，只清理已确认可信的备份目录。
     DiscardCommitted,
     PreserveDisabledBackup,
-    // 仅完成备份，未进入 replace_exe：服务 EXE 与 SCM 尚未改动，可直接丢弃残留备份。
     DiscardUnchanged,
-    // 已有旧服务且替换阶段已开始：停服后恢复备份 EXE 与旧 SCM 配置。
     RestorePrevious,
-    // 首次安装半途失败：删除本次创建的服务注册与复制的 EXE，保留固定库。
     RemoveFirstInstall,
-    // 标记损坏或缺少备份 EXE，不能盲目覆盖，必须明确报错。
     ManualIntervention(String),
 }
 
@@ -74,7 +69,6 @@ pub(crate) fn plan_leftover_recovery(
     RecoveryPlan::RestorePrevious
 }
 
-// 写/删除/改权限类位（与 core security 的禁用写位一致）。
 const WRITE_DELETE_FORBIDDEN_MASK: u32 = 0x4000_0000
     | 0x1000_0000
     | 0x0004_0000
@@ -104,26 +98,23 @@ fn is_sy_or_ba_sid(sid: &str) -> bool {
     matches!(sid, "S-1-5-18" | "S-1-5-32-544")
 }
 
-// 备份目录/备份文件严格策略：DACL 存在且受保护，仅含 SY/BA 的允许 ACE。
 fn acl_only_sy_ba_strict(acl: &AclSummary) -> bool {
     acl.dacl_present
         && acl.dacl_protected
         && acl.aces.iter().all(|ace| ace.ace_type == 0 && is_sy_or_ba_sid(&ace.sid))
 }
 
-// 专用数据目录策略：DACL 存在，且无任何不可信主体获得写入/删除/改 ACL 权限。
 fn acl_no_untrusted_write(acl: &AclSummary) -> bool {
     if !acl.dacl_present {
         return false;
     }
     acl.aces.iter().all(|ace| match ace.ace_type {
         0 => is_sy_or_ba_sid(&ace.sid) || (ace.mask & WRITE_DELETE_FORBIDDEN_MASK) == 0,
-        1 => true, // ACCESS_DENIED_ACE 不授予写权限
+        1 => true,
         _ => false,
     })
 }
 
-// SDDL 权限位解析（纯字符串逻辑，便于无管理员环境单测）：非 SY/BA 的允许 ACE 不得含写权限。
 #[cfg(test)]
 pub(crate) fn sddl_grants_unprivileged_write(sddl: &str) -> bool {
     for part in sddl.split('(').skip(1) {
@@ -143,7 +134,6 @@ pub(crate) fn sddl_grants_unprivileged_write(sddl: &str) -> bool {
         }
         if let Some(hex_part) = rights.strip_prefix("0X") {
             if let Ok(mask) = u32::from_str_radix(hex_part, 16) {
-                // GENERIC_ALL | GENERIC_WRITE | WRITE_DATA | APPEND_DATA | DELETE_CHILD | WRITE_ATTRIBUTES | DELETE | WRITE_DAC
                 let write_bits = 0x1000_0000u32 | 0x4000_0000 | 0x2 | 0x4 | 0x40 | 0x100 | 0x1_0000;
                 if mask & write_bits != 0 {
                     return true;
@@ -172,7 +162,6 @@ fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
     b.len() <= p.len() && p[..b.len()] == b[..]
 }
 
-// 目标 EXE 目录链不得在 USERPROFILE / TEMP / AppData 下（纯路径判断）。
 pub(crate) fn path_in_user_writable_location(
     path: &Path,
     userprofile: Option<&Path>,
@@ -187,7 +176,6 @@ pub(crate) fn path_in_user_writable_location(
     path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("appdata"))
 }
 
-// 从旧 SCM 启动参数中提取 --db 目标（纯函数）。
 pub(crate) fn extract_db_arg_from_args(args: &[String]) -> Option<String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -327,7 +315,6 @@ mod win {
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             let handle = created?;
             let wait = WaitForSingleObject(handle, INSTALL_MUTEX_TIMEOUT_MS);
-            // WAIT_OBJECT_0=0x0, WAIT_ABANDONED_0=0x80（上次持有者崩溃，互斥已释放且由本守卫接管）
             if wait.0 == 0x0 || wait.0 == 0x80 {
                 if wait.0 == 0x80 {
                     log::warn!("安装互斥体上次被异常退出持有者放弃，已接管并进入崩溃恢复流程");
@@ -422,7 +409,6 @@ mod win {
         let wpath = find_stutter_core::security::wide(&path.to_string_lossy());
         let res = unsafe { CreateDirectoryW(PCWSTR(wpath.as_ptr()), Some(&sa)) };
         if let Err(e) = res {
-            // 并发下可能已被创建；调用方随后必须做完整可信校验（重解析/owner/DACL），绝不盲信。
             if !find_stutter_core::security::path_exists_no_follow(path)? {
                 return Err(e.into());
             }
@@ -440,7 +426,7 @@ mod win {
         let h = unsafe {
             CreateFileW(
                 PCWSTR(wpath.as_ptr()),
-                0x80 | 0x0002_0000, // FILE_READ_ATTRIBUTES | READ_CONTROL
+                0x80 | 0x0002_0000,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
@@ -531,7 +517,6 @@ mod win {
         handle_acl_summary(h, path)
     }
 
-    // 备份子目录：非重解析目录、owner 为 SY/BA、DACL 受保护且仅允许 SY/BA（绝不在校验前改 ACL）。
     fn verify_backup_dir_trusted(path: &Path) -> anyhow::Result<()> {
         let h = open_no_follow_handle(path, true)?;
         let (owner, acl) = verify_handle_common(h.0, path, true)?;
@@ -540,7 +525,6 @@ mod win {
         Ok(())
     }
 
-    // 备份文件：普通文件、非重解析点、单硬链接、owner SY/BA、DACL 受保护且仅 SY/BA。
     fn verify_backup_file_trusted(path: &Path) -> anyhow::Result<()> {
         let h = open_no_follow_handle(path, false)?;
         let (owner, acl) = verify_handle_common(h.0, path, false)?;
@@ -549,7 +533,6 @@ mod win {
         Ok(())
     }
 
-    // 专用数据目录：非重解析目录、owner SY/BA、DACL 不含不可信主体写权限（可选要求 DACL 已受保护）。
     fn verify_data_dir_trusted(path: &Path, require_protected_dacl: bool) -> anyhow::Result<()> {
         let h = open_no_follow_handle(path, true)?;
         let (owner, acl) = verify_handle_common(h.0, path, true)?;
@@ -602,7 +585,7 @@ mod win {
             let h = unsafe {
                 CreateFileW(
                     PCWSTR(wtmp_create.as_ptr()),
-                    0x4000_0000, // GENERIC_WRITE
+                    0x4000_0000,
                     FILE_SHARE_READ,
                     Some(&sa),
                     CREATE_NEW,
@@ -808,7 +791,6 @@ mod win {
         Ok(())
     }
 
-    // 旧版本安全底线：EXE 目录受信且旧 SCM 数据库目标不会落到非受保护旧库。
     fn old_service_safe_to_restart(meta: &BackupMeta) -> anyhow::Result<PathBuf> {
         let fixed_db = find_stutter_core::security::default_db_path();
         let info = build_restored_service_info(meta)?;
@@ -826,7 +808,6 @@ mod win {
         Ok(old_exe)
     }
 
-    // 首装清理只允许删除固定服务副本路径，且必须是非重解析普通文件；绝不采用 meta.target_exe。
     fn cleanup_failed_first_install(manager: &ServiceManager) -> anyhow::Result<()> {
         use std::os::windows::fs::MetadataExt;
         let mut errs: Vec<String> = Vec::new();
@@ -847,7 +828,6 @@ mod win {
                 Err(e) => errs.push(format!("打开待清理服务失败: {e}")),
             }
         }
-        // 句柄已释放后轮询确认 SCM 注册确实消失
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if matches!(find_stutter_core::service_check::query_service_status(SERVICE_NAME), Ok(None)) {
@@ -883,7 +863,6 @@ mod win {
         backup_dir: &Path,
         target_db: &Path,
     ) -> anyhow::Result<()> {
-        // 回滚前再次校验备份目录与元数据文件可信性（不通过事后重刷 ACL 洗白）。
         verify_backup_dir_trusted(backup_dir)
             .map_err(|e| anyhow::anyhow!("回滚备份目录不可信，拒绝回滚 {}: {e:#}", backup_dir.display()))?;
         let meta_path = backup_dir.join("meta.json");
@@ -899,7 +878,6 @@ mod win {
         );
         let backup_exe = backup_exe_path(backup_dir);
 
-        // a) 停止服务并确认 SCM Stopped（超时不继续覆盖文件，句柄确认状态后才释放）。
         let existing_svc = open_service_opt(manager)?;
 
         if meta.had_existing_service {
@@ -1024,7 +1002,6 @@ mod win {
         }
         dirs.sort();
         for dir in dirs {
-            // 枚举到任何条目后，读取 meta/stage/备份 EXE 之前先验证目录与文件本身可信；失败保留现场并返回 Err。
             verify_backup_dir_trusted(&dir).map_err(|e| {
                 anyhow::anyhow!("遗留备份条目不是可信目录，已保留现场且未执行任何恢复/删除 {}: {e:#}", dir.display())
             })?;
@@ -1187,7 +1164,6 @@ mod win {
             ServiceManagerAccess::CREATE_SERVICE | ServiceManagerAccess::CONNECT,
         )?;
 
-        // 崩溃恢复：处理上次中断遗留的备份/阶段标记（内部同样先核验固定目录与备份可信性）。
         recover_leftover_backups(&manager)?;
 
         let target_db = find_stutter_core::security::default_db_path();
@@ -1223,7 +1199,6 @@ mod win {
         }
         let was_running = matches!(state, Some(ServiceState::Running));
 
-        // P1-2：先完整完成备份（受保护目录、旧 EXE 拷贝+哈希、meta.json 与 stage=backup 原子落盘并 fsync），再停服。
         let root = install_backup_root();
         if !find_stutter_core::security::path_exists_no_follow(&root)? {
             create_directory_protected(&root, PROTECTED_BACKUP_DIR_SDDL)?;
@@ -1284,7 +1259,6 @@ mod win {
             return Err(anyhow::anyhow!("创建服务升级备份失败（旧服务运行状态未改动，未替换 EXE/SCM）: {e:#}"));
         }
 
-        // 固定库目录准备同样在停服前完成；失败仅清理 stage=backup 备份并返回 Err，不影响运行中的旧服务。
         if let Err(e) = prepare_owner_and_db_dir(&target_db, owner_sid) {
             if let Err(re) = std::fs::remove_dir_all(&backup_dir) {
                 log::warn!("清理未使用备份目录失败 {}: {re}", backup_dir.display());
@@ -1327,7 +1301,6 @@ mod win {
                 None => owned_svc.as_ref().expect("owned_svc populated"),
             };
 
-            // debug 测试故障注入：replace/config 后故意触发可回滚失败（只影响 debug 构建）。
             if test_fail_hook("FIND_STUTTER_TEST_FAIL_AFTER_REPLACE") {
                 anyhow::bail!("测试注入故障：replace/config 完成后故意失败 (FIND_STUTTER_TEST_FAIL_AFTER_REPLACE=1)");
             }
@@ -1355,7 +1328,6 @@ mod win {
         drop(existing);
         match outcome {
             Ok(prev) => {
-                // 升级全部验证成功后，先落盘 committed 阶段标记并 fsync，再删除备份目录。
                 write_stage(&backup_dir, STAGE_COMMITTED).map_err(|e| {
                     anyhow::anyhow!(
                         "升级已验证成功，但写入 committed 阶段标记失败（未回滚已升级系统，备份保留在 {}）: {e:#}",
@@ -1453,7 +1425,6 @@ pub(crate) fn install_with(
     install_with_windows(launch_args, owner_sid)
 }
 
-/// 手动按备份目录执行回滚（同样走全局安装互斥锁与严格回滚顺序）。
 pub fn rollback_from_backup(backup_dir: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
@@ -1648,7 +1619,6 @@ mod tests {
         assert_eq!(plan_leftover_recovery(true, "verify", true), RecoveryPlan::RestorePrevious);
         assert_eq!(plan_leftover_recovery(false, "start", true), RecoveryPlan::RemoveFirstInstall);
         assert_eq!(plan_leftover_recovery(false, "backup", true), RecoveryPlan::DiscardUnchanged);
-        // committed：无论首装/升级、备份 EXE 是否还在，都只清理备份目录、绝不回滚。
         assert_eq!(plan_leftover_recovery(true, STAGE_COMMITTED, true), RecoveryPlan::DiscardCommitted);
         assert_eq!(plan_leftover_recovery(true, STAGE_COMMITTED, false), RecoveryPlan::DiscardCommitted);
         assert_eq!(plan_leftover_recovery(false, STAGE_COMMITTED, false), RecoveryPlan::DiscardCommitted);
@@ -1683,7 +1653,6 @@ mod tests {
         assert!(acl_only_sy_ba_strict(&strict_ok));
         assert!(acl_no_untrusted_write(&strict_ok));
 
-        // 严格模式拒绝只读 AU ACE，且无继承保护/含其他 ACE 类型也不通过。
         let mut read_only_au = strict_ok.clone();
         read_only_au.aces.push(AclAceSummary { ace_type: 0, mask: 0x20089, sid: "S-1-5-11".into() });
         assert!(!acl_only_sy_ba_strict(&read_only_au));
@@ -1699,7 +1668,6 @@ mod tests {
         assert!(!acl_only_sy_ba_strict(&inherit_ace));
         assert!(!acl_no_untrusted_write(&inherit_ace));
 
-        // 非受保护目录策略：非特权写/删/改 ACL 一律拒绝，Deny ACE 不误判。
         assert!(!acl_no_untrusted_write(&AclSummary {
             dacl_present: true,
             dacl_protected: true,
@@ -1727,7 +1695,6 @@ mod tests {
         assert!(sddl_grants_unprivileged_write("D:P(A;;GRGW;;;S-1-5-21-100)"));
         assert!(sddl_grants_unprivileged_write("D:P(A;OICI;M;;;BU)"));
         assert!(sddl_grants_unprivileged_write("D:P(A;;0x0002;;;AU)"));
-        // Deny ACE 不是允许写，不应误判
         assert!(!sddl_grants_unprivileged_write("D:P(D;;GA;;;BU)(A;;GR;;;AU)"));
     }
 

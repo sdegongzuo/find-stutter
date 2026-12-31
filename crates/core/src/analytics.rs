@@ -2410,13 +2410,11 @@ pub fn export_real_events_csv(
     export_real_events_csv_with_redaction(conn, range, path, false)
 }
 
-/// 导出脱敏：打码文本中的 Windows 路径与「无响应 …（窗口标题）」里的窗口标题
 pub fn redact_export_text(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        // 「无响应」后的括号内是窗口标题，保留原因只打码标题
         if chars[i] == '无' && i + 2 < chars.len() && chars[i + 1] == '响' && chars[i + 2] == '应' {
             out.push('无');
             out.push('响');
@@ -2441,7 +2439,6 @@ pub fn redact_export_text(text: &str) -> String {
             }
             continue;
         }
-        // Windows 盘符路径或 UNC 路径整体打码
         let is_drive = i + 2 < chars.len()
             && chars[i].is_ascii_alphabetic()
             && chars[i + 1] == ':'

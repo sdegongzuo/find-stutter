@@ -35,7 +35,6 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    // 打开设置页：由皮肤目录现读主题清单，并把当前主题标出来
     pub fn show(
         anchor: Option<&slint::Window>,
         current_skin_id: &str,
@@ -253,7 +252,6 @@ impl SettingsWindow {
         self.set_on_closed(cb);
     }
 
-    // 由 id 定位并高亮当前主题；找不到时退回第一项
     pub fn set_current(&self, id: &str) {
         let idx = self.index_of(id).unwrap_or_default();
         self.ui.set_current(idx);
@@ -268,7 +266,6 @@ impl SettingsWindow {
     }
 }
 
-// 悬浮窗切换主题后同步高亮设置页里的当前项，避免列表与真实状态不一致
 pub fn highlight(ui: &crate::Settings, id: &str) {
     if let Some(idx) = index_of(ui, id) {
         ui.set_current(idx);
@@ -413,7 +410,6 @@ mod tests {
         assert!(ui.get_probe_ac_only());
         assert_eq!(ui.get_probe_status_level(), 0);
         assert!(ui.get_show_event_badge());
-        // 隐私页：同步默认关闭的采集开关与保留期限，并验证隐私页可渲染
         let privacy = super::PrivacySettingsState {
             record_window_titles: false,
             usage_context_enabled: false,
@@ -458,12 +454,11 @@ mod tests {
             renderer.render(&mut buf, 520);
             assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "隐私页渲染为空");
         });
-        ui.set_page(1); // 切到关于页，验证 AboutSlint 署名真的渲染出来
-        let _ = ui.show(); // 无头平台下 show 允许失败，set_page 已触发重绘标记
+        ui.set_page(1);
+        let _ = ui.show();
         sw_window.draw_if_needed(|renderer| {
             let mut buf = vec![slint::Rgb8Pixel::default(); 520 * 300];
             renderer.render(&mut buf, 520);
-            // 关于页背景是浅色 #f4f6f9，整页渲染必须非空
             assert!(buf.iter().any(|p| p.r != 0 || p.g != 0 || p.b != 0), "关于页渲染为空");
             if let Some(dir) = std::env::var_os("SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) {
                 let _ = std::fs::create_dir_all(&dir);

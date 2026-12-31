@@ -119,8 +119,6 @@ pub fn ensure_tool_window_for(win: &slint::Window) {
     }
 }
 
-/// 窗口是否已最小化到任务栏。Slint 的 `is_visible()` 对最小化的窗口仍返回 true，
-/// 调用方据此跳过对看不见的窗口的重绘。
 pub fn is_minimized(win: &slint::Window) -> bool {
     extract_hwnd_from(win).is_some_and(|hwnd| unsafe { IsIconic(hwnd).as_bool() })
 }
@@ -601,8 +599,19 @@ pub fn snap_to_work_area(_win: &slint::Window, _threshold_logical: f32) -> bool 
 
 #[cfg(windows)]
 pub fn all_monitor_rects() -> Vec<crate::autohide::MonitorRect> {
-    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    };
     use windows::core::BOOL;
+
+    fn monitor_device_id(device: &[u16; 32]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &unit in device.iter().take_while(|&&unit| unit != 0) {
+            hash ^= unit as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
 
     unsafe extern "system" fn collect_cb(
         hmon: HMONITOR,
@@ -611,23 +620,28 @@ pub fn all_monitor_rects() -> Vec<crate::autohide::MonitorRect> {
         data: LPARAM,
     ) -> BOOL {
         let out = unsafe { &mut *(data.0 as *mut Vec<crate::autohide::MonitorRect>) };
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        let mut mi = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() } {
+            let info = mi.monitorInfo;
             out.push(crate::autohide::MonitorRect {
+                id: monitor_device_id(&mi.szDevice),
                 monitor: (
-                    mi.rcMonitor.left,
-                    mi.rcMonitor.top,
-                    mi.rcMonitor.right,
-                    mi.rcMonitor.bottom,
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right,
+                    info.rcMonitor.bottom,
                 ),
                 work: (
-                    mi.rcWork.left,
-                    mi.rcWork.top,
-                    mi.rcWork.right,
-                    mi.rcWork.bottom,
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right,
+                    info.rcWork.bottom,
                 ),
             });
         }
@@ -814,7 +828,6 @@ pub fn avoid_overlay_rect(
     for pad in [g, 0] {
         let mut best: Option<((i32, i32, i32, i32), i64)> = None;
         let candidates = [
-            // 下、左、上、右依次评估，位移最短者胜出
             (bx, oy + oh + pad),
             (ox - pad - bw, by),
             (bx, oy - pad - bh),
@@ -1205,7 +1218,6 @@ pub fn show_error_dialog(title: &str, text: &str) {
     }
 }
 
-// 首次开启使用场景采集前的明确确认框：用户点「是」才视为同意采集范围
 pub fn confirm_dialog(title: &str, text: &str) -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_YESNO, MB_TOPMOST};
@@ -1482,35 +1494,26 @@ impl RowMenuCmd {
 }
 
 
-/// 右键菜单里「启动者 → 被启动者」关系当前的判定状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationChoice {
 
-    /// 没有可调整的启动者关系（顶级应用或无父进程）。
     None,
 
-    /// 自动判定中。
     Auto,
 
-    /// 用户指定保持归并。
     KeepMerged,
 
-    /// 用户指定独立显示。
     Independent,
 }
 
 
-/// 行右键菜单的上下文。
 pub struct RowMenuOptions<'a> {
     pub pid: i32,
     pub name: &'a str,
     pub kill_tree_enabled: bool,
-    /// 真实进程/应用行可一键重启，窗口行/服务行不提供。
     pub restart_enabled: bool,
-    /// 该行是否可加入对比（窗口行/服务行不可）。
     pub compare_enabled: bool,
     pub in_compare: bool,
-    /// Some(true)=已设为启动器，Some(false)=可设为启动器，None=不提供该项。
     pub launcher_state: Option<bool>,
     pub relation: RelationChoice,
 }

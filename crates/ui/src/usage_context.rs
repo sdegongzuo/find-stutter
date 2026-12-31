@@ -134,7 +134,6 @@ fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResponse
 
     'retry: for _outer in 0..3 {
         let req_id = new_token("req-");
-        // 同一 request_id 在响应丢失时重试：若服务端已提交，直接返回缓存 ACK，不再次递增 epoch。
         for _lost_ack_retry in 0..3 {
             match mutate_server(db_path, &cur, &req_id, &edit) {
                 Some(resp) if resp.ok => {
@@ -152,7 +151,6 @@ fn apply_policy_from_ui(db_path: &Path, edit: PolicyEdit) -> Result<DataResponse
                     std::thread::sleep(Duration::from_millis(60));
                 }
                 Some(resp) if resp.error_kind == "epoch_stale" => {
-                    // 别的实例先改了策略：本轮未提交，拉取最新代际后换新的 request_id 重试
                     if let Some(fresh) = resp.policy.map(|policy| CachedServer {
                         instance_id: resp.instance_id, epoch: resp.epoch, policy,
                     }).or_else(|| get_privacy_state(db_path, 500)) {
@@ -252,7 +250,6 @@ fn truncate_chars(s: &mut String, max_chars: usize) {
     }
 }
 
-// 单条过大时先裁减窗口数与字段长度，保证正常窗口事件不因个别超长标题卡死整批。
 fn shrink_event(ev: &UsageContextSnapshot) -> UsageContextSnapshot {
     let mut out = ev.clone();
     if let Some(t) = out.fg_title.as_mut() {
@@ -521,7 +518,6 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                 ready.clear();
                 last_flush = Instant::now();
             } else if let Some(s) = &sync {
-                // 先把当前 pending 中同代际的部分建成批次并入 ready 队尾，旧代际丢弃
                 let (matching, stale_count) = partition_pending(&pending, &s.instance_id, s.epoch);
                 if stale_count > 0 {
                     dropped_total = dropped_total.saturating_add(stale_count as u64);
@@ -541,7 +537,6 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                 let mut need_resync = None;
                 while sent_batches < 8 {
                     let Some(front) = ready.front() else { break };
-                    // 策略/代际在 flush 锁内再次核对
                     if front.instance_id != s.instance_id || front.epoch != s.epoch {
                         ready.pop_front();
                         continue;
@@ -567,7 +562,6 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                             break;
                         }
                         Some(r) if r.error_kind == "bad_request" => {
-                            // 参数类永久错误：丢弃该坏批并继续后续批次，不卡死队列
                             let n = front.events.len();
                             ready.pop_front();
                             dropped_total = dropped_total.saturating_add(n as u64);
@@ -583,7 +577,6 @@ fn collect_loop(db_path: &str, controller: Arc<DesktopProbeController>) {
                                 retry_delay = Duration::from_secs(5);
                                 continue;
                             }
-                            // 临时失败/超时：保留队首且 batch_id 不变，退避后原样重试（服务端去重）
                             next_retry_at = Instant::now() + retry_delay;
                             retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
                             if !reported {

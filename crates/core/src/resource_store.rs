@@ -4517,7 +4517,6 @@ mod tests {
             let id = apply_snapshot(&conn, &snap).unwrap();
             ids.push(id);
         }
-        // 模拟最旧事件只有 tail 数据（无 legacy series 行）
         conn.execute("DELETE FROM resource_anomaly_series WHERE event_id=?1", [ids[0]]).unwrap();
         conn.execute(
             "INSERT INTO resource_anomaly_series_tail (event_id, instance_id, codec, blob) VALUES (?1, 0, 11, zeroblob(4096))",
@@ -5720,7 +5719,6 @@ mod tests {
                 write_minute(&conn, &closed).unwrap();
             }
         }
-        // 写一个热区（24h 内）的分钟块
         let mut hot_hist = crate::resource_history::MinuteHistory::new(1000, 5000);
         hot_hist.push(&mk_tick(hot_hour, 500));
         if let Some(closed) = hot_hist.push(&mk_tick(hot_hour + 60_000, 510)) {
@@ -5739,24 +5737,20 @@ mod tests {
         assert_eq!(hot_left, 1, "only hot minute should remain in resource_minute_blocks");
         assert_eq!(cold_hours, 1, "cold hour should be stored in resource_hour_blocks");
 
-        // 单分钟查询冷区
         let m1 = load_minute(&conn, hour0 + 60_000).unwrap().expect("cold minute missing");
         assert_eq!(m1.start_ms, hour0 + 60_000);
         assert_eq!(m1.procs.len(), 1);
         assert_eq!(m1.procs[0].handles.first, Some(120));
 
-        // 跨冷热区间遍历
         let mut seen = Vec::new();
         for_each_minute(&conn, hour0, hot_hour + 60_000, |m| seen.push(m.start_ms)).unwrap();
         assert_eq!(seen, vec![hour0, hour0 + 60_000, hour0 + 120_000, hot_hour]);
 
-        // 覆盖率合并统计
         let cov = history_coverage_json(&conn).unwrap();
         assert_eq!(cov["minutes"].as_i64(), Some(4));
         assert_eq!(cov["oldest_ms"].as_i64(), Some(hour0));
         assert_eq!(cov["newest_ms"].as_i64(), Some(hot_hour));
 
-        // UI 列表摘要
         let summaries = list_minute_summaries(&conn, hour0, hot_hour + 60_000).unwrap();
         assert_eq!(summaries.len(), 4);
         assert_eq!(summaries[0].0, hot_hour);

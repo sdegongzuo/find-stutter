@@ -420,7 +420,6 @@ export component Overlay inherits Window {
     in property <color> paused-color: #536651;
     in property <length> text-size: 15px;
 
-    // 主题外观：卡片底色、分隔线、角标与告警闪动配色均由皮肤 skin.toml 注入，默认值保持浅草绿原样
     in property <color> card-top: #f3fbf1;
     in property <color> card-mid: #e7f5e4;
     in property <color> card-bottom: #dff1dc;
@@ -619,7 +618,6 @@ export component Overlay inherits Window {
         } else {
             return TooltipTarget.none;
         }
-        // 点在可见胶囊的边距/窄缝时兜底映射到首个可用指标，保证整个胶囊无死区
         if (root.autohide-peek-show-cpu) { return TooltipTarget.cpu; }
         if (root.autohide-peek-show-mem) { return TooltipTarget.memory; }
         if (root.autohide-peek-show-net) { return TooltipTarget.network-send; }
@@ -742,7 +740,6 @@ export component Overlay inherits Window {
         }
     }
 
-    // 顶沿装饰（例如霜雪冰晶皮肤的积雪帽与飘雪）：位于卡片上沿外侧，随窗口动态宽度铺展
     if root.top-cap-visible && !root.autohide-collapsed : Image {
         x: max(6px, root.skin-border-radius - 4px);
         y: 0px;
@@ -752,7 +749,6 @@ export component Overlay inherits Window {
         image-fit: fill;
     }
 
-    // 双层外框（仅在皮肤配置 outer-border-width > 0 时显式包裹，用于双边胶囊装饰主题）
     Rectangle {
         visible: !root.autohide-collapsed;
         x: 0px;
@@ -782,7 +778,6 @@ export component Overlay inherits Window {
             border-color: root.stutter-alert-active ? root.flash-border : root.skin-border-color;
             border-radius: root.skin-border-radius;
 
-            // 四角装饰（如冰晶霜雪）：锚定左右两侧不随动态宽度拉伸，保证文字区域通透清晰
             if root.corner-left-visible : Image {
                 x: 0px;
                 y: 0px;
@@ -801,7 +796,6 @@ export component Overlay inherits Window {
                 image-fit: contain;
             }
 
-            // 内侧一圈轻盈细腻白边，保留通透清新层次感而不显厚重
             Rectangle {
                 x: 1px;
                 y: 1px;
@@ -835,7 +829,6 @@ export component Overlay inherits Window {
                 width: parent.width;
                 height: parent.height;
 
-                // Col 1: CPU & 内存
                 Rectangle {
                     x: root.col1-x;
                     y: root.two-row-top-y;
@@ -942,7 +935,6 @@ export component Overlay inherits Window {
                     }
                 }
 
-                // Col 3: 实时网速
                 Rectangle {
                     x: root.col3-x;
                     y: root.two-row-top-y;
@@ -2445,7 +2437,6 @@ struct ProcessRowData {
     pid: int,
     name: string,
     name-full: string,
-    // 同名应用分组的低对比度短目录标识；未重名时为空
     variant: string = "",
     group-key: string,
     icon: image,
@@ -2490,7 +2481,6 @@ struct ProcessRowData {
     compare-group: string = "",
 }
 
-// 对比控制条上的一个已选对象标签
 export struct CompareChipData {
     key: string,
     label: string,
@@ -2826,8 +2816,6 @@ component ProcessRow inherits Rectangle {
     callback compare-toggle(string, int, string, bool, int);
 
     property <bool> chevron-hovered: false;
-    // 对比按钮自身也参与悬停判定：指针移到按钮上时 row-ta 会失去 hover，
-    // 只靠 row-ta.has-hover 会让按钮在"淡出→不再接收 hover→又淡入"之间来回翻转
     property <bool> cmp-add-hovered: false;
     property <bool> row-hovered: row-ta.has-hover
         || (root.data.is-group && root.chevron-hovered)
@@ -3170,8 +3158,6 @@ component ProcessRow inherits Rectangle {
                         width: 100%;
                         height: 100%;
                         border-radius: 9px;
-                        // 未悬停时整体透明（不是 opacity: 0）：透明元素仍参与悬停判定，
-                        // 指针移到按钮上时按钮不会先消失，避免一直闪或点了没反应
                         background: cmp-add-ta.has-hover ? #e8f2ff
                             : (root.row-hovered ? #f3f5f8 : transparent);
                         border-width: 1px;
@@ -4098,7 +4084,6 @@ export component ProcessList inherits Window {
                                 Tooltip { text: @markdown("点击切换所属对比组（A / B / C…）"); }
                             }
 
-                            // 名称与「所属应用 · PID」上下两行，各自省略，互不遮挡
                             Text {
                                 x: 26px;
                                 y: chip.sub-label != "" ? 1px : 0px;
@@ -4124,7 +4109,6 @@ export component ProcessList inherits Window {
                                 overflow: elide;
                             }
 
-                            // 右上角移除
                             Rectangle {
                                 x: parent.width - 17px;
                                 y: 1px;
@@ -4471,7 +4455,6 @@ export component ProcessList inherits Window {
                         horizontal-stretch: 1;
                     }
 
-                    // 被拆出的独立应用保留启动来源线索，可直接定位到启动者
                     if root.detail-origin-text != "": HorizontalLayout {
                         spacing: 6px;
 
@@ -7190,7 +7173,6 @@ export component TrafficStats inherits Window {
 }
 
 
-// 设置页：一列主题卡片，色块当场预览、点一下即切换悬浮窗配色
 export struct ThemeOption {
     id: string,
     name: string,
@@ -7278,7 +7260,6 @@ export component Settings inherits Window {
     in-out property <bool> show-event-badge: false;
     in property <bool> clean-mode-active: false;
     in property <bool> full-exit-busy: false;
-    // 隐私页：默认不记录窗口标题、不采集使用场景；首次开启使用场景需明确确认
     in-out property <bool> record-window-titles: false;
     in-out property <bool> usage-context-enabled: false;
     in-out property <bool> privacy-mode: false;
@@ -7341,7 +7322,6 @@ export component Settings inherits Window {
             padding: 10px;
             spacing: 8px;
 
-            // 标题栏：可拖动，右侧仅保留关闭
             Rectangle {
                 height: 36px;
 
@@ -7493,12 +7473,10 @@ export component Settings inherits Window {
                 }
             }
 
-            // 主题清单：色块预览 + 中文名 + 一句话说明，选中项加蓝边
             if root.page == 0: ScrollView {
                 vertical-stretch: 1;
 
                 VerticalLayout {
-                    // 钉住内容宽度：ScrollView 会按子项理想宽度撑开，不约束就会被窗口右边缘裁掉
                     width: root.width - 50px;
                     spacing: 6px;
                     padding-right: 4px;
@@ -7529,7 +7507,6 @@ export component Settings inherits Window {
                         background: root.current == idx ? #e8f2ff : #ffffff;
                         width: 100%;
 
-                        // 62x34 的悬浮窗缩略色块：真实三段渐变 + 可选双层描边、顶沿装饰与角落冰晶
                         Rectangle {
                             x: 8px;
                             y: (parent.height - self.height) / 2 - (theme.top-cap-visible ? 1.5px : 0px);
@@ -7585,7 +7562,6 @@ export component Settings inherits Window {
                                         image-fit: contain;
                                     }
 
-                                    // 缩略色块里放一个示例数值，一眼看出这套主题的底色与字色
                                     Text {
                                         width: 100%;
                                         height: 100%;
@@ -8360,7 +8336,6 @@ export component Settings inherits Window {
                 }
             }
 
-            // 隐私页：采集开关、保留期限、清除使用记录与导出脱敏
             if root.page == 3: ScrollView {
                 vertical-stretch: 1;
 
@@ -8690,7 +8665,6 @@ export component Settings inherits Window {
                 Rectangle { vertical-stretch: 1; }
             }
 
-            // 底部：版本号 + 生效说明（仅主题页显示，关于页已有完整版本信息）
             if root.page == 0: Rectangle {
                 height: 18px;
 

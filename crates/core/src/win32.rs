@@ -29,9 +29,6 @@ pub fn uptime_secs() -> Option<u64> {
 
 
 
-/// 各物理网卡的累计收发字节数：`(别名, 已发送, 已接收)`。
-/// 只取一次接口表，不解析 IP 地址；筛选口径与 sysinfo 的 Networks 一致
-/// （无链路速率、未连接、无物理地址的接口，以及同一网卡拆成多个条目的软件接口都不计）。
 pub fn interface_octets() -> Vec<(String, u64, u64)> {
     use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2};
     use windows::Win32::NetworkManagement::Ndis::MediaConnectStateDisconnected;
@@ -76,15 +73,12 @@ pub fn interface_octets() -> Vec<(String, u64, u64)> {
     out
 }
 
-/// 一次 NtQuerySystemInformation(SystemProcessInformation) 取回的一个进程。
 #[derive(Debug, Clone, Default)]
 pub struct TableProcess {
     pub pid: u32,
     pub parent_pid: u32,
     pub name: String,
-    /// 进程创建时间（Windows FILETIME 100ns 刻度）；System/Idle 等无创建时间的进程为 0。
     pub created_at: u64,
-    /// 内核态+用户态 CPU 时间累计（100ns 刻度）。
     pub cpu_time_100ns: u64,
     pub working_set: u64,
     pub commit_bytes: u64,
@@ -101,7 +95,6 @@ impl TableProcess {
     }
 }
 
-/// 提交内存：(已提交字节, 提交上限字节)。
 pub fn commit_bytes() -> Option<(u64, u64)> {
     let info = performance_info()?;
     let page = info.PageSize as u64;
@@ -234,7 +227,6 @@ pub fn visit_system_handles(mut visit: impl FnMut(u32, usize, u16)) -> Option<()
     None
 }
 
-/// 全部核心的 DPC 时间、中断时间累计（100ns 刻度）之和。
 pub fn dpc_interrupt_100ns() -> Option<(u64, u64)> {
     use windows::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemProcessorPerformanceInformation,
@@ -242,7 +234,6 @@ pub fn dpc_interrupt_100ns() -> Option<(u64, u64)> {
     use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
 
     let count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    // 多留几个槽位，核心数变化时也能一次取全
     let mut rows = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); count + 16];
     let mut need: u32 = 0;
     let status = unsafe {
@@ -260,15 +251,12 @@ pub fn dpc_interrupt_100ns() -> Option<(u64, u64)> {
     let mut dpc = 0u64;
     let mut intr = 0u64;
     for r in &rows[..n] {
-        // 紧跟 UserTime 之后的两项是 DpcTime、InterruptTime
         dpc += r.Reserved1[0].max(0) as u64;
         intr += r.Reserved1[1].max(0) as u64;
     }
     Some((dpc, intr))
 }
 
-/// 连续跟踪全系统进程的 CPU 占用：每次 `refresh` 只发一次系统调用，
-/// 再与上一次快照按创建时间配对求差（100% 表示占满一个核，与 sysinfo 口径一致）。
 #[derive(Default)]
 pub struct CpuUsageTable {
     buf: Vec<u8>,
@@ -396,8 +384,6 @@ fn cpu_counters(pid: u32, entry: &SYSTEM_PROCESS_INFORMATION) -> (u32, u64, u64)
     (pid, created, user.saturating_add(kernel))
 }
 
-/// 一次系统调用取回全部进程的基础信息，代替逐进程 OpenProcess + 多次查询。
-/// `buf` 由调用方持有以便复用。
 pub fn process_table_snapshot(buf: &mut Vec<u8>) -> Vec<TableProcess> {
     match query_process_table(buf) {
         Some(buffer) => parse_process_table(buffer),
@@ -747,7 +733,6 @@ pub fn reload_graphics_driver() -> Result<(), String> {
         SendInput, INPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_SHIFT,
     };
 
-    // Win + Ctrl + Shift + B
     let combo = [VK_LWIN, VK_CONTROL, VK_SHIFT];
     let mut events: Vec<INPUT> = combo
         .iter()
@@ -1207,7 +1192,6 @@ pub fn query_process_identity(pid: u32, version_cache: &mut FileVersionCache) ->
     identity_from_handle(handle.0, version_cache)
 }
 
-/// 读取重启进程所需的临时启动信息（完整可执行路径与原始命令行），仅在调用栈上使用，不写入身份或日志。
 pub(crate) fn process_launch_info(pid: u32) -> Option<(String, Option<String>)> {
     let handle = open_query_handle(pid)?;
     let exe_path = query_image_path(handle.0)?;
@@ -1885,8 +1869,6 @@ pub fn collect_deep_snapshot(pid: u32, include_handles: bool) -> DeepSnapshot {
     DeepSnapshot { memory, handles, gui, hot_threads, identity }
 }
 
-/// 基于一次 NtQuerySystemInformation(SystemProcessInformation) 快照返回 `(pid, parent_pid, create_time_100ns)`。
-/// 单次内核快照自带创建时间与父 PID，避免逐进程 OpenProcess 与 Toolhelp 之间产生 PID 复用竞态。
 pub(crate) fn process_snapshot_with_times() -> Option<Vec<(u32, u32, u64)>> {
     let mut buf = Vec::new();
     let buffer = query_process_table(&mut buf)?;
@@ -1961,7 +1943,6 @@ pub fn collect_deep_snapshot_for_handle(
         return invalid_handle_deep_snapshot("handle_creation_time_unknown");
     };
 
-    // 复制同一已验证内核进程句柄供子采集器持有；绝不重新 OpenProcess(pid)。
     let Some(dup) = duplicate_process_handle_for_query(process) else {
         return invalid_handle_deep_snapshot("duplicate_handle_failed");
     };
@@ -1977,7 +1958,6 @@ pub fn collect_deep_snapshot_for_handle(
     let identity = identity_from_handle(dup.0, &mut cache);
     drop(dup);
 
-    // 采集完成后复核原句柄仍绑定同一进程对象。
     if unsafe { GetProcessId(process) } != real_pid
         || crate::security::handle_creation_time_ticks(process) != Some(creation)
     {
@@ -2362,7 +2342,6 @@ mod handle_snapshot_tests {
         assert_eq!(mismatch.memory.error.as_deref(), Some("handle_pid_mismatch"));
         assert_eq!(mismatch.hot_threads.len(), 0);
 
-        // 同时验证 OpenProcess 自开句柄与 GetCurrentProcess 伪句柄差异不误判
         assert!(unsafe { CloseHandle(h) }.is_ok());
         let _ = unsafe { GetCurrentProcess() };
     }

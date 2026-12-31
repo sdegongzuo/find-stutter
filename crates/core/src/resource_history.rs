@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-/// 进程实例。创建时间为 0 时用 generation 区分 PID 复用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InstKey {
     pub pid: u32,
@@ -8,7 +7,6 @@ pub struct InstKey {
     pub generation: u32,
 }
 
-/// 一次已经采到的进程样本。没有采到的字段保持 None，不能用 0 代替。
 #[derive(Clone, Debug)]
 pub struct ProcSample {
     pub key: InstKey,
@@ -33,7 +31,6 @@ pub struct ProcSample {
 #[derive(Clone, Debug)]
 pub struct HistoryTick {
     pub ts_ms: i64,
-    /// 这一拍和上一拍之间采样中断、时钟回拨或间隔超过上限。
     pub gap: bool,
     pub procs: Vec<ProcSample>,
     pub sys_handles: Option<u64>,
@@ -101,7 +98,6 @@ impl Level {
     }
 }
 
-/// 把同一进程按时间排好的分钟水位合成一段。平均值用权重相加，不用各分钟平均值再平均。
 pub fn merge_levels(parts: &[Level]) -> Level {
     let mut out = Level::new();
     let mut run_min: Option<i64> = None;
@@ -1082,7 +1078,6 @@ mod tests {
         h.push(&tick(t0 + 4_000, &[(1, 40)]));
         let cur = h.preview().unwrap();
         let level = &cur.procs[0].handles;
-        // 权重 1000、1000、3000。普通平均是 20，加权平均是 28。
         assert_eq!(level.weight_ms, 5_000);
         assert!((level.mean().unwrap() - 28.0).abs() < 0.01);
     }

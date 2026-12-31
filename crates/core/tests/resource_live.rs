@@ -1,5 +1,3 @@
-//! Real Windows process acceptance for resource anomaly tracking.
-//! Uses a separate database under D:\Temp and lowered thresholds.
 
 use std::process::{Command, Stdio};
 use std::sync::Mutex;

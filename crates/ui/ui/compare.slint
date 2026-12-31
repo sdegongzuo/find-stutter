@@ -251,7 +251,6 @@ component GroupHeader inherits Rectangle {
     }
 }
 
-// metric: 0=CPU 1=专用工作集 2=内存 3=实时网络 4=累计网络
 component MetricRow inherits Rectangle {
     in property <string> label;
     in property <[CompareGroupRow]> groups;
@@ -308,7 +307,6 @@ component MetricRow inherits Rectangle {
     }
 }
 
-// metric: 0=CPU 1=内存 2=实时网络
 component StatRow inherits Rectangle {
     in property <string> label;
     in property <[CompareGroupRow]> groups;
@@ -353,7 +351,6 @@ component StatRow inherits Rectangle {
     }
 }
 
-// 3+ 组紧凑纵排单行（每组一行，零截断）
 component MultiGroupMetricRow inherits Rectangle {
     in property <string> title;
     in property <color> dot-color: transparent;
@@ -461,7 +458,6 @@ component MultiGroupMetricRow inherits Rectangle {
     }
 }
 
-// 3+ 组紧凑纵排均/峰行
 component MultiGroupStatRow inherits Rectangle {
     in property <string> title;
     in property <color> dot-color: transparent;
@@ -610,7 +606,6 @@ export component CompareWindow inherits Window {
             padding: 8px;
             spacing: 6px;
 
-            // 标题栏：可拖动，右侧置顶开关与关闭
             Rectangle {
                 height: 28px;
 
@@ -663,7 +658,6 @@ export component CompareWindow inherits Window {
                 }
             }
 
-            // 实时指标与均/峰（1~2 组用经典 3 列并排；3+ 组自动切每组一行紧凑纵排）
             Rectangle {
                 background: #ffffff;
                 border-radius: 8px;
@@ -674,7 +668,6 @@ export component CompareWindow inherits Window {
                     padding: 8px;
                     spacing: 2px;
 
-                    // --- 1~2 组视图 ---
                     if root.groups.length <= 2: VerticalLayout {
                         spacing: 2px;
 
@@ -710,7 +703,6 @@ export component CompareWindow inherits Window {
                         }
                     }
 
-                    // --- 3+ 组顶部控制行 ---
                     if root.groups.length >= 3: HorizontalLayout {
                         height: 24px;
                         spacing: 6px;
@@ -754,7 +746,6 @@ export component CompareWindow inherits Window {
                                 height: 20px;
                                 spacing: 4px;
 
-                                // 点一下切换所在组
                                 Rectangle {
                                     width: 24px;
                                     height: 18px;
@@ -856,7 +847,6 @@ export component CompareWindow inherits Window {
 
                     Rectangle { height: 1px; background: #eef1f5; }
 
-                    // --- 1~2 组指标与均/峰 ---
                     if root.groups.length <= 2: VerticalLayout {
                         spacing: 2px;
 
@@ -921,7 +911,6 @@ export component CompareWindow inherits Window {
                         }
                     }
 
-                    // --- 3+ 组紧凑纵排指标与均/峰 ---
                     if root.groups.length >= 3: VerticalLayout {
                         spacing: 2px;
 
@@ -996,7 +985,6 @@ export component CompareWindow inherits Window {
                 }
             }
 
-            // CPU 走势
             Rectangle {
                 background: #ffffff;
                 border-radius: 8px;
@@ -1044,7 +1032,6 @@ export component CompareWindow inherits Window {
                 }
             }
 
-            // 内存走势
             Rectangle {
                 background: #ffffff;
                 border-radius: 8px;
@@ -1092,7 +1079,6 @@ export component CompareWindow inherits Window {
                 }
             }
 
-            // 小控制
             Rectangle {
                 height: 22px;
 

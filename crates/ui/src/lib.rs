@@ -146,7 +146,6 @@ pub fn run() -> anyhow::Result<()> {
     );
 
 
-    // 数据库位于受保护的 ProgramData 目录（普通用户只读）；界面状态文件切到用户级状态目录
     let state_dir = find_stutter_core::security::app_state_dir();
     if let Err(e) = std::fs::create_dir_all(&state_dir) {
         log::warn!("创建界面状态目录失败 ({}): {}", state_dir.display(), e);
@@ -166,7 +165,6 @@ pub fn run() -> anyhow::Result<()> {
     }
 
 
-    // 服务状态校验与必要的 UAC 提权移到 UI 显示后异步执行，避免阻塞首屏出现
     let auto_start_enabled = config.ui.auto_start_service && !auto_start::auto_start_disabled();
     let auto_start_db_path = std::path::PathBuf::from(&config.storage.db_path);
     if !auto_start_enabled {
@@ -184,7 +182,6 @@ pub fn run() -> anyhow::Result<()> {
     });
 
 
-    // 设置页选定的主题优先于 config.toml 里的默认值，换主题后重启仍沿用
     if let Some(saved) = skin::saved_skin()
         && saved != config.ui.skin {
             config.ui.skin = saved;
@@ -591,7 +588,6 @@ pub fn run() -> anyhow::Result<()> {
         })
     };
 
-    // 二级页面「返回详情」统一回到这个入口：复用已在的窗口，窗口被关掉时重新创建
     crate::process_list::set_reveal_process_list_hook({
         let open_process = open_process.clone();
         Rc::new(move || open_process(None, None))
@@ -855,7 +851,6 @@ pub fn run() -> anyhow::Result<()> {
         UI_FULL_EXIT_DONE.with(|slot| *slot.borrow_mut() = Some(on_done));
     }
 
-    // 主题清单在窗口打开时从 skins 目录现读，新增皮肤不用改这里
     let open_settings = {
         let slot_holder = settings_win.clone();
         let state_holder = state.clone();
@@ -869,7 +864,6 @@ pub fn run() -> anyhow::Result<()> {
         let apply_layout_for_set = Rc::clone(&apply_layout_mode);
         let apply_autohide_for_set = Rc::clone(&apply_autohide_prefs);
         let autohide_for_set = Rc::clone(&autohide_engine);
-        // 当前主题由调用方带进来，避免在这里抢 OverlayState 的锁与调用方互相等待
         Rc::new(move |active: String| {
             let anchor_ui = anchor.upgrade();
             let anchor_win = anchor_ui.as_ref().map(|ui| ui.window());
@@ -1721,7 +1715,6 @@ pub fn run() -> anyhow::Result<()> {
                         {
                             log::info!("config.toml 热更新: db={}", new_config.storage.db_path);
 
-                            // 手改 config.toml 的 [ui] skin 即视为最新选择，顺手把设置页记住的选择同步过去
                             if new_config.ui.skin != config.ui.skin {
                                 let new_skin = skin::SkinConfig::load(&new_config.ui.skin);
                                 state_for_tick.lock().set_skin(new_skin);

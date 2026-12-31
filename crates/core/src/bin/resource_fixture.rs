@@ -1,5 +1,3 @@
-//! Controlled process used by the resource-tracking acceptance test.
-//! It creates a small number of handles or a few megabytes, then releases them.
 
 use std::env;
 use std::io::{self, Write};

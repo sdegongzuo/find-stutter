@@ -1307,7 +1307,6 @@ mod tests {
             ui.get_badge_fit()
         );
 
-        // 100% 已无法再减少位数，此时才允许最后兜底缩小字号
         ui.set_cpu_value("100".into());
         ui.set_mem_value("100".into());
         assert_eq!(ui.get_card_width(), fixed_card);
@@ -1413,7 +1412,6 @@ mod tests {
                 ui.get_min_fit()
             );
 
-            // 切换到极限长数，窗口宽度不得变化，且不得严重缩字或溢出
             state.today_net_bytes = (
                 (99.9 * 1024.0 * 1024.0 * 1024.0) as u64,
                 (128.0 * 1024.0 * 1024.0 * 1024.0) as u64,
@@ -1713,7 +1711,6 @@ mod tests {
                 sw.draw_if_needed(|renderer| {
                     let mut buf = vec![slint::Rgb8Pixel { r: 248, g: 250, b: 252 }; (w_px * h_px) as usize];
                     renderer.render(&mut buf, w_px as usize);
-                    // 裁剪到底部 28 逻辑像素（露出 18px 胶囊 + 上下留白）
                     let crop_h = 28 * scale;
                     let y0 = h_px - crop_h;
                     let file = std::fs::File::create(dir.join(name)).unwrap();
@@ -1798,31 +1795,26 @@ mod tests {
             cpu_temp_celsius: None,
         };
 
-        // 平时两位数不预留百位
         st.last_summary = Some(make_sample(27.0, 71.0));
         assert_eq!(st.update_peek_percent_wide(t0), (false, false));
 
-        // 仅 CPU 达到三位数（100%）时立刻只撑开 CPU，内存仍保持两位
         st.last_summary = Some(make_sample(100.0, 71.0));
         assert_eq!(
             st.update_peek_percent_wide(t0 + Duration::from_secs(1)),
             (true, false)
         );
 
-        // 回落到两位数后在稳定保持期内不立即收回
         st.last_summary = Some(make_sample(45.0, 71.0));
         assert_eq!(
             st.update_peek_percent_wide(t0 + Duration::from_secs(5)),
             (true, false)
         );
 
-        // 超过稳定保持期后自动收回百位
         assert_eq!(
             st.update_peek_percent_wide(t0 + Duration::from_secs(7)),
             (false, false)
         );
 
-        // 内存独立触发 100% 同样按需撑开并延迟收回
         st.last_summary = Some(make_sample(18.0, 99.6));
         assert_eq!(
             st.update_peek_percent_wide(t0 + Duration::from_secs(8)),
@@ -1904,7 +1896,6 @@ mod tests {
         sw.window()
             .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
 
-        // 1) 顶边细长条全选（宽 300px，高 48px，可见胶囊在底部 y=30..48）
         ui.set_autohide_collapsed(true);
         ui.set_autohide_style(1);
         ui.set_autohide_peek_layout(0);
@@ -1923,9 +1914,7 @@ mod tests {
         let pill_h = ui.get_collapsed_hit_h();
         let mid_y = pill_y + pill_h * 0.5;
 
-        // 胶囊上方透明区不触发
         assert_eq!(click_at(pill_x + pill_w * 0.5, pill_y - 4.0), None);
-        // 沿顶边胶囊从左到右扫描，顺序依次出现 CPU -> 内存 -> 今日流量 -> 实时网速四段（且顶边最边缘像素 y=pill_y 也能命中）
         let mut seq: Vec<String> = Vec::new();
         for step in (4..pill_w as i32 - 4).step_by(6) {
             if let Some(ev) = click_at(pill_x + step as f32, mid_y)
@@ -1939,13 +1928,11 @@ mod tests {
             vec!["res:cpu", "res:mem", "traffic", "res:net"],
             "顶边单行半露条四段点击顺序应与显示一致"
         );
-        // 顶边最外沿像素（y = pill_y）点击实时网速同样直接命中
         assert_eq!(
             click_at(pill_x + pill_w - 30.0, pill_y).as_deref(),
             Some("res:net")
         );
 
-        // 2) 顶边紧凑块三组（双行排布）
         ui.set_autohide_peek_layout(1);
         sw.set_size(PhysicalSize::new(220, 48));
         sw.request_redraw();
@@ -1959,7 +1946,6 @@ mod tests {
         assert_eq!(click_at(p2_x + p2_w * 0.5, p2_y + p2_h * 0.5).as_deref(), Some("traffic"));
         assert_eq!(click_at(p2_x + p2_w - 20.0, p2_y + p2_h * 0.5).as_deref(), Some("res:net"));
 
-        // 3) 右侧细长条全选（纵向三组：上 CPU/Mem、中 今日流量、下 实时网速；且贴最边缘 x=sx+sw_w-1 也能精准命中各行）
         ui.set_autohide_peek_layout(0);
         ui.set_autohide_dock_edge(3);
         sw.set_size(PhysicalSize::new(200, 136));
@@ -1969,14 +1955,12 @@ mod tests {
         let sy = ui.get_collapsed_hit_y();
         let sw_w = ui.get_collapsed_hit_w();
         let sh = ui.get_collapsed_hit_h();
-        // 胶囊右侧透明区域不触发
         assert_eq!(click_at(sx + sw_w + 20.0, sy + sh * 0.5), None);
         assert_eq!(click_at(sx + sw_w - 1.0, sy + 14.0).as_deref(), Some("res:cpu"));
         assert_eq!(click_at(sx + sw_w - 1.0, sy + 32.0).as_deref(), Some("res:mem"));
         assert_eq!(click_at(sx + sw_w - 1.0, sy + sh * 0.5).as_deref(), Some("traffic"));
         assert_eq!(click_at(sx + sw_w - 1.0, sy + sh - 16.0).as_deref(), Some("res:net"));
 
-        // 4) 右侧紧凑块全选（横向三列：左 CPU/Mem、中 今日流量、右 实时网速）
         ui.set_autohide_peek_layout(1);
         sw.set_size(PhysicalSize::new(200, 48));
         sw.request_redraw();
@@ -1990,7 +1974,6 @@ mod tests {
         assert_eq!(click_at(cx + cw * 0.45, cy + ch * 0.5).as_deref(), Some("traffic"));
         assert_eq!(click_at(cx + cw - 16.0, cy + ch * 0.5).as_deref(), Some("res:net"));
 
-        // 5) 细触发边（style=0）收起态点击不触发打开页面
         ui.set_autohide_style(0);
         ui.set_autohide_dock_edge(1);
         sw.set_size(PhysicalSize::new(200, 48));
